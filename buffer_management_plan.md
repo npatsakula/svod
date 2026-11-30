@@ -11,9 +11,12 @@ is one reviewable change that leaves the tree green. Line numbers against `gigaa
    (`storage: OnceLock<Arc<dyn Any + Send + Sync>>`, +24 B on a 544 B node). The last
    `Arc<UOp>` releases it synchronously, wherever the node dies. No global table, no drop
    hook, no deferred reclamation. Hash consing ignores it as it ignores `metadata`.
-2. **One source of truth.** `Tensor::buffer()` derives from `self.uop().base()`.
-   `TensorEntry` keeps only `id` and `uop`; `TensorEntry.buffer`, `set_buffer` and
-   `ensure_buffer` go.
+2. **The node owns; the entry borrows.** `TensorEntry.anchor` is a set-once handle on the
+   tensor's one storage — the borrow anchor that lets `array_view(&self) -> ArrayViewD<'_>`
+   outlive the `Arc<UOp>` handles the node's ownership goes through (every path to the
+   node clones an `Arc` out of `RwLock<Arc<UOp>>`; a view cannot borrow from that). It is
+   filled only from the graph's BUFFER node or from the identity-checked
+   re-registration, and a second, different fill is an error, not a log line.
 3. **The re-bind rule lives in the tensor layer**, not the IR: binding the same
    `storage_id` again is a no-op (in-place assign); a different `storage_id` is an
    identity error; the loser of a bind race frees the allocation it just made — the
@@ -133,12 +136,15 @@ that made them flaky is gone.
 debug is slow), `cargo clippy --all-targets -D warnings`, `cargo fmt --check`; rerun 0.2's
 load reproducer: `live_bytes` returns to baseline after the drop.
 
-## Step 3 — One source of truth; nothing dropped under a lock
+## Step 3 — The entry borrows; nothing dropped under a lock
 
-**3.1** Delete `TensorEntry.buffer` and `set_buffer` (`tensor_registry.rs:70, 79-83`);
-`Tensor::buffer()` (`data.rs:212-218`) becomes `storage_of(&self.uop().base())`; delete
-`Tensor::ensure_buffer` (`lib.rs:266-276`) and its callers; `Debug for Tensor` reads
-`has_storage()`.
+**3.1** `TensorEntry.buffer`/`set_buffer` become `anchor`/`TensorEntry::anchor`, a
+set-once borrow anchor filled only from the graph's node (`ensure_buffer`, now
+fallible) or from `register_buffer(node, &entry, storage)` — `rebind_storage` followed by
+`anchor`, so anchoring a tensor to a second storage is an error (`StorageAnchor`), not a
+`tracing::error!` that left the tensor's graph and anchor disagreeing.
+`wire_output_tensor` gains the `has_buffer_identity` guard `realize_with` always had: a
+plan built for an already-realized tensor (a transfer, say) may copy it, never rebind it.
 
 **3.2** `set_uop` (`lib.rs:972-974`):
 ```rust
@@ -151,11 +157,14 @@ In `apply_map_to_tensors_inner` (`tensor_registry.rs:378-398`) collect every rep
 `Arc<UOp>` and drop them after the write-lock scope, explicitly, rather than relying on
 `sources` outliving the loop.
 
-**3.3 Tests:** `prepare_with` on an already-realized tensor leaves exactly one live
-storage for it; `Tensor::buffer()` and `Debug` agree after `apply_map_to_tensors_*`; a
-`Drop`-counter storage bound to a node reachable only through a tensor is released when
-`set_uop` replaces the graph, and the release happens after the entry's write lock is
-released (assert with a `parking_lot` try-write from the counter's `Drop`).
+**3.3 Tests:** anchoring a tensor to a second storage is refused; wiring a plan into a
+realized tensor leaves its graph and storage alone; replacing a graph releases the old
+graph's storage *outside* the write lock — observed by a `Drop` probe in a node's
+`metadata` (it drops in the same field sequence as `storage`), holding a `Weak` to the
+entry and asserting `uop.try_write()` succeeds. The probe fails on the old `set_uop`
+("a graph died under the entry's write lock"): hazard 7 confirmed empirically.
+`Allocator` cannot be implemented from the `tensor` crate (`_alloc` returns the
+unexported `RawBuffer`), hence the metadata probe rather than a probing allocator.
 
 **Verify:** as step 2.
 

@@ -263,14 +263,12 @@ impl Tensor {
         }
     }
 
-    /// Ensure buffer is attached if the UOp has buffer identity.
-    ///
-    /// When `apply_map_to_tensors` substitutes a tensor's UOp with a realized
-    /// BUFFER+RESHAPE, the entry's buffer isn't updated. This method looks it
-    /// up in the registry and attaches it.
-    pub(crate) fn ensure_buffer(&self) {
-        if let Some(buf_arc) = tensor_registry::storage_of(&self.uop().base()) {
-            self.entry.set_buffer(buf_arc);
+    /// Anchor the tensor to the storage its graph's BUFFER node owns, when it
+    /// owns one and the anchor is not set yet.
+    pub(crate) fn ensure_buffer(&self) -> Result<()> {
+        match tensor_registry::storage_of(&self.uop().base()) {
+            Some(storage) => self.entry.anchor(storage),
+            None => Ok(()),
         }
     }
 
@@ -969,7 +967,10 @@ impl Tensor {
     /// This is used internally after realization to update the tensor's UOp
     /// to point to the materialized buffer.
     pub(crate) fn set_uop(&self, uop: Arc<UOp>) {
-        *self.entry.uop.write() = uop;
+        // The old graph may hold the last reference to a BUFFER node, whose
+        // storage is released with it: never under the entry's write lock.
+        let old = std::mem::replace(&mut *self.entry.uop.write(), uop);
+        drop(old);
     }
 
     /// Ensure this tensor has contiguous memory layout.

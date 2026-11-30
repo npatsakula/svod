@@ -397,7 +397,7 @@ impl Tensor {
     /// bound to the identity when a placeholder's dependents were scheduled.
     fn storage(&self) -> Result<&Arc<Buffer>> {
         snafu::ensure!(self.uop().has_buffer_identity(), NoBufferSnafu);
-        self.ensure_buffer();
+        self.ensure_buffer()?;
         self.entry.buffer().ok_or_else(|| ErrorKind::NoBuffer.into())
     }
 

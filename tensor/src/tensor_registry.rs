@@ -55,27 +55,44 @@ fn next_tensor_id() -> u64 {
 /// The RwLock allows concurrent reads (typical tensor operations) with exclusive
 /// writes only during `apply_map_to_tensors`.
 ///
-/// Buffer can be set at construction (input tensors) or later (realized tensors).
-/// Uses OnceLock for thread-safe one-time initialization.
+/// The tensor's storage is whatever BUFFER node its graph resolves to; the
+/// entry keeps one handle to it as a borrow anchor for the zero-copy views.
 pub struct TensorEntry {
     /// Unique tensor ID (stable across UOp updates).
     pub id: u64,
     /// The computation graph (mutable for global substitution).
     pub uop: RwLock<Arc<UOp>>,
-    /// The materialized buffer (can be set once via OnceLock).
-    buffer: OnceLock<Arc<Buffer>>,
+    /// A handle on the tensor's one storage, so a view can borrow it for
+    /// `&Tensor`'s lifetime without holding the graph's `Arc<UOp>` — which the
+    /// node owning the storage would otherwise force. Filled from that node
+    /// or from the identity-checked re-registration, never elsewhere: a
+    /// tensor's storage identity never changes, so a second, different fill
+    /// is an identity bug.
+    anchor: OnceLock<Arc<Buffer>>,
 }
 
 impl TensorEntry {
-    /// Get the buffer if materialized.
+    /// The storage this tensor is anchored to, if it has one yet.
     pub fn buffer(&self) -> Option<&Arc<Buffer>> {
-        self.buffer.get()
+        self.anchor.get()
     }
 
-    /// Set the buffer (can only be called once, subsequent calls are no-ops).
-    /// Returns true if buffer was set, false if already set.
-    pub fn set_buffer(&self, buffer: Arc<Buffer>) -> bool {
-        self.buffer.set(buffer).is_ok()
+    /// Anchor the tensor to `storage`, once it is what its graph's BUFFER node
+    /// owns. Anchoring again to the same storage is the in-place assign
+    /// re-registration; to a different one, an identity bug.
+    pub fn anchor(&self, storage: Arc<Buffer>) -> crate::error::Result<()> {
+        let Err(lost) = self.anchor.set(storage) else { return Ok(()) };
+        match self.anchor.get() {
+            Some(bound) if bound.storage_id() == lost.storage_id() => Ok(()),
+            Some(bound) => crate::error::StorageAnchorSnafu {
+                tensor: self.id,
+                bound: bound.storage_id().0,
+                incoming: lost.storage_id().0,
+            }
+            .fail()
+            .map_err(Into::into),
+            None => unreachable!("an entry that refused an anchor holds a storage"),
+        }
     }
 }
 
@@ -106,7 +123,7 @@ fn tensors() -> &'static PapayaMap<u64, Weak<TensorEntry>> {
 /// Arc to the registered TensorEntry (caller owns the strong reference)
 pub fn register_tensor(uop: Arc<UOp>) -> Arc<TensorEntry> {
     let id = next_tensor_id();
-    let entry = Arc::new(TensorEntry { id, uop: RwLock::new(uop), buffer: OnceLock::new() });
+    let entry = Arc::new(TensorEntry { id, uop: RwLock::new(uop), anchor: OnceLock::new() });
 
     // Store weak ref in registry - entry stays alive as long as caller holds Arc
     let guard = tensors().guard();
@@ -134,7 +151,7 @@ pub fn register_tensor(uop: Arc<UOp>) -> Arc<TensorEntry> {
 /// Arc to the registered TensorEntry (caller owns the strong reference)
 pub fn register_tensor_with_buffer(uop: Arc<UOp>, buffer_node: Arc<UOp>, buffer: Arc<Buffer>) -> Arc<TensorEntry> {
     let id = next_tensor_id();
-    let entry = Arc::new(TensorEntry { id, uop: RwLock::new(uop), buffer: OnceLock::from(buffer.clone()) });
+    let entry = Arc::new(TensorEntry { id, uop: RwLock::new(uop), anchor: OnceLock::from(buffer.clone()) });
 
     // Store weak ref in tensor registry - entry stays alive as long as caller holds Arc
     let guard = tensors().guard();
@@ -186,37 +203,13 @@ pub fn rebind_storage(node: &Arc<UOp>, storage: Arc<Buffer>) -> crate::error::Re
     }
 }
 
-/// Register a buffer for an existing tensor.
+/// Give a tensor its realized storage: the runtime BUFFER `node` comes to own
+/// it, and `tensor` anchors to it.
 ///
-/// Used by realize() to associate output buffers with tensors: the runtime
-/// BUFFER `node` comes to own the storage, and the tensor caches it.
-///
-/// # Arguments
-///
-/// * `node` - The runtime BUFFER uop that owns the storage
-/// * `tensor_id` - The tensor ID that owns this buffer
-/// * `buffer` - The materialized buffer
-pub fn register_buffer(node: &Arc<UOp>, tensor_id: u64, buffer: Arc<Buffer>) -> crate::error::Result<()> {
-    rebind_storage(node, buffer.clone())?;
-
-    // Also set buffer on the TensorEntry for direct tensor access. A lost
-    // `set_buffer` for the SAME buffer is a benign re-registration; a lost set
-    // for a DIFFERENT buffer means two realizes disagreed about this tensor's
-    // storage — an identity bug upstream that must never pass silently.
-    if let Some(entry) = get_tensor(tensor_id)
-        && !entry.set_buffer(buffer.clone())
-        && let Some(existing) = entry.buffer()
-        && existing.id() != buffer.id()
-    {
-        tracing::error!(
-            tensor_id,
-            existing = existing.id().0,
-            incoming = buffer.id().0,
-            "register_buffer: tensor already holds a different buffer — lost set indicates an identity bug"
-        );
-    }
-
-    Ok(())
+/// Used by realize() to associate output buffers with tensors.
+pub fn register_buffer(node: &Arc<UOp>, tensor: &TensorEntry, storage: Arc<Buffer>) -> crate::error::Result<()> {
+    rebind_storage(node, storage.clone())?;
+    tensor.anchor(storage)
 }
 
 /// Get a tensor entry by ID.
@@ -347,6 +340,11 @@ fn apply_map_to_tensors_inner(
     // result. Re-applying is idempotent: realize maps are `old → replacement`
     // where the replacement no longer contains the old key, so an
     // already-rewritten value comes back unchanged and is left alone.
+    //
+    // A replaced graph may hold the last reference to a BUFFER node, whose
+    // storage is released with it — never under the entry's write lock, so the
+    // old graphs are dropped after the loop.
+    let mut replaced = Vec::new();
     if let Op::Sink(ops::Sink { sources: new_sources, .. }) = new_sink.op() {
         for (entry, (old, new)) in affected.iter().zip(sources.iter().zip(new_sources.iter())) {
             if Arc::ptr_eq(old, new) {
@@ -354,7 +352,7 @@ fn apply_map_to_tensors_inner(
             }
             let mut slot = entry.uop.write();
             if Arc::ptr_eq(&slot, old) {
-                *slot = new.clone();
+                replaced.push(std::mem::replace(&mut *slot, new.clone()));
                 continue;
             }
             tracing::debug!(
@@ -364,10 +362,11 @@ fn apply_map_to_tensors_inner(
             let current = slot.clone();
             let updated = if walk { current.substitute_walk(becomes_map) } else { current.substitute(becomes_map) };
             if !Arc::ptr_eq(&updated, &current) {
-                *slot = updated;
+                replaced.push(std::mem::replace(&mut *slot, updated));
             }
         }
     }
+    drop(replaced);
 }
 
 #[cfg(test)]

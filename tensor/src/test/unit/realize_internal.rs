@@ -811,6 +811,27 @@ fn buffers_expire_automatically_with_their_graphs() {
     assert!(!output.is_alive(), "the storage must be released with the tensor graph");
 }
 
+/// Wiring a plan into an already-realized tensor leaves its identity alone: a
+/// plan that can be built for one (a transfer, say) copies it, and the tensor
+/// keeps the storage it has — the guard `realize_with` always had.
+#[test]
+fn wiring_a_plan_into_a_realized_tensor_keeps_its_storage() {
+    crate::test::helpers::test_setup();
+    let a = Tensor::from_slice([1.0f32, 2.0, 3.0]);
+    let c = (&a + &a).unwrap();
+    c.realize().unwrap();
+    let (before, graph) = (c.buffer().unwrap().storage_id(), c.uop());
+
+    let donor = Tensor::from_slice([9.0f32, 9.0, 9.0]);
+    let plan = (&donor + &donor).unwrap().prepare().expect("a plan with an output");
+    c.wire_output_tensor(&plan, &graph).unwrap();
+
+    assert!(Arc::ptr_eq(&c.uop(), &graph), "the tensor keeps its graph");
+    assert_eq!(c.buffer().unwrap().storage_id(), before, "and its storage");
+    let values = c.as_vec::<f32>().unwrap();
+    crate::test::helpers::assert_close_f32(&values, &[2.0, 4.0, 6.0], 1e-6);
+}
+
 /// The `nK` name suffix is drawn from a process-wide counter as kernels are
 /// finished. A prepare fanned out over the global pool (`threads: 4`) must
 /// draw it in schedule order and reach the same kernel ABI as an inline one

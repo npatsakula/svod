@@ -1,6 +1,7 @@
 //! A BUFFER's storage is owned by its node: it dies with the last graph that
 //! references it, synchronously — and never before.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 
@@ -11,7 +12,7 @@ use svod_ir::UOp;
 
 use crate::Tensor;
 use crate::error::ErrorKind;
-use crate::tensor_registry::{bind_storage, rebind_storage, storage_of};
+use crate::tensor_registry::{bind_storage, rebind_storage, register_buffer, register_tensor, storage_of};
 use crate::weight_cache::WeightKey;
 
 /// A weak handle on `t`'s storage: alive while any handle — the tensor's node,
@@ -201,4 +202,65 @@ fn binding_a_different_storage_is_an_identity_bug() {
         "{error}"
     );
     assert!(Arc::ptr_eq(&storage_of(&node).unwrap(), &first), "the first storage stays");
+}
+
+/// A tensor's storage identity never changes: anchoring it to a second
+/// storage is refused, loudly, where it used to be logged.
+#[test]
+fn anchoring_a_tensor_to_another_storage_is_an_identity_bug() {
+    let (node, other) = (
+        UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 4, DType::Float32),
+        UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 4, DType::Float32),
+    );
+    let (first, second) = (cpu_buffer(4), cpu_buffer(4));
+    let entry = register_tensor(node.clone());
+    register_buffer(&node, &entry, first.clone()).unwrap();
+    assert!(Arc::ptr_eq(entry.buffer().unwrap(), &first));
+
+    let error = register_buffer(&other, &entry, second).unwrap_err();
+    assert!(matches!(error.kind(), ErrorKind::StorageAnchor { .. }), "{error}");
+    assert!(Arc::ptr_eq(entry.buffer().unwrap(), &first), "the anchor stays");
+}
+
+/// Drops with the node that carries it — in the same field-drop sequence as
+/// the node's storage — and records whether the entry's write lock was held
+/// at that moment. A `Weak` to the entry: a strong one would be a cycle.
+#[derive(Debug)]
+struct ReleaseProbe {
+    entry: OnceLock<std::sync::Weak<crate::tensor_registry::TensorEntry>>,
+}
+
+impl Drop for ReleaseProbe {
+    fn drop(&mut self) {
+        // After the entry itself is gone (test teardown) there is no lock to check.
+        if let Some(entry) = self.entry.get().and_then(std::sync::Weak::upgrade) {
+            assert!(entry.uop.try_write().is_some(), "a graph died under the entry's write lock");
+        }
+    }
+}
+
+/// Replacing a tensor's graph may release the old graph's BUFFER storage: that
+/// release must run after the entry's write lock, since a backend free can
+/// wait on the device.
+#[test]
+fn replacing_a_graph_releases_its_storage_outside_the_write_lock() {
+    let node = UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 4, DType::Float32);
+    let storage = cpu_buffer(4);
+    bind_storage(&node, storage.clone());
+    let released = storage.storage_weak();
+    drop(storage);
+
+    let probe = Arc::new(ReleaseProbe { entry: OnceLock::new() });
+    let reshaped = node.try_reshape(&svod_ir::shape::Shape::from_iter([svod_ir::SInt::Const(4)])).unwrap();
+    drop(node);
+    let graph = reshaped.with_metadata_raw(probe.clone());
+    drop(reshaped);
+    let entry = register_tensor(graph);
+    probe.entry.set(Arc::downgrade(&entry)).expect("wired once");
+    // The graph must hold the probe alone, or its drop — the observation — never runs.
+    drop(probe);
+    let tensor = Tensor::with_entry(entry);
+
+    tensor.set_uop(UOp::const_(svod_dtype::DType::Float32, svod_ir::ConstValue::Float(1.0)));
+    assert!(!released.is_alive(), "the old graph's last reference, and so its storage, is gone");
 }

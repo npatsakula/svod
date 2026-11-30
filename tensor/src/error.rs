@@ -216,6 +216,11 @@ pub enum ErrorKind {
     #[snafu(display("BUFFER {node} owns storage {bound}; binding storage {incoming} is an identity bug upstream"))]
     StorageRebind { node: u64, bound: u64, incoming: u64 },
 
+    #[snafu(display(
+        "tensor {tensor} is anchored to storage {bound}; anchoring it to storage {incoming} is an identity bug upstream"
+    ))]
+    StorageAnchor { tensor: u64, bound: u64, incoming: u64 },
+
     #[snafu(display("Disk access failed for '{path}': {source}"))]
     Disk { source: std::io::Error, path: String },
 
