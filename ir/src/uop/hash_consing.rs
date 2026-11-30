@@ -336,6 +336,43 @@ impl UOp {
             Some(metadata),
         ))
     }
+
+    /// Bind `storage` to this runtime BUFFER node. Bound once, like the node's
+    /// identity: a later binder gets its own value back and must release it —
+    /// the rule `BufferData::ensure_allocated` follows for the allocation itself.
+    pub fn bind_storage<T: std::any::Any + Send + Sync>(&self, storage: Arc<T>) -> Result<(), Arc<T>> {
+        debug_assert!(self.is_runtime_buffer(), "storage binds to a runtime BUFFER only: {self:?}");
+        let erased: Arc<dyn std::any::Any + Send + Sync> = storage;
+        match self.storage.set(erased) {
+            Ok(()) => Ok(()),
+            // The loser is the value this call passed, so the downcast is total.
+            Err(lost) => Err(lost.downcast::<T>().expect("the losing value is the caller's own")),
+        }
+    }
+
+    /// The storage bound to this node, if any.
+    pub fn storage<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.storage.get().and_then(|any| any.clone().downcast::<T>().ok())
+    }
+
+    /// Whether a storage is bound to this node.
+    pub fn has_storage(&self) -> bool {
+        self.storage.get().is_some()
+    }
+
+    /// A Global buffer on a device with a runtime slot: what `new_buffer` mints.
+    /// Schedule-local buffers keep the top slot bit, and LOCAL/REG buffers have
+    /// no device — neither may own storage.
+    fn is_runtime_buffer(&self) -> bool {
+        match self.op() {
+            Op::Buffer(ops::Buffer { arg, .. }) => {
+                arg.addrspace == Some(svod_dtype::AddrSpace::Global)
+                    && arg.device.is_some()
+                    && arg.slot >> (usize::BITS - 1) == 0
+            }
+            _ => false,
+        }
+    }
 }
 
 // ============================================================================

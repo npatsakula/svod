@@ -207,6 +207,11 @@ pub struct UOp {
     /// circular dependencies (e.g., schedule::KernelInfo).
     #[debug(skip)]
     pub(crate) metadata: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    /// Storage this BUFFER node owns for as long as it lives. Not part of hash
+    /// consing (like `metadata`), bound once, released synchronously with the
+    /// node. Type-erased: this crate cannot name the device `Buffer`.
+    #[debug(skip)]
+    pub(crate) storage: std::sync::OnceLock<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 /// Hashes by the precomputed structural content hash, so a derived `Hash` on a
@@ -1570,6 +1575,7 @@ impl UOp {
             has_weak_float_cache: std::sync::OnceLock::new(),
             device_spec_cache: std::sync::OnceLock::new(),
             addrspace_cache: std::sync::OnceLock::new(),
+            storage: std::sync::OnceLock::new(),
         }
     }
 }
