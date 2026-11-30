@@ -1,0 +1,253 @@
+# Buffer management: action plan
+
+Companion to `buffer_management_design.md` (evidence and rationale). Decision: PR #200's
+mechanism is not adopted; its two tests become the regression oracle in step 2. Each step
+is one reviewable change that leaves the tree green. Line numbers against `gigaam-v4` @
+`a6697411`.
+
+## The architecture, in six decisions
+
+1. **The BUFFER node owns its storage.** `UOp` gets one non-structural, set-once slot
+   (`storage: OnceLock<Arc<dyn Any + Send + Sync>>`, +24 B on a 544 B node). The last
+   `Arc<UOp>` releases it synchronously, wherever the node dies. No global table, no drop
+   hook, no deferred reclamation. Hash consing ignores it as it ignores `metadata`.
+2. **One source of truth.** `Tensor::buffer()` derives from `self.uop().base()`.
+   `TensorEntry` keeps only `id` and `uop`; `TensorEntry.buffer`, `set_buffer` and
+   `ensure_buffer` go.
+3. **The re-bind rule lives in the tensor layer**, not the IR: binding the same
+   `storage_id` again is a no-op (in-place assign); a different `storage_id` is an
+   identity error; the loser of a bind race frees the allocation it just made — the
+   rule `BufferData::ensure_allocated` already follows (`buffer.rs:93-97`).
+4. **Nothing is dropped under a uop lock.** `set_uop` and `apply_map_to_tensors_inner`
+   replace under the lock and drop after it.
+5. **`free` of pool-eligible storage never blocks.** The pool is a first-class,
+   size-classed, byte-budgeted structure; reuse is gated by completion tokens on pop;
+   eviction happens only on the allocation path (OOM ladder) or via explicit
+   `empty_cache`. A `pinned` policy (not a cache-key flag) replaces `nolru` for device
+   infrastructure. Weights are pooled like everything else.
+6. **Globals own no resources.** `TENSORS` and `WEIGHTS` stay weak and get a bounded,
+   count-triggered sweep; the `svod-ir → svod-tensor` callback (the drop hook) disappears.
+
+---
+
+## Step 0 — Oracles (no behaviour change)
+
+**0.1 Counting hooks in `svod-device`.**
+Add a `testing = []` feature (the `svod-schedule` pattern, `schedule/Cargo.toml:36`).
+Under it, `svod_device::testing` exposes `stats() -> AllocatorStats { allocs, frees,
+live_bytes }` fed by global atomics incremented where backend `_alloc`/`_free` are
+actually invoked (today inside `LruAllocator`, later the pool). Count *backend* events,
+not pool traffic: the question is "did device memory come back".
+- Files: `device/Cargo.toml`, `device/src/lib.rs`, `device/src/allocator.rs`,
+  `device/src/testing.rs` (new). `tensor/Cargo.toml` dev-deps: `svod-device` with
+  `features = ["testing"]`.
+- Tests: `device/src/test/unit/registry.rs` — alloc/free through `registry::cpu()` moves
+  the counters by the buffer's size; `pinned` (`nolru` today) frees immediately.
+
+**0.2 Baseline measurements** (record in the PR description of step 1):
+`size_of::<UOp>()` (544 B), `cargo bench -p svod-tensor --bench optimization` and
+`conformer_ffn` on this machine, and an XLM-RoBERTa-style load (f32 → f16 cast, drop
+model) noting `live_bytes` after the drop — PR #200's reproducer.
+
+## Step 1 — IR: the storage slot
+
+**1.1 Field + API on `UOp`** (`ir/src/uop/core.rs`):
+```rust
+#[debug(skip)]
+storage: OnceLock<Arc<dyn Any + Send + Sync>>,
+
+/// Bind storage to this BUFFER node. Set-once: a later binder gets its own
+/// value back. Not part of hash consing; released synchronously with the node.
+pub fn bind_storage<T: Any + Send + Sync>(&self, storage: Arc<T>) -> Result<(), Arc<T>>;
+// debug_asserts a *runtime* buffer: Op::Buffer, Global, device.is_some(),
+// and a slot below the schedule-local range (`slot >> (usize::BITS - 1) == 0`,
+// transforms.rs:908) — only `new_buffer`-minted nodes may own storage.
+pub fn storage<T: Any + Send + Sync>(&self) -> Option<Arc<T>>;
+pub fn has_storage(&self) -> bool;
+```
+`UOp::fresh` (`core.rs:1546`) initialises it. `same_structure` and the `Probe`/`InternKey`
+equality (`hash_consing.rs:158-195`) are untouched by construction: they compare named
+fields, so hash consing is blind to the slot exactly as it is to `metadata`.
+
+**1.2 Tests** (`ir/src/test/unit/memory.rs`):
+- set-once: second bind returns the caller's `Arc`; `storage()` still returns the first;
+  dropping the returned loser `Arc` drops that value (a `Weak` inside it fails to upgrade).
+- hash consing is blind to the slot: two `Op::Buffer` built with the same `slot` intern to
+  one node; binding one is visible through the other; `content_hash` is identical before
+  and after a bind; `with_metadata_raw` copy has no storage; a non-buffer node's bind
+  panics in debug, and so does a schedule-local buffer (top-bit slot, `transforms.rs:908`)
+  or a LOCAL/REG buffer — the two populations that must never own storage.
+- a rebuild that preserves `arg` (`core.rs:1233`, `hardware.rs:324`) returns the same
+  `Arc` for a runtime buffer (its shape child is always a strong `Const`), so the slot
+  survives commit/canonicalize passes.
+- release: bind a value holding a `Drop` counter; drop the last `Arc<UOp>`; counter is 1
+  synchronously, including when the node dies as a child of a deep chain (the `TEARDOWN`
+  drain, `hash_consing.rs:361-419`).
+
+**Verify:** `cargo test -p svod-ir`; `cargo clippy -p svod-ir --all-targets -D warnings`.
+
+## Step 2 — Tensor: migrate to the slot; delete `BUFFERS` and the hook
+
+Write 2.3's leak tests first and confirm they are red on the old registry, then migrate.
+
+**2.1 `tensor/src/tensor_registry.rs`** — remove `BUFFERS`, `buffers()`, `get_buffer`,
+`get_buffer_arc`, `remove_buffer`, `buffer_count`, `register_buffer`,
+`register_buffer_by_uop_id`, and the `BUFFERS` insert in `register_tensor_with_buffer`
+(`:162-175`). Add:
+```rust
+pub(crate) fn storage_of(uop: &Arc<UOp>) -> Option<Arc<Buffer>>;      // uop.storage::<Buffer>()
+pub(crate) fn bind_storage(uop: &Arc<UOp>, storage: Arc<Buffer>) -> Result<()>; // decision 3
+```
+`register_tensor_with_buffer(uop, buffer, _id)` loses its third parameter and binds.
+Rewrite the module docs (they describe a table that no longer exists).
+
+**2.2 Sixteen call sites**, mechanical: lookups `get_buffer_arc(x.id)` →
+`storage_of(&x)` at `lib.rs:200, 273`, `data.rs:217`, `realize.rs:106, 147, 170, 1051,
+1879`; registrations → `bind_storage(&node, arc)` at `data.rs:95, 115, 138`,
+`realize.rs:179, 355, 453, 549, 628`. `bind_graph_buffers` (`realize.rs:165-182`) keeps
+its check-then-allocate shape; the race loser now gets `Err` from `bind_storage` and its
+allocation is freed when the returned `Arc` drops — no separate fix needed.
+
+**2.3 IR cleanup** (`ir/src/uop/hash_consing.rs`, `uop/mod.rs:41`): delete
+`UOP_DROP_HOOK`, `set_uop_drop_hook`, the hook branch in `UOp::drop` (`:378-382`) and the
+re-export. Fix the module's "Memory lifecycle" paragraph.
+
+**2.4 Tests** (`tensor/src/test/unit/buffer_lifetime.rs`, new; `test_case` for the
+variants): after `drop(tensor)` inside `thread::scope`, with no flush or sweep,
+- a `from_shared_weight` weight's `Weak` does not upgrade (PR #200's test);
+- the same for `from_slice` input, realized intermediate, `Tensor::empty` placeholder
+  after an in-place assign, and an arena-planned output — `testing::stats().live_bytes`
+  back to baseline;
+- re-bind: same `storage_id` is a no-op; different `storage_id` is an error;
+- double-bind race (`proptest` over thread counts): N threads realize graphs sharing one
+  unbound `Tensor::empty`; exactly one backend alloc; every plan resolves one
+  `storage_id`;
+- no cache pins storage: after dropping a realized tensor, no `Arc<UOp>` reachable from
+  `SCHEDULE_CACHE`/`OPT_CACHE`/`KERNELS` is a bound `Op::Buffer`.
+Update `test/unit/tensor_registry.rs` (it calls the removed API) and convert
+`realize_internal.rs:697, 745` from `buffer_count()` to liveness assertions, then remove
+their `#[ignore = "Flaky under parallel global registry activity…"]` — the global state
+that made them flaky is gone.
+
+**Verify:** `cargo test -p svod-ir -p svod-tensor --release --lib` (release: ~3.2k tests,
+debug is slow), `cargo clippy --all-targets -D warnings`, `cargo fmt --check`; rerun 0.2's
+load reproducer: `live_bytes` returns to baseline after the drop.
+
+## Step 3 — One source of truth; nothing dropped under a lock
+
+**3.1** Delete `TensorEntry.buffer` and `set_buffer` (`tensor_registry.rs:70, 79-83`);
+`Tensor::buffer()` (`data.rs:212-218`) becomes `storage_of(&self.uop().base())`; delete
+`Tensor::ensure_buffer` (`lib.rs:266-276`) and its callers; `Debug for Tensor` reads
+`has_storage()`.
+
+**3.2** `set_uop` (`lib.rs:972-974`):
+```rust
+pub(crate) fn set_uop(&self, uop: Arc<UOp>) {
+    let old = std::mem::replace(&mut *self.entry.uop.write(), uop);
+    drop(old); // outside the lock: it may release a storage
+}
+```
+In `apply_map_to_tensors_inner` (`tensor_registry.rs:378-398`) collect every replaced
+`Arc<UOp>` and drop them after the write-lock scope, explicitly, rather than relying on
+`sources` outliving the loop.
+
+**3.3 Tests:** `prepare_with` on an already-realized tensor leaves exactly one live
+storage for it; `Tensor::buffer()` and `Debug` agree after `apply_map_to_tensors_*`; a
+`Drop`-counter storage bound to a node reachable only through a tensor is released when
+`set_uop` replaces the graph, and the release happens after the entry's write lock is
+released (assert with a `parking_lot` try-write from the counter's `Drop`).
+
+**Verify:** as step 2.
+
+## Step 4 — Allocator: size-classed, byte-budgeted pool; `free` never blocks
+
+**4.1 Split kind from policy** (`device/src/allocator.rs`): `BufferSpec` keeps only the
+memory-kind fields that make storage non-interchangeable (`uncached`, `cpu_access`,
+`host`); drop `nolru`. `Buffer::new_pinned(..)` sets `pinned: bool` on `BufferData`
+(`buffer.rs:42-67`) — a policy, not a key. Update the four users: `weight_cache.rs:83`
+becomes a plain `Buffer::new`; `amd/program.rs:347`, `amd/queue.rs:2904`,
+`amd/sqtt.rs:284` become `new_pinned`.
+
+**4.2 Replace `LruAllocator` with `BufferPool`** (`device/src/pool.rs`, new; the
+decorator stays the registry's wrapper so `Arc<dyn Allocator>` is unchanged):
+- key = `(size class, BufferSpec)`; classes are powers of two from 512 B (PyTorch's
+  `kMinBlockSize`), so a freed 1.1 MiB buffer serves a 1 MiB request — the end of
+  exact-size slab proliferation;
+- `free` = push, plus the storage's completion token (`record_completion` already
+  records producers). Never calls the backend. Never waits.
+- `alloc` = best-fit pop (smallest class ≥ size), skipping entries whose token is not
+  complete instead of waiting on the head (tinygrad's stranded-list pitfall,
+  `device.py:260-261`); fence (`wait_storage`) stays where it is today for the popped
+  entry; on backend failure run the ladder: trim LRU tail → release oversize entries →
+  `empty_cache` (sync + backend `_free`) → retry once → error;
+- `budget_bytes` (env-configurable; default chosen from 0.2's measurements, not "all
+  RAM" — MLX's mlx-lm #1757) with LRU-tail eviction on the allocation path only;
+- `Allocator::stats() -> AllocatorStats { allocated_bytes, reserved_bytes, pooled_bytes,
+  pool_entries }` and `Allocator::empty_cache()` as public API (JAX `AllocatorStats`,
+  PyTorch `memory_allocated`/`memory_reserved`); step 0's counters become these.
+- `Allocator::free` keeps its signature (one caller: `BufferData`).
+
+**4.3 Tests** (`device/src/test/unit/pool.rs`, new; `proptest`):
+- any freed buffer of class C satisfies any later request ≤ its size with the same
+  `BufferSpec`; different `BufferSpec` never reuses;
+- `free` on a `FailOnFreeBackend` never reaches the backend unless `pinned`;
+- after any `alloc`, `pooled_bytes ≤ budget`; eviction order is LRU-tail first;
+- the ladder releases in order and only as far as needed (counting backend);
+- completion-gated pop: a token still in flight is skipped, a later ready entry is used;
+- `zero` re-zeroes a popped buffer (existing `zero_cached` behaviour).
+Update `test/unit/{allocator,buffer,registry}.rs`, `cuda/allocator.rs`,
+`amd/allocator.rs`; add a `weight_cache` test that weights are pooled and released at the
+budget.
+
+**Verify:** `cargo test -p svod-device`; `SVOD_DEVICE=CUDA` (or `AMD`) `cargo test -p
+svod-tk --release --lib` — on a fresh tune store run `device_costs_are_physical` alone
+first (CLAUDE.md); the GigaAM/XLM-R load reproducer shows `allocated_bytes` returning to
+baseline and `pooled_bytes` flat across shape-changing phases.
+
+## Step 5 — Globals own no resources
+
+**5.1** `TENSORS` sweep: in `apply_map_to_tensors_inner` (`tensor_registry.rs:328`),
+when `map.len()` reaches a stored threshold, `map.retain(|_, weak| weak.strong_count() >
+0)` and set the threshold to `max(64, 2 × len_after)`. Test: after dropping a batch of
+tensors and realizing one more, `tensors_len()` is back to the live count and the realize
+does not scale with dropped tensors (count `SubtreeMemo` visits).
+
+**5.2** Delete callerless API after a workspace grep: `gc_dead_refs`,
+`gc_unused_tensors`, `live_uop_ids` (`hash_consing.rs:227`), any remaining
+`remove_buffer`/`buffer_count` test helpers. Decide `prepare_with` on a realized tensor
+(`realize.rs:426-432` vs the `:580` filter): return a plan over the existing storage
+rather than re-materialising it, or document why re-materialising is intended.
+
+**5.3** Docs: `tensor_registry.rs` module header; `CLAUDE.md` needs nothing.
+
+**Verify:** as step 2.
+
+## Step 6 — Close out
+
+- `cargo fmt --check`; `cargo clippy --workspace --all-targets -D warnings`;
+  `cargo test --workspace` (tensor and tk in release); tk3 suite per CLAUDE.md.
+- Re-measure 0.2: `size_of::<UOp>()` (expected 568 B), both benches, the load
+  reproducer. A regression beyond noise in schedule-build is a stop: the registry probe
+  was ~200 ns and is now a field read, so the slot should be neutral-to-positive.
+- Close PR #200 with a link to steps 2–4.
+
+## Risks
+
+- **Step 2 turns a deferred (leaky) release into an immediate one.** Correct, but with
+  today's `nolru` path the release of a weight can drain the device inside `UOp::drop`.
+  Step 3.2 keeps that out of the write lock; step 4 removes the drain from the free path.
+  Land 2 and 3 together if the intermediate window matters.
+- **Hash-consing blindness of the slot is load-bearing.** It is true by construction
+  (`same_structure` names its fields) and tested in 1.2; anyone adding a field to
+  `same_structure` breaks it loudly in that test.
+- **Type erasure** costs a type-id compare per lookup and one `Arc<dyn Any>` fat pointer.
+  A named `svod-ir` trait is tidier than bare `Any` if more node resources appear; not
+  needed now.
+
+## Out of scope (named so they are not mistaken for omissions)
+
+`apply_map_to_tensors`' global scan beyond the sweep (a subscription model is its own
+project); `SCHEDULE_CACHE`/`MOVEMENT_CACHE`/`RESHAPE_CACHE` eviction; stream-ordered
+CUDA/HIP pools as the base allocator (becomes attractive once the pool is a clean
+decorator); donation; folding `UOp`'s nine lazy caches into a sidecar (would shrink every
+node by far more than the slot costs; independent).
