@@ -77,7 +77,6 @@ impl Tensor {
         let ir_shape = Shape::from_iter(shape.iter().map(|&d| SInt::Const(d)));
 
         let buffer_uop = UOp::new_buffer(device.clone(), numel, dtype.clone());
-        let buffer_uop_id = buffer_uop.id;
 
         let allocator = registry::registry().get(&device).unwrap_or_else(|e| {
             panic!(
@@ -92,7 +91,7 @@ impl Tensor {
         let buffer_arc = Arc::new(buffer);
         let uop = buffer_uop.try_reshape(&ir_shape).expect("shape matches element count");
 
-        let entry = tensor_registry::register_tensor_with_buffer(uop, buffer_arc.clone(), buffer_uop_id);
+        let entry = tensor_registry::register_tensor_with_buffer(uop, buffer_uop, buffer_arc);
         Self::with_entry(entry)
     }
 
@@ -109,10 +108,9 @@ impl Tensor {
         let device = svod_dtype::default_device::default_device();
         let allocator = registry::registry().get(&device).context(DeviceSnafu)?;
         let buffer_uop = UOp::new_buffer(device, numel, dtype.clone());
-        let buffer_uop_id = buffer_uop.id;
         let uop = buffer_uop.try_reshape(&Shape::from_iter(shape.iter().cloned())).context(UOpSnafu)?;
         let buffer = Arc::new(Buffer::new(allocator, dtype, vec![numel], spec));
-        Ok(Self::with_entry(tensor_registry::register_tensor_with_buffer(uop, buffer, buffer_uop_id)))
+        Ok(Self::with_entry(tensor_registry::register_tensor_with_buffer(uop, buffer_uop, buffer)))
     }
 
     /// Weight-loading constructor: weights with the same checkpoint
@@ -133,9 +131,8 @@ impl Tensor {
         let (device, dtype) = (key.device.clone(), key.dtype.clone());
         let buffer_arc = crate::weight_cache::shared_weight_buffer(key, bytes);
         let buffer_uop = UOp::new_buffer(device, numel, dtype);
-        let buffer_uop_id = buffer_uop.id;
         let uop = buffer_uop.try_reshape(&ir_shape).expect("shape matches element count");
-        let entry = tensor_registry::register_tensor_with_buffer(uop, buffer_arc.clone(), buffer_uop_id);
+        let entry = tensor_registry::register_tensor_with_buffer(uop, buffer_uop, buffer_arc);
         Ok(Self::with_entry(entry))
     }
 
@@ -210,11 +207,11 @@ impl Tensor {
     /// Returns `None` for lazy tensors that haven't been realized yet.
     /// Returns `Some(buffer)` for input tensors and realized tensors.
     pub fn buffer(&self) -> Option<Buffer> {
-        // Check the entry first, then the global registry by base UOp ID.
+        // Check the entry first, then the storage its BUFFER uop owns.
         if let Some(buf) = self.entry.buffer() {
             return Some((**buf).clone());
         }
-        crate::tensor_registry::get_buffer_arc(self.uop().base().id).map(|arc| (*arc).clone())
+        crate::tensor_registry::buffer_of(&self.uop().base())
     }
 
     /// Read realized tensor data as an ndarray.

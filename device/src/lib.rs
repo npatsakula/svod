@@ -44,7 +44,7 @@ pub mod registry;
 pub mod sqtt;
 pub mod sync;
 
-pub use buffer::{Buffer, BufferId, HostWrite};
+pub use buffer::{Buffer, BufferId, HostWrite, StorageWeak};
 pub use device::{
     CopyEndpoint, Graph, GraphFactory, GraphKernel, NativeReplayDecline, NativeReplayOutcome, PlanCall, PlanContext,
     Program,

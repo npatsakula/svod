@@ -1,0 +1,204 @@
+//! A BUFFER's storage is owned by its node: it dies with the last graph that
+//! references it, synchronously — and never before.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier};
+
+use proptest::prelude::*;
+use svod_device::StorageWeak;
+use svod_dtype::DType;
+use svod_ir::UOp;
+
+use crate::Tensor;
+use crate::error::ErrorKind;
+use crate::tensor_registry::{bind_storage, rebind_storage, storage_of};
+use crate::weight_cache::WeightKey;
+
+/// A weak handle on `t`'s storage: alive while any handle — the tensor's node,
+/// a sibling graph, a plan — still holds the device memory.
+fn storage_handle(t: &Tensor) -> StorageWeak {
+    t.buffer().expect("the tensor's BUFFER owns a storage").storage_weak()
+}
+
+fn cpu_buffer(numel: usize) -> Arc<svod_device::Buffer> {
+    Arc::new(svod_device::Buffer::new(
+        svod_device::registry::cpu().expect("cpu allocator"),
+        DType::Float32,
+        vec![numel],
+        Default::default(),
+    ))
+}
+
+fn assert_alive(storage: &StorageWeak, what: &str) {
+    assert!(storage.is_alive(), "{what}: a graph still references the node");
+}
+
+fn assert_released(storage: &StorageWeak, what: &str) {
+    assert!(!storage.is_alive(), "{what}: the storage must be released with its last graph, synchronously");
+}
+
+#[test]
+fn an_input_tensor_owns_its_storage_until_dropped() {
+    let t = Tensor::from_slice([1.0f32, 2.0, 3.0]);
+    let storage = storage_handle(&t);
+    assert_alive(&storage, "input");
+    drop(t);
+    assert_released(&storage, "input");
+}
+
+/// PR #200's reproducer: a model cast to f16 kept every f32 checkpoint weight
+/// on the device past the last tensor referencing it.
+#[test]
+fn a_weight_tensor_releases_its_storage_when_dropped() {
+    let key = WeightKey {
+        path: "/fake/checkpoint.safetensors".into(),
+        name: "w_drop".into(),
+        dtype: DType::Float32,
+        shape: vec![4],
+        device: svod_dtype::DeviceSpec::Cpu,
+    };
+    let t = Tensor::from_shared_weight(key, &[3u8; 16]).unwrap();
+    let storage = storage_handle(&t);
+    drop(t);
+    assert_released(&storage, "weight");
+}
+
+/// Inputs and the realized output each die with their own last tensor — and
+/// nothing else: no cache may pin a dropped tensor's node.
+#[test]
+fn realized_tensors_release_their_storage_with_their_last_tensor() {
+    let a = Tensor::from_slice([1.0f32, 2.0, 3.0]);
+    let b = Tensor::from_slice([4.0f32, 5.0, 6.0]);
+    let c = (&a + &b).unwrap();
+    c.realize().unwrap();
+    let storages = [storage_handle(&a), storage_handle(&b), storage_handle(&c)];
+
+    drop((a, b));
+    assert_alive(&storages[2], "output");
+    drop(c);
+    for storage in &storages {
+        assert_released(storage, "tensor");
+    }
+}
+
+/// The semantic the ownership rule exists for: a placeholder's storage must
+/// outlive the tensor that declared it, or a sibling reading it would bind a
+/// fresh, zeroed storage instead of what was stored.
+#[test]
+fn a_placeholders_storage_outlives_its_tensor_while_a_sibling_reads_it() {
+    let x = Tensor::empty(&[3], DType::Float32);
+    x.assign(&Tensor::from_slice([7.0f32, 8.0, 9.0]));
+    x.realize().unwrap();
+    let sibling = (&x + &x).unwrap();
+    let storage = storage_handle(&x);
+    drop(x);
+    assert_alive(&storage, "placeholder");
+
+    sibling.realize().unwrap();
+    let values = sibling.as_vec::<f32>().unwrap();
+    crate::test::helpers::assert_close_f32(&values, &[14.0, 16.0, 18.0], 1e-6);
+    assert_released(&storage, "placeholder");
+}
+
+// N prepares of graphs sharing one unbound placeholder: the first bind wins,
+// every loser frees the allocation it made, and all resolve one storage.
+proptest! {
+    #[test]
+    fn concurrent_prepares_of_one_placeholder_bind_one_storage(threads in 1usize..8) {
+        let x = Tensor::empty(&[4], DType::Float32);
+        let barrier = Arc::new(Barrier::new(threads));
+        let storages: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..threads)
+                .map(|_| {
+                    let (x, barrier) = (x.clone(), Arc::clone(&barrier));
+                    scope.spawn(move || {
+                        let y = (&x + &x).unwrap();
+                        barrier.wait();
+                        y.realize().unwrap();
+                        let id = x.buffer().expect("the placeholder is bound by the first prepare").storage_id();
+                        let values = y.as_vec::<f32>().unwrap();
+                        (id, values)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|handle| handle.join().unwrap()).collect()
+        });
+        prop_assert!(storages.iter().all(|(id, _)| *id == storages[0].0), "one placeholder, one storage");
+        // `empty` is uninitialized and may recycle pooled bytes; what matters is
+        // that every racer read the same storage, hence the same data.
+        prop_assert!(storages.iter().all(|(_, values)| *values == storages[0].1), "racers read one storage");
+    }
+}
+
+/// In-place assign re-registers a target's own storage under its live node;
+/// a concurrent reader of that node must never see it missing.
+#[test]
+fn rebinding_a_bound_node_never_hides_its_storage() {
+    let node = UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 4, DType::Float32);
+    let buffer = cpu_buffer(4);
+    bind_storage(&node, buffer.clone());
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                let (node, done) = (&node, &done);
+                scope.spawn(move || {
+                    let mut misses = 0;
+                    while !done.load(Ordering::Relaxed) {
+                        misses += usize::from(storage_of(node).is_none());
+                    }
+                    misses
+                })
+            })
+            .collect();
+        for _ in 0..100_000 {
+            rebind_storage(&node, buffer.clone()).unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+        let misses: usize = readers.into_iter().map(|reader| reader.join().unwrap()).sum();
+        assert_eq!(misses, 0, "lookups of a bound node found no storage");
+    });
+}
+
+/// In-place assign re-registers a target's own storage under its live node:
+/// binding the storage a node already owns is a no-op, however often.
+#[test_case::test_case(1; "a fresh node takes its first bind")]
+#[test_case::test_case(2; "the same storage again is the in-place re-registration")]
+fn binding_the_same_storage_again_is_a_no_op(times: usize) {
+    let node = UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 4, DType::Float32);
+    let storage = cpu_buffer(4);
+    for _ in 0..times {
+        rebind_storage(&node, storage.clone()).unwrap();
+    }
+    assert!(Arc::ptr_eq(&storage_of(&node).unwrap(), &storage));
+}
+
+/// The loser of a racy first bind keeps nothing: the winner's storage stays
+/// bound, and the loser's allocation is released.
+#[test]
+fn a_racy_first_bind_loser_releases_its_allocation() {
+    let node = UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 4, DType::Float32);
+    let (winner, loser) = (cpu_buffer(4), cpu_buffer(4));
+    bind_storage(&node, winner.clone());
+    bind_storage(&node, loser.clone());
+    assert!(Arc::ptr_eq(&storage_of(&node).unwrap(), &winner));
+
+    let loser_storage = loser.storage_weak();
+    drop(loser);
+    assert!(!loser_storage.is_alive(), "the loser's allocation must be released");
+}
+
+#[test]
+fn binding_a_different_storage_is_an_identity_bug() {
+    let node = UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 4, DType::Float32);
+    let (first, second) = (cpu_buffer(4), cpu_buffer(4));
+    rebind_storage(&node, first.clone()).unwrap();
+
+    let error = rebind_storage(&node, second.clone()).unwrap_err();
+    assert!(
+        matches!(error.kind(), ErrorKind::StorageRebind { node: id, bound, incoming }
+            if *id == node.id && *bound == first.storage_id().0 && *incoming == second.storage_id().0),
+        "{error}"
+    );
+    assert!(Arc::ptr_eq(&storage_of(&node).unwrap(), &first), "the first storage stays");
+}

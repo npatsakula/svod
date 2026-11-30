@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use smallvec::{SmallVec, smallvec};
 use svod_dtype::DType;
@@ -165,6 +165,12 @@ impl NativeDevice {
 }
 
 impl Buffer {
+    /// A weak handle on this buffer's storage: alive while any handle — a
+    /// tensor's node, a plan, a view — still holds the device memory.
+    pub fn storage_weak(&self) -> StorageWeak {
+        StorageWeak { data: Arc::downgrade(&self.data) }
+    }
+
     /// Device which owns the underlying allocation.
     pub fn device_spec(&self) -> svod_dtype::DeviceSpec {
         self.data.allocator.device_spec()
@@ -880,6 +886,21 @@ impl Buffer {
             RawBuffer::Metal { contents, .. } => contents.as_ptr() as usize,
             RawBuffer::Cuda { device_ptr, .. } => *device_ptr as usize,
         }
+    }
+}
+
+/// A weak handle on a [`Buffer`]'s storage, from [`Buffer::storage_weak`]: the
+/// observation point for when device memory is actually released, which is the
+/// last handle's drop and not any one tensor's.
+#[derive(Clone, Debug)]
+pub struct StorageWeak {
+    data: Weak<BufferData>,
+}
+
+impl StorageWeak {
+    /// Whether a handle to the storage is still alive.
+    pub fn is_alive(&self) -> bool {
+        self.data.strong_count() != 0
     }
 }
 

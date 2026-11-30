@@ -6,6 +6,7 @@ pub mod bitcast;
 pub mod bitwise;
 pub mod book_examples;
 pub mod broadcast;
+mod buffer_lifetime;
 pub mod conditional;
 pub mod creation;
 pub mod cumsum;

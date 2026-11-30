@@ -197,7 +197,7 @@ impl std::fmt::Debug for Tensor {
             }
             Err(_) => "unknown".to_string(),
         };
-        let realized = self.entry.buffer().is_some() || tensor_registry::get_buffer_arc(self.uop().base().id).is_some();
+        let realized = self.entry.buffer().is_some() || self.uop().base().has_storage();
         f.debug_struct("Tensor")
             .field("shape", &format_args!("{shape}"))
             .field("dtype", &self.dtype())
@@ -269,8 +269,7 @@ impl Tensor {
     /// BUFFER+RESHAPE, the entry's buffer isn't updated. This method looks it
     /// up in the registry and attaches it.
     pub(crate) fn ensure_buffer(&self) {
-        let buffer_id = self.uop().base().id;
-        if let Some(buf_arc) = tensor_registry::get_buffer_arc(buffer_id) {
+        if let Some(buf_arc) = tensor_registry::storage_of(&self.uop().base()) {
             self.entry.set_buffer(buf_arc);
         }
     }

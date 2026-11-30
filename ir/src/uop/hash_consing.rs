@@ -375,26 +375,6 @@ impl UOp {
     }
 }
 
-// ============================================================================
-// Drop hook (buffer lifetime tracking)
-// ============================================================================
-
-/// Hook fired with the node's id when an `Op::Buffer` UOp is dropped.
-///
-/// Installed once by the buffer-owning layer (`svod-tensor`'s registry) to
-/// expire its uop-id-keyed entries automatically: ids are per-allocation and
-/// never reused, so once the node is gone no live graph can look the id up
-/// again. The hook runs inside `Drop`, potentially deep in a graph teardown —
-/// it must not construct UOps and must not block (a lock-free map removal is
-/// the intended shape).
-static UOP_DROP_HOOK: std::sync::OnceLock<fn(u64)> = std::sync::OnceLock::new();
-
-/// Install the buffer-uop drop hook. First caller wins; later installs are
-/// ignored (install-once by design — the owning layer is a singleton).
-pub fn set_uop_drop_hook(hook: fn(u64)) {
-    let _ = UOP_DROP_HOOK.set(hook);
-}
-
 thread_local! {
     /// Deferred-teardown queue: `.0` is true while a drain is active on this
     /// thread; `.1` holds `Op` payloads taken from dying nodes encountered
@@ -408,15 +388,6 @@ impl Drop for UOp {
         // Retire the intern entry by allocation identity. Nodes that were never
         // interned (metadata copies, losers of an insertion race) simply miss.
         uops().pin().remove(&ByPtr { hash: intern_hash(self.content_hash, &self.tag), ptr: self });
-
-        // Buffer nodes only: the hook exists for buffer-lifetime tracking, and
-        // graph rewriting churns millions of transient non-buffer nodes per
-        // prepare — their drop must stay allocation-free and branch-cheap.
-        if matches!(self.op, Op::Buffer(..))
-            && let Some(hook) = UOP_DROP_HOOK.get()
-        {
-            hook(self.id);
-        }
 
         // Flatten the recursive teardown: a long dependency chain would
         // otherwise recurse once per node in the drop glue and overflow the
