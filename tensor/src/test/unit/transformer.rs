@@ -93,7 +93,7 @@ crate::codegen_tests! {
         result.realize_with(&config).unwrap();
         let view = result.array_view::<f32>().unwrap();
         assert_eq!(view.shape(), &[2, 2, 2]);
-        let rows: Vec<f32> = view.iter().copied().collect();
+        let rows: Vec<f32> = view.view().unwrap().iter().copied().collect();
         assert_eq!(rows, [6.0, 7.0, 0.0, 1.0, 2.0, 3.0, 6.0, 7.0]);
     }
 

@@ -29,7 +29,6 @@
 //! [`storage_of`], and the last `Arc<UOp>` releases it, synchronously. Nothing
 //! here holds a buffer; this module states the binding rule.
 //!
-//! TensorEntry also caches the buffer for direct access via tensor.buffer().
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,45 +54,14 @@ fn next_tensor_id() -> u64 {
 /// The RwLock allows concurrent reads (typical tensor operations) with exclusive
 /// writes only during `apply_map_to_tensors`.
 ///
-/// The tensor's storage is whatever BUFFER node its graph resolves to; the
-/// entry keeps one handle to it as a borrow anchor for the zero-copy views.
+/// A tensor is a graph reference and nothing else: its storage is whatever
+/// BUFFER node the graph resolves to, and anything that wants to hold device
+/// memory — a plan, a view — takes its own handle to that node's storage.
 pub struct TensorEntry {
     /// Unique tensor ID (stable across UOp updates).
     pub id: u64,
     /// The computation graph (mutable for global substitution).
     pub uop: RwLock<Arc<UOp>>,
-    /// A handle on the tensor's one storage, so a view can borrow it for
-    /// `&Tensor`'s lifetime without holding the graph's `Arc<UOp>` — which the
-    /// node owning the storage would otherwise force. Filled from that node
-    /// or from the identity-checked re-registration, never elsewhere: a
-    /// tensor's storage identity never changes, so a second, different fill
-    /// is an identity bug.
-    anchor: OnceLock<Arc<Buffer>>,
-}
-
-impl TensorEntry {
-    /// The storage this tensor is anchored to, if it has one yet.
-    pub fn buffer(&self) -> Option<&Arc<Buffer>> {
-        self.anchor.get()
-    }
-
-    /// Anchor the tensor to `storage`, once it is what its graph's BUFFER node
-    /// owns. Anchoring again to the same storage is the in-place assign
-    /// re-registration; to a different one, an identity bug.
-    pub fn anchor(&self, storage: Arc<Buffer>) -> crate::error::Result<()> {
-        let Err(lost) = self.anchor.set(storage) else { return Ok(()) };
-        match self.anchor.get() {
-            Some(bound) if bound.storage_id() == lost.storage_id() => Ok(()),
-            Some(bound) => crate::error::StorageAnchorSnafu {
-                tensor: self.id,
-                bound: bound.storage_id().0,
-                incoming: lost.storage_id().0,
-            }
-            .fail()
-            .map_err(Into::into),
-            None => unreachable!("an entry that refused an anchor holds a storage"),
-        }
-    }
 }
 
 // Global tensor registry using lock-free concurrent HashMap.
@@ -109,7 +77,7 @@ fn tensors() -> &'static PapayaMap<u64, Weak<TensorEntry>> {
     TENSORS.get_or_init(PapayaMap::new)
 }
 
-/// Register a new tensor without buffer (for lazy computation graphs).
+/// Register a new tensor for a lazy computation graph.
 ///
 /// Thread-safe: each call creates a unique tensor ID.
 /// The registry stores a weak reference; the caller holds the strong reference.
@@ -123,42 +91,11 @@ fn tensors() -> &'static PapayaMap<u64, Weak<TensorEntry>> {
 /// Arc to the registered TensorEntry (caller owns the strong reference)
 pub fn register_tensor(uop: Arc<UOp>) -> Arc<TensorEntry> {
     let id = next_tensor_id();
-    let entry = Arc::new(TensorEntry { id, uop: RwLock::new(uop), anchor: OnceLock::new() });
+    let entry = Arc::new(TensorEntry { id, uop: RwLock::new(uop) });
 
     // Store weak ref in registry - entry stays alive as long as caller holds Arc
     let guard = tensors().guard();
     tensors().insert(id, Arc::downgrade(&entry), &guard);
-
-    entry
-}
-
-/// Register a new tensor with buffer (for input tensors and realized tensors).
-///
-/// Stores buffer in both:
-/// 1. BUFFERS map (indexed by UOp ID) - for schedule buffer lookups
-/// 2. TensorEntry.buffer - for direct tensor access
-///
-/// The registry stores a weak reference; the caller holds the strong reference.
-///
-/// # Arguments
-///
-/// * `uop` - The tensor's computation graph
-/// * `buffer_node` - The runtime BUFFER uop that comes to own the storage
-/// * `buffer` - The materialized buffer
-///
-/// # Returns
-///
-/// Arc to the registered TensorEntry (caller owns the strong reference)
-pub fn register_tensor_with_buffer(uop: Arc<UOp>, buffer_node: Arc<UOp>, buffer: Arc<Buffer>) -> Arc<TensorEntry> {
-    let id = next_tensor_id();
-    let entry = Arc::new(TensorEntry { id, uop: RwLock::new(uop), anchor: OnceLock::from(buffer.clone()) });
-
-    // Store weak ref in tensor registry - entry stays alive as long as caller holds Arc
-    let guard = tensors().guard();
-    tensors().insert(id, Arc::downgrade(&entry), &guard);
-
-    // A tensor built here gets a fresh BUFFER, so the bind cannot lose.
-    bind_storage(&buffer_node, buffer);
 
     entry
 }
@@ -201,15 +138,6 @@ pub fn rebind_storage(node: &Arc<UOp>, storage: Arc<Buffer>) -> crate::error::Re
         .map_err(Into::into),
         None => unreachable!("a node that refused a bind owns a storage"),
     }
-}
-
-/// Give a tensor its realized storage: the runtime BUFFER `node` comes to own
-/// it, and `tensor` anchors to it.
-///
-/// Used by realize() to associate output buffers with tensors.
-pub fn register_buffer(node: &Arc<UOp>, tensor: &TensorEntry, storage: Arc<Buffer>) -> crate::error::Result<()> {
-    rebind_storage(node, storage.clone())?;
-    tensor.anchor(storage)
 }
 
 /// Get a tensor entry by ID.

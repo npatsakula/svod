@@ -12,7 +12,7 @@ fn test_readme_quick_example() {
     let c = (&a + &b).unwrap();
     c.realize().unwrap();
     let view = c.array_view::<f32>().unwrap();
-    assert_eq!(view, array![[6.0, 8.0], [10.0, 12.0]].into_dyn());
+    assert_eq!(view.view().unwrap(), array![[6.0, 8.0], [10.0, 12.0]].into_dyn());
 }
 
 #[test]

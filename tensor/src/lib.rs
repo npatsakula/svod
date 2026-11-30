@@ -73,6 +73,7 @@ pub mod conditional;
 pub mod config;
 pub mod data;
 /// Re-export from `svod-dtype` so callers can keep using `svod_tensor::default_device`.
+pub use data::TensorView;
 pub use svod_dtype::default_device;
 pub mod einsum;
 pub mod index;
@@ -197,7 +198,7 @@ impl std::fmt::Debug for Tensor {
             }
             Err(_) => "unknown".to_string(),
         };
-        let realized = self.entry.buffer().is_some() || self.uop().base().has_storage();
+        let realized = self.uop().base().has_storage();
         f.debug_struct("Tensor")
             .field("shape", &format_args!("{shape}"))
             .field("dtype", &self.dtype())
@@ -260,15 +261,6 @@ impl Tensor {
         match self.uop().shape() {
             Ok(Some(shape)) => shape.iter().any(|dim| dim.as_const() == Some(0)),
             _ => false,
-        }
-    }
-
-    /// Anchor the tensor to the storage its graph's BUFFER node owns, when it
-    /// owns one and the anchor is not set yet.
-    pub(crate) fn ensure_buffer(&self) -> Result<()> {
-        match tensor_registry::storage_of(&self.uop().base()) {
-            Some(storage) => self.entry.anchor(storage),
-            None => Ok(()),
         }
     }
 

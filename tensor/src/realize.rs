@@ -213,10 +213,10 @@ impl Tensor {
     /// A concurrent realize of a value-identical tensor can rewrite this
     /// tensor's graph to its realized BUFFER (`apply_map_to_tensors`
     /// broadcast) between the entry check and scheduling — the pipeline then
-    /// sees an empty schedule. That is success, not failure: adopt the buffer.
+    /// sees an empty schedule. That is success, not failure: the graph already
+    /// resolves the storage.
     fn adopt_concurrently_realized(&self, error: crate::error::Error) -> Result<()> {
         if matches!(error.kind(), crate::error::ErrorKind::NoKernelsFound) && self.uop().has_buffer_identity() {
-            self.ensure_buffer()?;
             return Ok(());
         }
         Err(error)
@@ -224,7 +224,6 @@ impl Tensor {
 
     pub fn realize(&self) -> Result<()> {
         if self.uop().has_buffer_identity() {
-            self.ensure_buffer()?;
             return Ok(());
         }
         // Pure constants: wrap in CONTIGUOUS to force materialization into a buffer.
@@ -277,7 +276,6 @@ impl Tensor {
     /// ```
     pub fn realize_with(&self, config: &PrepareConfig) -> Result<()> {
         if self.uop().has_buffer_identity() {
-            self.ensure_buffer()?;
             return Ok(());
         }
         // Pure constants: wrap in CONTIGUOUS to force materialization into a buffer.
@@ -319,7 +317,6 @@ impl Tensor {
     pub fn profile(&self, opts: &ProfileOptions) -> Result<RunProfile> {
         // Nothing to dispatch for already-buffer / const / empty tensors.
         if self.uop().has_buffer_identity() {
-            self.ensure_buffer()?;
             return Ok(RunProfile::default());
         }
         if is_any_const(&self.uop()) {
@@ -349,7 +346,7 @@ impl Tensor {
         let output_buf = plan.output_buffer().expect("realized plan must have an output buffer").clone();
         trace!(buffer.id = ?output_buf.id(), buffer.size = output_buf.size(), "Realized output buffer");
         let (buffer_node, realized_uop, storage) = realized_identity(uop, output_buf)?;
-        crate::tensor_registry::register_buffer(&buffer_node, &self.entry, storage)?;
+        crate::tensor_registry::rebind_storage(&buffer_node, storage)?;
         debug!(buffer_node.id, realized_uop.id = realized_uop.id, "Tensor realized");
         self.set_uop(realized_uop);
         Ok(())
@@ -451,7 +448,7 @@ impl Tensor {
         if plan.num_outputs() > 0 {
             let buf = plan.output_buffer().expect("plan with num_outputs > 0 must expose output").clone();
             let (buffer_node, realized_uop, storage) = realized_identity(uop, buf)?;
-            crate::tensor_registry::register_buffer(&buffer_node, &self.entry, storage)?;
+            crate::tensor_registry::rebind_storage(&buffer_node, storage)?;
             self.set_uop(realized_uop);
         }
         Ok(())
@@ -475,13 +472,6 @@ impl Tensor {
         let tensors: Vec<&Tensor> = tensors.into_iter().collect();
         if tensors.is_empty() {
             return Ok(());
-        }
-
-        // Handle already-realized tensors
-        for t in &tensors {
-            if t.uop().has_buffer_identity() {
-                t.ensure_buffer()?;
-            }
         }
 
         // Wrap pure constants in CONTIGUOUS to force materialization (matches realize())
@@ -546,7 +536,7 @@ impl Tensor {
         for (&orig_idx, &slot) in pending_indices.iter().zip(&output_slot) {
             let (buffer_node, realized_uop, buf_arc) = &realized[slot];
             let t = tensors[orig_idx];
-            crate::tensor_registry::register_buffer(buffer_node, &t.entry, buf_arc.clone())?;
+            crate::tensor_registry::rebind_storage(buffer_node, buf_arc.clone())?;
             t.set_uop(realized_uop.clone());
         }
 
@@ -613,19 +603,13 @@ impl Tensor {
             BatchOutputMismatchSnafu { expected: pending_indices.len(), actual: plan.num_outputs() }
         );
 
-        for t in &tensors {
-            if t.uop().has_buffer_identity() {
-                t.ensure_buffer()?;
-            }
-        }
-
         // Wire each pending output tensor to its plan buffer.
         // After execute/execute_with_vars, tensor.array_view() reads the result directly.
         for (buf_idx, &orig_idx) in pending_indices.iter().enumerate() {
             let output_buf = plan.output_buffer_at(buf_idx).expect("buf_idx in range").clone();
             let (buffer_node, realized_uop, storage) = realized_identity(&uops[buf_idx], output_buf)?;
             let t = tensors[orig_idx];
-            crate::tensor_registry::register_buffer(&buffer_node, &t.entry, storage)?;
+            crate::tensor_registry::rebind_storage(&buffer_node, storage)?;
             t.set_uop(realized_uop);
         }
 

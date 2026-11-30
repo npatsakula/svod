@@ -11,12 +11,13 @@ is one reviewable change that leaves the tree green. Line numbers against `gigaa
    (`storage: OnceLock<Arc<dyn Any + Send + Sync>>`, +24 B on a 544 B node). The last
    `Arc<UOp>` releases it synchronously, wherever the node dies. No global table, no drop
    hook, no deferred reclamation. Hash consing ignores it as it ignores `metadata`.
-2. **The node owns; the entry borrows.** `TensorEntry.anchor` is a set-once handle on the
-   tensor's one storage — the borrow anchor that lets `array_view(&self) -> ArrayViewD<'_>`
-   outlive the `Arc<UOp>` handles the node's ownership goes through (every path to the
-   node clones an `Arc` out of `RwLock<Arc<UOp>>`; a view cannot borrow from that). It is
-   filled only from the graph's BUFFER node or from the identity-checked
-   re-registration, and a second, different fill is an error, not a log line.
+2. **A `Tensor` holds no storage; it is a graph reference.** `TensorEntry = { id, uop }`.
+   Whatever wants device memory — a plan, a view — takes its own handle to the node's
+   storage: `Tensor::buffer()` hands out a `Buffer`, `Tensor::array_view()` a
+   `TensorView<T>` that owns an `Arc<Buffer>`, keeps the memory alive for its own
+   lifetime and indexes as the ndarray view it can also build. Nothing is adopted, cached
+   or anchored on the tensor, so nothing there can go stale or disagree; the identity rule
+   lives on the node alone.
 3. **The re-bind rule lives in the tensor layer**, not the IR: binding the same
    `storage_id` again is a no-op (in-place assign); a different `storage_id` is an
    identity error; the loser of a bind race frees the allocation it just made — the
@@ -136,35 +137,41 @@ that made them flaky is gone.
 debug is slow), `cargo clippy --all-targets -D warnings`, `cargo fmt --check`; rerun 0.2's
 load reproducer: `live_bytes` returns to baseline after the drop.
 
-## Step 3 — The entry borrows; nothing dropped under a lock
+## Step 3 — The tensor is a graph reference; nothing dropped under a lock
 
-**3.1** `TensorEntry.buffer`/`set_buffer` become `anchor`/`TensorEntry::anchor`, a
-set-once borrow anchor filled only from the graph's node (`ensure_buffer`, now
-fallible) or from `register_buffer(node, &entry, storage)` — `rebind_storage` followed by
-`anchor`, so anchoring a tensor to a second storage is an error (`StorageAnchor`), not a
-`tracing::error!` that left the tensor's graph and anchor disagreeing.
-`wire_output_tensor` gains the `has_buffer_identity` guard `realize_with` always had: a
-plan built for an already-realized tensor (a transfer, say) may copy it, never rebind it.
+**3.1** `TensorEntry` keeps only `id` and `uop`. `TensorEntry.buffer`/`set_buffer`,
+`ensure_buffer`, `register_tensor_with_buffer` and `register_buffer` are gone: the
+constructors bind the node and register the tensor, the realize paths call
+`rebind_storage(&node, storage)`, `Tensor::buffer()` reads the node and `Tensor::storage()`
+returns an owned `Arc<Buffer>`. `wire_output_tensor` keeps the `has_buffer_identity` guard
+`realize_with` always had: a plan built for a realized tensor may copy it, never rebind it.
 
-**3.2** `set_uop` (`lib.rs:972-974`):
-```rust
-pub(crate) fn set_uop(&self, uop: Arc<UOp>) {
-    let old = std::mem::replace(&mut *self.entry.uop.write(), uop);
-    drop(old); // outside the lock: it may release a storage
-}
-```
-In `apply_map_to_tensors_inner` (`tensor_registry.rs:378-398`) collect every replaced
-`Arc<UOp>` and drop them after the write-lock scope, explicitly, rather than relying on
-`sources` outliving the loop.
+**3.2** `array_view<T>(&self) -> Result<TensorView<T>>`. The one zero-copy accessor no
+longer lends a borrow of `&self`: every path to the node's storage clones an `Arc` out of
+`RwLock<Arc<UOp>>`, and a `set_uop` on another thread can release the node's reference
+while such a borrow is live — the old `OnceLock<Arc<Buffer>>` on the entry existed to pin
+it. `TensorView<T>` owns the `Arc<Buffer>` instead: `view()` builds the ndarray
+(re-checking host writes and device completion), `Index<I: NdIndex<IxDyn>>` indexes through
+`index_checked` on the storage's own slice, plus `shape()`/`as_slice()`/`buffer()`; it is
+`Clone`, `Send` and `Sync`. The ~75 call sites are unchanged except where they needed an
+ndarray (`iter`, equality with an owned array). A `Deref` to the ndarray is not available
+soundly without a lifetime parameter on the view — checked against yoke 0.8.4 (`get<'a>(&'a
+self) -> &'a Output<'a>`) and `self_cell`; hence `Index` and `view()`.
 
-**3.3 Tests:** anchoring a tensor to a second storage is refused; wiring a plan into a
-realized tensor leaves its graph and storage alone; replacing a graph releases the old
-graph's storage *outside* the write lock — observed by a `Drop` probe in a node's
-`metadata` (it drops in the same field sequence as `storage`), holding a `Weak` to the
-entry and asserting `uop.try_write()` succeeds. The probe fails on the old `set_uop`
-("a graph died under the entry's write lock"): hazard 7 confirmed empirically.
-`Allocator` cannot be implemented from the `tensor` crate (`_alloc` returns the
-unexported `RawBuffer`), hence the metadata probe rather than a probing allocator.
+**3.3** `set_uop` (`lib.rs`) and `apply_map_to_tensors_inner` (`tensor_registry.rs`) drop
+the graphs they replace after the write lock, never under it: a replaced graph may hold a
+BUFFER node's last reference, and a backend free can wait on the device.
+
+**3.4 Tests** (`test/unit/buffer_lifetime.rs`, `realize_internal.rs`): a view outlives
+its tensor and is the last handle to let the storage go; a view survives a graph rewrite
+that releases the node's reference; `TensorView<T>: Send + Sync`; replacing a graph
+releases the old graph's storage *outside* the write lock — a `Drop` probe in a node's
+`metadata` (it drops in the same field sequence as `storage`) holding a `Weak` to the
+entry and asserting `uop.try_write()` succeeds, which fails on the old `set_uop` ("a graph
+died under the entry's write lock": hazard 7 confirmed empirically; `Allocator` cannot be
+implemented from the `tensor` crate, `_alloc` returns the unexported `RawBuffer`, hence
+the metadata probe); wiring a plan into a realized tensor leaves its graph and storage
+alone.
 
 **Verify:** as step 2.
 

@@ -11,8 +11,9 @@ use svod_dtype::DType;
 use svod_ir::UOp;
 
 use crate::Tensor;
+use crate::data::TensorView;
 use crate::error::ErrorKind;
-use crate::tensor_registry::{bind_storage, rebind_storage, register_buffer, register_tensor, storage_of};
+use crate::tensor_registry::{bind_storage, rebind_storage, register_tensor, storage_of};
 use crate::weight_cache::WeightKey;
 
 /// A weak handle on `t`'s storage: alive while any handle — the tensor's node,
@@ -204,24 +205,6 @@ fn binding_a_different_storage_is_an_identity_bug() {
     assert!(Arc::ptr_eq(&storage_of(&node).unwrap(), &first), "the first storage stays");
 }
 
-/// A tensor's storage identity never changes: anchoring it to a second
-/// storage is refused, loudly, where it used to be logged.
-#[test]
-fn anchoring_a_tensor_to_another_storage_is_an_identity_bug() {
-    let (node, other) = (
-        UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 4, DType::Float32),
-        UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 4, DType::Float32),
-    );
-    let (first, second) = (cpu_buffer(4), cpu_buffer(4));
-    let entry = register_tensor(node.clone());
-    register_buffer(&node, &entry, first.clone()).unwrap();
-    assert!(Arc::ptr_eq(entry.buffer().unwrap(), &first));
-
-    let error = register_buffer(&other, &entry, second).unwrap_err();
-    assert!(matches!(error.kind(), ErrorKind::StorageAnchor { .. }), "{error}");
-    assert!(Arc::ptr_eq(entry.buffer().unwrap(), &first), "the anchor stays");
-}
-
 /// Drops with the node that carries it — in the same field-drop sequence as
 /// the node's storage — and records whether the entry's write lock was held
 /// at that moment. A `Weak` to the entry: a strong one would be a cycle.
@@ -263,4 +246,43 @@ fn replacing_a_graph_releases_its_storage_outside_the_write_lock() {
 
     tensor.set_uop(UOp::const_(svod_dtype::DType::Float32, svod_ir::ConstValue::Float(1.0)));
     assert!(!released.is_alive(), "the old graph's last reference, and so its storage, is gone");
+}
+
+/// A view holds its own handle: the tensor may go, the data stays readable and
+/// the storage stays allocated until the view itself is dropped.
+#[test]
+fn a_view_outlives_its_tensor() {
+    let t = Tensor::from_slice([1.0f32, 2.0, 3.0]);
+    let view = t.array_view::<f32>().unwrap();
+    let released = view.buffer().storage_weak();
+    drop(t);
+
+    assert_eq!(view.view().unwrap().as_slice().unwrap(), &[1.0, 2.0, 3.0]);
+    assert!(released.is_alive(), "the view keeps the storage alive");
+    drop(view);
+    assert!(!released.is_alive(), "and is the last handle to let it go");
+}
+
+/// The tensor is a graph reference and holds no storage of its own: rewriting
+/// its graph away from a BUFFER node releases the node's reference, and a view
+/// taken before is unaffected.
+#[test]
+fn a_view_survives_a_graph_rewrite() {
+    let t = Tensor::from_slice([4.0f32, 5.0, 6.0]);
+    let view = t.array_view::<f32>().unwrap();
+    let released = view.buffer().storage_weak();
+    t.set_uop(UOp::const_(svod_dtype::DType::Float32, svod_ir::ConstValue::Float(1.0)));
+
+    assert_eq!(view.shape(), &[3]);
+    assert_eq!(view.view().unwrap().as_slice().unwrap(), &[4.0, 5.0, 6.0]);
+    assert!(released.is_alive());
+    drop(view);
+    assert!(!released.is_alive(), "the node's reference went with the old graph");
+}
+
+#[test]
+fn a_view_is_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<TensorView<f32>>();
+    assert_send_sync::<crate::Tensor>();
 }
