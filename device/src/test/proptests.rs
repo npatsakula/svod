@@ -1,4 +1,4 @@
-use crate::allocator::{Allocator, BufferSpec, CpuAllocator, LruAllocator};
+use crate::allocator::{Allocator, BufferPool, BufferSpec, CpuAllocator};
 use crate::registry::DeviceSpecExt;
 use crate::{Buffer, DeviceSpec};
 use proptest::prelude::*;
@@ -8,9 +8,9 @@ use strum::VariantArray;
 use svod_dtype::test::proptests::generators;
 use svod_dtype::{DType, ScalarDType};
 
-/// Helper to create an LRU allocator for testing.
-fn allocator() -> Arc<LruAllocator> {
-    Arc::new(LruAllocator::new(Box::new(CpuAllocator)))
+/// Helper to create a pooling allocator for testing.
+fn allocator() -> Arc<BufferPool> {
+    Arc::new(BufferPool::new(Box::new(CpuAllocator)))
 }
 
 /// A buffer allocation case for property-based testing. (Named `AllocCase` to
@@ -146,13 +146,13 @@ proptest! {
         }
 
         // Verify exactly one buffer was cached
-        prop_assert_eq!(alloc.cache_count(spec.size(), true), 1, "Expected exactly 1 buffer cached after dropping buffer+view");
+        prop_assert_eq!(alloc.stats().pool_entries, 1, "Expected exactly 1 buffer cached after dropping buffer+view");
 
         // Allocate again with same size - should reuse the single cached RawBuffer
         let _buffer2 = spec.alloc(alloc.clone())?;
 
         // Cache should now be empty (buffer was reused)
-        prop_assert_eq!(alloc.cache_count(spec.size(), true), 0, "Expected cache to be empty after reusing buffer");
+        prop_assert_eq!(alloc.stats().pool_entries, 0, "Expected cache to be empty after reusing buffer");
     }
 
     /// Property: zero_init works correctly with cache reuse.
@@ -177,7 +177,7 @@ proptest! {
         }
 
         // Verify buffer is cached
-        prop_assert_eq!(alloc.cache_count(spec.size(), false), 1, "Buffer should be cached");
+        prop_assert_eq!(alloc.stats().pool_entries, 1, "Buffer should be cached");
 
         // Allocate with zero_init=true - should reuse from cache and zero it
         let _buffer2 = Buffer::allocate_with_zero_init(
@@ -189,6 +189,6 @@ proptest! {
         )?;
 
         // Cache should be empty (buffer was reused)
-        prop_assert_eq!(alloc.cache_count(spec.size(), false), 0, "Cache should be empty after reuse");
+        prop_assert_eq!(alloc.stats().pool_entries, 0, "Cache should be empty after reuse");
     }
 }

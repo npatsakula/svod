@@ -252,3 +252,13 @@ pub(crate) fn dlsym<T: Copy>(
         format!("{library_name} has no symbol {}: {}", name.trim_end_matches('\0'), describe(&error))
     })
 }
+
+impl Error {
+    /// Whether the backend ran out of device memory: the one failure a pool
+    /// can help with by releasing what it holds. Every other error is reported
+    /// as is — releasing the pool for a poisoned context would only quarantine
+    /// every block it held.
+    pub fn is_out_of_memory(&self) -> bool {
+        matches!(self, Error::AmdAllocFailed { .. } | Error::CudaAllocFailed { .. })
+    }
+}

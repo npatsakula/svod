@@ -1,10 +1,14 @@
 //! Tests for memory and buffer operations constructors.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use svod_dtype::DType;
 use svod_dtype::DeviceSpec;
 
 use crate::ops;
 use crate::types::{AddrSpace, AxisId, AxisType, BufferizeOpts};
+use crate::uop::hash_consing::next_unique_id;
 use crate::{Op, UOp};
 
 /// GETADDR reads a buffer's device address: a plain scalar u64 with no address space of
@@ -154,4 +158,169 @@ fn test_local_buffer() {
     } else {
         panic!("Expected local Buffer op");
     }
+}
+
+/// A stand-in storage that counts its own drops, so a test sees the release.
+#[derive(Debug)]
+struct StorageProbe(Arc<AtomicUsize>);
+
+impl Drop for StorageProbe {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn probe() -> (Arc<StorageProbe>, Arc<AtomicUsize>) {
+    let drops = Arc::new(AtomicUsize::new(0));
+    (Arc::new(StorageProbe(drops.clone())), drops)
+}
+
+fn runtime_buffer(slot: usize) -> Arc<UOp> {
+    UOp::buffer(slot, 4, DType::Float32, AddrSpace::Global, Some(DeviceSpec::Cpu))
+}
+
+#[test]
+fn storage_binds_once_and_the_loser_keeps_its_value() {
+    let node = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let (first, first_drops) = probe();
+    let (second, second_drops) = probe();
+    assert!(node.bind_storage(first.clone()).is_ok());
+
+    let lost = node.bind_storage(second.clone()).expect_err("a second bind must lose");
+    assert!(Arc::ptr_eq(&lost, &second), "the loser gets its own value back, not the bound one");
+    assert!(Arc::ptr_eq(&node.storage::<StorageProbe>().unwrap(), &first));
+    assert!(node.storage::<AtomicUsize>().is_none(), "a downcast to another type finds nothing");
+
+    drop((lost, second));
+    assert_eq!(second_drops.load(Ordering::SeqCst), 1, "the loser releases what it bound");
+    assert_eq!(first_drops.load(Ordering::SeqCst), 0, "the bound value stays");
+}
+
+/// Hash consing compares `dtype`, `tag`, `origin` and `op`; the storage slot is
+/// outside all four, so binding never changes a node's identity or hash.
+#[test]
+fn hash_consing_is_blind_to_storage() {
+    let slot = next_unique_id();
+    let bound = runtime_buffer(slot);
+    let twin = runtime_buffer(slot);
+    assert!(Arc::ptr_eq(&bound, &twin), "one slot is one node");
+
+    let (storage, drops) = probe();
+    bound.bind_storage(storage.clone()).unwrap();
+    drop(storage);
+    assert!(twin.has_storage(), "a structural twin is the same node");
+    assert_eq!(runtime_buffer(slot).content_hash, bound.content_hash, "a rebuild hashes as before the bind");
+    let rebuilt = UOp::new(bound.op().clone(), bound.dtype());
+    assert!(Arc::ptr_eq(&rebuilt, &bound), "a node rebuilt from its op interns back to itself");
+    assert!(rebuilt.has_storage());
+
+    // Committing the weak shape constant changes the structure: a new node
+    // under the same slot, which owns nothing — as its fresh id had no entry.
+    let committed = bound.committed_shape();
+    assert!(!Arc::ptr_eq(&committed, &bound));
+    assert!(!committed.has_storage(), "a structure-changing rebuild inherits no storage");
+
+    let copy = bound.with_metadata_raw(Arc::new(()));
+    assert!(!Arc::ptr_eq(&copy, &bound));
+    assert!(!copy.has_storage(), "a metadata copy is another node and owns nothing");
+    assert!(!UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32).has_storage(), "a fresh allocation shares nothing");
+
+    drop((bound, twin, rebuilt, committed, copy));
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(debug_assertions)]
+mod only_runtime_buffers_bind {
+    use super::*;
+
+    /// A runtime buffer under a slot no other test's `new_buffer` can reach:
+    /// the counter is process-wide, so an explicit small slot would hash-cons
+    /// into another test's node.
+    fn fresh_runtime_buffer() -> Arc<UOp> {
+        runtime_buffer(next_unique_id())
+    }
+
+    #[test]
+    #[should_panic(expected = "runtime BUFFER")]
+    fn not_a_buffer() {
+        fresh_runtime_buffer().neg().bind_storage(probe().0).unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "runtime BUFFER")]
+    fn kernel_local() {
+        UOp::buffer(3, 4, DType::Float32, AddrSpace::Local, None).bind_storage(probe().0).unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "runtime BUFFER")]
+    fn schedule_local_slot() {
+        runtime_buffer(1usize << (usize::BITS - 1)).bind_storage(probe().0).unwrap();
+    }
+}
+
+#[test]
+fn storage_is_released_with_the_last_node_reference() {
+    let node = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let (storage, drops) = probe();
+    node.bind_storage(storage.clone()).unwrap();
+    let weak = Arc::downgrade(&storage);
+    drop(storage);
+    assert!(weak.upgrade().is_some(), "the node keeps the storage alive");
+
+    drop(node);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(drops.load(Ordering::SeqCst), 1, "released synchronously, with no reclamation pass");
+}
+
+/// A BUFFER dying deep inside a chain is reached by the iterative `TEARDOWN`
+/// drain; its storage must be released there too, on the dropping thread.
+#[test]
+fn storage_is_released_when_the_node_dies_inside_a_deep_chain() {
+    let leaf = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let (storage, drops) = probe();
+    leaf.bind_storage(storage.clone()).unwrap();
+    drop(storage);
+
+    let mut root = leaf.clone();
+    for _ in 0..10_000 {
+        root = root.neg();
+    }
+    drop(leaf);
+    assert_eq!(drops.load(Ordering::SeqCst), 0, "the chain still holds the leaf");
+
+    drop(root);
+    assert_eq!(drops.load(Ordering::SeqCst), 1, "the drain released it");
+}
+
+/// A storage release may panic — a backend free runs under the slot — and the
+/// drain must not stay flagged: every later graph on the thread would only
+/// enqueue and never drain, an unbounded and silent leak. The buffer must die
+/// inside the drain, so the chains are real parents over it (an identity
+/// `try_reshape` is the same node).
+#[test]
+fn a_panic_releasing_a_storage_does_not_strand_later_graphs() {
+    #[derive(Debug)]
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("a backend free failed");
+        }
+    }
+    let doomed = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    doomed.bind_storage(Arc::new(PanicOnDrop)).unwrap();
+    let root = doomed.neg().neg();
+    drop(doomed);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(root)));
+    assert!(caught.is_err(), "the storage's release panicked inside the drain");
+
+    // The thread still drains what it tears down.
+    let node = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let (storage, drops) = probe();
+    node.bind_storage(storage.clone()).unwrap();
+    let root = node.neg().neg();
+    drop((node, storage));
+    assert_eq!(drops.load(Ordering::SeqCst), 0, "the chain holds the buffer");
+    drop(root);
+    assert_eq!(drops.load(Ordering::SeqCst), 1, "the later graph was drained, not stranded in the queue");
 }

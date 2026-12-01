@@ -281,8 +281,8 @@ impl Capture {
         let arch = core.arch;
         let topology = SqttTopology::from_node(&core.node);
         let bytes = config.window.bytes() * topology.se as usize;
-        let spec = BufferSpec { cpu_access: true, nolru: true, ..Default::default() };
-        let trace = match allocator.alloc(bytes, &spec, false) {
+        let spec = BufferSpec { cpu_access: true, ..Default::default() };
+        let trace = match allocator.alloc_direct(bytes, &spec, false) {
             Ok(buffer) => buffer,
             Err(error) => {
                 tracing::debug!(?error, bytes, "SQTT trace buffer falls back to uncached GTT");

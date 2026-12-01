@@ -102,9 +102,8 @@ fn sibling_outputs(plan: &ExecutionPlan, roots: Vec<Arc<UOp>>) -> HashMap<UOpKey
             _ => unreachable!("a realized base is an AFTER"),
         })
         .collect();
-    let stored = |arg: &Arc<UOp>| {
-        arg.has_buffer_identity().then(|| crate::tensor_registry::get_buffer_arc(arg.base().id)).flatten()
-    };
+    let stored =
+        |arg: &Arc<UOp>| arg.has_buffer_identity().then(|| crate::tensor_registry::storage_of(&arg.base())).flatten();
     let written = plan.written_storage_ids();
     let mut outputs = HashMap::new();
     for call in calls.iter().filter(|call| !chained.contains(&call.id)) {
@@ -137,38 +136,40 @@ fn sink_source(uop: &Arc<UOp>) -> Arc<UOp> {
     if assign_target(uop).is_some() { uop.clone() } else { uop.contiguous() }
 }
 
-/// The identity a realized tensor adopts: `(buffer uop id, uop, storage)`.
+/// The identity a realized tensor adopts: `(buffer uop, uop, storage)`.
 /// A plan output gets a fresh BUFFER over the plan's buffer; an in-place assign
 /// keeps the identity it stored into (bound by [`bind_graph_buffers`]).
-fn realized_identity(old_uop: &Arc<UOp>, output_buf: Buffer) -> Result<(u64, Arc<UOp>, Arc<Buffer>)> {
+fn realized_identity(old_uop: &Arc<UOp>, output_buf: Buffer) -> Result<(Arc<UOp>, Arc<UOp>, Arc<Buffer>)> {
     if let Some(view) = assign_target(old_uop) {
-        let id = view.base().id;
+        let node = view.base();
         let storage =
-            crate::tensor_registry::get_buffer_arc(id).expect("assign target storage is bound before scheduling");
-        debug_assert_eq!(storage.id(), output_buf.id(), "in-place assign output must be its target storage");
-        return Ok((id, view.clone(), storage));
+            crate::tensor_registry::storage_of(&node).expect("assign target storage is bound before scheduling");
+        debug_assert_eq!(
+            storage.storage_id(),
+            output_buf.storage_id(),
+            "in-place assign output must be its target storage"
+        );
+        return Ok((node, view.clone(), storage));
     }
     let dtype = old_uop.dtype();
     let device = output_buf.allocator().device_spec();
     let buffer_uop = UOp::new_buffer(device, output_buf.size() / dtype.bytes(), dtype);
     let shape = old_uop.shape().context(UOpSnafu)?.context(ShapeUnknownSnafu)?;
     let realized_uop = buffer_uop.try_reshape(shape).context(UOpSnafu)?;
-    Ok((buffer_uop.id, realized_uop, Arc::new(output_buf)))
+    Ok((buffer_uop, realized_uop, Arc::new(output_buf)))
 }
 
 /// Bind storage to every graph-level BUFFER of `sink` before scheduling. A
-/// placeholder (`Tensor::empty`) carries none until first use; binding it in
-/// the global registry makes the identity mean one storage for every plan and
-/// tensor referencing it: a store realized through it is what later readers
-/// see, and a host write through `with_host_write` reaches the plans prepared
-/// from it. Matches Tinygrad, where a BUFFER uop owns its `Buffer`.
+/// placeholder (`Tensor::empty`) carries none until first use; binding it to
+/// the node makes the identity mean one storage for every plan and tensor
+/// referencing it: a store realized through it is what later readers see, and
+/// a host write through `with_host_write` reaches the plans prepared from it.
+/// Matches Tinygrad, where a BUFFER uop owns its `Buffer`.
 fn bind_graph_buffers(sink: &Arc<UOp>) -> Result<()> {
     for node in sink.toposort() {
         let Op::Buffer(ops::Buffer { arg, .. }) = node.op() else { continue };
         let Some(device) = arg.device.as_ref().filter(|device| !device.is_disk()) else { continue };
-        if arg.addrspace != Some(svod_ir::AddrSpace::Global)
-            || crate::tensor_registry::get_buffer_arc(node.id).is_some()
-        {
+        if arg.addrspace != Some(svod_ir::AddrSpace::Global) || node.has_storage() {
             continue;
         }
         let Some(size) = node.buffer_size().filter(|&size| size > 0) else { continue };
@@ -176,7 +177,7 @@ fn bind_graph_buffers(sink: &Arc<UOp>) -> Result<()> {
         let buffer = Buffer::new(allocator, arg.dtype.clone(), vec![size], Default::default());
         // Allocated storage is an input to every plan: the memory planner never packs it.
         buffer.ensure_allocated().context(DeviceSnafu)?;
-        crate::tensor_registry::register_buffer_by_uop_id(node.id, Arc::new(buffer));
+        crate::tensor_registry::first_bind(&node, Arc::new(buffer));
     }
     Ok(())
 }
@@ -216,10 +217,10 @@ impl Tensor {
     /// A concurrent realize of a value-identical tensor can rewrite this
     /// tensor's graph to its realized BUFFER (`apply_map_to_tensors`
     /// broadcast) between the entry check and scheduling — the pipeline then
-    /// sees an empty schedule. That is success, not failure: adopt the buffer.
+    /// sees an empty schedule. That is success, not failure: the graph already
+    /// resolves the storage.
     fn adopt_concurrently_realized(&self, error: crate::error::Error) -> Result<()> {
         if matches!(error.kind(), crate::error::ErrorKind::NoKernelsFound) && self.uop().has_buffer_identity() {
-            self.ensure_buffer();
             return Ok(());
         }
         Err(error)
@@ -227,7 +228,6 @@ impl Tensor {
 
     pub fn realize(&self) -> Result<()> {
         if self.uop().has_buffer_identity() {
-            self.ensure_buffer();
             return Ok(());
         }
         // Pure constants: wrap in CONTIGUOUS to force materialization into a buffer.
@@ -280,7 +280,6 @@ impl Tensor {
     /// ```
     pub fn realize_with(&self, config: &PrepareConfig) -> Result<()> {
         if self.uop().has_buffer_identity() {
-            self.ensure_buffer();
             return Ok(());
         }
         // Pure constants: wrap in CONTIGUOUS to force materialization into a buffer.
@@ -322,7 +321,6 @@ impl Tensor {
     pub fn profile(&self, opts: &ProfileOptions) -> Result<RunProfile> {
         // Nothing to dispatch for already-buffer / const / empty tensors.
         if self.uop().has_buffer_identity() {
-            self.ensure_buffer();
             return Ok(RunProfile::default());
         }
         if is_any_const(&self.uop()) {
@@ -343,19 +341,15 @@ impl Tensor {
         Ok(report)
     }
 
-    /// Finalize realization: bind output buffer to tensor.
-    ///
-    /// Note: intermediate buffer cleanup is deferred to `realize()` so it
-    /// runs AFTER `apply_map_to_tensors`. This ensures other tensors can still
-    /// find buffers during the substitution window.
+    /// Finalize realization: the output's BUFFER node takes the plan's output
+    /// storage, and the tensor's graph becomes that node.
     fn finalize_realize(&self, plan: &ExecutionPlan, uop: &Arc<UOp>) -> Result<()> {
         let output_buf = plan.output_buffer().expect("realized plan must have an output buffer").clone();
         trace!(buffer.id = ?output_buf.id(), buffer.size = output_buf.size(), "Realized output buffer");
-        let (buffer_id, realized_uop, storage) = realized_identity(uop, output_buf)?;
-        crate::tensor_registry::register_buffer(buffer_id, self.entry.id, storage.clone());
-        debug!(buffer_id, realized_uop.id = realized_uop.id, "Tensor realized");
+        let (buffer_node, realized_uop, storage) = realized_identity(uop, output_buf)?;
+        crate::tensor_registry::rebind_storage(&buffer_node, storage)?;
+        debug!(buffer_node.id, realized_uop.id = realized_uop.id, "Tensor realized");
         self.set_uop(realized_uop);
-        self.entry.set_buffer(storage);
         Ok(())
     }
 
@@ -447,12 +441,16 @@ impl Tensor {
     }
 
     fn wire_output_tensor(&self, plan: &ExecutionPlan, uop: &Arc<UOp>) -> Result<()> {
+        // A tensor that already is a realized buffer keeps its storage, as
+        // `realize_with` keeps it: a second prepare may copy it, never rebind it.
+        if uop.has_buffer_identity() {
+            return Ok(());
+        }
         if plan.num_outputs() > 0 {
             let buf = plan.output_buffer().expect("plan with num_outputs > 0 must expose output").clone();
-            let (buffer_id, realized_uop, storage) = realized_identity(uop, buf)?;
-            crate::tensor_registry::register_buffer(buffer_id, self.entry.id, storage.clone());
+            let (buffer_node, realized_uop, storage) = realized_identity(uop, buf)?;
+            crate::tensor_registry::rebind_storage(&buffer_node, storage)?;
             self.set_uop(realized_uop);
-            self.entry.set_buffer(storage);
         }
         Ok(())
     }
@@ -475,13 +473,6 @@ impl Tensor {
         let tensors: Vec<&Tensor> = tensors.into_iter().collect();
         if tensors.is_empty() {
             return Ok(());
-        }
-
-        // Handle already-realized tensors
-        for t in &tensors {
-            if t.uop().has_buffer_identity() {
-                t.ensure_buffer();
-            }
         }
 
         // Wrap pure constants in CONTIGUOUS to force materialization (matches realize())
@@ -536,7 +527,7 @@ impl Tensor {
 
         // Finalize each plan output once, then wire every tensor that shares it.
         let mut becomes_map = sibling_outputs(&plan, old_uops.clone());
-        let mut realized: Vec<(u64, Arc<UOp>, Arc<Buffer>)> = Vec::with_capacity(old_uops.len());
+        let mut realized: Vec<(Arc<UOp>, Arc<UOp>, Arc<Buffer>)> = Vec::with_capacity(old_uops.len());
         for (buf_idx, old_uop) in old_uops.iter().enumerate() {
             let output_buf = plan.output_buffer_at(buf_idx).expect("buf_idx in range").clone();
             let identity = realized_identity(old_uop, output_buf)?;
@@ -544,9 +535,9 @@ impl Tensor {
             realized.push(identity);
         }
         for (&orig_idx, &slot) in pending_indices.iter().zip(&output_slot) {
-            let (buffer_id, realized_uop, buf_arc) = &realized[slot];
+            let (buffer_node, realized_uop, buf_arc) = &realized[slot];
             let t = tensors[orig_idx];
-            crate::tensor_registry::register_buffer(*buffer_id, t.entry.id, buf_arc.clone());
+            crate::tensor_registry::rebind_storage(buffer_node, buf_arc.clone())?;
             t.set_uop(realized_uop.clone());
         }
 
@@ -613,21 +604,14 @@ impl Tensor {
             BatchOutputMismatchSnafu { expected: pending_indices.len(), actual: plan.num_outputs() }
         );
 
-        for t in &tensors {
-            if t.uop().has_buffer_identity() {
-                t.ensure_buffer();
-            }
-        }
-
         // Wire each pending output tensor to its plan buffer.
         // After execute/execute_with_vars, tensor.array_view() reads the result directly.
         for (buf_idx, &orig_idx) in pending_indices.iter().enumerate() {
             let output_buf = plan.output_buffer_at(buf_idx).expect("buf_idx in range").clone();
-            let (buffer_id, realized_uop, storage) = realized_identity(&uops[buf_idx], output_buf)?;
+            let (buffer_node, realized_uop, storage) = realized_identity(&uops[buf_idx], output_buf)?;
             let t = tensors[orig_idx];
-            crate::tensor_registry::register_buffer(buffer_id, t.entry.id, storage.clone());
+            crate::tensor_registry::rebind_storage(&buffer_node, storage)?;
             t.set_uop(realized_uop);
-            t.entry.set_buffer(storage);
         }
 
         Ok(plan)
@@ -1038,17 +1022,16 @@ pub(crate) fn restore_post_schedule_pre_schedule(
     }
 }
 
-/// Collect every BUFFER reachable from the callable sources that has a
-/// buffer registered in the tensor registry (`from_slice_on()` and
-/// `realize()` register theirs), in one walk over all items, so schedule
-/// creation never needs global registry lookups of its own.
+/// Collect every BUFFER reachable from the callable sources that owns a
+/// storage (inputs and realized tensors bind theirs), in one walk over all
+/// items, so schedule creation never needs a lookup per kernel.
 fn build_schedule_input_buffers(pre_schedule: &crate::schedule::PreSchedule) -> crate::schedule::InputBuffers {
     let mut inputs = crate::schedule::InputBuffers::new();
     let mut reach = crate::schedule::ReachOnce::new();
     for source in pre_schedule.items.iter().flat_map(|item| &item.sources) {
         let collected = reach.walk(source, |node| {
             if matches!(node.op(), Op::Buffer(..))
-                && let Some(buffer) = crate::tensor_registry::get_buffer(node.id)
+                && let Some(buffer) = crate::tensor_registry::buffer_of(node)
             {
                 inputs.insert(node.id, buffer);
             }
@@ -1575,7 +1558,7 @@ fn prepare_execution_plan(
 
     // Step 1: Add all buffers to the plan
     // Buffers in each ScheduleItem are already in the correct order (from collect_callable_buffers).
-    // We track buffers by their UOp ID (what they were registered under in tensor_registry's buffer index).
+    // We track buffers by the UOp ID of the BUFFER node whose storage they hold.
     let mut uop_id_to_idx: HashMap<u64, usize> = HashMap::new();
     let mut storage_to_idx: HashMap<BufferStorageKey, usize> = HashMap::new();
 
@@ -1875,8 +1858,8 @@ pub(crate) fn resolve_codegen(param_buffers: &[(u64, Arc<UOp>)], config: &Prepar
     let alloc_registry = svod_device::registry::registry();
     let spec = param_buffers
         .iter()
-        .find_map(|(id, _)| {
-            let spec = crate::tensor_registry::get_buffer(*id)?.allocator().device_spec();
+        .find_map(|(_, u)| {
+            let spec = crate::tensor_registry::storage_of(u)?.allocator().device_spec();
             (!spec.is_disk()).then_some(spec)
         })
         .or_else(|| {

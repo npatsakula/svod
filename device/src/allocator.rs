@@ -1,6 +1,6 @@
 use std::alloc::Layout;
 use std::cell::UnsafeCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 use std::sync::Mutex;
@@ -234,14 +234,15 @@ impl RawBuffer {
     }
 }
 
-/// Buffer allocation spec. It is the *whole* LRU cache key `(size, spec)`,
-/// hence `Hash + Eq + Copy`.
+/// Buffer allocation spec. It is the *whole* pool key `(size, spec)`, hence
+/// `Hash + Eq + Copy + Ord`.
 ///
 /// `zero_init` is intentionally NOT a field — the backend allocator never
 /// zeroes (`_alloc` returns raw memory); Svod threads it as a separate `alloc`
-/// argument so it does not split the cache. A zeroed and a non-zeroed buffer of
-/// the same spec are interchangeable, because a cache hit re-zeroes on demand.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// argument so it does not split the pool. A zeroed and a non-zeroed buffer of
+/// the same spec are interchangeable, because a recycled one is re-zeroed on
+/// demand. Ordering groups storage of one class together in the pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "proptest", derive(proptest_derive::Arbitrary))]
 pub struct BufferSpec {
     /// GTT-coherent uncached memory. Distinct cache type
@@ -255,14 +256,11 @@ pub struct BufferSpec {
     pub cpu_access: bool,
     /// Host (GTT/userptr) memory rather than device VRAM.
     pub host: bool,
-    /// Never cache this buffer in the LRU pool: free goes straight to teardown.
-    /// For lifetime-bound buffers (code object, scratch, queue/signal infra).
-    pub nolru: bool,
 }
 
 impl Default for BufferSpec {
     fn default() -> Self {
-        Self { uncached: false, cpu_access: true, host: false, nolru: false }
+        Self { uncached: false, cpu_access: true, host: false }
     }
 }
 
@@ -280,13 +278,36 @@ pub trait Allocator: Send + Sync + std::fmt::Debug {
         self._alloc(size, options, zero)
     }
 
-    /// Free a buffer. `size` is the originally-requested allocation size (the
-    /// LRU cache key); the base allocator ignores it and just releases the
-    /// handle. The `RawBuffer` is consumed (and dropped) here.
+    /// Free a buffer. `size` is the size it was handed out at; a pool keys by
+    /// it, the base allocator ignores it and just releases the handle. The
+    /// `RawBuffer` is consumed (and dropped) here.
     fn free(&self, buffer: RawBuffer, size: usize, options: &BufferSpec) {
         let _ = size;
         self._free(buffer, options);
     }
+
+    /// Allocate storage straight from the backend, never recycled: for device
+    /// infrastructure whose lifetime the backend itself must see (code objects,
+    /// queue and signal rings). Free it with [`Allocator::free_direct`]; it is
+    /// outside [`Allocator::stats`]. Forwarded through every decorator, so it
+    /// stays direct under a pool.
+    fn alloc_direct(&self, size: usize, options: &BufferSpec, zero: bool) -> Result<RawBuffer> {
+        self._alloc(size, options, zero)
+    }
+
+    /// Free storage from [`Allocator::alloc_direct`], straight to the backend.
+    fn free_direct(&self, buffer: RawBuffer, _size: usize, options: &BufferSpec) {
+        self._free(buffer, options);
+    }
+
+    /// Storage handed out through [`Allocator::alloc`] and not yet freed, and
+    /// storage held for reuse.
+    fn stats(&self) -> AllocatorStats {
+        AllocatorStats::default()
+    }
+
+    /// Release every buffer held for reuse through the backend.
+    fn empty_cache(&self) {}
 
     /// Backend allocation.
     fn _alloc(&self, size: usize, options: &BufferSpec, zero: bool) -> Result<RawBuffer>;
@@ -472,82 +493,194 @@ impl Allocator for DiskAllocator {
     }
 }
 
-/// LRU allocator that caches freed buffers for reuse:
+/// Storage handed out through [`Allocator::alloc`] and not yet freed, and
+/// storage held for reuse. The observation point for a device's memory: a
+/// `allocated_bytes` that does not return to its baseline after a model is
+/// dropped is a leak, a `pooled_bytes` that only grows is retention.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct AllocatorStats {
+    /// Handed out and not yet freed.
+    pub allocated_bytes: usize,
+    /// Freed and held for reuse.
+    pub pooled_bytes: usize,
+    /// Buffers held for reuse.
+    pub pool_entries: usize,
+}
+
+/// The bytes the pool may hold for reuse: `SVOD_POOL_BUDGET_MB` in MiB (0 keeps
+/// nothing), 1 GiB when unset or unparsable.
+fn default_budget() -> usize {
+    const MIB: usize = 1024 * 1024;
+    match std::env::var("SVOD_POOL_BUDGET_MB") {
+        Ok(mb) => match mb.trim().parse::<usize>() {
+            Ok(mb) => mb.saturating_mul(MIB),
+            Err(error) => {
+                tracing::warn!(%mb, %error, "SVOD_POOL_BUDGET_MB is not a number of MiB; using 1024");
+                1024 * MIB
+            }
+        },
+        Err(_) => 1024 * MIB,
+    }
+}
+
+/// Device memory pool: freed storage is recycled by size under a byte budget,
+/// so a workload's shape churn does not pin device memory.
 ///
-/// - the cache is keyed on the whole `(size, BufferSpec)`;
-/// - `free` recycles into the pool *without synchronizing* — the
-///   timeline-drain-before-teardown lives in the backend `_free` (e.g.
-///   `AmdAllocator::_free`), reached only on real release (overflow, `nolru`,
-///   or `free_cache`);
-/// - on allocation failure `free_cache` releases every pooled buffer through
-///   the backend `_free` and the alloc is retried.
-///
-/// The cache key uses the *requested* `size` for both `alloc` and `free` (the
-/// `size` arg to `free`), so a backend that rounds up its actual allocation
-/// (e.g. AMD page-rounding) still reuses buffers — unlike keying on the
-/// buffer's rounded size, which would never match the request.
+/// - `free` only pushes: no fence, no ioctl, no wait. Reuse is gated when an
+///   entry is handed out again — its recorded producers are waited for first,
+///   and it is re-zeroed on demand — as it always was.
+/// - A request takes the smallest free block of its spec that fits, as PyTorch's
+///   block pool does, but never one more than twice its size: distinct sizes do
+///   not strand, and a large block is not spent on a small one. Nothing is
+///   rounded, so a block always holds exactly what the backend allocated.
+/// - `free` never evicts, since a backend release can wait on the device. The
+///   allocation path does, with hysteresis: past the budget, the least recently
+///   freed entries go until the pool is back under half of it. When the backend
+///   itself cannot allocate, the ladder is: release the older half and retry,
+///   then everything and retry, then the error.
 #[derive(Debug)]
-pub(crate) struct LruAllocator {
+pub(crate) struct BufferPool {
     inner: Box<dyn Allocator>,
-    cache: Mutex<HashMap<(usize, BufferSpec), Vec<RawBuffer>>>,
-    max_buffers_per_size: usize,
+    state: Mutex<PoolState>,
+    budget: usize,
     name: String,
 }
 
-impl LruAllocator {
+#[derive(Debug, Default)]
+struct PoolState {
+    /// Freed storage by spec, then size in bytes, least recently freed first.
+    free: BTreeMap<BufferSpec, BTreeMap<usize, VecDeque<(u64, RawBuffer)>>>,
+    stats: AllocatorStats,
+    /// A logical clock stamping entries as they are freed, for "least recently
+    /// freed".
+    tick: u64,
+}
+
+impl BufferPool {
     pub fn new(inner: Box<dyn Allocator>) -> Self {
-        Self::with_capacity(inner, 32)
+        Self::with_budget(inner, default_budget())
     }
 
-    pub fn with_capacity(inner: Box<dyn Allocator>, max_buffers_per_size: usize) -> Self {
+    pub fn with_budget(inner: Box<dyn Allocator>, budget: usize) -> Self {
         let name = inner.name().to_string();
-        Self { inner, cache: Mutex::new(HashMap::new()), max_buffers_per_size, name }
+        Self { inner, state: Mutex::new(PoolState::default()), budget, name }
     }
 
-    /// Release every pooled buffer through the backend `_free`.
-    /// Routing through `inner.free` is essential: `RawBuffer` has no `Drop`, so
-    /// merely clearing the map would leak GPU mappings.
-    fn free_cache(&self) {
-        let drained: Vec<((usize, BufferSpec), Vec<RawBuffer>)> = {
-            let mut cache = self.cache.lock().unwrap();
-            cache.drain().collect()
-        };
-        for ((size, options), buffers) in drained {
-            for buf in buffers {
-                self.inner.free(buf, size, &options);
+    /// The smallest free block of `spec` that fits `size`, if one is at most
+    /// twice its size. The block keeps its own size, a lower bound on what the
+    /// caller may use.
+    fn pop(&self, spec: &BufferSpec, size: usize) -> Option<RawBuffer> {
+        let mut state = self.state.lock().unwrap();
+        let blocks = state.free.get_mut(spec)?;
+        let capacity = *blocks
+            .range(size..)
+            .take_while(|(capacity, _)| **capacity <= size.saturating_mul(2))
+            .next()
+            .map(|(c, _)| c)?;
+        let (_, buffer) = blocks.get_mut(&capacity)?.pop_front()?;
+        if blocks[&capacity].is_empty() {
+            blocks.remove(&capacity);
+        }
+        if blocks.is_empty() {
+            state.free.remove(spec);
+        }
+        state.stats.pooled_bytes -= capacity;
+        state.stats.pool_entries -= 1;
+        Some(buffer)
+    }
+
+    fn account(&self, size: usize) {
+        self.state.lock().unwrap().stats.allocated_bytes += size;
+    }
+
+    /// Release pooled entries, least recently freed first, while `cont` holds
+    /// on the shrinking pool. The backend frees run outside the lock: a
+    /// release can wait on the device.
+    fn evict_while(&self, mut cont: impl FnMut(&PoolState) -> bool) {
+        let drained = {
+            let mut state = self.state.lock().unwrap();
+            let mut drained = Vec::new();
+            // A plain loop: a `while let` chain would keep the scan's borrow of
+            // the map alive across the body's mutation of it.
+            loop {
+                if !cont(&state) {
+                    break;
+                }
+                let oldest = state
+                    .free
+                    .iter()
+                    .flat_map(|(spec, classes)| {
+                        classes.iter().filter_map(move |(capacity, entries)| {
+                            entries.front().map(|(tick, _)| (*tick, *spec, *capacity))
+                        })
+                    })
+                    .min_by_key(|(tick, _, _)| *tick);
+                let Some((_, spec, capacity)) = oldest else { break };
+                let Some((_, buffer)) =
+                    state.free.get_mut(&spec).and_then(|c| c.get_mut(&capacity)).and_then(|q| q.pop_front())
+                else {
+                    break;
+                };
+                if state.free[&spec][&capacity].is_empty() {
+                    state.free.get_mut(&spec).unwrap().remove(&capacity);
+                }
+                if state.free[&spec].is_empty() {
+                    state.free.remove(&spec);
+                }
+                state.stats.pooled_bytes -= capacity;
+                state.stats.pool_entries -= 1;
+                drained.push((buffer, capacity, spec));
             }
+            drained
+        };
+        for (buffer, capacity, spec) in drained {
+            self.inner.free(buffer, capacity, &spec);
         }
     }
 
-    /// Get the number of cached buffers for a specific size and cpu_access flag.
-    /// Only available in tests for cache introspection.
-    #[cfg(test)]
-    pub(crate) fn cache_count(&self, size: usize, cpu_access: bool) -> usize {
-        let key = (size, BufferSpec { cpu_access, ..Default::default() });
-        let cache = self.cache.lock().unwrap();
-        cache.get(&key).map(|v| v.len()).unwrap_or(0)
+    /// Release everything: order does not matter, so drain the maps outright
+    /// rather than paying `evict_while`'s scan per entry.
+    fn drain(&self) {
+        let drained: Vec<(RawBuffer, usize, BufferSpec)> = {
+            let mut state = self.state.lock().unwrap();
+            let drained = std::mem::take(&mut state.free)
+                .into_iter()
+                .flat_map(|(spec, blocks)| {
+                    blocks.into_iter().flat_map(move |(capacity, entries)| {
+                        entries.into_iter().map(move |(_, buffer)| (buffer, capacity, spec))
+                    })
+                })
+                .collect();
+            state.stats.pooled_bytes = 0;
+            state.stats.pool_entries = 0;
+            drained
+        };
+        for (buffer, capacity, spec) in drained {
+            self.inner.free(buffer, capacity, &spec);
+        }
     }
 
-    /// Get the total number of cached buffers across all keys.
-    /// Only available in tests for cache introspection.
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn total_cached(&self) -> usize {
-        let cache = self.cache.lock().unwrap();
-        cache.values().map(|v| v.len()).sum()
+    /// Past the budget, back under half of it: the gap is the headroom before
+    /// the next trim, so a workload at the budget does not pay a release per
+    /// allocation. Runs after a request took what it could from the pool, so a
+    /// block the request fits is never released in front of it.
+    fn trim(&self) {
+        if self.state.lock().unwrap().stats.pooled_bytes > self.budget {
+            self.evict_while(|state| state.stats.pooled_bytes > self.budget / 2);
+        }
     }
 
-    /// Re-zero a buffer popped from the cache. Returns `Err` to signal "drop
-    /// this buffer and allocate fresh instead" (device-only AMD VRAM, where a
-    /// host memset is impossible until SDMA lands).
+    /// Re-zero a recycled buffer. Returns `Err` to signal "drop this buffer and
+    /// allocate fresh instead" (device-only AMD VRAM, where a host memset is
+    /// impossible until SDMA lands).
     fn zero_cached(&self, buffer: &RawBuffer) -> Result<bool> {
-        // SAFETY: buffer just popped from cache — no other references exist.
+        // SAFETY: buffer just popped from the pool — no other references exist.
         match buffer {
             RawBuffer::Cpu { data, .. } => {
                 unsafe { (*data.get()).fill(0) };
                 Ok(true)
             }
-            // DISK is read-only and never LRU-cached (the registry hands out a
+            // DISK is read-only and never pooled (the registry hands out a
             // bare DiskAllocator), so this arm is unreachable in practice; if a
             // recycle ever routed here, a host memset through the read-only mmap
             // is impossible — surface it instead of panicking.
@@ -579,104 +712,119 @@ impl LruAllocator {
             }
         }
     }
-}
 
-impl Drop for LruAllocator {
-    fn drop(&mut self) {
-        self.free_cache();
+    /// A recycled buffer, fenced and optionally re-zeroed. On failure, or when
+    /// it cannot be re-zeroed on the host, it goes back to the backend first.
+    fn recycled(&self, buffer: RawBuffer, size: usize, options: &BufferSpec, zero: bool) -> Result<RawBuffer> {
+        // A recycled VA may still be referenced by the previous owner's
+        // in-flight kernels (`free` never drains). Fence on the storage's
+        // recorded producers before handing it out — nearly free once
+        // everything has retired.
+        let fenced = match &buffer {
+            RawBuffer::AmdDevice { gpu_addr, device, .. } => device.core().wait_storage(*gpu_addr),
+            RawBuffer::Cuda { device_ptr, device, .. } => device.wait_storage(*device_ptr),
+            _ => Ok(()),
+        };
+        let ready = match fenced {
+            Ok(()) if !zero => Ok(true),
+            Ok(()) => self.zero_cached(&buffer),
+            Err(error) => Err(error),
+        };
+        match ready {
+            Ok(true) => Ok(buffer),
+            Ok(false) => {
+                // Device-only buffer we can't memset on the host: free it and
+                // allocate fresh rather than returning stale data.
+                let capacity = buffer.size();
+                self.inner.free(buffer, capacity, options);
+                self.inner.alloc(size, options, zero)
+            }
+            Err(error) => {
+                let capacity = buffer.size();
+                self.inner.free(buffer, capacity, options);
+                Err(error)
+            }
+        }
     }
 }
 
-impl Allocator for LruAllocator {
+impl Drop for BufferPool {
+    fn drop(&mut self) {
+        self.empty_cache();
+    }
+}
+
+impl Allocator for BufferPool {
     fn alloc(&self, size: usize, options: &BufferSpec, zero: bool) -> Result<RawBuffer> {
-        // nolru never pools: deterministic free.
-        if options.nolru {
-            return self.inner.alloc(size, options, zero);
-        }
-        let key = (size, *options);
-
-        // Pop from the per-key pool if present.
-        let buffer = {
-            let mut cache = self.cache.lock().unwrap();
-            if let Some(buffers) = cache.get_mut(&key)
-                && let Some(buffer) = buffers.pop()
-            {
-                if buffers.is_empty() {
-                    cache.remove(&key);
-                }
-                Some(buffer)
-            } else {
-                None
-            }
-        }; // Drop lock before any (re)allocation.
-
-        if let Some(buffer) = buffer {
-            // A recycled VA may still be referenced by the previous owner's
-            // in-flight kernels (`free` never drains). Fence on the storage's
-            // recorded producers before handing it out — nearly free once
-            // everything has retired.
-            let fenced = match &buffer {
-                RawBuffer::AmdDevice { gpu_addr, device, .. } => device.core().wait_storage(*gpu_addr),
-                RawBuffer::Cuda { device_ptr, device, .. } => device.wait_storage(*device_ptr),
-                _ => Ok(()),
-            };
-            if let Err(error) = fenced {
-                self.inner.free(buffer, size, options);
-                return Err(error);
-            }
-            if zero {
-                match self.zero_cached(&buffer) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        // Device-only buffer we can't memset on the host: free
-                        // it and allocate fresh rather than returning stale data.
-                        self.inner.free(buffer, size, options);
-                        return self.inner.alloc(size, options, zero);
-                    }
-                    Err(error) => {
-                        self.inner.free(buffer, size, options);
-                        return Err(error);
-                    }
-                }
-            }
+        if let Some(buffer) = self.pop(options, size) {
+            let buffer = self.recycled(buffer, size, options, zero)?;
+            self.account(size);
+            self.trim();
             return Ok(buffer);
         }
-
-        // Cache miss → backend alloc; on failure drain the pool and retry once.
+        self.trim();
         match self.inner.alloc(size, options, zero) {
-            Ok(buffer) => Ok(buffer),
-            Err(e) => {
-                self.free_cache();
-                self.inner.alloc(size, options, zero).map_err(|_| e)
+            Ok(buffer) => {
+                self.account(size);
+                Ok(buffer)
+            }
+            // Only a device out of memory is worth releasing the pool for.
+            Err(error) if !error.is_out_of_memory() => Err(error),
+            Err(error) => {
+                // The pool may hold what the device lacks: the older half, then
+                // everything, retrying after each.
+                let half = self.state.lock().unwrap().stats.pool_entries / 2;
+                let mut released = 0;
+                self.evict_while(|_| {
+                    released += 1;
+                    released <= half
+                });
+                if let Ok(buffer) = self.inner.alloc(size, options, zero) {
+                    self.account(size);
+                    return Ok(buffer);
+                }
+                self.empty_cache();
+                self.inner.alloc(size, options, zero).inspect(|_| self.account(size)).map_err(|_| error)
             }
         }
     }
 
     fn free(&self, buffer: RawBuffer, size: usize, options: &BufferSpec) {
-        // nolru bypasses the pool — real free now.
-        if options.nolru {
-            self.inner.free(buffer, size, options);
-            return;
+        // Keyed by what the backend holds: a block recycled for a smaller request
+        // keeps its full size for the next one.
+        let capacity = buffer.size();
+        {
+            let mut state = self.state.lock().unwrap();
+            debug_assert!(state.stats.allocated_bytes >= size, "freeing {size} bytes never handed out through alloc");
+            state.stats.allocated_bytes = state.stats.allocated_bytes.saturating_sub(size);
         }
+        // A zero-size block is nothing to recycle, and would be invisible to
+        // the budget.
+        if capacity == 0 {
+            return self.inner.free(buffer, 0, options);
+        }
+        let mut state = self.state.lock().unwrap();
+        state.tick += 1;
+        let tick = state.tick;
+        state.free.entry(*options).or_default().entry(capacity).or_default().push_back((tick, buffer));
+        state.stats.pooled_bytes += capacity;
+        state.stats.pool_entries += 1;
+    }
 
-        // Recycle into the pool. NOTE: no synchronize here — the LRU recycle is
-        // intentionally undrained; the timeline drain happens in the backend
-        // `_free` on real teardown (`AmdAllocator::_free`). On overflow route
-        // through `inner.free` so the handle is actually released (RawBuffer
-        // has no Drop).
-        let overflow = {
-            let mut cache = self.cache.lock().unwrap();
-            let buffers = cache.entry((size, *options)).or_default();
-            if buffers.len() < self.max_buffers_per_size {
-                buffers.push(buffer);
-                None
-            } else {
-                Some(buffer)
-            }
-        };
-        if let Some(buf) = overflow {
-            self.inner.free(buf, size, options);
-        }
+    fn alloc_direct(&self, size: usize, options: &BufferSpec, zero: bool) -> Result<RawBuffer> {
+        self.inner.alloc_direct(size, options, zero)
+    }
+
+    fn free_direct(&self, buffer: RawBuffer, size: usize, options: &BufferSpec) {
+        self.inner.free_direct(buffer, size, options);
+    }
+
+    fn stats(&self) -> AllocatorStats {
+        self.state.lock().unwrap().stats
+    }
+
+    fn empty_cache(&self) {
+        self.drain();
     }
 
     // The decorator forwards the backend hooks to the wrapped allocator.

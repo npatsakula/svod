@@ -31,7 +31,7 @@ fn alloc_copyin_copyout_roundtrip() {
 #[test]
 fn zero_initializes_fresh_and_recycled_allocations() {
     let Some(alloc) = metal_alloc_or_skip() else { return };
-    let alloc: Arc<dyn Allocator> = Arc::new(crate::allocator::LruAllocator::new(Box::new(alloc)));
+    let alloc: Arc<dyn Allocator> = Arc::new(crate::allocator::BufferPool::new(Box::new(alloc)));
     let spec = BufferSpec::default();
     let mut first = Buffer::new_with_zero_init(alloc.clone(), DType::UInt8, vec![256], spec, true);
     first.ensure_allocated().unwrap();

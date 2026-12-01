@@ -21,14 +21,19 @@ fn cpu_buffer(numel: usize) -> Arc<svod_device::Buffer> {
     Arc::new(svod_device::Buffer::new(allocator, DType::Float32, vec![numel], Default::default()))
 }
 
+/// A weak handle on `t`'s storage, alive while any handle still holds it.
+fn storage_weak(t: &Tensor) -> svod_device::StorageWeak {
+    t.buffer().expect("bound storage").storage_weak()
+}
+
 #[test]
 fn test_build_schedule_input_buffers_collects_nonzero_mselect_shard() {
     let shard0 = UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 4, DType::Float32);
     let shard1 = UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 4, DType::Float32);
     let buffer0 = cpu_buffer(4);
     let buffer1 = cpu_buffer(4);
-    crate::tensor_registry::register_buffer_by_uop_id(shard0.id, buffer0.clone());
-    crate::tensor_registry::register_buffer_by_uop_id(shard1.id, buffer1.clone());
+    crate::tensor_registry::first_bind(&shard0, buffer0.clone());
+    crate::tensor_registry::first_bind(&shard1, buffer1.clone());
 
     let selected = UOp::mstack(SmallVec::from_vec(vec![shard0, shard1.clone()])).mselect(1);
     let body = UOp::sink(vec![UOp::native_const(0.0f32)]);
@@ -692,9 +697,10 @@ fn test_realize_buffer_cleanup() {
     assert_eq!(data, vec![5.0, 7.0, 9.0]);
 }
 
-/// Test that prepare() + execute() buffers expire automatically once the plan and tensors drop.
+/// Prepare once, execute many: the plan's input storages are the tensors' own,
+/// the plan keeps them alive while it lives, and dropping it releases them —
+/// no sweep, no flush.
 #[test]
-#[ignore = "Flaky under parallel global registry activity; run manually with --ignored --test-threads=1"]
 fn test_prepare_execute_cleanup() {
     crate::test::helpers::test_setup();
 
@@ -719,80 +725,52 @@ fn test_prepare_execute_cleanup() {
         .expect("copyout should succeed");
     assert_eq!(data, vec![5.0, 7.0, 9.0]);
 
-    // Dropping the plan and tensors expires their registry entries
-    // automatically (UOp drop hook) — no manual release exists any more.
-    let count_before_drop = crate::tensor_registry::buffer_count();
+    // The plan holds the input storages while it lives...
+    let inputs = [storage_weak(&a), storage_weak(&b)];
+    drop((a, b, c));
+    for weak in &inputs {
+        assert!(weak.is_alive(), "the plan still reads the inputs");
+    }
+
+    // ...and releases them with its own drop.
     drop(plan);
-    drop(c);
-    drop(a);
-    drop(b);
-    let count_after_drop = crate::tensor_registry::buffer_count();
-    assert!(
-        count_after_drop < count_before_drop,
-        "Dropping plan + tensors must expire registry entries: before={}, after={}",
-        count_before_drop,
-        count_after_drop
-    );
+    for weak in &inputs {
+        assert!(!weak.is_alive(), "dropping the plan must release the input storages");
+    }
 }
 
-/// Test that intermediate buffer cleanup is working.
+/// Prepare ONCE, execute many: the inputs keep the same storage across every
+/// execution, and all of it is released once the plan and tensors drop.
 ///
-/// The correct pattern is: prepare() ONCE, execute() many times.
-/// This test verifies that repeated execute() calls do NOT grow the registry
-/// AFTER initial setup. First execute may allocate buffers (one-time setup),
-/// but subsequent calls must not grow.
+/// The correct pattern is: prepare() ONCE, execute() many times. Repeated
+/// execution must rebind nothing and leak nothing.
 #[test]
-#[ignore = "Flaky under parallel global registry activity; run manually with --ignored --test-threads=1"]
 fn test_memory_growth_detection() {
     crate::test::helpers::test_setup();
 
     const ITERATIONS: usize = 10;
 
-    // Create input tensors
     let a = Tensor::from_slice([1.0f32, 2.0, 3.0, 4.0]);
     let b = Tensor::from_slice([5.0f32, 6.0, 7.0, 8.0]);
     let c = (&a + &b).unwrap();
 
-    // Prepare ONCE
     let plan = c.prepare().expect("prepare should succeed");
+    let inputs = [storage_weak(&a), storage_weak(&b)];
+    let ids: Vec<_> = [&a, &b].iter().map(|t| t.buffer().expect("bound").storage_id()).collect();
 
-    let mut counts: Vec<usize> = Vec::with_capacity(ITERATIONS);
-
-    // Execute MANY times
+    // Execute many times: every execution reads the same storages.
     for _ in 0..ITERATIONS {
         plan.execute().expect("execute should succeed");
-        counts.push(crate::tensor_registry::buffer_count());
+        let now: Vec<_> = [&a, &b].iter().map(|t| t.buffer().expect("bound").storage_id()).collect();
+        assert_eq!(now, ids, "execution rebinds nothing");
+        assert!(inputs.iter().all(|weak| weak.is_alive()));
     }
 
-    // Cleanup after final execution: dropping the plan and tensors expires
-    // their registry entries automatically.
-    drop(plan);
-    drop(c);
-    drop(a);
-    drop(b);
-    let count_after_cleanup = crate::tensor_registry::buffer_count();
-
-    // Key invariant: count should be STABLE during iterations (no growth between iterations)
-    // First execute may allocate buffers, but subsequent calls must reuse them.
-    let count_after_first_execute = counts[0];
-    let growth_during_iterations = counts.last().unwrap().saturating_sub(count_after_first_execute);
-
-    eprintln!("Counts during execute: {:?}", counts);
-    eprintln!("Growth during iterations (after first): {}", growth_during_iterations);
-    eprintln!("Count after cleanup: {}", count_after_cleanup);
-
-    assert_eq!(
-        growth_during_iterations, 0,
-        "Registry should not grow during repeated execute() calls (after initial setup)"
-    );
-
-    // Cleanup should reduce count by removing allocated buffers
-    assert!(
-        count_after_cleanup <= count_after_first_execute,
-        "Cleanup should not increase buffer count: first_execute={}, after_cleanup={}",
-        count_after_first_execute,
-        count_after_cleanup
-    );
+    // Cleanup releases everything.
+    drop((plan, c, a, b));
+    for weak in &inputs {
+        assert!(!weak.is_alive(), "dropping the plan and the tensors must release the input storages");
+    }
 }
 
 /// Test that realize() correctly computes and cleans up.
@@ -811,29 +789,47 @@ fn test_memory_growth_realize_pattern() {
     assert_eq!(result.as_slice().unwrap(), &[6.0, 8.0, 10.0, 12.0]);
 }
 
-/// Phase-1 acceptance: registry entries expire automatically with their
-/// graphs — the output entry survives while the tensor lives and dies with it.
+/// The output storage survives while the tensor lives and is released with
+/// the last graph referencing it.
 #[test]
 fn buffers_expire_automatically_with_their_graphs() {
     crate::test::helpers::test_setup();
-    // Distinctive literals: the output entry is keyed on a hash-consed UOp id,
-    // so a concurrent test computing the same values would share the id (and its
-    // live buffer) and defeat the lifetime assertion below.
     let a = Tensor::from_slice([13.5f32, 26.25, 39.125]);
     let b = Tensor::from_slice([48.0625f32, 60.03125, 72.015625]);
     let c = (&a + &b).unwrap();
     c.realize().expect("realize");
-    let out_id = c.uop().base().id;
-    assert!(crate::tensor_registry::get_buffer(out_id).is_some());
+    let output = storage_weak(&c);
+    assert!(output.is_alive());
 
-    // The output entry survives while the tensor lives...
+    // The output storage survives while the tensor lives...
     drop(a);
     drop(b);
-    assert!(crate::tensor_registry::get_buffer(out_id).is_some());
+    assert!(output.is_alive());
 
-    // ...and expires once the last graph referencing it is gone.
+    // ...and is released once the last graph referencing it is gone.
     drop(c);
-    assert!(crate::tensor_registry::get_buffer(out_id).is_none(), "entry must expire with the tensor graph");
+    assert!(!output.is_alive(), "the storage must be released with the tensor graph");
+}
+
+/// Wiring a plan into an already-realized tensor leaves its identity alone: a
+/// plan that can be built for one (a transfer, say) copies it, and the tensor
+/// keeps the storage it has — the guard `realize_with` always had.
+#[test]
+fn wiring_a_plan_into_a_realized_tensor_keeps_its_storage() {
+    crate::test::helpers::test_setup();
+    let a = Tensor::from_slice([1.0f32, 2.0, 3.0]);
+    let c = (&a + &a).unwrap();
+    c.realize().unwrap();
+    let (before, graph) = (c.buffer().unwrap().storage_id(), c.uop());
+
+    let donor = Tensor::from_slice([9.0f32, 9.0, 9.0]);
+    let plan = (&donor + &donor).unwrap().prepare().expect("a plan with an output");
+    c.wire_output_tensor(&plan, &graph).unwrap();
+
+    assert!(Arc::ptr_eq(&c.uop(), &graph), "the tensor keeps its graph");
+    assert_eq!(c.buffer().unwrap().storage_id(), before, "and its storage");
+    let values = c.as_vec::<f32>().unwrap();
+    crate::test::helpers::assert_close_f32(&values, &[2.0, 4.0, 6.0], 1e-6);
 }
 
 /// The `nK` name suffix is drawn from a process-wide counter as kernels are

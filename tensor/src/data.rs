@@ -77,7 +77,6 @@ impl Tensor {
         let ir_shape = Shape::from_iter(shape.iter().map(|&d| SInt::Const(d)));
 
         let buffer_uop = UOp::new_buffer(device.clone(), numel, dtype.clone());
-        let buffer_uop_id = buffer_uop.id;
 
         let allocator = registry::registry().get(&device).unwrap_or_else(|e| {
             panic!(
@@ -92,8 +91,8 @@ impl Tensor {
         let buffer_arc = Arc::new(buffer);
         let uop = buffer_uop.try_reshape(&ir_shape).expect("shape matches element count");
 
-        let entry = tensor_registry::register_tensor_with_buffer(uop, buffer_arc.clone(), buffer_uop_id);
-        Self::with_entry(entry)
+        tensor_registry::first_bind(&buffer_uop, buffer_arc);
+        Self::with_entry(tensor_registry::register_tensor(uop))
     }
 
     /// [`Tensor::empty_dynamic`] whose storage is of class `spec` on the
@@ -109,10 +108,10 @@ impl Tensor {
         let device = svod_dtype::default_device::default_device();
         let allocator = registry::registry().get(&device).context(DeviceSnafu)?;
         let buffer_uop = UOp::new_buffer(device, numel, dtype.clone());
-        let buffer_uop_id = buffer_uop.id;
         let uop = buffer_uop.try_reshape(&Shape::from_iter(shape.iter().cloned())).context(UOpSnafu)?;
         let buffer = Arc::new(Buffer::new(allocator, dtype, vec![numel], spec));
-        Ok(Self::with_entry(tensor_registry::register_tensor_with_buffer(uop, buffer, buffer_uop_id)))
+        tensor_registry::first_bind(&buffer_uop, buffer);
+        Ok(Self::with_entry(tensor_registry::register_tensor(uop)))
     }
 
     /// Weight-loading constructor: weights with the same checkpoint
@@ -133,10 +132,9 @@ impl Tensor {
         let (device, dtype) = (key.device.clone(), key.dtype.clone());
         let buffer_arc = crate::weight_cache::shared_weight_buffer(key, bytes);
         let buffer_uop = UOp::new_buffer(device, numel, dtype);
-        let buffer_uop_id = buffer_uop.id;
         let uop = buffer_uop.try_reshape(&ir_shape).expect("shape matches element count");
-        let entry = tensor_registry::register_tensor_with_buffer(uop, buffer_arc.clone(), buffer_uop_id);
-        Ok(Self::with_entry(entry))
+        tensor_registry::first_bind(&buffer_uop, buffer_arc);
+        Ok(Self::with_entry(tensor_registry::register_tensor(uop)))
     }
 
     /// Create tensor from raw bytes with explicit dtype and shape.
@@ -205,16 +203,13 @@ impl Tensor {
         }
     }
 
-    /// Get a reference to the underlying buffer.
+    /// Get a handle to the underlying buffer.
     ///
     /// Returns `None` for lazy tensors that haven't been realized yet.
-    /// Returns `Some(buffer)` for input tensors and realized tensors.
+    /// Returns `Some(buffer)` for input tensors and realized tensors: the
+    /// storage the graph's BUFFER node owns, as a handle of the caller's own.
     pub fn buffer(&self) -> Option<Buffer> {
-        // Check the entry first, then the global registry by base UOp ID.
-        if let Some(buf) = self.entry.buffer() {
-            return Some((**buf).clone());
-        }
-        crate::tensor_registry::get_buffer_arc(self.uop().base().id).map(|arc| (*arc).clone())
+        crate::tensor_registry::buffer_of(&self.uop().base())
     }
 
     /// Read realized tensor data as an ndarray.
@@ -364,10 +359,13 @@ impl Tensor {
         Ok(self.to_vec::<T>()?.pop().expect("a one-element tensor reads back exactly one element"))
     }
 
-    /// Typed immutable view into the buffer, shaped by the tensor's logical shape.
-    ///
-    /// Uses the tensor's concrete shape for multidimensional indexing.
-    /// Falls back to the buffer's flat shape for symbolic tensors.
+    /// Typed zero-copy view into the buffer, shaped by the tensor's logical
+    /// shape when every dimension is concrete and by the storage's own shape
+    /// otherwise, as a handle of the caller's own: it keeps the storage alive
+    /// for as long as it lives, whatever happens to the tensor afterwards, and
+    /// it indexes as the ndarray view it can also build ([`TensorView::view`]).
+    /// Each index re-checks that the storage is readable — on a GPU, a wait
+    /// per element — so a loop takes `view()` once.
     ///
     /// # Examples
     /// ```
@@ -377,31 +375,23 @@ impl Tensor {
     /// let view = t.array_view::<f32>().unwrap();
     /// assert_eq!(view[[0, 1]], 2.0);
     /// ```
-    /// A view (shrink, permute, …) borrows its base's buffer, whose contents are
-    /// neither the right elements nor the right order, and a zero-copy borrow
-    /// cannot outlive a materialized copy — so only a buffer identity is
-    /// viewable; use [`as_ndarray`](Self::as_ndarray) for anything else.
-    pub fn array_view<T: HasDType>(&self) -> Result<ndarray::ArrayViewD<'_, T>> {
-        let flat = self.storage()?.as_array::<T>().context(DeviceSnafu)?;
-        // Reshape to tensor's logical shape if concrete
-        if let Ok(shape) = self.shape() {
-            let dims: Vec<usize> = shape.iter().filter_map(|d| d.as_const()).collect();
-            if dims.len() == shape.len() {
-                return flat
-                    .into_shape_with_order(ndarray::IxDyn(&dims))
-                    .context(NdarrayShapeSnafu)
-                    .map_err(Into::into);
-            }
-        }
-        Ok(flat)
+    /// A view (shrink, permute, …) reads its base's buffer, whose contents are
+    /// neither the right elements nor the right order, so only a buffer
+    /// identity is viewable; use [`as_ndarray`](Self::as_ndarray) for anything
+    /// else.
+    pub fn array_view<T: HasDType>(&self) -> Result<TensorView<T>> {
+        TensorView::new(self.storage()?, self.shape())
     }
 
-    /// Storage behind a buffer identity: this tensor's own, or the one a plan
-    /// bound to the identity when a placeholder's dependents were scheduled.
-    fn storage(&self) -> Result<&Arc<Buffer>> {
-        snafu::ensure!(self.uop().has_buffer_identity(), NoBufferSnafu);
-        self.ensure_buffer();
-        self.entry.buffer().ok_or_else(|| ErrorKind::NoBuffer.into())
+    /// The storage behind a buffer identity: this tensor's own, or the one a
+    /// plan bound to the identity when a placeholder's dependents were
+    /// scheduled — as a handle the caller keeps. One snapshot of the graph
+    /// for the check and the lookup: a concurrent rewrite between two reads
+    /// would let them describe different graphs.
+    fn storage(&self) -> Result<Arc<Buffer>> {
+        let uop = self.uop();
+        snafu::ensure!(uop.has_buffer_identity(), NoBufferSnafu);
+        crate::tensor_registry::storage_of(&uop.base()).ok_or_else(|| ErrorKind::NoBuffer.into())
     }
 
     /// Run `f` under exclusive host write access to the tensor's buffer as a
@@ -424,7 +414,89 @@ impl Tensor {
     ) -> Result<R> {
         // A fresh handle onto the shared storage: its writer flag, not the
         // borrow, keeps every other handle out while `f` runs.
-        let mut buffer = Buffer::clone(self.storage()?);
+        let mut buffer = (*self.storage()?).clone();
         buffer.with_host_write(f).context(DeviceSnafu).map_err(Into::into)
+    }
+}
+
+/// A tensor's storage as a zero-copy host view under its logical shape, from
+/// [`Tensor::array_view`]. The handle is the view's own: the device memory
+/// stays mapped for as long as the view lives, whatever happens to the tensor
+/// afterwards — a graph rewrite can release the node's reference at any time.
+///
+/// Construction validates with the one primitive every read goes through —
+/// `Buffer::as_slice`, which requires a host-accessible storage of `T` and
+/// fits the shape — so what constructs a view can always be read. Each read
+/// re-checks what can change in between: that no host write is live and that
+/// the device has finished writing.
+#[derive(Clone, Debug)]
+pub struct TensorView<T> {
+    storage: Arc<Buffer>,
+    shape: smallvec::SmallVec<[usize; 4]>,
+    _t: std::marker::PhantomData<T>,
+}
+
+impl<T: HasDType> TensorView<T> {
+    fn new(storage: Arc<Buffer>, logical: Result<Shape>) -> Result<Self> {
+        // The tensor's logical shape when every dim is concrete; the storage's
+        // own (flat) shape for a symbolic tensor.
+        let shape = match logical {
+            Ok(shape) if shape.iter().all(SInt::is_const) => {
+                shape.iter().map(|dim| dim.as_const().expect("every dim is const")).collect()
+            }
+            _ => smallvec::SmallVec::from_slice(storage.shape()),
+        };
+        shaped_view::<T>(&storage, &shape)?;
+        Ok(Self { storage, shape, _t: std::marker::PhantomData })
+    }
+
+    /// The storage as an ndarray under the view's shape.
+    pub fn view(&self) -> Result<ndarray::ArrayViewD<'_, T>> {
+        shaped_view::<T>(&self.storage, &self.shape)
+    }
+
+    /// The storage as one flat slice, in the view's row-major order.
+    pub fn as_slice(&self) -> Result<&[T]> {
+        self.storage.as_slice::<T>().context(DeviceSnafu).map_err(Into::into)
+    }
+
+    /// The logical shape the view is built under.
+    pub fn shape(&self) -> &[usize] {
+        &self.shape
+    }
+
+    /// The storage handle the view keeps alive.
+    pub fn buffer(&self) -> &Buffer {
+        &self.storage
+    }
+}
+
+fn shaped_view<'a, T: HasDType>(storage: &'a Buffer, shape: &[usize]) -> Result<ndarray::ArrayViewD<'a, T>> {
+    ndarray::ArrayViewD::from_shape(ndarray::IxDyn(shape), storage.as_slice::<T>().context(DeviceSnafu)?)
+        .context(NdarrayShapeSnafu)
+        .map_err(Into::into)
+}
+
+/// Indexing as on the ndarray view, for as long as the view lives. Each index
+/// re-fences the storage — on a GPU a wait per element, so a loop takes
+/// [`TensorView::view`] once. An index out of bounds, a live host write or a
+/// device fault panics with its reason.
+impl<T: HasDType, I: ndarray::NdIndex<ndarray::IxDyn>> std::ops::Index<I> for TensorView<T> {
+    type Output = T;
+
+    fn index(&self, index: I) -> &T {
+        let dim = ndarray::IxDyn(&self.shape);
+        let offset = index
+            .index_checked(&dim, &ndarray::Dimension::default_strides(&dim))
+            .unwrap_or_else(|| panic!("index {index:?} out of bounds for a tensor of shape {dim:?}"));
+        &self.as_slice().expect("the storage is readable")[offset as usize]
+    }
+}
+
+/// Equality with an ndarray view of the same shape; a storage that cannot be
+/// read right now compares unequal rather than failing.
+impl<T: HasDType + PartialEq> PartialEq<ndarray::ArrayViewD<'_, T>> for TensorView<T> {
+    fn eq(&self, other: &ndarray::ArrayViewD<'_, T>) -> bool {
+        self.view().is_ok_and(|view| view == *other)
     }
 }

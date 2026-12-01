@@ -213,6 +213,9 @@ pub enum ErrorKind {
     #[snafu(display("IR construction error: {details}"))]
     IrConstruction { details: String },
 
+    #[snafu(display("BUFFER {node} owns storage {bound}; binding storage {incoming} is an identity bug upstream"))]
+    StorageRebind { node: u64, bound: u64, incoming: u64 },
+
     #[snafu(display("Disk access failed for '{path}': {source}"))]
     Disk { source: std::io::Error, path: String },
 

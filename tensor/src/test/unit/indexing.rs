@@ -222,7 +222,7 @@ crate::codegen_tests! {
         let got = sym.index_select(1, &head).unwrap().contiguous();
         got.realize_with(&config).unwrap();
         // The result shape is still symbolic, so read the flat realized buffer.
-        let got_flat: Vec<f32> = got.array_view::<f32>().unwrap().iter().copied().collect();
+        let got_flat: Vec<f32> = got.array_view::<f32>().unwrap().view().unwrap().iter().copied().collect();
 
         assert_eq!(got_flat.len(), 3 * 3 * 2);
         assert_eq!(got_flat, want);
@@ -247,7 +247,7 @@ crate::codegen_tests! {
         let idx_sym = idx.try_shrink([Some((SInt::Const(0), b.as_sint())), None]).unwrap();
         let got = data_sym.gather(1, &idx_sym).unwrap().contiguous();
         got.realize_with(&config).unwrap();
-        let got_flat: Vec<f32> = got.array_view::<f32>().unwrap().iter().copied().collect();
+        let got_flat: Vec<f32> = got.array_view::<f32>().unwrap().view().unwrap().iter().copied().collect();
 
         assert_eq!(got_flat.len(), 3 * 2);
         assert_eq!(got_flat, want);

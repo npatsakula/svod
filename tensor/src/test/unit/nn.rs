@@ -237,7 +237,7 @@ crate::codegen_tests! {
         let view = result.array_view::<f32>().unwrap();
         let expected: Vec<f32> = (1..=9).map(|v| v as f32 * 2.0).collect();
         assert_eq!(view.shape(), &[1, 1, 3, 3]);
-        for (got, exp) in view.iter().zip(expected.iter()) {
+        for (got, exp) in view.view().unwrap().iter().zip(expected.iter()) {
             assert!((got - exp).abs() < 1e-5, "got {got}, expected {exp}");
         }
     }

@@ -9,34 +9,29 @@
 //!
 //! # Thread Safety
 //!
-//! All operations are lock-free and thread-safe. Uses papaya's epoch-based reclamation
-//! for concurrent access and parking_lot::RwLock for interior UOp mutation.
+//! Thread-safe: papaya's epoch-based reclamation for the weak map, and a
+//! parking_lot::RwLock for the in-place rewrite of an entry's graph.
 //!
 //! # Memory Management (Tinygrad-aligned)
 //!
 //! Tensors are stored as `Weak<TensorEntry>` in the registry. When all strong references
 //! (held by `Tensor` structs) are dropped, the entry becomes eligible for cleanup.
-//! Dead weak refs are cleaned lazily on access or via `gc_dead_refs()`.
+//! A dead entry is swept once the map outgrows its live tensors ([`sweep_dead_entries`]).
 //!
 //! This matches Tinygrad's `weakref.WeakKeyDictionary` pattern - no manual cleanup required.
 //!
 //! # Buffer Storage
 //!
-//! Buffers are stored in a separate map (`BUFFERS`) indexed by UOp ID.
-//! This is a lookup index for `collect_input_buffers()` during schedule creation.
-//! - Key is UOp ID (unique per buffer via the `ParamArg.slot` unique counter)
-//! - Value is `Arc<Buffer>` (strong ref — kept alive while the BUFFER UOp lives)
-//! - Entries expire automatically when the BUFFER UOp is dropped, via
-//!   `svod_ir::uop::set_uop_drop_hook` (installed on first map access)
+//! A runtime BUFFER uop owns its storage (`UOp::bind_storage`) for as long as
+//! the node lives — Tinygrad's model, where a BUFFER's `Buffer` sits in its
+//! arg. The node is hash-consed, so one allocation is one node: every tensor
+//! and plan referencing the allocation resolves the same storage through
+//! [`storage_of`], and the last `Arc<UOp>` releases it, synchronously. Nothing
+//! here holds a buffer; this module states the binding rule.
 //!
-//! Unlike Tinygrad (which stores buffers inline in a `WeakKeyDictionary` keyed
-//! on UOps), Svod uses a separate id-keyed index because UOps are immutable
-//! and hash-consed; the drop hook gives the same lifetime semantics.
-//!
-//! TensorEntry also caches the buffer for direct access via tensor.buffer().
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use papaya::HashMap as PapayaMap;
@@ -59,28 +54,14 @@ fn next_tensor_id() -> u64 {
 /// The RwLock allows concurrent reads (typical tensor operations) with exclusive
 /// writes only during `apply_map_to_tensors`.
 ///
-/// Buffer can be set at construction (input tensors) or later (realized tensors).
-/// Uses OnceLock for thread-safe one-time initialization.
+/// A tensor is a graph reference and nothing else: its storage is whatever
+/// BUFFER node the graph resolves to, and anything that wants to hold device
+/// memory — a plan, a view — takes its own handle to that node's storage.
 pub struct TensorEntry {
     /// Unique tensor ID (stable across UOp updates).
     pub id: u64,
     /// The computation graph (mutable for global substitution).
     pub uop: RwLock<Arc<UOp>>,
-    /// The materialized buffer (can be set once via OnceLock).
-    buffer: OnceLock<Arc<Buffer>>,
-}
-
-impl TensorEntry {
-    /// Get the buffer if materialized.
-    pub fn buffer(&self) -> Option<&Arc<Buffer>> {
-        self.buffer.get()
-    }
-
-    /// Set the buffer (can only be called once, subsequent calls are no-ops).
-    /// Returns true if buffer was set, false if already set.
-    pub fn set_buffer(&self, buffer: Arc<Buffer>) -> bool {
-        self.buffer.set(buffer).is_ok()
-    }
 }
 
 // Global tensor registry using lock-free concurrent HashMap.
@@ -89,37 +70,35 @@ impl TensorEntry {
 // - Tensor structs hold Arc<TensorEntry> (strong refs)
 // - Registry holds Weak<TensorEntry> (weak refs)
 // - When Tensor is dropped, TensorEntry can be cleaned up
-// - Dead weak refs cleaned lazily on access or via gc_dead_refs()
+// - Dead weak refs are swept once the map outgrows its live tensors
 static TENSORS: OnceLock<PapayaMap<u64, Weak<TensorEntry>>> = OnceLock::new();
 
-// Direct buffer storage: UOp ID → Arc<Buffer>.
-//
-// Lookup index for collect_input_buffers() during schedule creation.
-// Buffer UOp IDs are unique (Op::Unique monotonic counter), so entries never
-// collide across tests. Stale entries cleaned via gc_dead_refs().
-static BUFFERS: OnceLock<PapayaMap<u64, Arc<Buffer>>> = OnceLock::new();
+/// Tensors created so far, and the count at which the next sweep of dead
+/// `TENSORS` entries happens.
+static CREATED: AtomicUsize = AtomicUsize::new(0);
+static SWEEP_AT: AtomicUsize = AtomicUsize::new(64);
+
+/// Drop the entries whose tensor is gone, once enough tensors have been
+/// created since the last sweep. Every realize walks the whole map to find the
+/// tensors a rewrite touches, so the map must scale with the live tensors,
+/// not with every tensor ever created; a tensor's death is silent — a `Weak`
+/// with no hook — hence a periodic sweep rather than an event. Driven by
+/// creation, the one thing that grows the map, so a workload that only ever
+/// prepares is swept too. Amortized O(1) per tensor: at most max(64, twice the
+/// live count) tensors are created between sweeps.
+fn sweep_dead_entries() {
+    let map = tensors();
+    let guard = map.guard();
+    map.retain(|_, weak| weak.strong_count() != 0, &guard);
+    let next = CREATED.load(Ordering::Relaxed) + (map.len() * 2).max(64);
+    SWEEP_AT.store(next, Ordering::Relaxed);
+}
 
 fn tensors() -> &'static PapayaMap<u64, Weak<TensorEntry>> {
     TENSORS.get_or_init(PapayaMap::new)
 }
 
-fn buffers() -> &'static PapayaMap<u64, Arc<Buffer>> {
-    BUFFERS.get_or_init(|| {
-        // Expire entries automatically when their BUFFER UOp dies: uop ids are
-        // per-allocation and never reused, so once the node is dropped no
-        // live graph can look the id up again — the entry is unreachable
-        // garbage from that point. Lock-free removal; safe from Drop context.
-        svod_ir::uop::set_uop_drop_hook(|uop_id| {
-            if let Some(map) = BUFFERS.get() {
-                let guard = map.guard();
-                map.remove(&uop_id, &guard);
-            }
-        });
-        PapayaMap::new()
-    })
-}
-
-/// Register a new tensor without buffer (for lazy computation graphs).
+/// Register a new tensor for a lazy computation graph.
 ///
 /// Thread-safe: each call creates a unique tensor ID.
 /// The registry stores a weak reference; the caller holds the strong reference.
@@ -133,117 +112,58 @@ fn buffers() -> &'static PapayaMap<u64, Arc<Buffer>> {
 /// Arc to the registered TensorEntry (caller owns the strong reference)
 pub fn register_tensor(uop: Arc<UOp>) -> Arc<TensorEntry> {
     let id = next_tensor_id();
-    let entry = Arc::new(TensorEntry { id, uop: RwLock::new(uop), buffer: OnceLock::new() });
+    let entry = Arc::new(TensorEntry { id, uop: RwLock::new(uop) });
 
     // Store weak ref in registry - entry stays alive as long as caller holds Arc
     let guard = tensors().guard();
     tensors().insert(id, Arc::downgrade(&entry), &guard);
-
-    entry
-}
-
-/// Register a new tensor with buffer (for input tensors and realized tensors).
-///
-/// Stores buffer in both:
-/// 1. BUFFERS map (indexed by UOp ID) - for schedule buffer lookups
-/// 2. TensorEntry.buffer - for direct tensor access
-///
-/// The registry stores a weak reference; the caller holds the strong reference.
-///
-/// # Arguments
-///
-/// * `uop` - The tensor's computation graph
-/// * `buffer` - The materialized buffer
-/// * `buffer_uop_id` - The UOp ID to index under (for lookups)
-///
-/// # Returns
-///
-/// Arc to the registered TensorEntry (caller owns the strong reference)
-pub fn register_tensor_with_buffer(uop: Arc<UOp>, buffer: Arc<Buffer>, buffer_uop_id: u64) -> Arc<TensorEntry> {
-    let id = next_tensor_id();
-    let entry = Arc::new(TensorEntry { id, uop: RwLock::new(uop), buffer: OnceLock::from(buffer.clone()) });
-
-    // Store weak ref in tensor registry
-    let guard = tensors().guard();
-    tensors().insert(id, Arc::downgrade(&entry), &guard);
-
-    // Store buffer indexed by UOp ID (for collect_input_buffers lookups)
-    let buf_guard = buffers().guard();
-    buffers().insert(buffer_uop_id, buffer, &buf_guard);
-
-    entry
-}
-
-/// Get buffer by UOp ID (cloned).
-///
-/// Direct lookup from BUFFERS map.
-/// Used by collect_input_buffers() during schedule creation.
-pub fn get_buffer(uop_id: u64) -> Option<Buffer> {
-    let guard = buffers().guard();
-    buffers().get(&uop_id, &guard).map(|arc_buf| (**arc_buf).clone())
-}
-
-/// Get buffer by UOp ID as Arc (shared reference, no clone).
-///
-/// Used by ensure_buffer() to attach a buffer without cloning.
-pub fn get_buffer_arc(uop_id: u64) -> Option<Arc<Buffer>> {
-    let guard = buffers().guard();
-    buffers().get(&uop_id, &guard).cloned()
-}
-
-/// Remove buffer entry from the BUFFERS map.
-///
-/// Called during cleanup to eagerly remove stale entries.
-pub fn remove_buffer(uop_id: u64) {
-    let buf_guard = buffers().guard();
-    buffers().remove(&uop_id, &buf_guard);
-}
-
-/// Get count of buffers in the registry (for testing/diagnostics).
-pub fn buffer_count() -> usize {
-    buffers().len()
-}
-
-/// Register a buffer for an existing tensor.
-///
-/// Used by realize() to associate output buffers with tensors for schedule lookups.
-/// Stores buffer in both BUFFERS map and TensorEntry.
-///
-/// # Arguments
-///
-/// * `uop_id` - The UOp ID to index under (for lookups)
-/// * `tensor_id` - The tensor ID that owns this buffer
-/// * `buffer` - The materialized buffer
-pub fn register_buffer(uop_id: u64, tensor_id: u64, buffer: Arc<Buffer>) {
-    // Store buffer indexed by UOp ID (for collect_input_buffers lookups)
-    let buf_guard = buffers().guard();
-    buffers().insert(uop_id, buffer.clone(), &buf_guard);
-
-    // Also set buffer on the TensorEntry for direct tensor access. A lost
-    // `set_buffer` for the SAME buffer is a benign re-registration; a lost set
-    // for a DIFFERENT buffer means two realizes disagreed about this tensor's
-    // storage — an identity bug upstream that must never pass silently.
-    if let Some(entry) = get_tensor(tensor_id)
-        && !entry.set_buffer(buffer.clone())
-        && let Some(existing) = entry.buffer()
-        && existing.id() != buffer.id()
-    {
-        tracing::error!(
-            tensor_id,
-            existing = existing.id().0,
-            incoming = buffer.id().0,
-            "register_buffer: tensor already holds a different buffer — lost set indicates an identity bug"
-        );
+    drop(guard);
+    if CREATED.fetch_add(1, Ordering::Relaxed) >= SWEEP_AT.load(Ordering::Relaxed) {
+        sweep_dead_entries();
     }
+
+    entry
 }
 
-/// Register a buffer by UOp ID only (no TensorEntry association).
+/// The storage a BUFFER uop owns, as a shared handle.
 ///
-/// Used for pending assign side-realization where the buffer belongs
-/// to the computation graph, not a specific tensor.
-pub fn register_buffer_by_uop_id(uop_id: u64, buffer: Arc<Buffer>) {
-    let guard = buffers().guard();
-    buffers().insert(uop_id, buffer, &guard);
+/// `None` until the node is bound: a placeholder carries no storage until a
+/// plan first runs over it.
+pub fn storage_of(uop: &Arc<UOp>) -> Option<Arc<Buffer>> {
+    uop.storage::<Buffer>()
+}
+
+/// The storage a BUFFER uop owns, as a `Buffer` handle.
+pub fn buffer_of(uop: &Arc<UOp>) -> Option<Buffer> {
+    storage_of(uop).map(|storage| (*storage).clone())
+}
+
+/// The first bind of a node that may still be unbound — `bind_graph_buffers`
+/// racing other prepares of graphs that share a placeholder. The node is bound
+/// once; the loser's storage is dropped here, freeing the allocation it made,
+/// the rule `BufferData::ensure_allocated` follows for the allocation itself.
+/// Silent by design: the winner's storage is the one every reader resolves.
+pub fn first_bind(node: &Arc<UOp>, storage: Arc<Buffer>) {
+    let _ = node.bind_storage(storage);
+}
+
+/// Bind a realized output's storage to the runtime BUFFER `node`: a fresh node
+/// takes it; an in-place assign's target already owns this very storage, and
+/// binding it again is a no-op. A different storage means two realizes
+/// disagreed about one identity — an upstream bug that must not pass.
+pub fn rebind_storage(node: &Arc<UOp>, storage: Arc<Buffer>) -> crate::error::Result<()> {
+    let Err(lost) = node.bind_storage(storage) else { return Ok(()) };
+    match storage_of(node) {
+        Some(bound) if bound.storage_id() == lost.storage_id() => Ok(()),
+        Some(bound) => crate::error::StorageRebindSnafu {
+            node: node.id,
+            bound: bound.storage_id().0,
+            incoming: lost.storage_id().0,
+        }
+        .fail()
+        .map_err(Into::into),
+        None => unreachable!("a node that refused a bind owns a storage of another type"),
+    }
 }
 
 /// Get a tensor entry by ID.
@@ -252,29 +172,6 @@ pub fn register_buffer_by_uop_id(uop_id: u64, buffer: Arc<Buffer>) {
 pub fn get_tensor(id: u64) -> Option<Arc<TensorEntry>> {
     let guard = tensors().guard();
     tensors().get(&id, &guard)?.upgrade()
-}
-
-/// Remove dead weak references from the tensor registry.
-///
-/// Tensors: removes entries whose `Weak<TensorEntry>` can no longer be
-/// upgraded. Buffer entries need no sweep — they expire automatically via the
-/// UOp drop hook installed in `buffers`.
-pub fn gc_dead_refs() {
-    let map = tensors();
-    let guard = map.guard();
-    let to_remove: Vec<u64> = map.iter(&guard).filter(|(_, weak)| weak.upgrade().is_none()).map(|(k, _)| *k).collect();
-    for id in to_remove {
-        map.remove(&id, &guard);
-    }
-}
-
-/// Legacy alias for gc_dead_refs (for compatibility).
-///
-/// With weak references, tensors are automatically cleaned up when no longer
-/// referenced. This function now just cleans up dead weak refs in the registry.
-#[deprecated(note = "Tensor registry now uses weak refs - cleanup is automatic. Use gc_dead_refs() to clean registry.")]
-pub fn gc_unused_tensors() {
-    gc_dead_refs();
 }
 
 /// Apply a transformation map to ALL live tensors globally.
@@ -375,6 +272,13 @@ fn apply_map_to_tensors_inner(
     // result. Re-applying is idempotent: realize maps are `old → replacement`
     // where the replacement no longer contains the old key, so an
     // already-rewritten value comes back unchanged and is left alone.
+    //
+    // A replaced graph may hold the last reference to a BUFFER node, whose
+    // storage is released with it — never under the entry's write lock, so the
+    // old graphs are dropped after the loop. (Today the `sources` snapshot
+    // also holds them through the loop; the explicit drop keeps the invariant
+    // local to this loop rather than resting on that.)
+    let mut replaced = Vec::new();
     if let Op::Sink(ops::Sink { sources: new_sources, .. }) = new_sink.op() {
         for (entry, (old, new)) in affected.iter().zip(sources.iter().zip(new_sources.iter())) {
             if Arc::ptr_eq(old, new) {
@@ -382,7 +286,7 @@ fn apply_map_to_tensors_inner(
             }
             let mut slot = entry.uop.write();
             if Arc::ptr_eq(&slot, old) {
-                *slot = new.clone();
+                replaced.push(std::mem::replace(&mut *slot, new.clone()));
                 continue;
             }
             tracing::debug!(
@@ -392,10 +296,11 @@ fn apply_map_to_tensors_inner(
             let current = slot.clone();
             let updated = if walk { current.substitute_walk(becomes_map) } else { current.substitute(becomes_map) };
             if !Arc::ptr_eq(&updated, &current) {
-                *slot = updated;
+                replaced.push(std::mem::replace(&mut *slot, updated));
             }
         }
     }
+    drop(replaced);
 }
 
 #[cfg(test)]

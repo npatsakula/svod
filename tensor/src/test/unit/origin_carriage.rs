@@ -371,7 +371,7 @@ fn a_literal_split_by_call_frames_does_not_change_the_kernel_abi() {
             .expect("scatter_reduce")
             .contiguous();
         out.realize().expect("the CALL must bind exactly the buffers its program reads");
-        out.array_view::<f32>().expect("read back").iter().copied().collect()
+        out.array_view::<f32>().expect("read back").view().unwrap().iter().copied().collect()
     };
 
     assert_eq!(scattered(true), scattered(false), "capture must not change the compiled result");

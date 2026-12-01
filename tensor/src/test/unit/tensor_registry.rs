@@ -71,8 +71,8 @@ fn concurrent_zeros_realizes_keep_coherent_identities() {
                 barrier.wait();
                 t.realize_with(&cfg).unwrap();
                 let local = t.buffer().expect("realized tensor has a buffer").id();
-                let via_uop = crate::tensor_registry::get_buffer(t.uop().base().id)
-                    .expect("realized graph resolves through the registry")
+                let via_uop = crate::tensor_registry::buffer_of(&t.uop().base())
+                    .expect("realized graph resolves its node's storage")
                     .id();
                 assert_eq!(local, via_uop, "buffer()/uop() identity channels must agree");
                 let mut bytes = [1u8; 12];
@@ -86,24 +86,23 @@ fn concurrent_zeros_realizes_keep_coherent_identities() {
     }
 }
 
-/// Buffer registry entries must expire automatically when their BUFFER UOp is
-/// dropped (the `set_uop_drop_hook` path) — no manual release required.
+/// A node's storage is released with the node itself — no hook, no sweep.
 #[test]
-fn buffer_entry_expires_when_uop_drops() {
+fn storage_is_released_with_its_node() {
     crate::test::helpers::test_setup();
     let uop = UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 4, DType::Float32);
-    let id = uop.id;
     let buffer = svod_device::Buffer::new(
         svod_device::registry::cpu().expect("cpu allocator"),
         DType::Float32,
         vec![4],
         Default::default(),
     );
-    register_buffer_by_uop_id(id, Arc::new(buffer));
-    assert!(get_buffer(id).is_some());
+    first_bind(&uop, Arc::new(buffer));
+    let storage = Arc::downgrade(&storage_of(&uop).expect("bound"));
+    assert!(storage.upgrade().is_some());
 
     drop(uop);
-    assert!(get_buffer(id).is_none(), "entry must expire with its UOp");
+    assert!(storage.upgrade().is_none(), "storage must be released with its node");
 }
 
 /// The realize-final broadcast is device-scoped: a device-less (pure)
@@ -129,6 +128,26 @@ fn realized_broadcast_skips_deviceless_receivers() {
     let b = b;
     b.realize().unwrap();
     let local = b.buffer().expect("own buffer").id();
-    let via_uop = crate::tensor_registry::get_buffer(b.uop().base().id).expect("registry entry").id();
+    let via_uop = crate::tensor_registry::buffer_of(&b.uop().base()).expect("bound storage").id();
     assert_eq!(local, via_uop);
+}
+
+/// Every realize walks the whole registry to find the tensors a rewrite
+/// touches, so a dead tensor must not stay in it: once the map outgrows its
+/// live tensors, the dead entries are swept.
+#[test]
+fn the_registry_sweeps_its_dead_tensors() {
+    crate::test::helpers::test_setup();
+    let live = crate::Tensor::zeros(&[3], DType::Float32);
+    for _ in 0..10_000 {
+        drop(crate::Tensor::zeros(&[1], DType::Float32));
+    }
+    let map = tensors();
+    SWEEP_AT.store(0, Ordering::Relaxed);
+    (&live + &live).unwrap().realize().unwrap();
+
+    let guard = map.guard();
+    let (len, alive) = (map.len(), map.iter(&guard).filter(|(_, weak)| weak.strong_count() != 0).count());
+    assert!(len < 10_000, "ten thousand dead tensors survived the sweep: {len} entries, {alive} alive");
+    assert!(alive > 0, "the live tensors stay");
 }

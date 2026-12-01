@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use smallvec::{SmallVec, smallvec};
 use svod_dtype::DType;
@@ -52,7 +52,7 @@ struct BufferData {
     allocator: Arc<dyn Allocator>,
     /// Total size of the underlying allocation in bytes.
     total_size: usize,
-    /// Allocation spec (the LRU cache key alongside `total_size`).
+    /// Allocation spec (the pool key alongside `total_size`).
     options: BufferSpec,
     /// Whether to zero-initialize on allocation. Threaded into `alloc` as a
     /// side argument rather than a `BufferSpec` field so it does not split the
@@ -165,6 +165,14 @@ impl NativeDevice {
 }
 
 impl Buffer {
+    /// A weak handle on this buffer's storage: alive while any handle — a
+    /// tensor's node, a plan, a view — still holds it. What it observes is
+    /// the last handle letting go; the allocator may then keep the memory
+    /// for reuse before the backend sees it again.
+    pub fn storage_weak(&self) -> StorageWeak {
+        StorageWeak { data: Arc::downgrade(&self.data) }
+    }
+
     /// Device which owns the underlying allocation.
     pub fn device_spec(&self) -> svod_dtype::DeviceSpec {
         self.data.allocator.device_spec()
@@ -573,6 +581,13 @@ impl Buffer {
                 let count = bytes.len() / T::DTYPE.bytes();
                 Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const T, count) })
             }
+            // A read-only mapping is host-accessible for reads, as `as_array` has
+            // always held: the two must agree on what a view may touch.
+            RawBuffer::Mmap { data, .. } => {
+                let bytes = &data[self.offset..self.offset + self.size];
+                let count = bytes.len() / T::DTYPE.bytes();
+                Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const T, count) })
+            }
             RawBuffer::Metal { contents, device, .. } => {
                 let bytes_ptr = metal_host_ptr(device, *contents, self.offset)? as *const T;
                 let count = self.size / T::DTYPE.bytes();
@@ -880,6 +895,22 @@ impl Buffer {
             RawBuffer::Metal { contents, .. } => contents.as_ptr() as usize,
             RawBuffer::Cuda { device_ptr, .. } => *device_ptr as usize,
         }
+    }
+}
+
+/// A weak handle on a [`Buffer`]'s storage, from [`Buffer::storage_weak`]: the
+/// observation point for when no handle holds the storage any more — the last
+/// handle's drop, not any one tensor's. Device memory is released to the
+/// backend when the allocator's pool lets go of it, which may be later.
+#[derive(Clone, Debug)]
+pub struct StorageWeak {
+    data: Weak<BufferData>,
+}
+
+impl StorageWeak {
+    /// Whether a handle to the storage is still alive.
+    pub fn is_alive(&self) -> bool {
+        self.data.strong_count() != 0
     }
 }
 

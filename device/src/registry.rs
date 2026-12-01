@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 pub use svod_dtype::DeviceSpec;
 
-use crate::allocator::{Allocator, CpuAllocator, LruAllocator};
+use crate::allocator::{Allocator, BufferPool, CpuAllocator};
 use crate::error::{DeviceUnavailableSnafu, InvalidDeviceSnafu, Result};
 use snafu::OptionExt;
 
@@ -92,7 +92,7 @@ impl DeviceRegistry {
     }
 
     fn create_allocator(&self, spec: &DeviceSpec) -> Result<Arc<dyn Allocator>> {
-        // DISK: no LRU caching — DiskAllocator is used directly, not wrapped in LruAllocator.
+        // DISK: no pooling — DiskAllocator is used directly, not wrapped in BufferPool.
         if let DeviceSpec::Disk { path } = spec {
             return Ok(Arc::new(crate::allocator::DiskAllocator::new(path.clone())));
         }
@@ -108,10 +108,8 @@ impl DeviceRegistry {
             DeviceSpec::Disk { .. } => unreachable!(),
         };
 
-        // Wrap with LRU cache (already thread-safe via Mutex)
-        let lru = LruAllocator::new(base);
-
-        Ok(Arc::new(lru))
+        // Recycle freed storage by best fit under a byte budget.
+        Ok(Arc::new(BufferPool::new(base)))
     }
 }
 

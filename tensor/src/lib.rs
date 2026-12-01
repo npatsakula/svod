@@ -73,6 +73,7 @@ pub mod conditional;
 pub mod config;
 pub mod data;
 /// Re-export from `svod-dtype` so callers can keep using `svod_tensor::default_device`.
+pub use data::TensorView;
 pub use svod_dtype::default_device;
 pub mod einsum;
 pub mod index;
@@ -179,12 +180,13 @@ pub struct KernelInfo {
 /// c.realize().unwrap();  // Executes the computation
 /// ```
 ///
-/// Cloning shares the entry, so a realized buffer is visible through every
-/// clone — realization is recorded in the registry, not per handle.
+/// Cloning shares the entry, so a realized graph is visible through every
+/// clone: the entry, not the handle, is what a rewrite updates.
 #[derive(Clone)]
 pub struct Tensor {
-    /// Registry entry holding the computation graph and its realized buffer
-    /// (supports global substitution).
+    /// The registry entry: the computation graph, rewritable in place for a
+    /// global substitution. The tensor holds no storage of its own — the
+    /// BUFFER node the graph resolves to does.
     entry: Arc<tensor_registry::TensorEntry>,
 }
 
@@ -197,7 +199,7 @@ impl std::fmt::Debug for Tensor {
             }
             Err(_) => "unknown".to_string(),
         };
-        let realized = self.entry.buffer().is_some() || tensor_registry::get_buffer_arc(self.uop().base().id).is_some();
+        let realized = self.uop().base().has_storage();
         f.debug_struct("Tensor")
             .field("shape", &format_args!("{shape}"))
             .field("dtype", &self.dtype())
@@ -263,18 +265,6 @@ impl Tensor {
         }
     }
 
-    /// Ensure buffer is attached if the UOp has buffer identity.
-    ///
-    /// When `apply_map_to_tensors` substitutes a tensor's UOp with a realized
-    /// BUFFER+RESHAPE, the entry's buffer isn't updated. This method looks it
-    /// up in the registry and attaches it.
-    pub(crate) fn ensure_buffer(&self) {
-        let buffer_id = self.uop().base().id;
-        if let Some(buf_arc) = tensor_registry::get_buffer_arc(buffer_id) {
-            self.entry.set_buffer(buf_arc);
-        }
-    }
-
     /// Get the current UOp for this tensor.
     ///
     /// This reads from the registry, so it reflects any global substitutions.
@@ -292,6 +282,10 @@ impl Tensor {
     }
 
     /// Create an uninitialized buffer-backed tensor with the given shape and dtype.
+    ///
+    /// Uninitialized means it: the storage may be recycled from a freed tensor
+    /// and hold that tensor's bytes until every element is written. [`Tensor::zeros`]
+    /// for storage that starts at zero.
     ///
     /// Only the BUFFER UOp is created; its storage is bound the first time a
     /// plan is prepared over it and is then shared by every graph that
@@ -970,7 +964,10 @@ impl Tensor {
     /// This is used internally after realization to update the tensor's UOp
     /// to point to the materialized buffer.
     pub(crate) fn set_uop(&self, uop: Arc<UOp>) {
-        *self.entry.uop.write() = uop;
+        // The old graph may hold the last reference to a BUFFER node, whose
+        // storage is released with it: never under the entry's write lock.
+        let old = std::mem::replace(&mut *self.entry.uop.write(), uop);
+        drop(old);
     }
 
     /// Ensure this tensor has contiguous memory layout.

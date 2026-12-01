@@ -220,16 +220,6 @@ fn uops() -> &'static HashMap<InternKey, (), PrecomputedHash> {
     UOPS.get_or_init(HashMap::default)
 }
 
-/// Get the set of IDs for UOps currently alive in the cache.
-///
-/// This is used by kernel cache GC to determine which compiled kernels
-/// can be safely removed (those whose AST IDs are no longer live).
-pub fn live_uop_ids() -> std::collections::HashSet<u64> {
-    let map = uops();
-    let guard = map.guard();
-    map.keys(&guard).filter_map(|key| key.node.upgrade().map(|arc| arc.id)).collect()
-}
-
 impl UOp {
     /// Create a new UOp with hash consing.
     ///
@@ -336,26 +326,47 @@ impl UOp {
             Some(metadata),
         ))
     }
-}
 
-// ============================================================================
-// Drop hook (buffer lifetime tracking)
-// ============================================================================
+    /// Bind `storage` to this runtime BUFFER node. Bound once, like the node's
+    /// identity: a later binder gets its own value back and must release it —
+    /// the rule `BufferData::ensure_allocated` follows for the allocation
+    /// itself. A node holds one type of storage (`svod-tensor` binds
+    /// `Arc<Buffer>`): [`storage`](Self::storage) for any other type finds
+    /// nothing, so binding a second type is a caller's mistake, not a second
+    /// slot.
+    pub fn bind_storage<T: std::any::Any + Send + Sync>(&self, storage: Arc<T>) -> Result<(), Arc<T>> {
+        debug_assert!(self.is_runtime_buffer(), "storage binds to a runtime BUFFER only: {self:?}");
+        let erased: Arc<dyn std::any::Any + Send + Sync> = storage;
+        match self.storage.set(erased) {
+            Ok(()) => Ok(()),
+            // The loser is the value this call passed, so the downcast is total.
+            Err(lost) => Err(lost.downcast::<T>().expect("the losing value is the caller's own")),
+        }
+    }
 
-/// Hook fired with the node's id when an `Op::Buffer` UOp is dropped.
-///
-/// Installed once by the buffer-owning layer (`svod-tensor`'s registry) to
-/// expire its uop-id-keyed entries automatically: ids are per-allocation and
-/// never reused, so once the node is gone no live graph can look the id up
-/// again. The hook runs inside `Drop`, potentially deep in a graph teardown —
-/// it must not construct UOps and must not block (a lock-free map removal is
-/// the intended shape).
-static UOP_DROP_HOOK: std::sync::OnceLock<fn(u64)> = std::sync::OnceLock::new();
+    /// The storage bound to this node, if any.
+    pub fn storage<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.storage.get().and_then(|any| any.clone().downcast::<T>().ok())
+    }
 
-/// Install the buffer-uop drop hook. First caller wins; later installs are
-/// ignored (install-once by design — the owning layer is a singleton).
-pub fn set_uop_drop_hook(hook: fn(u64)) {
-    let _ = UOP_DROP_HOOK.set(hook);
+    /// Whether a storage is bound to this node.
+    pub fn has_storage(&self) -> bool {
+        self.storage.get().is_some()
+    }
+
+    /// A Global buffer on a device with a runtime slot: what `new_buffer` mints.
+    /// Schedule-local buffers keep the top slot bit, and LOCAL/REG buffers have
+    /// no device — neither may own storage.
+    fn is_runtime_buffer(&self) -> bool {
+        match self.op() {
+            Op::Buffer(ops::Buffer { arg, .. }) => {
+                arg.addrspace == Some(svod_dtype::AddrSpace::Global)
+                    && arg.device.is_some()
+                    && arg.slot >> (usize::BITS - 1) == 0
+            }
+            _ => false,
+        }
+    }
 }
 
 thread_local! {
@@ -371,15 +382,6 @@ impl Drop for UOp {
         // Retire the intern entry by allocation identity. Nodes that were never
         // interned (metadata copies, losers of an insertion race) simply miss.
         uops().pin().remove(&ByPtr { hash: intern_hash(self.content_hash, &self.tag), ptr: self });
-
-        // Buffer nodes only: the hook exists for buffer-lifetime tracking, and
-        // graph rewriting churns millions of transient non-buffer nodes per
-        // prepare — their drop must stay allocation-free and branch-cheap.
-        if matches!(self.op, Op::Buffer(..))
-            && let Some(hook) = UOP_DROP_HOOK.get()
-        {
-            hook(self.id);
-        }
 
         // Flatten the recursive teardown: a long dependency chain would
         // otherwise recurse once per node in the drop glue and overflow the
@@ -409,12 +411,21 @@ impl Drop for UOp {
         });
         // Nested drop inside an active drain: the drainer owns `op` now.
         let Some(root_op) = root_op else { return };
+        // A dying node's storage drops with it, and a backend free may panic.
+        // Left set, the flag would make every later graph on this thread only
+        // enqueue and never drain: an unbounded, silent leak. Reset on unwind.
+        struct ResetOnUnwind;
+        impl Drop for ResetOnUnwind {
+            fn drop(&mut self) {
+                TEARDOWN.with(|state| state.borrow_mut().0 = false);
+            }
+        }
+        let _reset = ResetOnUnwind;
         // Drop payloads OUTSIDE the RefCell borrow: each may re-enter
         // `UOp::drop` for children, which locks TEARDOWN again to enqueue.
         drop(root_op);
         while let Some(op) = TEARDOWN.with(|state| state.borrow_mut().1.pop()) {
             drop(op);
         }
-        TEARDOWN.with(|state| state.borrow_mut().0 = false);
     }
 }
