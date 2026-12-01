@@ -220,16 +220,6 @@ fn uops() -> &'static HashMap<InternKey, (), PrecomputedHash> {
     UOPS.get_or_init(HashMap::default)
 }
 
-/// Get the set of IDs for UOps currently alive in the cache.
-///
-/// This is used by kernel cache GC to determine which compiled kernels
-/// can be safely removed (those whose AST IDs are no longer live).
-pub fn live_uop_ids() -> std::collections::HashSet<u64> {
-    let map = uops();
-    let guard = map.guard();
-    map.keys(&guard).filter_map(|key| key.node.upgrade().map(|arc| arc.id)).collect()
-}
-
 impl UOp {
     /// Create a new UOp with hash consing.
     ///

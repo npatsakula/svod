@@ -16,7 +16,7 @@
 //!
 //! Tensors are stored as `Weak<TensorEntry>` in the registry. When all strong references
 //! (held by `Tensor` structs) are dropped, the entry becomes eligible for cleanup.
-//! Dead weak refs are cleaned lazily on access or via `gc_dead_refs()`.
+//! A dead entry is swept once the map outgrows its live tensors ([`sweep_dead_entries`]).
 //!
 //! This matches Tinygrad's `weakref.WeakKeyDictionary` pattern - no manual cleanup required.
 //!
@@ -31,7 +31,7 @@
 //!
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use papaya::HashMap as PapayaMap;
@@ -70,8 +70,27 @@ pub struct TensorEntry {
 // - Tensor structs hold Arc<TensorEntry> (strong refs)
 // - Registry holds Weak<TensorEntry> (weak refs)
 // - When Tensor is dropped, TensorEntry can be cleaned up
-// - Dead weak refs cleaned lazily on access or via gc_dead_refs()
+// - Dead weak refs are swept once the map outgrows its live tensors
 static TENSORS: OnceLock<PapayaMap<u64, Weak<TensorEntry>>> = OnceLock::new();
+
+/// The map length at which the next sweep of dead `TENSORS` entries happens.
+static SWEEP_AT: AtomicUsize = AtomicUsize::new(64);
+
+/// Drop the entries whose tensor is gone, once the map has grown past its
+/// last live count. Every realize walks the whole map to find the tensors a
+/// rewrite touches, so the walk must scale with the live tensors, not with
+/// every tensor ever created; a tensor's death is silent — a `Weak` with no
+/// hook — hence a periodic sweep rather than an event. Amortized O(1) per
+/// tensor: the map never exceeds twice its live count (plus a floor).
+fn sweep_dead_entries() {
+    let map = tensors();
+    if map.len() < SWEEP_AT.load(Ordering::Relaxed) {
+        return;
+    }
+    let guard = map.guard();
+    map.retain(|_, weak| weak.strong_count() != 0, &guard);
+    SWEEP_AT.store((map.len() * 2).max(64), Ordering::Relaxed);
+}
 
 fn tensors() -> &'static PapayaMap<u64, Weak<TensorEntry>> {
     TENSORS.get_or_init(PapayaMap::new)
@@ -148,28 +167,6 @@ pub fn get_tensor(id: u64) -> Option<Arc<TensorEntry>> {
     tensors().get(&id, &guard)?.upgrade()
 }
 
-/// Remove dead weak references from the tensor registry.
-///
-/// Tensors: removes entries whose `Weak<TensorEntry>` can no longer be
-/// upgraded. Buffers need no sweep: a node's storage dies with the node.
-pub fn gc_dead_refs() {
-    let map = tensors();
-    let guard = map.guard();
-    let to_remove: Vec<u64> = map.iter(&guard).filter(|(_, weak)| weak.upgrade().is_none()).map(|(k, _)| *k).collect();
-    for id in to_remove {
-        map.remove(&id, &guard);
-    }
-}
-
-/// Legacy alias for gc_dead_refs (for compatibility).
-///
-/// With weak references, tensors are automatically cleaned up when no longer
-/// referenced. This function now just cleans up dead weak refs in the registry.
-#[deprecated(note = "Tensor registry now uses weak refs - cleanup is automatic. Use gc_dead_refs() to clean registry.")]
-pub fn gc_unused_tensors() {
-    gc_dead_refs();
-}
-
 /// Apply a transformation map to ALL live tensors globally.
 ///
 /// This is Svod's equivalent of Tinygrad's `_apply_map_to_tensors`.
@@ -218,6 +215,7 @@ fn apply_map_to_tensors_inner(
         return;
     }
 
+    sweep_dead_entries();
     let map = tensors();
     let guard = map.guard();
 

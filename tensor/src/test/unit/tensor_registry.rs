@@ -131,3 +131,23 @@ fn realized_broadcast_skips_deviceless_receivers() {
     let via_uop = crate::tensor_registry::buffer_of(&b.uop().base()).expect("bound storage").id();
     assert_eq!(local, via_uop);
 }
+
+/// Every realize walks the whole registry to find the tensors a rewrite
+/// touches, so a dead tensor must not stay in it: once the map outgrows its
+/// live tensors, the dead entries are swept.
+#[test]
+fn the_registry_sweeps_its_dead_tensors() {
+    crate::test::helpers::test_setup();
+    let live = crate::Tensor::zeros(&[3], DType::Float32);
+    for _ in 0..10_000 {
+        drop(crate::Tensor::zeros(&[1], DType::Float32));
+    }
+    let map = tensors();
+    SWEEP_AT.store(0, Ordering::Relaxed);
+    (&live + &live).unwrap().realize().unwrap();
+
+    let guard = map.guard();
+    let (len, alive) = (map.len(), map.iter(&guard).filter(|(_, weak)| weak.strong_count() != 0).count());
+    assert!(len < 10_000, "ten thousand dead tensors survived the sweep: {len} entries, {alive} alive");
+    assert!(alive > 0, "the live tensors stay");
+}
