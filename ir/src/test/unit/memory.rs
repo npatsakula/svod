@@ -179,13 +179,6 @@ fn runtime_buffer(slot: usize) -> Arc<UOp> {
     UOp::buffer(slot, 4, DType::Float32, AddrSpace::Global, Some(DeviceSpec::Cpu))
 }
 
-/// A runtime buffer under a slot no other test's `new_buffer` can reach: the
-/// counter is process-wide, so an explicit small slot would hash-cons into
-/// another test's node.
-fn fresh_runtime_buffer() -> Arc<UOp> {
-    runtime_buffer(next_unique_id())
-}
-
 #[test]
 fn storage_binds_once_and_the_loser_keeps_its_value() {
     let node = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
@@ -239,6 +232,13 @@ fn hash_consing_is_blind_to_storage() {
 #[cfg(debug_assertions)]
 mod only_runtime_buffers_bind {
     use super::*;
+
+    /// A runtime buffer under a slot no other test's `new_buffer` can reach:
+    /// the counter is process-wide, so an explicit small slot would hash-cons
+    /// into another test's node.
+    fn fresh_runtime_buffer() -> Arc<UOp> {
+        runtime_buffer(next_unique_id())
+    }
 
     #[test]
     #[should_panic(expected = "runtime BUFFER")]
