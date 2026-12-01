@@ -1,10 +1,11 @@
 //! GigaAM: the Zapformer encoder under two heads of one kind, `e2e` and `raw`,
 //! and the language conditioning a Multilingual checkpoint adds.
 //!
-//! [`GigaAm::from_state_dict_with_encoder_dtype`] is where every loader ends:
-//! the checkpoint's keys are placed in the model's layout, the encoder's floats
-//! cast to one compute dtype (the heads and the language conditioning stay f32,
-//! as upstream keeps them), and the SentencePiece vocabularies read.
+//! [`GigaAm::load`] is where every loader ends: the checkpoint's keys are placed
+//! in the model's layout and checked against a fresh model of the config, the
+//! encoder's floats cast to one compute dtype (the heads and the language
+//! conditioning stay f32, as upstream keeps them), and the SentencePiece
+//! vocabularies read.
 
 use std::path::{Path, PathBuf};
 
@@ -26,11 +27,12 @@ use super::remap::remap_checkpoint;
 use super::rnnt::RnntHead;
 use super::zapformer::Zapformer;
 
-/// WER+RTF-tuned soft chunk target (seconds) for the GigaAM RN-T pipeline.
+/// WER+RTF-tuned soft chunk target (seconds) for the GigaAM RN-T pipeline, tuned
+/// on the v3 Conformer over the Russian benchmark and carried to v4 unreasured.
 /// Short chunks cut the RN-T decoder's autoregressive skip-deletions (the
-/// largest long-form WER win on the Russian benchmark) and keep the encoder's
-/// `max_t_mel` in the 1024-frame power-of-two bucket. Tuned for both FireRed and
-/// Silero front-ends — it is encoder/decoder-driven, so it is VAD-independent.
+/// largest long-form WER win there) and keep the encoder's `max_t_mel` in the
+/// 1024-frame power-of-two bucket. Tuned for both FireRed and Silero front-ends
+/// — it is encoder/decoder-driven, so it is VAD-independent.
 pub const TUNED_TARGET_SECS: f32 = 5.7;
 
 /// The heads' SentencePiece models; `None` for a head whose vocabulary is the config's own.
@@ -62,6 +64,45 @@ pub struct GigaAm {
     pub heads: Heads,
     /// The language conditioning under its current tag; `None` for a single-language checkpoint.
     pub language: Option<Language>,
+}
+
+/// Where a GigaAM checkpoint is read from. Built once per load, so the
+/// variants' size disparity is irrelevant.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug)]
+pub enum Checkpoint<'a> {
+    /// A HuggingFace Hub repository at a branch or revision (`"rnnt"`, `"ctc"`):
+    /// its `config.json`, its weights file and the SentencePiece models the
+    /// config names.
+    Hub { repo: &'a str, revision: &'a str },
+    /// A directory holding the same files.
+    Dir(&'a Path),
+    /// A state dict in the model's own layout — a checkpoint's keys placed by
+    /// the remap, or one this model wrote — under its config, with the
+    /// SentencePiece models read over the vocabularies where there are any.
+    StateDict { dict: &'a StateDict, config: GigaAmConfig, tokenizers: Tokenizers<'a> },
+}
+
+/// What a loader may choose: the name of the weights file a Hub revision or a
+/// directory holds, and the dtype the encoder computes in — f16, bf16 or f32;
+/// the heads and the language conditioning stay f32, as upstream keeps them.
+#[derive(Clone, Debug, bon::Builder)]
+pub struct LoadOpts {
+    #[builder(default = LoadOpts::WEIGHTS.to_string())]
+    pub weights: String,
+    #[builder(default = DType::Float16)]
+    pub encoder_dtype: DType,
+}
+
+impl LoadOpts {
+    /// The weights file every published checkpoint holds.
+    pub const WEIGHTS: &'static str = "model.safetensors";
+}
+
+impl Default for LoadOpts {
+    fn default() -> Self {
+        Self::builder().build()
+    }
 }
 
 /// A checkpoint's two heads, always of one kind. One per model, so the RNN-T
@@ -199,77 +240,68 @@ impl GigaAm {
         }
     }
 
-    /// Load from a HuggingFace Hub repository (`main` revision).
+    /// From the Hub's `main` revision, the encoder in f16.
     pub fn from_hub(model_id: &str) -> Result<Self> {
-        Self::from_hub_with_revision(model_id, "main")
+        Self::load(Checkpoint::Hub { repo: model_id, revision: "main" }, LoadOpts::default())
     }
 
-    /// Load from a HuggingFace Hub repository at a branch or revision (`"rnnt"`, `"ctc"`).
+    /// From a Hub branch or revision (`"rnnt"`, `"ctc"`), the encoder in f16.
     pub fn from_hub_with_revision(model_id: &str, revision: &str) -> Result<Self> {
-        Self::from_hub_with_revision_and_encoder_dtype(model_id, revision, "model.safetensors", DType::Float16)
+        Self::load(Checkpoint::Hub { repo: model_id, revision }, LoadOpts::default())
     }
 
-    /// Load a Hub revision with an explicit weights file and encoder compute dtype.
-    pub fn from_hub_with_revision_and_encoder_dtype(
-        model_id: &str,
-        revision: &str,
-        weights: &str,
-        encoder_dtype: DType,
-    ) -> Result<Self> {
-        let repo = HubRepo::open(model_id, revision)?;
-        let config = GigaAmConfig::from_json(&repo.get("config.json")?)?;
-        let weights = repo.get(weights)?;
-        let mut tokenizers = Vec::new();
-        for head in HeadName::ALL {
-            tokenizers.push(match config.heads.transducer(head).and_then(|t| t.tokenizer.as_deref()) {
-                Some(name) => Some(repo.get(name)?),
-                None => None,
-            });
-        }
-        let tokenizers = Tokenizers::new(tokenizers[0].as_deref(), tokenizers[1].as_deref());
-        Self::from_safetensors_with_encoder_dtype(&weights, &tokenizers, config, encoder_dtype)
-    }
-
-    /// Load from a directory holding `config.json`, `model.safetensors` and the
-    /// SentencePiece models the config names.
-    pub fn from_dir(dir: &Path) -> Result<Self> {
-        Self::from_dir_with_weights_and_encoder_dtype(dir, "model.safetensors", DType::Float16)
-    }
-
-    /// Load a directory's checkpoint with an explicit weights file and encoder compute dtype.
-    pub fn from_dir_with_weights_and_encoder_dtype(dir: &Path, weights: &str, encoder_dtype: DType) -> Result<Self> {
-        let config = GigaAmConfig::from_json(&dir.join("config.json"))?;
-        let (e2e, raw) = (tokenizer_path(dir, &config, HeadName::E2e), tokenizer_path(dir, &config, HeadName::Raw));
-        let tokenizers = Tokenizers::new(e2e.as_deref(), raw.as_deref());
-        Self::from_safetensors_with_encoder_dtype(&dir.join(weights), &tokenizers, config, encoder_dtype)
-    }
-
-    /// Load weights and vocabularies and assemble the model; the encoder computes in f16.
-    pub fn from_safetensors(weights: &Path, tokenizers: &Tokenizers<'_>, config: GigaAmConfig) -> Result<Self> {
-        Self::from_safetensors_with_encoder_dtype(weights, tokenizers, config, DType::Float16)
-    }
-
-    /// As [`Self::from_safetensors`], the encoder computing in `encoder_dtype`.
-    pub fn from_safetensors_with_encoder_dtype(
-        weights: &Path,
-        tokenizers: &Tokenizers<'_>,
-        config: GigaAmConfig,
-        encoder_dtype: DType,
-    ) -> Result<Self> {
-        Self::from_state_dict_with_encoder_dtype(&state::load_safetensors(weights)?, config, tokenizers, encoder_dtype)
-    }
-
-    /// Build from a state dict — a checkpoint's, or one this model wrote — with
-    /// the SentencePiece models read over the config's vocabularies; the encoder
-    /// computes in f16.
+    /// From a state dict in the model's own layout, the encoder in f16: the
+    /// one loader that reads no file.
     pub fn from_state_dict(sd: &StateDict, config: GigaAmConfig, tokenizers: &Tokenizers<'_>) -> Result<Self> {
-        Self::from_state_dict_with_encoder_dtype(sd, config, tokenizers, DType::Float16)
+        Self::load(Checkpoint::StateDict { dict: sd, config, tokenizers: *tokenizers }, LoadOpts::default())
     }
 
-    /// As [`Self::from_state_dict`], the encoder computing in `encoder_dtype`
-    /// (f16, bf16 or f32). Every encoder float is converted, so no f32 bias
-    /// promotes reduced-precision activations before attention.
-    pub fn from_state_dict_with_encoder_dtype(
+    /// Where every loader ends. A checkpoint's keys are placed in the model's
+    /// layout and the state checked against a fresh model of the config — key
+    /// for key, shape for shape, f32 outside the encoder — before anything
+    /// loads; the encoder's floats are all converted to `encoder_dtype`, so no
+    /// f32 bias promotes reduced-precision activations before attention, and
+    /// realized once, so no call re-casts them; the SentencePiece vocabularies
+    /// are read over the config's.
+    pub fn load(checkpoint: Checkpoint<'_>, opts: LoadOpts) -> Result<Self> {
+        match checkpoint {
+            Checkpoint::Hub { repo, revision } => {
+                let repo = HubRepo::open(repo, revision)?;
+                let config = GigaAmConfig::from_json(&repo.get("config.json")?)?;
+                let weights = repo.get(&opts.weights)?;
+                let tokenizer = |head| -> Result<Option<PathBuf>> {
+                    Ok(match config.heads.transducer(head).and_then(|t| t.tokenizer.as_deref()) {
+                        Some(name) => Some(repo.get(name)?),
+                        None => None,
+                    })
+                };
+                let (e2e, raw) = (tokenizer(HeadName::E2e)?, tokenizer(HeadName::Raw)?);
+                Self::from_file(&weights, &Tokenizers::new(e2e.as_deref(), raw.as_deref()), config, opts)
+            }
+            Checkpoint::Dir(dir) => {
+                let config = GigaAmConfig::from_json(&dir.join("config.json"))?;
+                let (e2e, raw) =
+                    (tokenizer_path(dir, &config, HeadName::E2e), tokenizer_path(dir, &config, HeadName::Raw));
+                Self::from_file(
+                    &dir.join(&opts.weights),
+                    &Tokenizers::new(e2e.as_deref(), raw.as_deref()),
+                    config,
+                    opts,
+                )
+            }
+            Checkpoint::StateDict { dict, config, tokenizers } => {
+                Self::assemble(dict, config, &tokenizers, opts.encoder_dtype)
+            }
+        }
+    }
+
+    /// A weights file beside the config it was trained with.
+    fn from_file(weights: &Path, tokenizers: &Tokenizers<'_>, config: GigaAmConfig, opts: LoadOpts) -> Result<Self> {
+        Self::assemble(&state::load_safetensors(weights)?, config, tokenizers, opts.encoder_dtype)
+    }
+
+    /// The state dict is the model's, the vocabularies read, the parts built.
+    fn assemble(
         sd: &StateDict,
         mut config: GigaAmConfig,
         tokenizers: &Tokenizers<'_>,
@@ -292,11 +324,16 @@ impl GigaAm {
         Ok(Self { config, encoder, heads, language })
     }
 
-    /// A model with the config's shape and random weights, under the default language tag.
+    /// A model with the config's shape and random weights under the default
+    /// language tag: what a state dict is loaded into.
     pub fn with_random_weights(config: GigaAmConfig) -> Result<Self> {
         let encoder = Zapformer::with_random_weights(&config)?;
         let heads = Heads::with_random_weights(&config)?;
-        let language = config.language.as_ref().map(|language| Language::with_random_weights(language, config.d_model));
+        let language = config
+            .language
+            .as_ref()
+            .map(|language| Language::with_random_weights(language, config.d_model))
+            .transpose()?;
         Ok(Self { config, encoder, heads, language })
     }
 }

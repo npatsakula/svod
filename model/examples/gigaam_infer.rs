@@ -33,7 +33,7 @@ use svod_arch::pipelines::audio::{Asr, RunOptions, Transcribed};
 use svod_dtype::DType;
 use svod_model::audio::EncoderBounds;
 use svod_model::firered_vad::FireRedVadSplitter;
-use svod_model::gigaam::{GigaAm, GigaAmTranscriber, TranscribeOpts};
+use svod_model::gigaam::{Checkpoint, GigaAm, GigaAmTranscriber, LoadOpts, TranscribeOpts};
 
 #[derive(Parser, Debug)]
 #[command(about = "GigaAM-v4 transcription demo (CTC + RN-T, e2e and raw heads)", long_about = None)]
@@ -127,10 +127,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.repo,
         if local_repo.is_dir() { String::new() } else { format!(" ({})", args.revision) }
     );
+    let load = LoadOpts::builder().weights(args.weights.clone()).encoder_dtype(encoder_dtype).build();
     let model = if local_repo.is_dir() {
-        GigaAm::from_dir_with_weights_and_encoder_dtype(&local_repo, &args.weights, encoder_dtype)?
+        GigaAm::load(Checkpoint::Dir(&local_repo), load)?
     } else {
-        GigaAm::from_hub_with_revision_and_encoder_dtype(&args.repo, &args.revision, &args.weights, encoder_dtype)?
+        GigaAm::load(Checkpoint::Hub { repo: &args.repo, revision: &args.revision }, load)?
     };
     let model = match &args.language {
         Some(tag) => model.with_language(tag)?,

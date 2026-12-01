@@ -12,6 +12,7 @@ use svod_tensor::nn::{Linear, Module, StateDict, get_tensor, prefixed};
 use crate::init::{Bias, fan_in_uniform, linear};
 
 use super::LanguageConfig;
+use super::affine;
 use super::error::{Error, Result};
 
 /// The late fusion over every frame: `enc + out_proj(ReLU(in_proj([enc, language])))`, in f32.
@@ -29,9 +30,8 @@ impl LateFusion {
         let language =
             language.try_reshape([1isize, 1isize, dim as isize])?.try_expand([b as isize, t as isize, dim as isize])?;
         let joined = Tensor::cat(&[&frames, &language], -1)?;
-        let (bias, out_bias) = (bias(&self.in_proj), bias(&self.out_proj));
-        let hidden = joined.linear().weight(&self.in_proj.weight).bias(bias).call()?.relu()?;
-        let fused = hidden.linear().weight(&self.out_proj.weight).bias(out_bias).call()?;
+        let hidden = affine(&joined, &self.in_proj.weight, bias(&self.in_proj))?.relu()?;
+        let fused = affine(&hidden, &self.out_proj.weight, bias(&self.out_proj))?;
         Ok(frames.try_add(&fused)?.try_transpose(1, 2)?)
     }
 }
@@ -57,7 +57,7 @@ pub struct Language {
 }
 
 impl Language {
-    pub(crate) fn with_random_weights(config: &LanguageConfig, width: usize) -> Self {
+    pub(crate) fn with_random_weights(config: &LanguageConfig, width: usize) -> Result<Self> {
         let mut this = Self {
             embedding: fan_in_uniform(&[config.num_slots, config.embedding_dim], config.embedding_dim, DType::Float32),
             fusion: config.fusion_hidden.map(|hidden| LateFusion {
@@ -68,12 +68,12 @@ impl Language {
             weights: Vec::new(),
             vector: Tensor::from_slice([0f32]),
         };
-        this.set_tag(config, &config.default_tag).expect("the default tag names a language of the config");
-        this
+        this.set_tag(config, &config.default_tag)?;
+        Ok(this)
     }
 
     pub(crate) fn from_state_dict(sd: &StateDict, config: &LanguageConfig, width: usize) -> Result<Self> {
-        let mut this = Self::with_random_weights(config, width);
+        let mut this = Self::with_random_weights(config, width)?;
         this.load_state_dict(sd, "language")?;
         Ok(this)
     }

@@ -807,7 +807,11 @@ impl Zapformer {
     /// past a length when they merge (a lane's padding must stay zero).
     fn stack_input(&self, x: &Tensor, valid: &Tensor, b: usize, s: usize, frames: usize) -> Result<Tensor> {
         let downsample = self.stacks[s].downsample;
-        let x = if downsample > 1 { x.clone().try_mul(&valid.cast(x.dtype()).try_unsqueeze(-1)?)? } else { x.clone() };
-        Ok(x.try_reshape([b as isize, frames as isize, (self.embed_dim * downsample) as isize])?)
+        let zeroed = (downsample > 1).then(|| x.try_mul(&valid.cast(x.dtype()).try_unsqueeze(-1)?)).transpose()?;
+        Ok(zeroed.as_ref().unwrap_or(x).try_reshape([
+            b as isize,
+            frames as isize,
+            (self.embed_dim * downsample) as isize,
+        ])?)
     }
 }

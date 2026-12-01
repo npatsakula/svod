@@ -81,8 +81,8 @@ impl RnntPredictor {
 
     /// Zero the blank-id embedding row — matches Python's
     /// `predict(None, None, batch_size)` empty-prefix path without a
-    /// separate fresh-step JIT. Load-bearing for checkpoints like
-    /// `v3_e2e_rnnt` whose fine-tuned blank row is non-zero.
+    /// separate fresh-step JIT. Load-bearing for a checkpoint whose
+    /// fine-tuned blank row is non-zero.
     pub(crate) fn prepare_for_inference(&mut self) -> Result<()> {
         let blank = Tensor::arange(self.num_classes as i64, None, None)?
             .try_eq(self.blank_id as i64)?

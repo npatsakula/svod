@@ -18,6 +18,11 @@
 //! - `rnnt` — `RnntHead`, the per-head block decode and its JITs.
 //! - `transcribe` — `GigaAmTranscriber`.
 //! - `error` — `Error` / `Result`.
+//!
+//! Every projection of a raw `(weight, bias)` pair goes through `affine`.
+
+use svod_tensor::Tensor;
+use svod_tk::ops;
 
 mod config;
 pub(crate) mod ctc;
@@ -38,5 +43,10 @@ pub use config::{
 pub use error::{Error, Result};
 pub use jit::GigaAmEncoderJit;
 pub use language::Language;
-pub use model::{GigaAm, Heads, TUNED_TARGET_SECS, Tokenizers};
+pub use model::{Checkpoint, GigaAm, Heads, LoadOpts, TUNED_TARGET_SECS, Tokenizers};
 pub use transcribe::{GigaAmTranscriber, TranscribeError, TranscribeOpts, Word};
+
+/// `x·wᵀ + b` for a `[out, in]` weight: the bias in the GEMM's epilogue.
+pub(crate) fn affine(x: &Tensor, weight: &Tensor, bias: &Tensor) -> Result<Tensor> {
+    Ok(ops::linear(x, weight, ops::Linear { bias: Some(bias), ..ops::Linear::default() })?)
+}

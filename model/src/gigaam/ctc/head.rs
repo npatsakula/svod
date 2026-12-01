@@ -10,7 +10,7 @@ use svod_tensor::nn::Module;
 
 use crate::init::fan_in_uniform;
 
-use super::super::Result;
+use super::super::{Result, affine};
 
 /// `Conv1d(d_model, vocab, kernel 1)` in the checkpoint's own shape.
 #[derive(Clone, Module)]
@@ -33,7 +33,7 @@ impl CTCHead {
     pub fn forward(&self, frames: &Tensor) -> Result<Tensor> {
         let (vocab, d_model) = (self.weight.dim_const(0)?, self.weight.dim_const(1)?);
         let weight = self.weight.try_reshape([vocab as isize, d_model as isize])?;
-        let logits = frames.linear().weight(&weight).bias(&self.bias).call()?;
+        let logits = affine(frames, &weight, &self.bias)?;
         Ok(logits.log_softmax(-1isize)?)
     }
 }

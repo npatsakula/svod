@@ -22,7 +22,7 @@ use super::joint::CLASS_ALIGN;
 /// instantiate the other windows to pin that they decode identically.
 pub struct RnntBlockBackend<const W: usize = DECODE_WINDOW> {
     jit: RnntBlockJit<W>,
-    /// Per-batch encoder projection `[B, T, E] -> [B, T, J]`: one MFMA matmul
+    /// Per-batch encoder projection `[B, T, E] -> [B, T, J]`: one GEMM
     /// replaces the per-step row projection inside the block.
     proj: RnntEncProjJit,
     /// Decode lanes: the width of a wave one block runs over.

@@ -447,14 +447,11 @@ fn every_encoder_float_loads_in_the_encoder_dtype_and_nothing_else_does(config: 
 #[test_case(DType::Int32; "i32")]
 #[test_case(DType::Int8; "i8")]
 fn an_encoder_dtype_that_is_not_a_float_is_refused(requested: DType) {
-    let err = GigaAm::from_state_dict_with_encoder_dtype(
-        &StateDict::new(),
-        test_config(),
-        &Tokenizers::default(),
-        requested.clone(),
-    )
-    .err()
-    .expect("an integer encoder dtype loaded");
+    let checkpoint =
+        Checkpoint::StateDict { dict: &StateDict::new(), config: test_config(), tokenizers: Tokenizers::default() };
+    let err = GigaAm::load(checkpoint, LoadOpts::builder().encoder_dtype(requested.clone()).build())
+        .err()
+        .expect("an integer encoder dtype loaded");
     assert!(matches!(&err, Error::EncoderDtype { dtype } if *dtype == requested), "{err:?}");
     assert!(err.to_string().contains("expected f16, bf16, or f32"), "{err}");
 }

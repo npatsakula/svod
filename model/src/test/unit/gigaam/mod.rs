@@ -32,8 +32,8 @@ use svod_tensor::Tensor;
 use svod_tensor::nn::Module as _;
 
 use crate::gigaam::{
-    Activation, FrontendConfig, GigaAm, GigaAmConfig, GigaAmTranscriber, HeadName, HeadsConfig, LanguageConfig,
-    StackConfig, Tokenizers, TransducerConfig, ZapformerConfig,
+    Activation, Checkpoint, FrontendConfig, GigaAm, GigaAmConfig, GigaAmTranscriber, HeadName, HeadsConfig,
+    LanguageConfig, LoadOpts, StackConfig, Tokenizers, TransducerConfig, ZapformerConfig,
 };
 use crate::state::StateDict;
 
@@ -410,8 +410,8 @@ pub(super) fn decoding_model(config: &GigaAmConfig, blank_bias: f32) -> GigaAm {
 
 /// The model `sd` builds at `config`'s shape, its encoder computing in `dtype`.
 pub(super) fn from_state_dict(sd: &StateDict, config: &GigaAmConfig, dtype: DType) -> GigaAm {
-    GigaAm::from_state_dict_with_encoder_dtype(sd, config.clone(), &Tokenizers::default(), dtype)
-        .expect("the deterministic weights load")
+    let checkpoint = Checkpoint::StateDict { dict: sd, config: config.clone(), tokenizers: Tokenizers::default() };
+    GigaAm::load(checkpoint, LoadOpts::builder().encoder_dtype(dtype).build()).expect("the deterministic weights load")
 }
 
 /// The CTC model on heads a decode can be read through.

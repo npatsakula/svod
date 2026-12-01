@@ -21,7 +21,10 @@ use svod_tensor::jit::InputSpec;
 use super::{lens, on_a_device};
 use crate::gigaam::ctc::GigaAmCtcJit;
 use crate::gigaam::rnnt::RnntBlockBackend;
-use crate::gigaam::{GigaAm, GigaAmEncoderJit, GigaAmTranscriber, HeadName, Language, TranscribeOpts, subsampled_len};
+use crate::gigaam::{
+    Checkpoint, GigaAm, GigaAmEncoderJit, GigaAmTranscriber, HeadName, Language, LoadOpts, TranscribeOpts,
+    subsampled_len,
+};
 use crate::state::{self, StateDict};
 
 // ---------------------------------------------------------------------------
@@ -73,9 +76,9 @@ impl Golden {
 
     /// The checkpoint's model under `language`, its encoder computing in `dtype`.
     fn model(&self, dtype: DType, language: Option<&str>) -> GigaAm {
+        let checkpoint = Checkpoint::Hub { repo: self.repo, revision: self.revision };
         let model =
-            GigaAm::from_hub_with_revision_and_encoder_dtype(self.repo, self.revision, "model.safetensors", dtype)
-                .expect("the checkpoint loads");
+            GigaAm::load(checkpoint, LoadOpts::builder().encoder_dtype(dtype).build()).expect("the checkpoint loads");
         match language {
             Some(tag) => model.with_language(tag).expect("the golden's language"),
             None => model,
