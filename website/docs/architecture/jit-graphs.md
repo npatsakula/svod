@@ -344,8 +344,8 @@ through `<output>_to_vec` or `<output>_view`. In-tree examples:
 
 ## Example: GigaAM encoder
 
-The GigaAM Conformer encoder is prepared at constant shape. The batch and
-mel-frame bounds are computed once at construction and baked into the plan;
+The GigaAM v4 encoder (the Zapformer) is prepared at constant shape. The batch
+and mel-frame bounds are computed once at construction and baked into the plan;
 shorter chunks are zero-padded into the same buffers:
 
 ```rust
@@ -357,12 +357,12 @@ jit_wrapper! {
         outputs { frames },
 
         build(mel, lengths) {
-            let out = model.encoder.forward_batch(mel, lengths)?;
             // Permute [B, d_model, T_sub] → [B, T_sub, d_model] on-device: the
             // RN-T decoder consumes frame-major rows, and doing it here turns
             // the host-side strided transpose over the slow mapping into one
-            // contiguous copyout.
-            Ok::<_, super::error::Error>(out.cast(svod_dtype::DType::Float32).try_permute(&[0, 2, 1])?)
+            // contiguous copyout. `encode` runs the encoder in its own dtype,
+            // casts to f32 and applies the language fusion, where there is one.
+            Ok::<_, super::error::Error>(model.encode(mel, lengths)?.try_transpose(1, 2)?)
         }
     }
 }
@@ -370,8 +370,9 @@ jit_wrapper! {
 
 The wrapper takes a mel-spectrogram input and a per-batch length vector and
 produces `frames: [B, T_sub, d_model]`, which the RN-T decoder reads with
-`frames()?.copyout_prefix(..)`. (The CTC head uses a sibling, `GigaAmCtcJit`,
-whose single output is `log_probs`.) `GigaAmTranscriber` sizes the plan once:
+`frames()?.copyout_prefix(..)`. (The CTC revision uses a sibling, `GigaAmCtcJit`,
+the encoder and both heads in one plan, whose outputs are the `e2e` and the
+`raw` head's log-probabilities.) `GigaAmTranscriber` sizes the plan once:
 the mel length is rounded up to the next power of two so codegen sees a clean
 factorisation and clamped to `config.max_mel_frames`, and the batch is capped so
 the live SDPA score tiles stay inside `max_scores_mib` (`SVOD_MAX_SCORES_MIB`,

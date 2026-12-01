@@ -12,7 +12,8 @@ CTC / RN-T decoders, VAD chunking and the long-form audio pipeline.
 
 | Domain | Model | Module | Weights |
 |---|---|---|---|
-| Speech recognition | GigaAM v3 (CTC, RN-T) | `gigaam` | `vpermilp/GigaAM-v3` |
+| Speech recognition | GigaAM v4 (CTC or RN-T, an `e2e` and a `raw` head) | `gigaam` | `ai-sage/GigaAM-v4` |
+| Speech recognition | GigaAM Multilingual v2 (RN-T, 21 languages) | `gigaam` | `ai-sage/GigaAM-Multilingual-v2` |
 | Speech recognition | Whisper (tiny … large-v3, turbo) | `whisper` | `vpermilp/whisper` |
 | Voice activity | FireRedVAD (batch, streaming) | `firered_vad` | `vpermilp/firered_vad` |
 | Voice activity | Silero VAD 16k | `silero_vad` | `vpermilp/silero-vad` |
@@ -65,7 +66,7 @@ and is the best starting point for the model it drives. All audio examples
 expect 16 kHz mono WAV.
 
 ```bash
-cargo run -p svod-model --release --example gigaam_infer   -- audio.wav [--rnnt] [--timestamps]
+cargo run -p svod-model --release --example gigaam_infer   -- audio.wav [--revision rnnt|ctc] [--language ru] [--timestamps]
 cargo run -p svod-model --release --example whisper_infer  -- audio.wav [--size base] [--language auto] [--timestamps]
 cargo run -p svod-model --release --example vad_stream     -- audio.wav                # streaming VAD events
 cargo run -p svod-model --release --example vad_bench      -- audio.wav                # Silero vs FireRedVAD
@@ -96,18 +97,27 @@ SVOD_ORIGIN=1 cargo run -p svod-model --release --example gigaam_infer -- \
 
 ### GigaAM
 
+GigaAM v4 is one encoder under two heads: `e2e`, whose text is punctuated and
+cased, and `raw`, normalized to lowercase without punctuation. A checkpoint
+carries both, so one pass over the encoder yields both transcripts — `e2e` is
+the primary transcript and `raw` rides beside it as the alternative named
+`"raw"`. The head *kind* follows the weights revision (`rnnt`, the default, or
+`ctc`); the Multilingual-v2 checkpoint, 21 languages, takes a language tag.
+
 Long-form transcription is a pipeline: a VAD splits the waveform into
 speech chunks sized to the encoder, each chunk is transcribed, and the pieces
 are stitched back with timestamps. `Asr::assemble` wires the two halves so the
 transcriber's JIT is prepared once at the chunk size the splitter can emit:
 
 ```rust
-use svod_arch::pipelines::audio::{Asr, RunOptions};
+use svod_arch::pipelines::audio::{Asr, RunOptions, Transcribed};
 use svod_model::audio::EncoderBounds;
 use svod_model::firered_vad::FireRedVadSplitter;
 use svod_model::gigaam::{GigaAm, GigaAmTranscriber, TranscribeOpts};
 
-let model = GigaAm::from_hub_with_revision("vpermilp/GigaAM-v3", "ctc")?;   // "e2e_rnnt" for RN-T
+// "ctc" loads the CTC revision; the Multilingual checkpoint takes a language:
+// GigaAm::from_hub_with_revision("ai-sage/GigaAM-Multilingual-v2", "rnnt")?.with_language("ru")?
+let model = GigaAm::from_hub_with_revision("ai-sage/GigaAM-v4", "rnnt")?;
 let bounds = EncoderBounds {
     sample_rate: model.config.sample_rate as u32,
     hop_length: model.config.hop_length,
@@ -120,18 +130,18 @@ let opts = TranscribeOpts::default();
 let mut asr = Asr::assemble(splitter, |max_chunk| GigaAmTranscriber::new(model, opts, max_chunk))?;
 
 let result = asr.transcribe(&waveform, RunOptions { words: true, ..Default::default() })?;
-println!("{}", result.text);
+println!("{}", result.text());                              // the e2e head
+println!("{}", result.alternative("raw").unwrap().text);    // the raw head
 for chunk in &result.chunks {
-    for word in chunk.words.iter().flatten() {
+    for word in chunk.words() {
         println!("[{:.2} - {:.2}] {}", chunk.start_sec + word.start, chunk.start_sec + word.end, word.text);
     }
 }
 ```
 
-The head (CTC or RN-T) follows the weights revision. `TranscribeOpts` holds
-the structural choices — `beam_decode` and the SDPA scores budget
-`max_scores_mib` — while `RunOptions` (`words`, `segments`, `profile`) is a
-per-call switch, so one `Asr` serves every mode. `FireRedVadSplitter::builder()`
+`TranscribeOpts` holds the structural choices — `beam_decode` and the SDPA
+scores budget `max_scores_mib` — while `RunOptions` (`words`, `segments`,
+`profile`) is a per-call switch, so one `Asr` serves every mode. `FireRedVadSplitter::builder()`
 exposes the chunking knobs (`threshold`, `min_duration`, `max_duration`,
 `target_duration`, …); `SVOD_VAD_THRESHOLD` and `SVOD_VAD_TARGET_CHUNK_SECS`
 override the defaults from the environment. Swap in `FixedLengthSplitter` or
