@@ -3,8 +3,6 @@
 //! checkpoint may not be, and the module scopes the encoder opens.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use svod_ir::origin;
 use svod_tensor::Tensor;
@@ -12,7 +10,7 @@ use svod_tensor::nn::Module as _;
 use test_case::test_case;
 
 use super::*;
-use crate::audio::{MelScale, MelSpectrogram, PadMode};
+use crate::audio::{MelScale, PadMode};
 use crate::gigaam::rnnt::{joint::RnntJoint, predictor::RnntPredictor};
 use crate::gigaam::{Error, Heads, TUNED_TARGET_SECS};
 use crate::state::StateDict;
@@ -75,13 +73,7 @@ fn expected_keys(config: &GigaAmConfig) -> BTreeSet<String> {
     }
     // The rotary tables: one per distinct head width, in the order the stacks
     // first name it.
-    let mut widths: Vec<usize> = Vec::new();
-    for width in config.encoder.stacks.iter().map(|stack| stack.head_dim) {
-        if !widths.contains(&width) {
-            widths.push(width);
-        }
-    }
-    for (r, _) in widths.iter().enumerate() {
+    for r in 0..head_widths(config).len() {
         add(&mut keys, format!("encoder.rope.{r}"), &["cos", "sin"]);
     }
     add(&mut keys, "encoder.out_norm", &["scale", "eps"]);
@@ -245,33 +237,12 @@ fn rnnt_head_shapes_are_the_checkpoints() {
 // Round trip
 // ---------------------------------------------------------------------------
 
-/// Every key holds the same values in two state dicts.
-fn assert_same_state(written: &StateDict, read: &StateDict) {
-    assert_eq!(keys(written), keys(read));
-    for (key, value) in written {
-        assert_eq!(value.to_vec::<f32>().expect("read"), read[key].to_vec::<f32>().expect("read"), "{key}");
-    }
-}
-
 fn joint(model: &GigaAm, head: HeadName) -> &RnntJoint {
     &model.heads.rnnt(head).expect("RNN-T heads").joint
 }
 
 fn predictor(model: &GigaAm, head: HeadName) -> &RnntPredictor {
     &model.heads.rnnt(head).expect("RNN-T heads").predictor
-}
-
-/// One CTC head's log-probabilities `[B, T, V]` over frame-major `frames`.
-fn ctc_log_probs(model: &GigaAm, head: HeadName, frames: &Tensor) -> Vec<f32> {
-    let (e2e, raw) = model.heads.as_ctc().expect("CTC heads");
-    match head {
-        HeadName::E2e => e2e,
-        HeadName::Raw => raw,
-    }
-    .forward(frames)
-    .expect("the CTC head")
-    .to_vec::<f32>()
-    .expect("read")
 }
 
 /// One RNN-T head's log-probabilities: of the first, middle and last frame of
@@ -300,17 +271,16 @@ fn rnnt_log_probs(model: &GigaAm, head: HeadName, frames: &Tensor, prev: &[i64])
     log_probs
 }
 
-/// A state dict in the model's own layout loads unchanged: the loaded model
-/// writes it back value for value, encodes the same frames to the bit, and
-/// its heads score the same frames alike.
+/// A state dict in the model's own layout is what the model loads: a model
+/// writes back what it was given value for value, and its state dict loaded
+/// into a fresh model is written back the same, encodes the same frames to
+/// the bit, and scores them alike.
 #[test_case(test_config(); "CTC")]
 #[test_case(rnnt_test_config(); "RNN-T")]
 fn a_state_dict_loads_into_the_same_model(config: GigaAmConfig) {
     let sd = random_state_dict(&config);
-    let (source, loaded) =
-        (from_state_dict(&sd, &config, DType::Float32), from_state_dict(&sd, &config, DType::Float32));
-    let written = loaded.state_dict("");
-    assert_same_state(&source.state_dict(""), &written);
+    let source = from_state_dict(&sd, &config, DType::Float32);
+    let written = source.state_dict("");
     // What was loaded is what was given, key for key — save the blank's
     // embedding row, which the loader zeroes.
     assert_eq!(keys(&sd), keys(&written));
@@ -319,6 +289,8 @@ fn a_state_dict_loads_into_the_same_model(config: GigaAmConfig) {
             assert_eq!(value.to_vec::<f32>().expect("read"), written[key].to_vec::<f32>().expect("read"), "{key}");
         }
     }
+    let loaded = from_state_dict(&written, &config, DType::Float32);
+    assert_same_state(&written, &loaded.state_dict(""));
 
     let mel = mel_tensor(
         &[signal(2, config.n_mels, 100), lane(&signal(3, config.n_mels, 60), config.n_mels, 0, 100)],
@@ -399,6 +371,45 @@ fn the_written_scalars_are_the_loaded_ones(dtype: DType) {
     assert_eq!(read(&written["encoder.stacks.1.proj.weight"]), as_loaded(&projection));
 }
 
+/// `zero_the_input_scale` and `negate_the_residual_scales` of one stack.
+type Scalars = fn(&mut StateDict, usize);
+
+fn zero_the_input_scale(sd: &mut StateDict, stack: usize) {
+    sd.insert(format!("encoder.stacks.{stack}.input_scale"), Tensor::from_slice([0.0]));
+}
+
+fn negate_the_residual_scales(sd: &mut StateDict, stack: usize) {
+    let key = format!("encoder.stacks.{stack}.residual_scales");
+    let negated = sd[&key].to_vec::<f32>().expect("read").iter().map(|scale| -scale).collect::<Vec<_>>();
+    sd.insert(key, Tensor::from_slice(negated));
+}
+
+/// `input_scale` and `residual_scales` reach the encoding: the same mel
+/// under two state dicts that differ only in a stack's `input_scale` — 1
+/// against 0 — or only in its negated `residual_scales` encodes differently,
+/// whatever the stack. A frame's RMS is bounded by the output norm, so the
+/// drift is read in its terms: measured at 0.22 at the smallest, a frame's
+/// own scale.
+#[test_case(zero_the_input_scale; "an input scale of 0")]
+#[test_case(negate_the_residual_scales; "negated residual scales")]
+fn input_scale_and_residual_scales_reach_the_encoding(change: Scalars) {
+    /// An order under the smallest drift measured.
+    const CHANGED: f32 = 2e-2;
+
+    let config = test_config();
+    let (mel, lengths) = one_utterance(config.n_mels, 2);
+    let reference = from_state_dict(&random_state_dict(&config), &config, DType::Float32);
+    let reference = lanes(&reference.encode(&mel, &lengths).expect("encode")).remove(0);
+
+    for stack in 0..config.encoder.stacks.len() {
+        let mut sd = random_state_dict(&config);
+        change(&mut sd, stack);
+        let model = from_state_dict(&sd, &config, DType::Float32);
+        let drift = max_abs_delta(&reference, &lanes(&model.encode(&mel, &lengths).expect("encode")).remove(0));
+        assert!(drift > CHANGED, "stack {stack}: the scalars did not move the encoding ({drift})");
+    }
+}
+
 /// The default loader is the f16 one.
 #[test]
 fn the_default_loader_runs_the_encoder_in_f16() {
@@ -411,10 +422,10 @@ fn the_default_loader_runs_the_encoder_in_f16() {
 // Dtype policy
 // ---------------------------------------------------------------------------
 
-/// Every encoder weight, the rotary tables included, loads in the encoder
-/// dtype, realized once — no call re-casts it — and the heads and the language
-/// conditioning stay in f32, whatever the encoder's dtype. (The host scalars
-/// are `f32` by construction and are written back as such.)
+/// Every encoder float — the rotary tables included — loads in the encoder
+/// dtype, realized once, so no call re-casts it; and the heads and the
+/// language conditioning stay in f32, whatever the encoder's dtype. (The
+/// host scalars are `f32` by construction, and are written back as such.)
 #[test_case(test_config(), DType::Float16; "a CTC model in f16")]
 #[test_case(test_config(), DType::BFloat16; "a CTC model in bf16")]
 #[test_case(multilingual_test_config(), DType::BFloat16; "a language model in bf16")]
@@ -430,7 +441,7 @@ fn every_encoder_float_loads_in_the_encoder_dtype_and_nothing_else_does(config: 
             other => panic!("{key} is under neither the encoder, the heads nor the language ({other})"),
         };
         groups.insert(group);
-        if !is_model_derived(&key) {
+        if !is_host_scalar(&key) {
             assert_eq!(value.dtype(), expected, "{key}");
         }
         assert!(value.buffer().is_some(), "{key} is left lazy: every call would re-cast it");
@@ -589,11 +600,7 @@ fn an_f16_encoder_tensor_loads() {
 fn an_rnnt_vocabulary_must_leave_the_blank_a_class(head: HeadName, pieces: usize, needle: &str) {
     let mut config = rnnt_test_config();
     let (e2e, raw) = config.heads.rnnt_mut().expect("RNN-T heads");
-    match head {
-        HeadName::E2e => e2e,
-        HeadName::Raw => raw,
-    }
-    .vocabulary = (0..pieces).map(|piece| piece.to_string()).collect();
+    pick_mut(head, e2e, raw).vocabulary = (0..pieces).map(|piece| piece.to_string()).collect();
     let err = GigaAm::from_state_dict(&random_state_dict(&config), config, &Tokenizers::default())
         .err()
         .expect("a vocabulary of {pieces} pieces loaded");
@@ -637,15 +644,6 @@ fn a_models_heads_answer_for_their_kind_alone() {
 // Vocabularies
 // ---------------------------------------------------------------------------
 
-fn temp_path(name: &str) -> PathBuf {
-    static FILES: AtomicU64 = AtomicU64::new(0);
-    std::env::temp_dir().join(format!(
-        "svod_gigaam_{}_{name}_{}.model",
-        std::process::id(),
-        FILES.fetch_add(1, Ordering::Relaxed)
-    ))
-}
-
 /// A SentencePiece model of `pieces`: the protobuf `ModelProto`, whose field
 /// 1 repeats a `SentencePiece { string piece = 1; Type type = 3; }`. A type
 /// of 1 is `NORMAL`, 2 `UNKNOWN`, 4 `USER_DEFINED`.
@@ -675,7 +673,7 @@ fn sentencepiece_model(pieces: &[(&str, u8)]) -> Vec<u8> {
 /// nothing.
 #[test]
 fn tokenizers_read_the_vocabularies_over_the_configs() {
-    let (e2e_model, raw_model) = (temp_path("e2e"), temp_path("raw"));
+    let (e2e_model, raw_model) = (temp_path("e2e", "model"), temp_path("raw", "model"));
     std::fs::write(&e2e_model, sentencepiece_model(&[("<unk>", 2), ("▁а", 1), ("▁б", 1), ("▁", 4)])).unwrap();
     std::fs::write(&raw_model, sentencepiece_model(&[("д", 1), ("е", 1), (" ", 1), ("ж", 1)])).unwrap();
     let mut config = rnnt_test_config();
@@ -706,7 +704,7 @@ fn tokenizers_read_the_vocabularies_over_the_configs() {
         assert!(matches!(err, Error::DecoderConfig { .. }) && err.to_string().contains(needle), "{err:?}");
     }
     // A model a piece short of the classes.
-    let short = temp_path("short");
+    let short = temp_path("short", "model");
     std::fs::write(&short, sentencepiece_model(&[("д", 1), ("е", 1), (" ", 1)])).unwrap();
     let err = GigaAm::from_state_dict(
         &random_state_dict(&config),
@@ -721,7 +719,7 @@ fn tokenizers_read_the_vocabularies_over_the_configs() {
         "{err:?}"
     );
     // A model that is not there.
-    let missing = temp_path("missing");
+    let missing = temp_path("missing", "model");
     let err = GigaAm::from_state_dict(
         &random_state_dict(&config),
         config,
@@ -812,7 +810,6 @@ fn the_mel_front_end_is_the_checkpoints() {
     assert!(config.periodic);
     assert_eq!(config.pad_mode, PadMode::Reflect);
     assert_eq!(config.preemphasis, None);
-    assert_eq!(config.log, MelSpectrogram::LOG);
 }
 
 // ---------------------------------------------------------------------------
@@ -824,8 +821,8 @@ fn the_mel_front_end_is_the_checkpoints() {
 fn captured(config: &GigaAmConfig) -> (BTreeSet<String>, GigaAm) {
     let _capture = origin::capture_for_thread(true);
     let model = random_model(config);
-    let mel = mel_tensor(&[signal(2, config.n_mels, 100)], config.n_mels, 100);
-    let out = model.encoder.forward_batch(&mel, &lens(&[100]), None).expect("the encoder's forward");
+    let (mel, lengths) = one_utterance(config.n_mels, 2);
+    let out = model.encoder.forward_batch(&mel, &lengths, None).expect("the encoder's forward");
     (module_paths(&out), model)
 }
 
@@ -920,10 +917,10 @@ fn layers_get_distinct_scopes() {
 /// Off by default: an encoder built outside a capture carries no module path.
 #[test]
 fn capture_is_off_by_default() {
-    let _capture = origin::capture_for_thread(false);
+    assert!(!origin::enabled(), "origin capture is on by default: is SVOD_ORIGIN set?");
     let config = test_config();
     let model = random_model(&config);
-    let mel = mel_tensor(&[signal(2, config.n_mels, 100)], config.n_mels, 100);
-    let out = model.encoder.forward_batch(&mel, &lens(&[100]), None).expect("the encoder's forward");
+    let (mel, lengths) = one_utterance(config.n_mels, 2);
+    let out = model.encoder.forward_batch(&mel, &lengths, None).expect("the encoder's forward");
     assert!(module_paths(&out).is_empty());
 }

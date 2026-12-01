@@ -3,7 +3,7 @@
 //! run on the same head.
 
 use svod_arch::rnnt::{BatchBlockStep, BatchLabelStep, BlockTapes, LaneDecode, RnntDecoder, RnntOpts, TokenEmission};
-use svod_tensor::{PrepareConfig, Tensor};
+use svod_tensor::Tensor;
 use test_case::test_case;
 
 use super::*;
@@ -13,8 +13,6 @@ use crate::gigaam::rnnt::{
     joint::{CLASS_ALIGN, RnntJoint},
     predictor::RnntPredictor,
 };
-use crate::gigaam::{GigaAmEncoderJit, subsampled_len};
-use crate::jit::InputSpec;
 
 /// `[b, 1]` i64 token ids: the extremes (0, blank) plus a deterministic
 /// spread over the vocab.
@@ -29,20 +27,17 @@ fn token_ids(b: usize, num_classes: usize) -> Tensor {
     Tensor::from_slice(&ids).try_reshape([b as isize, 1]).expect("ids [b, 1]")
 }
 
-/// Uniform `[-0.5, 0.5)` f32 tensor, so logits and activations have both signs.
+/// A deterministic `[-0.5, 0.5)` f32 tensor of `shape`, so logits and
+/// activations have both signs.
 fn centered(shape: &[usize]) -> Tensor {
-    Tensor::rand(shape).expect("rand").try_sub(0.5f32).expect("shift")
+    let values = uniform(&format!("centered {shape:?}"), shape.iter().product());
+    Tensor::from_slice(values.iter().map(|value| 0.5 * value).collect::<Vec<_>>())
+        .try_reshape(shape.iter().map(|&d| d as isize))
+        .expect("the shape")
 }
 
 fn f32s(t: &Tensor) -> Vec<f32> {
     t.to_vec::<f32>().expect("read f32")
-}
-
-fn assert_close(a: &[f32], b: &[f32], tol: f32, what: &str) {
-    assert_eq!(a.len(), b.len(), "{what}: length");
-    for (i, (x, y)) in a.iter().zip(b).enumerate() {
-        assert!((x - y).abs() <= tol, "{what}[{i}]: {x} vs {y}");
-    }
 }
 
 // ─── Predictor: gather embedding ──────────────────────────────────────────
@@ -66,9 +61,10 @@ fn predictor_gather_embedding_matches_one_hot(b: usize, num_classes: usize, p: u
         |s: Tensor| s.try_permute(&[1, 0, 2]).unwrap().try_reshape([b as isize, 1, (layers * p) as isize]).unwrap();
 
     assert_eq!(g.dims().unwrap(), vec![b, 1, p]);
-    assert_close(&f32s(&g), &f32s(&top), 1e-6, "g");
-    assert_close(&f32s(&new_h), &f32s(&flat(ref_h)), 1e-6, "h");
-    assert_close(&f32s(&new_c), &f32s(&flat(ref_c)), 1e-6, "c");
+    for (what, (got, want)) in [("g", (&g, &top)), ("h", (&new_h, &flat(ref_h))), ("c", (&new_c, &flat(ref_c)))] {
+        let drift = max_abs_delta(&f32s(got), &f32s(want));
+        assert!(drift <= 1e-6, "{what}: the gather embedding's {what} is {drift} from the one-hot reference's");
+    }
 }
 
 // ─── Joint: padded class axis ─────────────────────────────────────────────
@@ -104,7 +100,8 @@ fn padded_joint_argmax_matches_unpadded(num_classes: usize, w: usize) {
     let logp = joint.forward(&enc, &g).expect("log-probs");
     let logp_pad = padded.forward(&enc, &g).expect("padded log-probs");
     assert_eq!(logp_pad.dims().unwrap(), vec![B, w, num_classes]);
-    assert_close(&f32s(&logp_pad), &f32s(&logp), 1e-5, "log_softmax");
+    let drift = max_abs_delta(&f32s(&logp_pad), &f32s(&logp));
+    assert!(drift <= 1e-5, "log_softmax: the padded joint's log-probs are not the plain joint's ({drift})");
 }
 
 // ─── Fixtures ─────────────────────────────────────────────────────────────
@@ -129,29 +126,13 @@ struct Staged {
 }
 
 fn staged(model: &GigaAm, mel_frames: [usize; 2]) -> Staged {
-    let (n_mels, d) = (model.config.n_mels, model.config.d_model);
+    let n_mels = model.config.n_mels;
     let signals = [signal(2, n_mels, mel_frames[0]), signal(3, n_mels, mel_frames[1])];
     let rows = [signals[0].clone(), lane(&signals[1], n_mels, 0, mel_frames[0])];
     let valid = [subsampled_len(3, mel_frames[0]), subsampled_len(3, mel_frames[1])];
 
-    let mut jit = GigaAmEncoderJit::new(model.clone());
-    jit.prepare_with_config(
-        InputSpec::f32(&[2, n_mels, mel_frames[0]]).device_local(),
-        InputSpec::i32(&[2]),
-        &PrepareConfig::device_local(),
-    )
-    .expect("prepare the encoder");
-    let mel: Vec<f32> = rows.iter().flatten().copied().collect();
-    jit.mel_mut().expect("the mel slot").copyin(bytemuck::cast_slice(&mel)).expect("copy the mel in");
-    jit.lengths_host_write::<i32>()
-        .expect("the lengths slot")
-        .copy_from(&mel_frames.map(|frames| frames as i32))
-        .expect("the lengths");
-    jit.execute().expect("execute");
-
-    let frames = jit.frames_to_vec::<f32>().expect("read the frames");
-    assert_eq!(jit.frames_shape().expect("the frames' shape"), vec![2, valid[0], d]);
-    let rows = (0..2).map(|lane| frames[lane * valid[0] * d..][..valid[0] * d].to_vec()).collect();
+    let mut jit = prepared_encoder_jit(model, 2, mel_frames[0]);
+    let rows = run_encoder_jit(&mut jit, &rows, &mel_frames);
     Staged { jit, rows, valid }
 }
 
@@ -184,7 +165,7 @@ fn decode_with<const W: usize>(dec: &RnntDecoder, staged: &Staged, head: &RnntHe
 /// align with: it reduces over the padded class axis only, and its tape never
 /// carries a padded class.
 #[test]
-#[ignore = "heavy: an encoder JIT and the block JIT (16 steps of predictor and joint)"]
+#[ignore = "heavy: an encoder JIT and the block JIT (16 steps of predictor and joint), ~3 s in release"]
 fn the_block_plan_reduces_over_padded_classes_only() {
     const CLASSES: usize = 17;
     const PADDED: usize = CLASSES.div_ceil(CLASS_ALIGN) * CLASS_ALIGN;
@@ -396,7 +377,7 @@ fn longest_run(values: &[usize], value: usize) -> usize {
 /// than the float noise a projection kernel and a host loop differ by.
 #[test_case(false; "dense with tokens")]
 #[test_case(true; "sparse, long blank runs")]
-#[ignore = "heavy: an encoder JIT and eight block JITs per case (four windows, two heads)"]
+#[ignore = "heavy: an encoder JIT and eight block JITs per case (four windows, two heads), ~9-12 s in release per case"]
 fn the_block_decode_is_window_invariant_and_matches_the_eager_loop(sparse: bool) {
     /// Measured: 1.9e-3 dense, 2.0e-4 sparse — the float noise is 1e-6.
     const MARGIN: f32 = 1e-4;
@@ -447,10 +428,11 @@ fn the_block_decode_is_window_invariant_and_matches_the_eager_loop(sparse: bool)
 /// A frame emits at most `max_symbols_per_step` tokens: a joint that never
 /// gives the blank makes every frame emit exactly that many — the eager loop
 /// agrees — for any cap and any window.
+#[test_case(10, DECODE_WINDOW; "the default ten a frame, W=4")]
 #[test_case(1, 1; "one a frame, W=1")]
 #[test_case(3, DECODE_WINDOW; "three a frame, W=4")]
 #[test_case(2, 8; "two a frame, W=8")]
-#[ignore = "heavy: an encoder JIT and a block JIT per case"]
+#[ignore = "heavy: an encoder JIT and a block JIT per case, 3-5 s in release per case"]
 fn max_symbols_per_step_caps_a_frame(max_symbols: usize, w: usize) {
     let (model, staged) = decoding_fixture(false);
     let mut head = RnntHead::empty(model.config.d_model, RNNT_HIDDEN, 1, RNNT_HIDDEN, RNNT_CLASSES);
@@ -485,7 +467,7 @@ fn max_symbols_per_step_caps_a_frame(max_symbols: usize, w: usize) {
 /// `reset()` returns it to the cold start, so a second wave replays the first
 /// tape for tape.
 #[test]
-#[ignore = "heavy: an encoder JIT at the config's frame bound and a block JIT over three waves"]
+#[ignore = "heavy: an encoder JIT at the config's frame bound and a block JIT over three waves, ~2 s in release"]
 fn the_block_state_recycles_across_blocks_and_resets() {
     let config = rnnt_test_config();
     let (frames, shorter) = (config.max_encoder_frames, config.max_encoder_frames - 5);
@@ -515,7 +497,7 @@ fn the_block_state_recycles_across_blocks_and_resets() {
 /// does alone; and the decoder's own reset makes the next decode over both
 /// lanes the eager loop's.
 #[test]
-#[ignore = "heavy: an encoder JIT and a block JIT"]
+#[ignore = "heavy: an encoder JIT and a block JIT, ~5 s in release"]
 fn a_lane_without_frames_decodes_to_nothing() {
     let (model, staged) = decoding_fixture(false);
     let dec = decoder(&model, HeadName::Raw);
@@ -541,7 +523,7 @@ fn a_lane_without_frames_decodes_to_nothing() {
 /// frames read back: a decode over rows staged from the host is a decode over
 /// the encoder plan's own output.
 #[test]
-#[ignore = "heavy: an encoder JIT and two block JITs"]
+#[ignore = "heavy: an encoder JIT and two block JITs, ~3 s in release"]
 fn bind_rows_stages_every_lane() {
     let (model, staged) = decoding_fixture(false);
     for name in HeadName::ALL {

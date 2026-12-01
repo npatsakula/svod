@@ -18,7 +18,7 @@ use svod_dtype::DType;
 use svod_tensor::Tensor;
 use svod_tensor::jit::InputSpec;
 
-use super::{lens, on_a_device};
+use super::{lens, on_a_device, pick};
 use crate::gigaam::ctc::GigaAmCtcJit;
 use crate::gigaam::rnnt::RnntBlockBackend;
 use crate::gigaam::{
@@ -214,11 +214,6 @@ fn projections(model: &GigaAm, mel: &Tensor, frames: usize) -> Vec<(HeadName, Te
             (head, lane(projected))
         })
         .collect()
-}
-
-/// One of a pair by head name.
-fn pick<'a, T>(head: HeadName, e2e: &'a T, raw: &'a T) -> &'a T {
-    if head == HeadName::E2e { e2e } else { raw }
 }
 
 /// A stage's name as a test reports it, under its language where it has one.

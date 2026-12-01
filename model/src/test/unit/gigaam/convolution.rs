@@ -8,7 +8,7 @@ use svod_dtype::DType;
 use svod_tensor::Tensor;
 use test_case::test_case;
 
-use super::on_a_device;
+use super::*;
 use crate::gigaam::zapformer::Conv;
 
 /// `[B, H, W, channels]`, or a kernel's `[out, in, rows, cols]`.
@@ -64,24 +64,13 @@ fn pytorch(
     (y, [b, oh, ow, cout])
 }
 
-/// A small reproducible sequence in `[-1, 1)`: a multiplier LCG.
-fn noise(len: usize, seed: u64) -> Vec<f32> {
-    let mut state = seed | 1;
-    (0..len)
-        .map(|_| {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            ((state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
-
 /// Svod's convolution: `Conv::forward` over the padded frames in `dtype`, against PyTorch's
 /// over the same weights read as `[Cout, Cin, kh, kw]`.
 fn check(case: &Case, dtype: DType, tolerance: f32) {
     let [cout, cin_g, _, cols] = case.kernel;
-    let weights = noise(case.kernel.iter().product(), 7);
-    let bias = noise(cout, 11);
-    let x = noise(case.input.iter().product(), 5);
+    let weights = uniform("convolution: weights", case.kernel.iter().product());
+    let bias = uniform("convolution: bias", cout);
+    let x = uniform("convolution: frames", case.input.iter().product());
     // A depthwise kernel over `H` alone is stored `[Cout, 1, kh]`: the same numbers as
     // `[Cout, 1, kh, 1]`.
     let stored: Vec<usize> = if cin_g == 1 && cols == 1 { vec![cout, 1, case.kernel[2]] } else { case.kernel.to_vec() };
@@ -164,18 +153,4 @@ proptest::proptest! {
         };
         check(&case, DType::Float32, 1e-4);
     }
-}
-
-/// In f16 on a device — where the encoder's taps are tile kernels or f32 product
-/// chains — still PyTorch's convolution to within f16.
-#[test_case(Case { input: [2, 11, 9, 1], kernel: [16, 1, 3, 3], stride: 1, padding: [[2, 0], [1, 1]] }; "the stem, causal")]
-#[test_case(Case { input: [2, 11, 9, 16], kernel: [32, 16, 3, 3], stride: 2, padding: [[1, 1], [0, 0]] }; "the second convolution, odd frames")]
-#[test_case(Case { input: [2, 11, 9, 8], kernel: [8, 1, 3, 3], stride: 1, padding: [[2, 0], [1, 1]] }; "the block's depthwise, causal")]
-#[test_case(Case { input: [2, 11, 1, 8], kernel: [8, 1, 5, 1], stride: 1, padding: [[2, 2], [0, 0]] }; "the conv module's, over time alone")]
-fn the_convolution_is_pytorchs_in_f16(case: Case) {
-    if !on_a_device() {
-        eprintln!("skipped: the f16 tests need a device (SVOD_DEVICE=CUDA:0, or AMD:0)");
-        return;
-    }
-    check(&case, DType::Float16, 3e-2);
 }

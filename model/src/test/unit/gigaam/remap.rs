@@ -49,18 +49,7 @@ fn featurizer_keys() -> [String; 2] {
 /// the stacks' head widths and layer counts matter to the keys.
 fn config_of_widths(widths: &[usize]) -> GigaAmConfig {
     let mut config = test_config();
-    config.encoder.stacks = widths
-        .iter()
-        .map(|&head_dim| StackConfig {
-            downsample: 1,
-            dim: 32,
-            layers: 1,
-            heads: 2,
-            head_dim,
-            ffn_multiple: 4,
-            conv_kernel: 0,
-        })
-        .collect();
+    config.encoder.stacks = widths.iter().map(|&head_dim| StackConfig { head_dim, ..stack(1, 1, 0) }).collect();
     config
 }
 
@@ -240,18 +229,6 @@ fn an_empty_checkpoint_is_empty() {
 // A whole checkpoint
 // ---------------------------------------------------------------------------
 
-/// The head widths of the config's stacks, each once, in the order the stacks
-/// first name them: the model's rotary tables are keyed by this index.
-fn head_widths(config: &GigaAmConfig) -> Vec<usize> {
-    let mut widths = Vec::new();
-    for width in config.encoder.stacks.iter().map(|stack| stack.head_dim) {
-        if !widths.contains(&width) {
-            widths.push(width);
-        }
-    }
-    widths
-}
-
 /// The layers before stack `s`, counted over every stack: the checkpoint's
 /// FiLM keys are such indices.
 fn layer_before(config: &GigaAmConfig, s: usize) -> usize {
@@ -312,15 +289,6 @@ fn checkpoint_of(own: &StateDict, config: &GigaAmConfig) -> StateDict {
     checkpoint
 }
 
-/// Every key holds the same values in two state dicts.
-fn assert_same_state(a: &StateDict, b: &StateDict) {
-    assert_eq!(a.keys().collect::<BTreeSet<_>>(), b.keys().collect::<BTreeSet<_>>());
-    let read = |value: &Tensor| value.cast(DType::Float32).to_vec::<f32>().expect("read");
-    for (key, value) in a {
-        assert_eq!(read(value), read(&b[key]), "{key}");
-    }
-}
-
 /// A checkpoint laid out as the v4 checkpoints are — the `model.` prefix, the
 /// redundant nesting, the derived tensors — loads to exactly the state a
 /// dict in the model's own layout loads to, its rotary tables included.
@@ -368,8 +336,8 @@ fn a_checkpoints_rotary_tables_are_loaded() {
         );
     }
 
-    let mel = mel_tensor(&[signal(2, config.n_mels, 100)], config.n_mels, 100);
-    let encode = |model: &GigaAm| lanes(&model.encode(&mel, &lens(&[100])).expect("encode")).remove(0);
+    let (mel, lengths) = one_utterance(config.n_mels, 2);
+    let encode = |model: &GigaAm| lanes(&model.encode(&mel, &lengths).expect("encode")).remove(0);
     let drift = max_abs_delta(&encode(&from_checkpoint), &encode(&derived));
     // Measured: 6e-3, and no more at higher amplitudes — the attention's share
     // of a frame on these weights. The floor leaves it six times over.

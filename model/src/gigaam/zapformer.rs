@@ -480,7 +480,7 @@ impl Layer {
 }
 
 /// `h·(1 + γ) + β` with `γ, β` the language embedding's projection for one layer.
-fn film(h: &Tensor, projection: &Linear, embedding: &Tensor) -> Result<Tensor> {
+pub(crate) fn film(h: &Tensor, projection: &Linear, embedding: &Tensor) -> Result<Tensor> {
     let width = h.dim_const(2)?;
     let gamma_beta = scoped("film", || -> Result<Tensor> {
         Ok(project(&embedding.cast(h.dtype()), projection)?.try_unsqueeze(1)?)
@@ -531,7 +531,7 @@ pub(crate) struct Stack {
 }
 
 impl Stack {
-    fn empty(
+    pub(crate) fn empty(
         config: &StackConfig,
         embed_dim: usize,
         activation: Activation,
@@ -556,7 +556,7 @@ impl Stack {
     }
 
     /// The stack over `x [B, T', E·ds]` under `lens [B]` valid frames at its rate.
-    fn forward(
+    pub(crate) fn forward(
         &self,
         x: &Tensor,
         rope: &(Tensor, Tensor),

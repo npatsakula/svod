@@ -140,32 +140,23 @@ pub(super) fn window(seed: u64, samples: usize) -> Vec<f32> {
     type Partials = [(f32, f32, f32); 10];
 
     let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(12_345);
-    // splitmix64: a hash's worth of scrambling per draw.
-    let mut draw = move || {
-        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
-        z
-    };
-    let syllable = |draw: &mut dyn FnMut() -> u64| -> Partials {
+    let syllable = |state: &mut u64| -> Partials {
         let mut partials: Partials = [(0.0, 0.0, 0.0); 10];
         for (k, partial) in partials.iter_mut().enumerate() {
-            let frequency = 120.0 + (draw() % 3600) as f32;
-            let amplitude = ((draw() >> 40) as f32 / (1u32 << 24) as f32 - 0.5) / (k as f32 + 1.0).powf(0.6);
-            let phase = (draw() % 6283) as f32 / 1000.0;
+            let frequency = 120.0 + (next_u64(state) % 3600) as f32;
+            let amplitude = ((next_u64(state) >> 40) as f32 / (1u32 << 24) as f32 - 0.5) / (k as f32 + 1.0).powf(0.6);
+            let phase = (next_u64(state) % 6283) as f32 / 1000.0;
             *partial = (frequency, amplitude, phase);
         }
         partials
     };
-    let mut partials = syllable(&mut draw);
-    let mut noise = (seed as u32).wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+    let mut partials = syllable(&mut state);
+    let mut noise = key_stream("window noise", seed);
 
     (0..samples)
         .map(|i| {
             if i > 0 && i % SYLLABLE == 0 {
-                partials = syllable(&mut draw);
+                partials = syllable(&mut state);
             }
             let (t, phase) = (i as f32 / RATE as f32, (i % SYLLABLE) as f32 / SYLLABLE as f32);
             let envelope = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * phase).cos();
@@ -175,8 +166,8 @@ pub(super) fn window(seed: u64, samples: usize) -> Vec<f32> {
                     amplitude * (2.0 * std::f32::consts::PI * frequency * t + phase).sin()
                 })
                 .sum::<f32>();
-            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            2.5 * envelope * voiced + 0.05 * ((noise >> 8) as f32 / (1u32 << 24) as f32 - 0.5)
+            // A floor of noise in `[-0.025, 0.025)`, under the voiced partials.
+            2.5 * envelope * voiced + 0.025 * next_signed_unit(&mut noise) as f32
         })
         .collect()
 }
@@ -184,9 +175,9 @@ pub(super) fn window(seed: u64, samples: usize) -> Vec<f32> {
 /// The windows the tests transcribe: ragged, from 0.6 s to 1.05 s, picked for
 /// decodes with words to separate — both heads of the RNN-T model, the raw
 /// one of the CTC model — and no decision near a tie: the smallest winning
-/// margin over them is 4.8e-4 (RNN-T) and 1.2e-3 (CTC).
+/// margin over them is 9.7e-4 (RNN-T) and 6.4e-4 (CTC).
 pub(super) fn windows() -> Vec<Vec<f32>> {
-    [(1, RATE / 2 + 1234), (3, 3 * RATE / 4 + 321), (6, RATE), (8, RATE + 777)]
+    [(3, RATE / 2 + 1234), (27, 3 * RATE / 4 + 321), (51, RATE), (47, RATE + 777)]
         .map(|(seed, samples)| window(seed, samples))
         .to_vec()
 }
@@ -245,15 +236,7 @@ pub(super) fn eager_decode(model: &GigaAm, wave: &[f32]) -> EagerDecode {
     let decode = |name: HeadName| -> (Track, f32) {
         match &model.heads {
             Heads::Ctc { .. } => {
-                let (e2e, raw) = model.heads.as_ctc().expect("CTC heads");
-                let log_probs = match name {
-                    HeadName::E2e => e2e,
-                    HeadName::Raw => raw,
-                }
-                .forward(&encoded.try_transpose(1, 2).expect("[B, T, d]"))
-                .expect("the CTC head")
-                .to_vec::<f32>()
-                .expect("read the log-probs");
+                let log_probs = ctc_log_probs(model, name, &encoded.try_transpose(1, 2).expect("[B, T, d]"));
                 let mut dec = model.config.heads.decoder(name).expect("a CTC head's decoder").clone();
                 let margin = log_probs
                     .chunks_exact(dec.total_vocab())
@@ -310,12 +293,7 @@ fn assert_words_inside(what: &str, words: &[Word], seconds: f32) {
 /// under the greedy one — and the conditioning's tag reported. Under the
 /// greedy decoders without a tag, some transcripts spell several words of
 /// several lengths, so the word times are not one word's.
-#[test_case(ctc_decoding_model, false, None; "CTC, greedy")]
-#[test_case(ctc_decoding_model, true, None; "CTC, beam")]
-#[test_case(dense_rnnt, false, None; "RNN-T")]
-#[test_case(language_decoding, false, Some("auto"); "RNN-T with a language")]
-#[ignore = "heavy: the transcriber's JITs"]
-fn every_window_decodes_under_both_heads(model: fn() -> GigaAm, beam: bool, language: Option<&str>) {
+fn assert_every_window_decodes(model: fn() -> GigaAm, beam: bool, language: Option<&str>) {
     let model = match language {
         Some(tag) => model().with_language(tag).expect("a model with language conditioning"),
         None => model(),
@@ -349,15 +327,29 @@ fn every_window_decodes_under_both_heads(model: fn() -> GigaAm, beam: bool, lang
     }
 }
 
+#[test_case(ctc_decoding_model, false, None; "CTC, greedy")]
+#[test_case(ctc_decoding_model, true, None; "CTC, beam")]
+fn every_window_decodes_under_both_heads(model: fn() -> GigaAm, beam: bool, language: Option<&str>) {
+    assert_every_window_decodes(model, beam, language);
+}
+
+/// The RNN-T heads', over a block JIT per head.
+#[test_case(dense_rnnt, false, None; "RNN-T")]
+#[test_case(language_decoding, false, Some("auto"); "RNN-T with a language")]
+#[ignore = "heavy: the transcriber's encoder JIT and a block JIT per head, ~3-4 s in release per case"]
+fn every_window_decodes_under_both_heads_rnnt(model: fn() -> GigaAm, beam: bool, language: Option<&str>) {
+    assert_every_window_decodes(model, beam, language);
+}
+
 /// A batch of ragged windows decodes to what each window decodes alone — and
 /// both to what the eager pipeline decodes: the same words at the same times.
 /// The fixtures' smallest winning margin is asserted too, so that no argmax
 /// can turn on the noise between a batched and a lone encoder.
 #[test_case(ctc_decoding_model; "CTC")]
 #[test_case(dense_rnnt; "RNN-T")]
-#[ignore = "heavy: the transcriber's JITs, and an eager decode of every window"]
+#[ignore = "heavy: the transcriber's JITs and an eager decode of every window, ~3 s in release for CTC, ~13-18 s for RNN-T"]
 fn a_batch_of_ragged_windows_decodes_like_each_window_alone(model: fn() -> GigaAm) {
-    // Measured over the windows: 4.8e-4 at the smallest. A batched encoder
+    // Measured over the windows: 9.7e-4 at the smallest. A batched encoder
     // drifts from a lone one by 1e-7.
     const MARGIN: f32 = 2e-4;
     let model = model();
@@ -396,10 +388,7 @@ fn a_batch_of_ragged_windows_decodes_like_each_window_alone(model: fn() -> GigaA
 /// The sizing a pipeline hands the transcriber: a window past the capacity
 /// is refused with both lengths named, an empty batch decodes nothing, and
 /// the profile names the stages.
-#[test_case(ctc_decoding_model, "ctc_head"; "CTC")]
-#[test_case(dense_rnnt, "encoder"; "RNN-T")]
-#[ignore = "heavy: the transcriber's JITs"]
-fn the_transcriber_is_sized_by_its_splitter(model: fn() -> GigaAm, stage: &str) {
+fn assert_sized_by_its_splitter(model: fn() -> GigaAm, stage: &str) {
     let model = model();
     let config = model.config.clone();
     let mut transcriber = transcriber(model, RATE, false);
@@ -437,4 +426,50 @@ fn the_transcriber_is_sized_by_its_splitter(model: fn() -> GigaAm, stage: &str) 
     assert_eq!(decodes.len(), 1);
     assert_eq!(decodes[0].text(), "");
     assert_eq!(decodes[0].words(), &[]);
+}
+
+#[test_case(ctc_decoding_model, "ctc_head"; "CTC")]
+fn the_transcriber_is_sized_by_its_splitter(model: fn() -> GigaAm, stage: &str) {
+    assert_sized_by_its_splitter(model, stage);
+}
+
+/// The RNN-T heads', two block JITs on top of the encoder's.
+#[test_case(dense_rnnt, "encoder"; "RNN-T")]
+#[ignore = "heavy: the transcriber's encoder JIT and two block JITs, ~3 s in release"]
+fn the_transcriber_is_sized_by_its_splitter_rnnt(model: fn() -> GigaAm, stage: &str) {
+    assert_sized_by_its_splitter(model, stage);
+}
+
+/// A partial last batch: three windows through a transcriber batching two —
+/// the config's `max_batch_size` — so the third crosses the JITs alone in
+/// the last batch, with its batch's other lane idle; it decodes as it does
+/// through a transcriber handed it alone.
+fn assert_partial_last_batch(model: fn() -> GigaAm) {
+    let model = model();
+    let windows = &windows()[..3];
+    let mut transcriber = transcriber(model, RATE, false);
+    assert_eq!(transcriber.max_batch(), 2, "a batch of two, and a partial one of one");
+    let (batch, _) = transcriber.transcribe_windows(&as_slices(windows), RunOptions::default()).expect("transcribe");
+    assert_eq!(batch.len(), windows.len());
+    for (decode, wave) in batch.iter().zip(windows) {
+        let (mut alone, _) =
+            transcriber.transcribe_windows(&[wave.as_slice()], RunOptions::default()).expect("transcribe");
+        assert_eq!(
+            tracks(&alone.remove(0)),
+            tracks(decode),
+            "a window decoded alone came out differently from its batch"
+        );
+    }
+}
+
+#[test_case(ctc_decoding_model; "CTC")]
+fn a_partial_last_batch_decodes_like_the_window_alone(model: fn() -> GigaAm) {
+    assert_partial_last_batch(model);
+}
+
+/// The RNN-T heads', two block JITs on top of the encoder's.
+#[test_case(dense_rnnt; "RNN-T")]
+#[ignore = "heavy: the transcriber's encoder JIT and two block JITs, ~4 s in release"]
+fn a_partial_last_batch_decodes_like_the_window_alone_rnnt(model: fn() -> GigaAm) {
+    assert_partial_last_batch(model);
 }

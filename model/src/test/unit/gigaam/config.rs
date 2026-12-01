@@ -3,12 +3,12 @@
 //! conditioning, and every configuration the loader refuses.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 use svod_arch::ctc::CtcDecoder;
 use test_case::test_case;
 
+use super::temp_path;
 use crate::gigaam::{
     Activation, Error, FrontendConfig, GigaAmConfig, HeadName, LanguageConfig, StackConfig, subsampled_len,
 };
@@ -24,17 +24,13 @@ fn fixture_json(name: &str) -> Value {
     serde_json::from_str(&text).unwrap()
 }
 
-/// A counter, so parallel tests never share a temp file.
-static FILES: AtomicU64 = AtomicU64::new(0);
-
 /// Parse `json` the way a checkpoint is parsed: written to a file first.
 fn parse(json: &Value) -> Result<GigaAmConfig, Error> {
     parse_text(&json.to_string())
 }
 
 fn parse_text(json: &str) -> Result<GigaAmConfig, Error> {
-    let file = FILES.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("svod_gigaam_{}_{file}.json", std::process::id()));
+    let path = temp_path("config", "json");
     std::fs::write(&path, json).unwrap();
     let config = GigaAmConfig::from_json(&path);
     let _ = std::fs::remove_file(&path);

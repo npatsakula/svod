@@ -2,11 +2,8 @@
 //! symbolic variable left, frames that are the eager encoding's, and batch
 //! isolation holding through it.
 
-use svod_tensor::PrepareConfig;
-
 use super::*;
-use crate::gigaam::{GigaAmEncoderJit, subsampled_len};
-use crate::jit::InputSpec;
+use crate::gigaam::subsampled_len;
 
 /// How far a JIT's frames may drift from the eager encoding's, or one lane
 /// arrangement's from another's.
@@ -20,48 +17,6 @@ const JIT_DRIFT: f32 = 1e-4;
 /// The mel frames the JIT is prepared for: a power of two, past the signals.
 const CAPACITY: usize = 128;
 
-/// The encoder frames a prepared JIT yields a lane.
-const JIT_FRAMES: usize = CAPACITY / 4;
-
-/// The encoder JIT of `model`, prepared for two lanes of [`CAPACITY`] mel
-/// frames, its output device-local.
-fn prepared(model: &GigaAm) -> GigaAmEncoderJit {
-    let mut jit = GigaAmEncoderJit::new(model.clone());
-    jit.prepare_with_config(
-        InputSpec::f32(&[2, model.config.n_mels, CAPACITY]).device_local(),
-        InputSpec::i32(&[2]),
-        &PrepareConfig::device_local(),
-    )
-    .expect("prepare");
-    jit
-}
-
-/// Run `jit` over the lanes `rows` — `[n_mels, CAPACITY]` each, at most two,
-/// the slots past them empty and counted as no frames — and read its frames
-/// per lane, `[frame * d_model + channel]`.
-fn run(jit: &mut GigaAmEncoderJit, config: &GigaAmConfig, rows: &[Vec<f32>], lengths: &[usize]) -> Vec<Vec<f32>> {
-    let (n_mels, d) = (config.n_mels, config.d_model);
-    assert!(rows.len() <= 2 && rows.len() == lengths.len());
-    let mut mel = vec![0.0; 2 * n_mels * CAPACITY];
-    for (slot, row) in rows.iter().enumerate() {
-        assert_eq!(row.len(), n_mels * CAPACITY, "a lane's rows are padded to the capacity");
-        mel[slot * n_mels * CAPACITY..][..n_mels * CAPACITY].copy_from_slice(row);
-    }
-    jit.mel_mut().expect("the mel slot").copyin(bytemuck::cast_slice(&mel)).expect("copy the mel in");
-    let mut lengths_slot = jit.lengths_host_write::<i32>().expect("the lengths slot");
-    lengths_slot.as_mut_slice().fill(0);
-    for (dst, &len) in lengths_slot.as_mut_slice().iter_mut().zip(lengths) {
-        *dst = len as i32;
-    }
-    drop(lengths_slot);
-    jit.execute().expect("execute");
-
-    let frames = jit.frames_to_vec::<f32>().expect("read the frames");
-    assert_eq!(jit.frames_shape().expect("the frames' shape"), vec![2, JIT_FRAMES, d]);
-    assert_eq!(frames.len(), 2 * JIT_FRAMES * d);
-    (0..2).map(|slot| frames[slot * JIT_FRAMES * d..][..JIT_FRAMES * d].to_vec()).collect()
-}
-
 /// The prepared JIT's frames are the eager encoding's — frame-major, in f32
 /// whatever the encoder computes in — over the valid frames, and finite past
 /// a length.
@@ -74,8 +29,8 @@ fn the_jits_frames_are_the_eager_encodings() {
     let lengths = [SIGNALS[0], SIGNALS[1]];
     let eager = encode(&model, &rows, &lengths, CAPACITY);
 
-    let mut jit = prepared(&model);
-    let frames = run(&mut jit, &config, &rows, &lengths);
+    let mut jit = prepared_encoder_jit(&model, 2, CAPACITY);
+    let frames = run_encoder_jit(&mut jit, &rows, &lengths);
     for (slot, (&len, lane)) in lengths.iter().zip(&frames).enumerate() {
         let valid = config.d_model * subsampled_len(3, len);
         let drift = max_abs_delta(&lane[..valid], &eager[slot][..valid]);
@@ -92,16 +47,15 @@ fn the_jits_frames_are_the_eager_encodings() {
 /// frames leaves its neighbour's alone; and what a lane's mel holds past its
 /// length never reaches its valid frames.
 #[test]
-#[ignore = "heavy: a JIT prepare and nine executions"]
 fn batch_isolation_holds_through_the_jit() {
     let config = test_config();
     let model = random_model(&config);
     let n_mels = config.n_mels;
     let (lengths, rows): (Vec<usize>, Vec<Vec<f32>>) =
         (0..SIGNALS.len()).map(|which| (SIGNALS[which], lane(&signal_of(which, n_mels), n_mels, 0, CAPACITY))).unzip();
-    let mut jit = prepared(&model);
+    let mut jit = prepared_encoder_jit(&model, 2, CAPACITY);
     let alone: Vec<Vec<f32>> = (0..rows.len())
-        .map(|which| run(&mut jit, &config, &[rows[which].clone()], &[lengths[which]]).remove(0))
+        .map(|which| run_encoder_jit(&mut jit, &[rows[which].clone()], &[lengths[which]]).remove(0))
         .collect();
     let valid = |which: usize| config.d_model * subsampled_len(3, lengths[which]);
     let assert_same = |what: &str, which: usize, lane: &[f32]| {
@@ -115,9 +69,8 @@ fn batch_isolation_holds_through_the_jit() {
         ([2, 0], "nine frames beside a long lane"),
         ([1, 2], "the two short lanes"),
     ] {
-        let batch = run(
+        let batch = run_encoder_jit(
             &mut jit,
-            &config,
             &[rows[slots[0]].clone(), rows[slots[1]].clone()],
             &[lengths[slots[0]], lengths[slots[1]]],
         );
@@ -134,17 +87,13 @@ fn batch_isolation_holds_through_the_jit() {
         ("a signal", rows[1].clone()),
         ("a large constant", vec![1.0e3; n_mels * CAPACITY]),
     ] {
-        let batch = run(&mut jit, &config, &[rows[0].clone(), idle], &[lengths[0], 0]);
+        let batch = run_encoder_jit(&mut jit, &[rows[0].clone(), idle], &[lengths[0], 0]);
         assert_same(&format!("a lane without frames, holding {what}, beside a long one"), 0, &batch[0]);
         assert!(batch[1].iter().all(|value| value.is_finite()), "a lane without frames: a non-finite frame");
     }
     // The short lane's valid frames, then another signal where its padding is.
-    let mut padded = rows[1].clone();
-    let other = signal(9, n_mels, CAPACITY);
-    for (mel, row) in padded.chunks_mut(CAPACITY).enumerate() {
-        row[lengths[1]..].copy_from_slice(&other[mel * CAPACITY + lengths[1]..][..CAPACITY - lengths[1]]);
-    }
-    let batch = run(&mut jit, &config, &[rows[0].clone(), padded], &[lengths[0], lengths[1]]);
+    let padded = short_lane_padded(n_mels, CAPACITY, Padding::Signal);
+    let batch = run_encoder_jit(&mut jit, &[rows[0].clone(), padded], &[lengths[0], lengths[1]]);
     assert_same("a lane whose padding holds another signal", 1, &batch[1]);
 }
 
@@ -153,10 +102,9 @@ fn batch_isolation_holds_through_the_jit() {
 /// which lets the schedule heuristics pick their tilings and a graph capture
 /// collapse the dispatch to one doorbell.
 #[test]
-#[ignore = "heavy: a JIT prepare"]
 fn the_const_shape_jit_has_no_symbolic_vars() {
     let model = random_model(&test_config());
-    let mut jit = prepared(&model);
+    let mut jit = prepared_encoder_jit(&model, 2, CAPACITY);
     let kernels = jit.prepared_kernels().expect("the kernels");
     assert!(!kernels.is_empty(), "no kernel for the const-shape encoder");
     for kernel in &kernels {
@@ -175,7 +123,6 @@ fn the_const_shape_jit_has_no_symbolic_vars() {
 /// An f16 encoder's JIT still outputs f32 frames: they are its own eager
 /// frames to the bit, and the f32 encoder's within the f16 drift.
 #[test]
-#[ignore = "heavy: a JIT prepare"]
 fn an_f16_encoder_jit_outputs_f32_frames() {
     let config = test_config();
     let n_mels = config.n_mels;
@@ -186,8 +133,8 @@ fn an_f16_encoder_jit_outputs_f32_frames() {
         [SIGNALS[0], SIGNALS[1]],
     );
 
-    let mut jit = prepared(&half);
-    let frames = run(&mut jit, &config, &rows, &lengths);
+    let mut jit = prepared_encoder_jit(&half, 2, CAPACITY);
+    let frames = run_encoder_jit(&mut jit, &rows, &lengths);
     assert_eq!(jit.frames().expect("the frames").dtype(), DType::Float32);
     let eager = encode(&half, &rows, &lengths, CAPACITY);
     for (lane, want) in frames.iter().zip(&eager) {

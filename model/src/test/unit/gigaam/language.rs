@@ -8,7 +8,7 @@ use svod_tensor::Tensor;
 use test_case::test_case;
 
 use super::*;
-use crate::gigaam::{Error, GigaAmEncoderJit, subsampled_len};
+use crate::gigaam::Error;
 
 /// The embedding of the miniature Multilingual model: a slot for `auto`, one
 /// for each of its five languages, two spare; 16 wide.
@@ -46,11 +46,6 @@ fn language_model() -> GigaAm {
     random_model(&multilingual_test_config())
 }
 
-/// The miniature Multilingual model under `tag`.
-fn tagged_model(tag: &str) -> GigaAm {
-    language_model().with_language(tag).unwrap_or_else(|err| panic!("{tag:?}: {err}"))
-}
-
 /// How much of each embedding slot a tag is: `auto` the first, a language the
 /// slot after its index in the config, codes a speaker may share in equal
 /// parts, a JSON list the same, whatever the case and the padding.
@@ -70,7 +65,7 @@ fn tagged_model(tag: &str) -> GigaAm {
 #[test_case("Ru-EN", &[0.0, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0]; "mixed case")]
 #[test_case(r#"["KZ"]"#, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]; "upper case, listed")]
 fn a_tag_is_a_weight_over_the_embedding_slots(tag: &str, weights: &[f32]) {
-    let model = tagged_model(tag);
+    let model = tagged(&multilingual_test_config(), tag);
     let language = model.language.as_ref().expect("a model with language conditioning");
     assert_eq!(language.tag, tag, "the tag in use is the one asked for");
     let embedding = language.embedding.to_vec::<f32>().expect("read the embedding");
@@ -168,7 +163,7 @@ fn a_model_starts_under_the_default_tag() {
     named.language.as_mut().unwrap().default_tag = "en".into();
     let model = random_model(&named);
     assert_eq!(model.language.as_ref().unwrap().tag, "en");
-    assert_eq!(vector(&model), vector(&tagged_model("en")));
+    assert_eq!(vector(&model), vector(&tagged(&multilingual_test_config(), "en")));
     assert_eq!(model.with_language("ru").expect("a language of the config").language.unwrap().tag, "ru");
     assert_eq!(language_model().language.as_ref().unwrap().tag, "auto");
 }
@@ -201,7 +196,7 @@ fn film_projections_sit_on_the_configured_layers(film_layers: Vec<usize>, layers
 
 /// How far apart one utterance's frames are under two tags of one model.
 fn tag_drift(model: &GigaAm, language: &LanguageConfig, a: &str, b: &str) -> f32 {
-    let mel = mel_tensor(&[signal(2, model.config.n_mels, 100)], model.config.n_mels, 100);
+    let (mel, lengths) = one_utterance(model.config.n_mels, 2);
     let encode = |tag: &str| {
         let mut model = model.clone();
         model
@@ -210,7 +205,7 @@ fn tag_drift(model: &GigaAm, language: &LanguageConfig, a: &str, b: &str) -> f32
             .expect("a model with language conditioning")
             .set_tag(language, tag)
             .expect("a language of the config");
-        lanes(&model.encode(&mel, &lens(&[100])).expect("encode")).remove(0)
+        lanes(&model.encode(&mel, &lengths).expect("encode")).remove(0)
     };
     max_abs_delta(&encode(a), &encode(b))
 }
@@ -246,11 +241,11 @@ fn the_tag_changes_the_encoding_through_film_and_fusion() {
 fn the_late_fusion_is_the_mlp_of_the_frames_and_the_language() {
     let config = language_config(&[], true);
     let model = tagged(&config, "ru-en");
-    let mel = mel_tensor(&[signal(2, config.n_mels, 100)], config.n_mels, 100);
-    let encoded = lanes(&model.encode(&mel, &lens(&[100])).expect("encode")).remove(0);
+    let (mel, lengths) = one_utterance(config.n_mels, 2);
+    let encoded = lanes(&model.encode(&mel, &lengths).expect("encode")).remove(0);
     let language = model.language.as_ref().unwrap();
     let fusion = language.fusion.as_ref().expect("a late fusion");
-    let alone = model.encoder.forward_batch(&mel, &lens(&[100]), None).expect("the encoder alone");
+    let alone = model.encoder.forward_batch(&mel, &lengths, None).expect("the encoder alone");
     let (b, t) = (alone.dim_const(0).unwrap(), alone.dim_const(2).unwrap());
 
     let frames = alone.cast(DType::Float32).try_transpose(1, 2).expect("[B, T, d]");
@@ -290,26 +285,14 @@ fn the_late_fusion_is_the_mlp_of_the_frames_and_the_language() {
 fn the_encoder_jit_carries_the_tag() {
     let config = language_config(&[1, 3], true);
     let (ru, auto) = (tagged(&config, "ru"), tagged(&config, "auto"));
-    let mel = mel_tensor(&[signal(2, config.n_mels, 100)], config.n_mels, 100);
-    let mut jit = GigaAmEncoderJit::new(ru.clone());
-    jit.prepare_with_config(
-        crate::jit::InputSpec::f32(&[1, config.n_mels, 100]).device_local(),
-        crate::jit::InputSpec::i32(&[1]),
-        &svod_tensor::PrepareConfig::device_local(),
-    )
-    .expect("prepare");
-    jit.mel_mut()
-        .expect("the mel slot")
-        .copyin(bytemuck::cast_slice(&mel.to_vec::<f32>().expect("read")))
-        .expect("copy the mel in");
-    jit.lengths_host_write::<i32>().expect("the lengths slot").copy_from(&[100]).expect("the lengths");
-    jit.execute().expect("execute");
-
-    let frames = jit.frames_to_vec::<f32>().expect("read the frames");
-    assert_eq!(jit.frames_shape().unwrap(), vec![1, subsampled_len(3, 100), config.d_model]);
+    let rows = [signal(2, config.n_mels, 100)];
+    let mel = mel_tensor(&rows, config.n_mels, 100);
+    let mut jit = prepared_encoder_jit(&ru, 1, 100);
+    let frames = run_encoder_jit(&mut jit, &rows, &[100]).remove(0);
+    let lengths = lens(&[100]);
     let (ru, auto) = (
-        lanes(&ru.encode(&mel, &lens(&[100])).expect("encode")).remove(0),
-        lanes(&auto.encode(&mel, &lens(&[100])).expect("encode")).remove(0),
+        lanes(&ru.encode(&mel, &lengths).expect("encode")).remove(0),
+        lanes(&auto.encode(&mel, &lengths).expect("encode")).remove(0),
     );
     assert!(max_abs_delta(&frames, &ru) <= 1e-5, "the JIT's frames are not the model's under its tag");
     assert!(max_abs_delta(&frames, &auto) > 1e-3, "the JIT's frames do not depend on the tag");

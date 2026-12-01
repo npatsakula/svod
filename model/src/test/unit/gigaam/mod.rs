@@ -24,20 +24,23 @@ mod transcribe;
 mod zapformer;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use svod_arch::ctc::{CtcDecoder, GreedyDecoder};
 use svod_dtype::DType;
-use svod_tensor::Tensor;
 use svod_tensor::nn::Module as _;
+use svod_tensor::{PrepareConfig, Tensor};
 
 use crate::gigaam::{
-    Activation, Checkpoint, FrontendConfig, GigaAm, GigaAmConfig, GigaAmTranscriber, HeadName, HeadsConfig,
-    LanguageConfig, LoadOpts, StackConfig, Tokenizers, TransducerConfig, ZapformerConfig,
+    Activation, Checkpoint, FrontendConfig, GigaAm, GigaAmConfig, GigaAmEncoderJit, GigaAmTranscriber, HeadName,
+    HeadsConfig, LanguageConfig, LoadOpts, StackConfig, Tokenizers, TransducerConfig, ZapformerConfig, subsampled_len,
 };
+use crate::jit::InputSpec;
 use crate::state::StateDict;
 
-use super::max_abs_delta;
+use super::{keys, max_abs_delta};
 
 /// Whether this process computes on a device rather than the host. The f16 tests
 /// are the device ones: their goldens are PyTorch's f16 on CUDA, and they hold
@@ -68,19 +71,17 @@ fn char_vocabulary(letters: &str) -> Vec<String> {
     std::iter::once(" ".to_string()).chain(letters.chars().map(|c| c.to_string())).collect()
 }
 
+/// A stack of the test encoders: 32 wide, two heads of 16 and an FFN of four
+/// times the width, merging `downsample` frames; a convolution of
+/// `conv_kernel`, none at 0.
+pub(super) fn stack(downsample: usize, layers: usize, conv_kernel: usize) -> StackConfig {
+    StackConfig { downsample, dim: 32, layers, heads: 2, head_dim: 16, ffn_multiple: 4, conv_kernel }
+}
+
 /// A tiny CTC model: every block of the encoder, at a size the CPU backend
 /// compiles in seconds. The heads are char-wise with a leading space, as the
 /// checkpoints' are, and spell different alphabets, as the checkpoints' do.
 pub(super) fn test_config() -> GigaAmConfig {
-    let stack = |downsample, layers, conv_kernel| StackConfig {
-        downsample,
-        dim: 32,
-        layers,
-        heads: 2,
-        head_dim: 16,
-        ffn_multiple: 4,
-        conv_kernel,
-    };
     GigaAmConfig {
         sample_rate: 16000,
         n_mels: 64,
@@ -138,35 +139,7 @@ pub(super) fn rnnt_test_config() -> GigaAmConfig {
 pub(super) fn multilingual_test_config() -> GigaAmConfig {
     GigaAmConfig {
         encoder: ZapformerConfig {
-            stacks: vec![
-                StackConfig {
-                    downsample: 1,
-                    dim: 32,
-                    layers: 2,
-                    heads: 2,
-                    head_dim: 16,
-                    ffn_multiple: 4,
-                    conv_kernel: 5,
-                },
-                StackConfig {
-                    downsample: 2,
-                    dim: 32,
-                    layers: 1,
-                    heads: 2,
-                    head_dim: 16,
-                    ffn_multiple: 3,
-                    conv_kernel: 3,
-                },
-                StackConfig {
-                    downsample: 1,
-                    dim: 32,
-                    layers: 2,
-                    heads: 2,
-                    head_dim: 16,
-                    ffn_multiple: 4,
-                    conv_kernel: 5,
-                },
-            ],
+            stacks: vec![stack(1, 2, 5), StackConfig { ffn_multiple: 3, ..stack(2, 1, 3) }, stack(1, 2, 5)],
             activation: Activation::Swish,
             ..test_config().encoder
         },
@@ -201,14 +174,26 @@ fn key_stream(key: &str, seed: u64) -> u64 {
     key.bytes().fold(0xcbf2_9ce4_8422_2325 ^ seed, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3))
 }
 
-/// splitmix64, mapped to `[-1, 1)`.
-fn next_signed_unit(state: &mut u64) -> f64 {
+/// splitmix64: the next raw draw of `state`.
+pub(super) fn next_u64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut z = *state;
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^= z >> 31;
-    ((z >> 11) as f64 / (1u64 << 53) as f64).mul_add(2.0, -1.0)
+    z
+}
+
+/// The stream's next draw, mapped to `[-1, 1)`.
+pub(super) fn next_signed_unit(state: &mut u64) -> f64 {
+    ((next_u64(state) >> 11) as f64 / (1u64 << 53) as f64).mul_add(2.0, -1.0)
+}
+
+/// `len` draws in `[-1, 1)` of the stream `key` seeds: a small deterministic
+/// sequence of any length, for what a test needs at random.
+pub(super) fn uniform(key: &str, len: usize) -> Vec<f32> {
+    let mut state = key_stream(key, SEED);
+    (0..len).map(|_| next_signed_unit(&mut state) as f32).collect()
 }
 
 /// The weight whose fan-in a bias takes (`…bias` → `…weight`, `b_ih` →
@@ -224,15 +209,18 @@ fn weight_of(key: &str) -> Option<String> {
     Some(format!("{path}.{weight}"))
 }
 
+/// The keys a stack and the output norm keep on the host: scalars, written
+/// back in f32 whatever dtype the state dict gave them in.
+pub(super) fn is_host_scalar(key: &str) -> bool {
+    key.ends_with("input_scale") || key.ends_with("residual_scales") || key.starts_with("encoder.out_norm.")
+}
+
 /// The keys a fresh model gives its own value, not a weight drawn at random:
-/// the scalars a stack and the output norm keep on the host, and the rotary
-/// tables it derives as the reference does (a checkpoint's own are loaded over
-/// them). They stay at the fresh model's values.
+/// the host scalars, and the rotary tables it derives as the reference does
+/// (a checkpoint's own are loaded over them). They stay at the fresh model's
+/// values.
 pub(super) fn is_model_derived(key: &str) -> bool {
-    key.ends_with("input_scale")
-        || key.ends_with("residual_scales")
-        || key.starts_with("encoder.out_norm.")
-        || key.starts_with("encoder.rope.")
+    is_host_scalar(key) || key.starts_with("encoder.rope.")
 }
 
 /// A fresh model of `config`'s state, straight from `with_random_weights`:
@@ -426,6 +414,58 @@ pub(super) fn rnnt_decoding_model(sparse: bool) -> GigaAm {
 }
 
 // ---------------------------------------------------------------------------
+// Checkpoints and heads
+// ---------------------------------------------------------------------------
+
+/// Every key holds the same values in two state dicts, whatever their dtypes.
+pub(super) fn assert_same_state(a: &StateDict, b: &StateDict) {
+    assert_eq!(keys(a), keys(b));
+    let read = |value: &Tensor| value.cast(DType::Float32).to_vec::<f32>().expect("read");
+    for (key, value) in a {
+        assert_eq!(read(value), read(&b[key]), "{key}");
+    }
+}
+
+/// The `e2e` or the `raw` of a pair, by head name.
+pub(super) fn pick<'a, T>(head: HeadName, e2e: &'a T, raw: &'a T) -> &'a T {
+    if head == HeadName::E2e { e2e } else { raw }
+}
+
+/// [`pick`], of a pair to change.
+pub(super) fn pick_mut<'a, T>(head: HeadName, e2e: &'a mut T, raw: &'a mut T) -> &'a mut T {
+    if head == HeadName::E2e { e2e } else { raw }
+}
+
+/// The head widths of the config's stacks, each once, in the order the stacks
+/// first name them: the model's rotary tables are keyed by this index.
+pub(super) fn head_widths(config: &GigaAmConfig) -> Vec<usize> {
+    let mut widths = Vec::new();
+    for width in config.encoder.stacks.iter().map(|stack| stack.head_dim) {
+        if !widths.contains(&width) {
+            widths.push(width);
+        }
+    }
+    widths
+}
+
+/// One CTC head's log-probabilities `[B, T, V]` over frame-major `frames`.
+pub(super) fn ctc_log_probs(model: &GigaAm, head: HeadName, frames: &Tensor) -> Vec<f32> {
+    let (e2e, raw) = model.heads.as_ctc().expect("CTC heads");
+    pick(head, e2e, raw).forward(frames).expect("the CTC head").to_vec::<f32>().expect("read")
+}
+
+/// A path under the temp dir that no other test of this process uses: `name`
+/// tells a test's files apart, the counter parallel calls.
+pub(super) fn temp_path(name: &str, extension: &str) -> PathBuf {
+    static FILES: AtomicU64 = AtomicU64::new(0);
+    std::env::temp_dir().join(format!(
+        "svod_gigaam_{}_{name}_{}.{extension}",
+        std::process::id(),
+        FILES.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // Inputs and outputs
 // ---------------------------------------------------------------------------
 
@@ -484,6 +524,42 @@ pub(super) fn lane(signal: &[f32], n_mels: usize, first: usize, count: usize) ->
     out
 }
 
+/// What a lane's mel holds where it has no frames of its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Padding {
+    Zeros,
+    /// Another signal: anything but zeros, so a leak moves a frame.
+    Signal,
+    /// A large constant.
+    Large,
+}
+
+/// The short lane of [`SIGNALS`], `[n_mels, count]`: its own frames, then
+/// `padding` where they end.
+pub(super) fn short_lane_padded(n_mels: usize, count: usize, padding: Padding) -> Vec<f32> {
+    let length = SIGNALS[1];
+    let mut rows = lane(&signal_of(1, n_mels), n_mels, 0, count);
+    let other = (padding == Padding::Signal).then(|| signal(9, n_mels, count));
+    for (mel, row) in rows.chunks_mut(count).enumerate() {
+        let past = &mut row[length..];
+        match padding {
+            Padding::Zeros => {}
+            Padding::Signal => past.copy_from_slice(
+                &other.as_deref().expect("a signal padding")[mel * count + length..][..count - length],
+            ),
+            Padding::Large => past.fill(1.0e3),
+        }
+    }
+    rows
+}
+
+/// One utterance of 100 mel frames — `signal(seed, n_mels, 100)` as
+/// `[1, n_mels, 100]` — and its lengths `[1]`: what a test encodes where any
+/// one utterance would do.
+pub(super) fn one_utterance(n_mels: usize, seed: u64) -> (Tensor, Tensor) {
+    (mel_tensor(&[signal(seed, n_mels, 100)], n_mels, 100), lens(&[100]))
+}
+
 /// `[lanes, n_mels, frames]` from per-lane `[n_mels, frames]` rows.
 pub(super) fn mel_tensor(lanes: &[Vec<f32>], n_mels: usize, frames: usize) -> Tensor {
     let data: Vec<f32> = lanes.iter().flatten().copied().collect();
@@ -514,4 +590,54 @@ pub(super) fn lanes(out: &Tensor) -> Vec<Vec<f32>> {
             frames
         })
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// The encoder JIT
+// ---------------------------------------------------------------------------
+
+/// The encoder JIT of `model`, prepared for `batch` lanes of `frames` mel
+/// frames, its output device-local.
+pub(super) fn prepared_encoder_jit(model: &GigaAm, batch: usize, frames: usize) -> GigaAmEncoderJit {
+    let mut jit = GigaAmEncoderJit::new(model.clone());
+    jit.prepare_with_config(
+        InputSpec::f32(&[batch, model.config.n_mels, frames]).device_local(),
+        InputSpec::i32(&[batch]),
+        &PrepareConfig::device_local(),
+    )
+    .expect("prepare the encoder");
+    jit
+}
+
+/// Run the prepared `jit` over `rows` — `[n_mels, frames]` each, at most its
+/// batch, the slots past them empty and counted as no frames — and read its
+/// frames per lane, `[frame * d_model + channel]`.
+pub(super) fn run_encoder_jit(jit: &mut GigaAmEncoderJit, rows: &[Vec<f32>], lengths: &[usize]) -> Vec<Vec<f32>> {
+    let [batch, n_mels, frames]: [usize; 3] =
+        jit.mel_mut().expect("the mel slot").shape().try_into().expect("[B, n_mels, frames]");
+    assert!(
+        rows.len() <= batch && rows.len() == lengths.len(),
+        "{} rows, {} lengths, in a batch of {batch}",
+        rows.len(),
+        lengths.len()
+    );
+    let mut mel = vec![0.0; batch * n_mels * frames];
+    for (slot, row) in rows.iter().enumerate() {
+        assert_eq!(row.len(), n_mels * frames, "a lane's rows are padded to the JIT's frames");
+        mel[slot * n_mels * frames..][..n_mels * frames].copy_from_slice(row);
+    }
+    jit.mel_mut().expect("the mel slot").copyin(bytemuck::cast_slice(&mel)).expect("copy the mel in");
+    let mut lengths_slot = jit.lengths_host_write::<i32>().expect("the lengths slot");
+    lengths_slot.as_mut_slice().fill(0);
+    for (dst, &len) in lengths_slot.as_mut_slice().iter_mut().zip(lengths) {
+        *dst = len as i32;
+    }
+    drop(lengths_slot);
+    jit.execute().expect("execute");
+
+    let out = jit.frames_to_vec::<f32>().expect("read the frames");
+    let [lanes, t, d]: [usize; 3] = jit.frames_shape().expect("the frames' shape").try_into().expect("[B, T, d]");
+    assert_eq!((lanes, t), (batch, subsampled_len(3, frames)), "the frames' shape");
+    assert_eq!(out.len(), lanes * t * d);
+    (0..lanes).map(|slot| out[slot * t * d..][..t * d].to_vec()).collect()
 }
