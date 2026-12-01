@@ -3,6 +3,7 @@
 mod devectorize_pin;
 mod early_reject_pin;
 mod index_lowering;
+mod where_on_load;
 
 use std::sync::Arc;
 
