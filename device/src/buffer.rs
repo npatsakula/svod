@@ -52,7 +52,7 @@ struct BufferData {
     allocator: Arc<dyn Allocator>,
     /// Total size of the underlying allocation in bytes.
     total_size: usize,
-    /// Allocation spec (the LRU cache key alongside `total_size`).
+    /// Allocation spec (the pool key alongside `total_size`).
     options: BufferSpec,
     /// Whether to zero-initialize on allocation. Threaded into `alloc` as a
     /// side argument rather than a `BufferSpec` field so it does not split the
@@ -576,6 +576,13 @@ impl Buffer {
         match raw {
             RawBuffer::Cpu { data, cpu_accessible } if *cpu_accessible => {
                 let bytes = unsafe { &(&(*data.get()))[self.offset..self.offset + self.size] };
+                let count = bytes.len() / T::DTYPE.bytes();
+                Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const T, count) })
+            }
+            // A read-only mapping is host-accessible for reads, as `as_array` has
+            // always held: the two must agree on what a view may touch.
+            RawBuffer::Mmap { data, .. } => {
+                let bytes = &data[self.offset..self.offset + self.size];
                 let count = bytes.len() / T::DTYPE.bytes();
                 Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const T, count) })
             }

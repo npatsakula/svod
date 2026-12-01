@@ -10,9 +10,10 @@ use crate::error::Result;
 
 const KIB: usize = 1024;
 
-/// A CPU backend that counts the allocations and frees that reach it, records
-/// the order of the frees by size, and can be told to refuse allocations until
-/// the pool has released enough bytes back.
+/// A CPU backend that counts the allocations and frees that reach its
+/// `_alloc`/`_free`, records the order of the frees by size, and can be told to
+/// refuse allocations — as a device out of memory — until the pool has released
+/// enough bytes back.
 #[derive(Debug, Default)]
 struct CountingBackend {
     allocs: AtomicUsize,
@@ -29,21 +30,25 @@ struct Counting(Arc<CountingBackend>);
 impl Allocator for Counting {
     fn alloc(&self, size: usize, options: &BufferSpec, zero: bool) -> Result<RawBuffer> {
         if self.0.released.load(Ordering::SeqCst) < self.0.refuse_until_released.load(Ordering::SeqCst) {
-            return crate::error::RuntimeSnafu { message: "device out of memory (as told)".to_string() }.fail();
+            return crate::error::CudaAllocFailedSnafu { size, reason: "as told".to_string() }.fail();
         }
-        self.0.allocs.fetch_add(1, Ordering::SeqCst);
         self._alloc(size, options, zero)
     }
 
     fn free(&self, buffer: RawBuffer, size: usize, options: &BufferSpec) {
-        self.0.frees.fetch_add(1, Ordering::SeqCst);
         self.0.released.fetch_add(size, Ordering::SeqCst);
         self.0.freed_sizes.lock().unwrap().push(size);
         self._free(buffer, options);
     }
 
     fn _alloc(&self, size: usize, options: &BufferSpec, zero: bool) -> Result<RawBuffer> {
+        self.0.allocs.fetch_add(1, Ordering::SeqCst);
         CpuAllocator._alloc(size, options, zero)
+    }
+
+    fn _free(&self, buffer: RawBuffer, _options: &BufferSpec) {
+        self.0.frees.fetch_add(1, Ordering::SeqCst);
+        drop(buffer);
     }
 
     fn name(&self) -> &str {
@@ -148,11 +153,13 @@ fn past_its_budget_the_pool_trims_to_half_of_it_on_the_allocation_path() {
     assert_eq!(backend.frees.load(Ordering::SeqCst), 0, "over the budget, free still only pushes");
     assert_eq!(allocator.stats().pooled_bytes, 8 * KIB);
 
-    // Any allocation trims, a hit included: back under half the budget.
+    // The hit takes its block first — never released in front of the request —
+    // then the trim brings the rest back under half the budget; the hit's own
+    // block returns on top, still under the budget.
     round_trip(&*allocator, KIB, BufferSpec::default());
     let frees = backend.frees.load(Ordering::SeqCst);
-    assert!(allocator.stats().pooled_bytes <= 2 * KIB, "{}", allocator.stats().pooled_bytes);
-    assert_eq!(frees, 6, "the entries over half the budget were released");
+    assert_eq!(frees, 5, "seven KiB were left; five went to reach two");
+    assert!(allocator.stats().pooled_bytes <= 4 * KIB, "{}", allocator.stats().pooled_bytes);
 
     // Steady state at the budget does not pay a release per allocation.
     for _ in 0..100 {
@@ -242,4 +249,123 @@ proptest! {
         round_trip(&*allocator, size, BufferSpec::default());
         prop_assert_eq!(backend.allocs.load(Ordering::SeqCst), 2, "one byte more than twice the size is not spent on it");
     }
+}
+
+#[test]
+fn the_smallest_fitting_block_is_taken_not_the_largest() {
+    let backend = Arc::new(CountingBackend::default());
+    let (_, allocator) = pooled(backend.clone(), usize::MAX);
+    fill(&*allocator, 1, 2 * KIB, BufferSpec::default());
+    fill(&*allocator, 1, 3 * KIB, BufferSpec::default());
+    let buffer = allocator.alloc(1536, &BufferSpec::default(), false).expect("alloc");
+    allocator.free(buffer, 1536, &BufferSpec::default());
+    assert_eq!(allocator.stats().pooled_bytes, 5 * KIB, "the 2 KiB block was taken and returned at its size");
+    assert_eq!(backend.allocs.load(Ordering::SeqCst), 2, "both blocks were fresh once");
+}
+
+/// Held together so none recycles another, then freed oldest-candidate first:
+/// eviction must follow the time of the free, not the size or the map order.
+#[test]
+fn eviction_goes_by_time_freed_not_by_size() {
+    let backend = Arc::new(CountingBackend::default());
+    let (_, allocator) = pooled(backend.clone(), 12 * KIB);
+    let spec = BufferSpec::default();
+    let sizes = [KIB, 2 * KIB, 4 * KIB, 8 * KIB];
+    let mut buffers: Vec<Option<RawBuffer>> =
+        sizes.iter().map(|&size| Some(allocator.alloc(size, &spec, false).unwrap())).collect();
+    for index in [3, 0, 1, 2] {
+        allocator.free(buffers[index].take().unwrap(), sizes[index], &spec);
+    }
+    assert_eq!(allocator.stats().pooled_bytes, 15 * KIB);
+    // Over the 12 KiB budget: the trim releases down to 6 KiB, oldest first.
+    round_trip(&*allocator, 16 * KIB, spec);
+    assert_eq!(
+        *backend.freed_sizes.lock().unwrap(),
+        vec![8 * KIB, KIB],
+        "8 KiB (freed first) before 1 KiB (freed second)"
+    );
+}
+
+#[test]
+fn dropping_the_pool_releases_everything_it_held() {
+    let backend = Arc::new(CountingBackend::default());
+    let frees = {
+        let (pool, allocator) = pooled(backend.clone(), usize::MAX);
+        fill(&*allocator, 10, KIB, BufferSpec::default());
+        drop(allocator);
+        drop(pool);
+        backend.frees.load(Ordering::SeqCst)
+    };
+    assert_eq!(frees, 10);
+}
+
+#[test]
+fn a_recycled_hand_out_is_accounted_like_a_fresh_one() {
+    let backend = Arc::new(CountingBackend::default());
+    let (_, allocator) = pooled(backend.clone(), usize::MAX);
+    round_trip(&*allocator, KIB, BufferSpec::default());
+    let buffer = allocator.alloc(KIB, &BufferSpec::default(), false).expect("alloc");
+    assert_eq!(allocator.stats().allocated_bytes, KIB, "the recycled block is handed out");
+    allocator.free(buffer, KIB, &BufferSpec::default());
+    assert_eq!(allocator.stats().allocated_bytes, 0);
+}
+
+#[test]
+fn a_recycled_block_is_zeroed_when_zero_was_asked() {
+    let backend = Arc::new(CountingBackend::default());
+    let (_, allocator) = pooled(backend, usize::MAX);
+    let spec = BufferSpec::default();
+    let block = allocator.alloc(4 * KIB, &spec, false).expect("alloc");
+    if let RawBuffer::Cpu { data, .. } = &block {
+        unsafe { (*data.get()).fill(0xAA) };
+    }
+    allocator.free(block, 4 * KIB, &spec);
+
+    let zeroed = allocator.alloc(2 * KIB, &spec, true).expect("alloc");
+    let RawBuffer::Cpu { data, .. } = &zeroed else { panic!("cpu") };
+    assert!(
+        unsafe { (&*data.get()).iter() }.all(|&b| b == 0),
+        "every byte of the recycled block, not just the request"
+    );
+}
+
+#[test]
+fn a_block_larger_than_the_whole_budget_is_released_first() {
+    let backend = Arc::new(CountingBackend::default());
+    let (_, allocator) = pooled(backend.clone(), 4 * KIB);
+    round_trip(&*allocator, 8 * KIB, BufferSpec::default());
+    round_trip(&*allocator, KIB, BufferSpec::default());
+    assert_eq!(backend.freed_sizes.lock().unwrap().len(), 1, "the oversized block went before any small one");
+    assert_eq!(allocator.stats().pooled_bytes, KIB);
+}
+
+#[test]
+fn the_ladder_with_one_entry_tries_nothing_then_everything() {
+    let backend = Arc::new(CountingBackend::default());
+    let (_, allocator) = pooled(backend.clone(), usize::MAX);
+    fill(&*allocator, 1, KIB, BufferSpec::default());
+    backend.refuse_until_released.store(usize::MAX, Ordering::SeqCst);
+    assert!(allocator.alloc(16 * KIB, &BufferSpec::default(), false).is_err());
+    assert_eq!(backend.frees.load(Ordering::SeqCst), 1, "half of one entry is none, then all of it");
+}
+
+#[test]
+fn a_zero_size_block_is_not_pooled_and_a_zero_budget_keeps_nothing() {
+    let backend = Arc::new(CountingBackend::default());
+    let (_, allocator) = pooled(backend.clone(), usize::MAX);
+    round_trip(&*allocator, 0, BufferSpec::default());
+    assert_eq!(allocator.stats().pool_entries, 0, "nothing to recycle");
+    assert_eq!(backend.frees.load(Ordering::SeqCst), 1);
+
+    // A zero budget keeps nothing across an allocation: free never evicts, so
+    // the block waits for the next allocation to be released.
+    let backend = Arc::new(CountingBackend::default());
+    let (_, allocator) = pooled(backend.clone(), 0);
+    round_trip(&*allocator, KIB, BufferSpec::default());
+    assert_eq!(allocator.stats().pool_entries, 1);
+    round_trip(&*allocator, KIB, BufferSpec::default());
+    assert_eq!(allocator.stats().pool_entries, 1, "the same block again");
+    assert_eq!(backend.allocs.load(Ordering::SeqCst), 1);
+    round_trip(&*allocator, 4 * KIB, BufferSpec::default());
+    assert_eq!(allocator.stats().pool_entries, 1, "only the newest block, until the next allocation");
 }

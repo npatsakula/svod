@@ -234,8 +234,8 @@ impl RawBuffer {
     }
 }
 
-/// Buffer allocation spec. It is the *whole* LRU cache key `(size, spec)`,
-/// hence `Hash + Eq + Copy`.
+/// Buffer allocation spec. It is the *whole* pool key `(size, spec)`, hence
+/// `Hash + Eq + Copy + Ord`.
 ///
 /// `zero_init` is intentionally NOT a field — the backend allocator never
 /// zeroes (`_alloc` returns raw memory); Svod threads it as a separate `alloc`
@@ -278,9 +278,9 @@ pub trait Allocator: Send + Sync + std::fmt::Debug {
         self._alloc(size, options, zero)
     }
 
-    /// Free a buffer. `size` is the originally-requested allocation size (the
-    /// LRU cache key); the base allocator ignores it and just releases the
-    /// handle. The `RawBuffer` is consumed (and dropped) here.
+    /// Free a buffer. `size` is the size it was handed out at; a pool keys by
+    /// it, the base allocator ignores it and just releases the handle. The
+    /// `RawBuffer` is consumed (and dropped) here.
     fn free(&self, buffer: RawBuffer, size: usize, options: &BufferSpec) {
         let _ = size;
         self._free(buffer, options);
@@ -289,7 +289,8 @@ pub trait Allocator: Send + Sync + std::fmt::Debug {
     /// Allocate storage straight from the backend, never recycled: for device
     /// infrastructure whose lifetime the backend itself must see (code objects,
     /// queue and signal rings). Free it with [`Allocator::free_direct`]; it is
-    /// outside [`Allocator::stats`].
+    /// outside [`Allocator::stats`]. Forwarded through every decorator, so it
+    /// stays direct under a pool.
     fn alloc_direct(&self, size: usize, options: &BufferSpec, zero: bool) -> Result<RawBuffer> {
         self._alloc(size, options, zero)
     }
@@ -506,13 +507,20 @@ pub struct AllocatorStats {
     pub pool_entries: usize,
 }
 
-/// The bytes the pool may hold for reuse, from `SVOD_POOL_BUDGET_MB`.
+/// The bytes the pool may hold for reuse: `SVOD_POOL_BUDGET_MB` in MiB (0 keeps
+/// nothing), 1 GiB when unset or unparsable.
 fn default_budget() -> usize {
     const MIB: usize = 1024 * 1024;
-    std::env::var("SVOD_POOL_BUDGET_MB")
-        .ok()
-        .and_then(|mb| mb.trim().parse::<usize>().ok())
-        .map_or(1024 * MIB, |mb| mb * MIB)
+    match std::env::var("SVOD_POOL_BUDGET_MB") {
+        Ok(mb) => match mb.trim().parse::<usize>() {
+            Ok(mb) => mb.saturating_mul(MIB),
+            Err(error) => {
+                tracing::warn!(%mb, %error, "SVOD_POOL_BUDGET_MB is not a number of MiB; using 1024");
+                1024 * MIB
+            }
+        },
+        Err(_) => 1024 * MIB,
+    }
 }
 
 /// Device memory pool: freed storage is recycled by size under a byte budget,
@@ -564,8 +572,11 @@ impl BufferPool {
     fn pop(&self, spec: &BufferSpec, size: usize) -> Option<RawBuffer> {
         let mut state = self.state.lock().unwrap();
         let blocks = state.free.get_mut(spec)?;
-        let capacity =
-            *blocks.range(size..).take_while(|(capacity, _)| **capacity <= size * 2).next().map(|(c, _)| c)?;
+        let capacity = *blocks
+            .range(size..)
+            .take_while(|(capacity, _)| **capacity <= size.saturating_mul(2))
+            .next()
+            .map(|(c, _)| c)?;
         let (_, buffer) = blocks.get_mut(&capacity)?.pop_front()?;
         if blocks[&capacity].is_empty() {
             blocks.remove(&capacity);
@@ -599,37 +610,60 @@ impl BufferPool {
                     .free
                     .iter()
                     .flat_map(|(spec, classes)| {
-                        classes
-                            .iter()
-                            .filter_map(move |(class, entries)| entries.front().map(|(tick, _)| (*tick, *spec, *class)))
+                        classes.iter().filter_map(move |(capacity, entries)| {
+                            entries.front().map(|(tick, _)| (*tick, *spec, *capacity))
+                        })
                     })
                     .min_by_key(|(tick, _, _)| *tick);
-                let Some((_, spec, class)) = oldest else { break };
+                let Some((_, spec, capacity)) = oldest else { break };
                 let Some((_, buffer)) =
-                    state.free.get_mut(&spec).and_then(|c| c.get_mut(&class)).and_then(|q| q.pop_front())
+                    state.free.get_mut(&spec).and_then(|c| c.get_mut(&capacity)).and_then(|q| q.pop_front())
                 else {
                     break;
                 };
-                if state.free[&spec][&class].is_empty() {
-                    state.free.get_mut(&spec).unwrap().remove(&class);
+                if state.free[&spec][&capacity].is_empty() {
+                    state.free.get_mut(&spec).unwrap().remove(&capacity);
                 }
                 if state.free[&spec].is_empty() {
                     state.free.remove(&spec);
                 }
-                state.stats.pooled_bytes -= class;
+                state.stats.pooled_bytes -= capacity;
                 state.stats.pool_entries -= 1;
-                drained.push((buffer, class, spec));
+                drained.push((buffer, capacity, spec));
             }
             drained
         };
-        for (buffer, class, spec) in drained {
-            self.inner.free(buffer, class, &spec);
+        for (buffer, capacity, spec) in drained {
+            self.inner.free(buffer, capacity, &spec);
+        }
+    }
+
+    /// Release everything: order does not matter, so drain the maps outright
+    /// rather than paying `evict_while`'s scan per entry.
+    fn drain(&self) {
+        let drained: Vec<(RawBuffer, usize, BufferSpec)> = {
+            let mut state = self.state.lock().unwrap();
+            let drained = std::mem::take(&mut state.free)
+                .into_iter()
+                .flat_map(|(spec, blocks)| {
+                    blocks.into_iter().flat_map(move |(capacity, entries)| {
+                        entries.into_iter().map(move |(_, buffer)| (buffer, capacity, spec))
+                    })
+                })
+                .collect();
+            state.stats.pooled_bytes = 0;
+            state.stats.pool_entries = 0;
+            drained
+        };
+        for (buffer, capacity, spec) in drained {
+            self.inner.free(buffer, capacity, &spec);
         }
     }
 
     /// Past the budget, back under half of it: the gap is the headroom before
     /// the next trim, so a workload at the budget does not pay a release per
-    /// allocation.
+    /// allocation. Runs after a request took what it could from the pool, so a
+    /// block the request fits is never released in front of it.
     fn trim(&self) {
         if self.state.lock().unwrap().stats.pooled_bytes > self.budget {
             self.evict_while(|state| state.stats.pooled_bytes > self.budget / 2);
@@ -722,20 +756,23 @@ impl Drop for BufferPool {
 
 impl Allocator for BufferPool {
     fn alloc(&self, size: usize, options: &BufferSpec, zero: bool) -> Result<RawBuffer> {
-        self.trim();
         if let Some(buffer) = self.pop(options, size) {
             let buffer = self.recycled(buffer, size, options, zero)?;
             self.account(size);
+            self.trim();
             return Ok(buffer);
         }
+        self.trim();
         match self.inner.alloc(size, options, zero) {
             Ok(buffer) => {
                 self.account(size);
                 Ok(buffer)
             }
+            // Only a device out of memory is worth releasing the pool for.
+            Err(error) if !error.is_out_of_memory() => Err(error),
             Err(error) => {
-                // The pool may hold what the device lacks: the older half,
-                // then everything, retrying after each.
+                // The pool may hold what the device lacks: the older half, then
+                // everything, retrying after each.
                 let half = self.state.lock().unwrap().stats.pool_entries / 2;
                 let mut released = 0;
                 self.evict_while(|_| {
@@ -755,22 +792,31 @@ impl Allocator for BufferPool {
     fn free(&self, buffer: RawBuffer, size: usize, options: &BufferSpec) {
         // Keyed by what the backend holds: a block recycled for a smaller request
         // keeps its full size for the next one.
-        let class = buffer.size();
+        let capacity = buffer.size();
+        {
+            let mut state = self.state.lock().unwrap();
+            debug_assert!(state.stats.allocated_bytes >= size, "freeing {size} bytes never handed out through alloc");
+            state.stats.allocated_bytes = state.stats.allocated_bytes.saturating_sub(size);
+        }
+        // A zero-size block is nothing to recycle, and would be invisible to
+        // the budget.
+        if capacity == 0 {
+            return self.inner.free(buffer, 0, options);
+        }
         let mut state = self.state.lock().unwrap();
-        state.stats.allocated_bytes = state.stats.allocated_bytes.saturating_sub(size);
         state.tick += 1;
         let tick = state.tick;
-        state.free.entry(*options).or_default().entry(class).or_default().push_back((tick, buffer));
-        state.stats.pooled_bytes += class;
+        state.free.entry(*options).or_default().entry(capacity).or_default().push_back((tick, buffer));
+        state.stats.pooled_bytes += capacity;
         state.stats.pool_entries += 1;
     }
 
     fn alloc_direct(&self, size: usize, options: &BufferSpec, zero: bool) -> Result<RawBuffer> {
-        self.inner.alloc(size, options, zero)
+        self.inner.alloc_direct(size, options, zero)
     }
 
     fn free_direct(&self, buffer: RawBuffer, size: usize, options: &BufferSpec) {
-        self.inner.free(buffer, size, options);
+        self.inner.free_direct(buffer, size, options);
     }
 
     fn stats(&self) -> AllocatorStats {
@@ -778,7 +824,7 @@ impl Allocator for BufferPool {
     }
 
     fn empty_cache(&self) {
-        self.evict_while(|_| true);
+        self.drain();
     }
 
     // The decorator forwards the backend hooks to the wrapped allocator.

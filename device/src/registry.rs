@@ -108,7 +108,7 @@ impl DeviceRegistry {
             DeviceSpec::Disk { .. } => unreachable!(),
         };
 
-        // Recycle freed storage by size class under a byte budget.
+        // Recycle freed storage by best fit under a byte budget.
         Ok(Arc::new(BufferPool::new(base)))
     }
 }
