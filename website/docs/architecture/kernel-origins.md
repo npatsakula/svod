@@ -179,6 +179,11 @@ How to read it:
 - A kernel that fuses two modules is charged exclusively to the one whose value it stores
   (the residual add lands on the layer, not on `feed_forward2`) and inclusively to both.
 
+Any `RunProfile` carries both rollups: `render_report()` (the layout above, used by
+`gigaam_infer`) and `render_table()` (Whisper's `--profile`, a different kernel table) append
+the same origin section, cut at the depth the profile was produced with; `render_report_at(d)`
+/ `render_table_at(d)` / `to_json_at(d)` override it.
+
 ### JSON
 
 `--profile-json out.json` (or `RunProfile::to_json()`) writes one document per run

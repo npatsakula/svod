@@ -103,6 +103,7 @@ carries both, so one pass over the encoder yields both transcripts — `e2e` is
 the primary transcript and `raw` rides beside it as the alternative named
 `"raw"`. The head *kind* follows the weights revision (`rnnt`, the default, or
 `ctc`); the Multilingual-v2 checkpoint, 21 languages, takes a language tag.
+v4 transcribes offline, over whole chunks; the v3 streamer is not carried over.
 
 Long-form transcription is a pipeline: a VAD splits the waveform into
 speech chunks sized to the encoder, each chunk is transcribed, and the pieces

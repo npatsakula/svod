@@ -53,7 +53,7 @@ The motivation and design are covered in
 
 | Domain | Models |
 |---|---|
-| Speech recognition | Whisper, GigaAM v3 (CTC, RN-T) |
+| Speech recognition | Whisper, GigaAM v4 (CTC or RN-T, an `e2e` and a `raw` head), GigaAM Multilingual v2 |
 | Voice activity | FireRedVAD, Silero VAD |
 | Speech enhancement | GTCRN |
 | Speaker analysis | Nemotron-3-Diarization, DiariZen, WeSpeaker |
@@ -193,7 +193,7 @@ Models chain into pipelines. Here is long-form Russian speech recognition with
 GigaAM, segmented by FireRedVAD:
 
 ```rust
-let model = GigaAm::from_hub_with_revision("vpermilp/GigaAM-v3", "ctc")?;
+let model = GigaAm::from_hub_with_revision("ai-sage/GigaAM-v4", "rnnt")?;   // "ctc" for the CTC revision
 let bounds = EncoderBounds {
     sample_rate: model.config.sample_rate as u32,
     hop_length: model.config.hop_length,
@@ -203,7 +203,8 @@ let bounds = EncoderBounds {
 };
 let splitter = FireRedVadSplitter::from_hub(&bounds)?;
 let mut asr = Asr::assemble(splitter, |max_chunk| GigaAmTranscriber::new(model, opts, max_chunk))?;
-let result = asr.transcribe_default(&waveform)?;
+let result = asr.transcribe(&waveform, RunOptions::default())?;
+// result.text() is the `e2e` head; result.alternatives() holds the `raw` one.
 ```
 
 Any ONNX model can be compiled once and replayed. The graph is traced on your
