@@ -16,6 +16,7 @@
 //! head's projection and block-decode plans on the device; only tokens come
 //! back.
 
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use bon::bon;
@@ -24,8 +25,9 @@ use svod_arch::ctc::{BeamDecoder, BeamOpts, CtcDecoder};
 use svod_arch::pipelines::audio::{
     Alternative, Decode, RunOptions, Transcriber, Transcript, Transcripts, words_to_text,
 };
-use svod_arch::rnnt::{RnntDecoder, RnntOpts};
-use svod_runtime::{RunProfile, StageProfile};
+use svod_arch::rnnt::{BatchBlockStep, RnntDecoder, RnntOpts};
+use svod_device::Buffer;
+use svod_runtime::{KernelProfile, RunProfile, StageProfile};
 use svod_tensor::PrepareConfig;
 
 pub use svod_arch::rnnt::Word;
@@ -36,7 +38,7 @@ use crate::gigaam::jit::GigaAmEncoderJit;
 use crate::gigaam::model::{GigaAm, Heads};
 use crate::gigaam::rnnt::RnntBlockBackend;
 use crate::gigaam::{HeadName, subsampled_len};
-use crate::jit::InputSpec;
+use crate::jit::{InputSpec, JitPlan};
 use crate::state::scoped;
 
 /// User-facing knobs for [`GigaAmTranscriber`].
@@ -106,7 +108,149 @@ impl TranscribeOpts {
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum HeadDecoder {
     Ctc { jit: GigaAmCtcJit, decoders: [CtcDecoder; 2] },
-    Rnnt { jit: GigaAmEncoderJit, backends: [RnntBlockBackend; 2], decoders: [RnntDecoder; 2], lanes: usize },
+    Rnnt { jit: GigaAmEncoderJit, backends: [RnntBlockBackend; 2], decoders: [RnntDecoder; 2], wave: Wave },
+}
+
+/// Decode lanes of a wave: at least this many, so the per-block readback and
+/// launch floor are amortized over whole encoder batches. State per lane is
+/// tiny; 64 lanes cost 1.3x a 32-lane block for 2x the chunks (RTX 3060),
+/// halving the wave count.
+const MIN_LANES: usize = 64;
+
+/// The RNN-T decode lanes one block runs over. A wave fills across encoder
+/// batches, each head taking a batch's frames into its next free lanes, and is
+/// decoded once every lane holds a window: per lane in a wave, a block's steps
+/// take as long as the lane with the most frames.
+#[derive(Debug)]
+pub(crate) struct Wave {
+    lanes: usize,
+    /// The windows in the wave's lanes, in order.
+    windows: Vec<usize>,
+}
+
+impl Wave {
+    /// A wave of at least `min` lanes, a whole number of encoder batches of `batch`.
+    fn new(min: usize, batch: usize) -> Self {
+        Self { lanes: min.max(batch).div_ceil(batch) * batch, windows: Vec::new() }
+    }
+
+    /// The windows of a batch join the wave's free lanes.
+    fn push(&mut self, windows: impl IntoIterator<Item = usize>) {
+        self.windows.extend(windows);
+    }
+
+    /// Every lane holds a window.
+    fn is_full(&self) -> bool {
+        self.windows.len() == self.lanes
+    }
+
+    /// The wave's windows, the wave emptied.
+    fn take(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.windows)
+    }
+}
+
+/// One stage of a call, as the clock, the profile and the log name it.
+#[derive(Clone, Copy)]
+enum Stage {
+    Mel,
+    Encode,
+    Decode,
+}
+
+/// The three stage walls of a call, accumulated across its batches, and the one
+/// batch whose kernels were captured. The JITs submit async and the GPU drains
+/// on the first host read, so each wall is bounded by its stage's drain point.
+struct Clock {
+    walls: [Duration; 3],
+    /// The first window of the batch whose kernels are captured.
+    captured: Option<usize>,
+    /// That batch's kernels, under their stage's name.
+    kernels: Option<(&'static str, Vec<KernelProfile>)>,
+}
+
+impl Clock {
+    /// Over `windows` windows in batches of `max_batch`: with `profile`, the
+    /// fourth batch's kernels are captured — past the warm-up — or the last one's.
+    fn new(profile: bool, windows: usize, max_batch: usize) -> Self {
+        let batches = windows.div_ceil(max_batch);
+        Self {
+            walls: [Duration::ZERO; 3],
+            captured: profile.then(|| 3.min(batches.saturating_sub(1)) * max_batch),
+            kernels: None,
+        }
+    }
+
+    /// Whether the batch starting at `window` is the one captured.
+    fn captures(&self, window: usize) -> bool {
+        self.captured == Some(window)
+    }
+
+    fn add(&mut self, stage: Stage, wall: Duration) {
+        self.walls[stage as usize] += wall;
+    }
+
+    /// A captured batch's kernels, under their stage's name.
+    fn capture(&mut self, name: &'static str, kernels: Option<Vec<KernelProfile>>) {
+        if let Some(kernels) = kernels {
+            self.kernels = Some((name, kernels));
+        }
+    }
+
+    /// The call's profile: the mel stage on the host, then the captured kernels
+    /// as the GPU stage, over the encoder's accumulated wall.
+    fn profile(self) -> Option<RunProfile> {
+        let (name, kernels) = self.kernels?;
+        let mut profile = RunProfile::default();
+        profile.push(StageProfile::gpu(name, self.walls[Stage::Encode as usize], kernels));
+        profile.stages.insert(0, StageProfile::host("mel", self.walls[Stage::Mel as usize]));
+        Some(profile)
+    }
+}
+
+/// `f`'s result, and how long it took.
+fn timed<T>(f: impl FnOnce() -> Result<T, TranscribeError>) -> Result<(T, Duration), TranscribeError> {
+    let start = Instant::now();
+    let out = f()?;
+    Ok((out, start.elapsed()))
+}
+
+/// One call's windows: what each takes — its mel length — and gives — its texts.
+struct Run<'a> {
+    windows: &'a [&'a [f32]],
+    /// Mel frames per window.
+    lens: Vec<usize>,
+    /// Per window, per head: its text and its words on the window's clock.
+    out: Vec<HeadTexts>,
+    sample_rate: usize,
+    clock: Clock,
+}
+
+impl Run<'_> {
+    /// Seconds per encoder frame of `window`: its length over the frames it kept.
+    fn frame_shift(&self, mel_len: usize, window: usize) -> f32 {
+        (self.windows[window].len() as f32 / self.sample_rate as f32) / (subsampled_len(3, mel_len).max(1) as f32)
+    }
+
+    /// The windows' decodes, and the profile.
+    fn finish(self, language: Option<&str>) -> (Vec<Decode>, Option<RunProfile>) {
+        let decodes = self
+            .out
+            .into_iter()
+            .map(|[(e2e, e2e_words), (raw, raw_words)]| Decode {
+                transcripts: Transcripts {
+                    primary: Transcript::new(e2e, e2e_words, Vec::new()),
+                    alternatives: vec![Alternative {
+                        name: HeadName::Raw.to_string(),
+                        transcript: Transcript::new(raw, raw_words, Vec::new()),
+                    }],
+                },
+                language: language.map(str::to_string),
+                consumed_sec: None,
+            })
+            .collect();
+        (decodes, self.clock.profile())
+    }
 }
 
 /// CTC equivalent of [`RnntDecoder::frames_to_words`].
@@ -301,10 +445,7 @@ impl GigaAmTranscriber {
                 // into the heads' projections on the device, never read by the host.
                 let mut jit = GigaAmEncoderJit::new(model.clone());
                 scoped("encoder", || jit.prepare_with_config(mel_spec, lengths_spec, &prepare_config))?;
-                // Decode lanes are whole encoder batches: a wave holds `lanes / max_batch`
-                // of them. State per lane is tiny; 64 lanes cost 1.3x a 32-lane
-                // block for 2x the chunks (RTX 3060), halving the wave count.
-                let lanes = DECODE_LANES.max(max_batch).div_ceil(max_batch) * max_batch;
+                let wave = Wave::new(MIN_LANES, max_batch);
                 let max_t_sub = subsampled_len(3, max_t_mel);
                 let backends = pair(|head| {
                     let (head, transducer) = (
@@ -314,7 +455,7 @@ impl GigaAmTranscriber {
                     Ok(RnntBlockBackend::from_head(
                         head.clone(),
                         transducer.max_symbols_per_step,
-                        lanes,
+                        wave.lanes,
                         max_batch,
                         max_t_sub,
                     )?)
@@ -327,7 +468,7 @@ impl GigaAmTranscriber {
                         RnntOpts { max_symbols_per_step: transducer.max_symbols_per_step },
                     ))
                 })?;
-                HeadDecoder::Rnnt { jit, backends, decoders, lanes }
+                HeadDecoder::Rnnt { jit, backends, decoders, wave }
             }
         };
 
@@ -341,173 +482,111 @@ impl GigaAmTranscriber {
     }
 }
 
-/// Decode lanes of a wave: at least this many, so the per-block readback and
-/// launch floor are amortized over whole encoder batches.
-const DECODE_LANES: usize = 64;
-
-impl Transcriber for GigaAmTranscriber {
-    type Error = TranscribeError;
-
-    fn sample_rate(&self) -> u32 {
-        self.model.config.sample_rate as u32
-    }
-
-    /// Encode + decode each decode-window's audio into its heads' transcripts
-    /// (word times relative to the window start). Owns the full batched encoder
-    /// and per-head decode (CTC fused; RN-T in device-resident waves) and the
-    /// per-stage profile; the trait's `transcribe_chunks` default does the
-    /// core-crop and stitch.
-    fn transcribe_windows(&mut self, windows: &[&[f32]], opts: RunOptions) -> WindowDecode {
-        let profile = opts.profile;
-
-        // No windows (silence-only audio): nothing to encode. Guards the
-        // batch-index math below.
-        if windows.is_empty() {
-            return Ok((Vec::new(), profile.then(RunProfile::default)));
-        }
-
-        let cfg = &self.model.config;
-        let sample_rate_hz = cfg.sample_rate;
-        let max_t_sub = subsampled_len(3, self.max_t_mel);
-        let (max_t_mel, max_batch) = (self.max_t_mel, self.max_batch);
-        // Seconds per encoder frame of a window: its length over the frames it kept.
-        let frame_shift = |mel_len: usize, window: &[f32]| {
-            (window.len() as f32 / sample_rate_hz as f32) / (subsampled_len(3, mel_len).max(1) as f32)
-        };
-
-        let mel_lens: Vec<usize> = windows.iter().map(|w| self.mel.num_frames(w.len())).collect();
-        // A window longer than the JIT was sized for would overrun the mel
-        // JIT's framed rows; fail cleanly instead. `Asr::assemble`
-        // sizes the transcriber from the splitter, so this never fires there —
-        // it guards a hand-mismatched splitter/transcriber pair.
-        if let Some(&mel_frames) = mel_lens.iter().find(|&&m| m > max_t_mel) {
-            return CapacityExceededSnafu { mel_frames, max_t_mel }.fail();
-        }
-        let num_chunks = windows.len();
-        // Per window, per head: its text and its words on the window's clock.
-        let mut out: Vec<HeadTexts> = vec![std::array::from_fn(|_| (String::new(), Vec::new())); num_chunks];
-
-        // Per-stage wall-clock, accumulated across batches. The JITs submit
-        // async; the GPU drains on the first host read, so each stage timer is
-        // bounded by its drain point.
-        let (mut t_mel, mut t_encoder, mut t_decode) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
-        let profile_batch = profile.then(|| 3.min(num_chunks.div_ceil(max_batch).saturating_sub(1)) * max_batch);
-        let mut prof = profile.then(RunProfile::default);
-        // RN-T: the wave of lanes filling across encoder batches.
-        let (mut filled, mut wave) = (0usize, Vec::new());
-
-        for chunk_batch_start in (0..num_chunks).step_by(max_batch) {
-            let b = (num_chunks - chunk_batch_start).min(max_batch);
-            let chunk_lengths: Vec<usize> = (0..b).map(|bi| mel_lens[chunk_batch_start + bi]).collect();
-
-            // Frame the windows on the host, upload them to the mel JIT's
-            // device-local input and run it; the output is copied to the
-            // encoder on-device.
-            let t_stage = Instant::now();
-            let framed_len = self.framed.len() / max_batch;
-            for (bi, row) in self.framed.chunks_mut(framed_len).take(b).enumerate() {
-                self.mel.frame_into(windows[chunk_batch_start + bi], row);
+impl HeadDecoder {
+    /// The encoder over one batch: the mel and the lengths into its plan, on
+    /// the mel's clock; the plan run on the encoder's, its kernels captured when
+    /// `profile`; and, for RNN-T, each head's projection of the frames into the
+    /// wave's free lanes — device to device, the frames never read by the host.
+    fn encode(
+        &mut self,
+        mel: &Buffer,
+        lens: &[usize],
+        clock: &mut Clock,
+        profile: bool,
+    ) -> Result<(), TranscribeError> {
+        match self {
+            Self::Ctc { jit, .. } => {
+                let (_, wall) = timed(|| feed(jit, mel, lens))?;
+                clock.add(Stage::Mel, wall);
+                let (kernels, wall) = timed(|| run(jit, profile))?;
+                clock.add(Stage::Encode, wall);
+                clock.capture("ctc_head", kernels);
             }
-            self.mel_jit.framed_mut()?.copyin_at(0, bytemuck::cast_slice(&self.framed[..b * framed_len]))?;
-            pack_lengths_buffer(self.mel_jit.frames_host_write::<i32>()?, &chunk_lengths);
-            self.mel_jit.execute()?;
-            let batch_mels = self.mel_jit.output()?;
-            t_mel += t_stage.elapsed();
-
-            match &mut self.head_decoder {
-                HeadDecoder::Ctc { jit, decoders } => {
-                    let t_pack = Instant::now();
-                    jit.mel_mut()?.copy_from(batch_mels)?;
-                    pack_lengths_buffer(jit.lengths_host_write::<i32>()?, &chunk_lengths);
-                    t_mel += t_pack.elapsed();
-
-                    let t_enc = Instant::now();
-                    if profile_batch == Some(chunk_batch_start) {
-                        let kernels = jit.execute_profiled()?;
-                        if let Some(p) = &mut prof {
-                            p.push(StageProfile::gpu("ctc_head", Duration::ZERO, kernels));
-                        }
-                    } else {
-                        jit.execute()?;
-                    }
-                    t_encoder += t_enc.elapsed();
-
-                    for (head, (log_probs, decoder)) in
-                        [jit.e2e()?, jit.raw()?].into_iter().zip(decoders.iter_mut()).enumerate()
-                    {
-                        let item_stride = max_t_sub * decoder.total_vocab();
-                        // One prefix copyout per head drains the fused dispatch
-                        // and skips the inactive lanes of a partial last batch.
-                        let mut raw = vec![0f32; b * item_stride];
-                        log_probs.copyout_prefix(bytemuck::cast_slice_mut(&mut raw))?;
-                        for (bi, mel_len) in chunk_lengths.iter().enumerate() {
-                            let t_dec = Instant::now();
-                            let (text, frames) = decoder
-                                .decode_with_timestamps(
-                                    &raw[bi * item_stride..][..item_stride],
-                                    max_t_sub,
-                                    subsampled_len(3, *mel_len),
-                                )
-                                .context(CtcDecodeSnafu)?;
-                            t_decode += t_dec.elapsed();
-                            let window = chunk_batch_start + bi;
-                            let words = ctc_frames_to_words(&text, &frames, frame_shift(*mel_len, windows[window]));
-                            out[window][head] = (text, words);
-                        }
-                    }
-                }
-                HeadDecoder::Rnnt { jit, backends, decoders, lanes } => {
-                    let t_pack = Instant::now();
-                    jit.mel_mut()?.copy_from(batch_mels)?;
-                    pack_lengths_buffer(jit.lengths_host_write::<i32>()?, &chunk_lengths);
-                    t_mel += t_pack.elapsed();
-
-                    let t_enc = Instant::now();
-                    if profile_batch == Some(chunk_batch_start) {
-                        let kernels = jit.execute_profiled()?;
-                        if let Some(p) = &mut prof {
-                            p.push(StageProfile::gpu("encoder", Duration::ZERO, kernels));
-                        }
-                    } else {
-                        jit.execute()?;
-                    }
-                    // Each head takes the frames on the device into its next free lanes.
+            Self::Rnnt { jit, backends, wave, .. } => {
+                let (_, wall) = timed(|| feed(jit, mel, lens))?;
+                clock.add(Stage::Mel, wall);
+                let (kernels, wall) = timed(|| run(jit, profile))?;
+                clock.add(Stage::Encode, wall);
+                clock.capture("encoder", kernels);
+                let (_, wall) = timed(|| {
                     let frames = jit.frames()?;
                     for backend in backends.iter_mut() {
-                        backend.bind_frames(filled, frames)?;
+                        backend.bind_frames(wave.windows.len(), frames)?;
                     }
-                    t_encoder += t_enc.elapsed();
+                    Ok(())
+                })?;
+                clock.add(Stage::Encode, wall);
+            }
+        }
+        Ok(())
+    }
 
-                    filled += b;
-                    wave.extend(chunk_batch_start..chunk_batch_start + b);
-                    // A full wave, or the last one, is decoded: per lane in a wave, steps
-                    // take as long as the lane with the most frames.
-                    if filled == *lanes || chunk_batch_start + b == num_chunks {
-                        let valid: Vec<usize> = wave.iter().map(|&w| subsampled_len(3, mel_lens[w])).collect();
-                        for (head, (backend, decoder)) in backends.iter_mut().zip(decoders.iter()).enumerate() {
-                            let t_dec = Instant::now();
-                            backend.set_valid(&valid)?;
-                            let decoded = decoder.decode_batch_blocks(&valid, backend).map_err(rnnt_decode_err)?;
-                            t_decode += t_dec.elapsed();
-                            for (slot, (_pieces, emissions)) in decoded.into_iter().enumerate() {
-                                let window = wave[slot];
-                                let words =
-                                    decoder.frames_to_words(&emissions, frame_shift(mel_lens[window], windows[window]));
-                                out[window][head] = (words_to_text(&words), words);
-                            }
-                        }
-                        filled = 0;
-                        wave.clear();
+    /// One batch's windows under both heads, each on the decode's clock: a CTC
+    /// plan's log-probabilities read back once per head and decoded window by
+    /// window; the RNN-T heads' windows joining the wave, decoded once the wave
+    /// is full or the batch the last.
+    fn decode(
+        &mut self,
+        run: &mut Run<'_>,
+        max_t_sub: usize,
+        batch: Range<usize>,
+        last: bool,
+    ) -> Result<(), TranscribeError> {
+        match self {
+            Self::Ctc { jit, decoders } => {
+                for (head, (log_probs, decoder)) in
+                    [jit.e2e()?, jit.raw()?].into_iter().zip(decoders.iter_mut()).enumerate()
+                {
+                    let item_stride = max_t_sub * decoder.total_vocab();
+                    // One prefix copyout per head drains the fused dispatch
+                    // and skips the inactive lanes of a partial last batch.
+                    let mut raw = vec![0f32; batch.len() * item_stride];
+                    log_probs.copyout_prefix(bytemuck::cast_slice_mut(&mut raw))?;
+                    for (row, window) in batch.clone().enumerate() {
+                        let mel_len = run.lens[window];
+                        let shift = run.frame_shift(mel_len, window);
+                        let ((text, frames), wall) = timed(|| {
+                            decoder
+                                .decode_with_timestamps(
+                                    &raw[row * item_stride..][..item_stride],
+                                    max_t_sub,
+                                    subsampled_len(3, mel_len),
+                                )
+                                .context(CtcDecodeSnafu)
+                        })?;
+                        run.clock.add(Stage::Decode, wall);
+                        let words = ctc_frames_to_words(&text, &frames, shift);
+                        run.out[window][head] = (text, words);
                     }
                 }
             }
+            Self::Rnnt { backends, decoders, wave, .. } => {
+                wave.push(batch);
+                if wave.is_full() || last {
+                    decode_wave(backends, decoders, wave.take(), run)?;
+                }
+            }
         }
+        Ok(())
+    }
 
-        if let HeadDecoder::Rnnt { backends, lanes, .. } = &self.head_decoder {
+    /// The RNN-T heads' last partial wave; nothing for CTC, whose every batch is decoded whole.
+    fn finish(&mut self, run: &mut Run<'_>) -> Result<(), TranscribeError> {
+        if let Self::Rnnt { backends, decoders, wave, .. } = self
+            && !wave.windows.is_empty()
+        {
+            decode_wave(backends, decoders, wave.take(), run)?;
+        }
+        Ok(())
+    }
+
+    /// The RNN-T block stats of a call over `frames_total` encoder frames, the
+    /// `e2e` head's.
+    fn log_block_stats(&self, frames_total: usize) {
+        if let Self::Rnnt { backends, wave, .. } = self {
             let s = &backends[0].stats;
-            let block_steps = svod_arch::rnnt::BatchBlockStep::block_steps(&backends[0]) as u64;
-            let lanes = *lanes as u64;
-            let frames_total: usize = mel_lens.iter().map(|&len| subsampled_len(3, len)).sum();
+            let block_steps = BatchBlockStep::block_steps(&backends[0]) as u64;
+            let lanes = wave.lanes as u64;
             tracing::info!(
                 target: "svod_model::gigaam::transcribe",
                 n_blocks = s.n_blocks,
@@ -520,40 +599,135 @@ impl Transcriber for GigaAmTranscriber {
                 "rnnt block stats (e2e head)",
             );
         }
+    }
+}
 
+/// The mel and the lengths into the encoder plan.
+fn feed(plan: &mut impl JitPlan, mel: &Buffer, lens: &[usize]) -> Result<(), TranscribeError> {
+    plan.input_mut("mel")?.copy_from(mel)?;
+    pack_lengths_buffer(plan.input_host_write("lengths")?, lens);
+    Ok(())
+}
+
+/// The plan run; its kernels' profile when `profile`, `None` otherwise.
+fn run(plan: &mut impl JitPlan, profile: bool) -> Result<Option<Vec<KernelProfile>>, TranscribeError> {
+    Ok(if profile {
+        Some(plan.execute_profiled()?)
+    } else {
+        plan.execute()?;
+        None
+    })
+}
+
+/// The windows of a wave decoded under both RNN-T heads into `run`.
+fn decode_wave(
+    backends: &mut [RnntBlockBackend; 2],
+    decoders: &[RnntDecoder; 2],
+    wave: Vec<usize>,
+    run: &mut Run<'_>,
+) -> Result<(), TranscribeError> {
+    let start = Instant::now();
+    let valid: Vec<usize> = wave.iter().map(|&w| subsampled_len(3, run.lens[w])).collect();
+    for (head, (backend, decoder)) in backends.iter_mut().zip(decoders.iter()).enumerate() {
+        backend.set_valid(&valid)?;
+        let decoded = decoder.decode_batch_blocks(&valid, backend).map_err(rnnt_decode_err)?;
+        for (slot, (_pieces, emissions)) in decoded.into_iter().enumerate() {
+            let window = wave[slot];
+            let words = decoder.frames_to_words(&emissions, run.frame_shift(run.lens[window], window));
+            run.out[window][head] = (words_to_text(&words), words);
+        }
+    }
+    run.clock.add(Stage::Decode, start.elapsed());
+    Ok(())
+}
+
+/// The windows framed on the host and through the mel plan: its output, on the
+/// device. One `copyin` of the batch's rows into the plan's device-local input,
+/// instead of kernels reading pinned host memory over the bus; rows past the
+/// batch are stale, and their frame count zero, so the mel graph masks them.
+fn log_mel<'a>(
+    mel: &MelSpectrogram,
+    mel_jit: &'a mut MelJit,
+    framed: &mut [f32],
+    max_batch: usize,
+    windows: &[&[f32]],
+    lens: &[usize],
+) -> Result<&'a Buffer, TranscribeError> {
+    let framed_len = framed.len() / max_batch;
+    for (row, window) in framed.chunks_mut(framed_len).zip(windows) {
+        mel.frame_into(window, row);
+    }
+    mel_jit.framed_mut()?.copyin_at(0, bytemuck::cast_slice(&framed[..windows.len() * framed_len]))?;
+    pack_lengths_buffer(mel_jit.frames_host_write::<i32>()?, lens);
+    mel_jit.execute()?;
+    Ok(mel_jit.output()?)
+}
+
+impl Transcriber for GigaAmTranscriber {
+    type Error = TranscribeError;
+
+    fn sample_rate(&self) -> u32 {
+        self.model.config.sample_rate as u32
+    }
+
+    /// Encode + decode each decode-window's audio into its heads' transcripts
+    /// (word times relative to the window start). Every JIT submits async and
+    /// the GPU drains on the first host read, so a stage's wall is bounded by
+    /// its drain point. The trait's `transcribe_chunks` default does the
+    /// core-crop and stitch.
+    fn transcribe_windows(&mut self, windows: &[&[f32]], opts: RunOptions) -> WindowDecode {
+        // No windows (silence-only audio): nothing to encode.
+        if windows.is_empty() {
+            return Ok((Vec::new(), opts.profile.then(RunProfile::default)));
+        }
+        let (max_batch, max_t_mel) = (self.max_batch, self.max_t_mel);
+        let mut run = Run {
+            windows,
+            lens: windows.iter().map(|w| self.mel.num_frames(w.len())).collect(),
+            out: vec![std::array::from_fn(|_| (String::new(), Vec::new())); windows.len()],
+            sample_rate: self.model.config.sample_rate,
+            clock: Clock::new(opts.profile, windows.len(), max_batch),
+        };
+        // A window longer than the plans were sized for would overrun the mel
+        // plan's framed rows: fail cleanly instead of overrunning. `Asr::assemble`
+        // sizes the transcriber from the splitter, so a hand-mismatched
+        // splitter/transcriber pair is what reaches this.
+        if let Some(&mel_frames) = run.lens.iter().find(|&&m| m > max_t_mel) {
+            return CapacityExceededSnafu { mel_frames, max_t_mel }.fail();
+        }
+        let max_t_sub = subsampled_len(3, max_t_mel);
+        let mut starts = (0..windows.len()).step_by(max_batch).peekable();
+        while let Some(start) = starts.next() {
+            let batch = start..(start + max_batch).min(windows.len());
+            let last = starts.peek().is_none();
+            let captured = run.clock.captures(start);
+            let (mel, wall) = timed(|| {
+                log_mel(
+                    &self.mel,
+                    &mut self.mel_jit,
+                    &mut self.framed,
+                    max_batch,
+                    &windows[batch.clone()],
+                    &run.lens[batch.clone()],
+                )
+            })?;
+            run.clock.add(Stage::Mel, wall);
+            self.head_decoder.encode(mel, &run.lens[batch.clone()], &mut run.clock, captured)?;
+            self.head_decoder.decode(&mut run, max_t_sub, batch, last)?;
+        }
+        self.head_decoder.finish(&mut run)?;
+        self.head_decoder.log_block_stats(run.lens.iter().map(|&len| subsampled_len(3, len)).sum());
         tracing::info!(
             target: "svod_model::gigaam::transcribe",
-            num_chunks,
-            mel_ms = t_mel.as_secs_f64() * 1e3,
-            encoder_ms = t_encoder.as_secs_f64() * 1e3,
-            decode_ms = t_decode.as_secs_f64() * 1e3,
+            windows = windows.len(),
+            mel_ms = run.clock.walls[Stage::Mel as usize].as_secs_f64() * 1e3,
+            encoder_ms = run.clock.walls[Stage::Encode as usize].as_secs_f64() * 1e3,
+            decode_ms = run.clock.walls[Stage::Decode as usize].as_secs_f64() * 1e3,
             "gigaam stage breakdown",
         );
-
-        if let Some(p) = &mut prof {
-            // GPU stages share the accumulated encoder wall; prepend the
-            // host-only mel stage so display order is mel → encoder.
-            for s in &mut p.stages {
-                s.wall = t_encoder;
-            }
-            p.stages.insert(0, StageProfile::host("mel", t_mel));
-        }
-
-        let decodes = out
-            .into_iter()
-            .map(|[(e2e, e2e_words), (raw, raw_words)]| Decode {
-                transcripts: Transcripts {
-                    primary: Transcript::new(e2e, e2e_words, Vec::new()),
-                    alternatives: vec![Alternative {
-                        name: HeadName::Raw.to_string(),
-                        transcript: Transcript::new(raw, raw_words, Vec::new()),
-                    }],
-                },
-                language: self.model.language.as_ref().map(|language| language.tag.clone()),
-                consumed_sec: None,
-            })
-            .collect();
-        Ok((decodes, prof))
+        let language = self.model.language.as_ref().map(|language| language.tag.as_str());
+        let (decodes, profile) = run.finish(language);
+        Ok((decodes, profile))
     }
 }
 
