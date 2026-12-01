@@ -1,37 +1,42 @@
-//! GigaAM ASR model.
+//! GigaAM ASR: the Zapformer encoder of the v4 checkpoints under two heads,
+//! `e2e` (a formatted transcript) and `raw` (a normalised one). A Multilingual
+//! checkpoint conditions the encoder on a language.
 //!
-//! One [`GigaAm`] struct wraps a shared Conformer encoder and a [`Head`] enum
-//! that carries either a CTC projection (`Head::Ctc`) or an RN-T predictor +
-//! joint pair (`Head::Rnnt`). The head variant is auto-detected from
-//! `config.transducer.is_some()` at load time, so users construct the model
-//! once and the head flows through the type system.
+//! One [`GigaAm`] wraps the encoder and a [`Heads`] pair that carries either two
+//! CTC projections or two RNN-T predictor + joint pairs; the kind follows the
+//! checkpoint. The `e2e` head is a pipeline's primary transcript and the `raw`
+//! head an alternative beside it.
 //!
 //! Submodules:
-//! - `model` — unified `GigaAm` + `Head` enum + `RnntRuntime` + all loaders.
-//! - `jit` — shared `GigaAmEncoderJit` (encoder-only, fp32 output).
-//! - `ctc` — `CTCHead` + `CtcHeadJit` (head-only; chains after the encoder JIT).
-//! - `rnnt` — `RnntHead`, predictor / joint step JITs, `RnntStepBackend`.
-//!
-//! Shared infrastructure:
+//! - `model` — `GigaAm` + `Heads` + the loaders.
+//! - `zapformer` — the encoder.
 //! - `config` — `GigaAmConfig` JSON parsing.
-//! - `encoder` — `Encoder` + Conformer building blocks (also owns the RoPE cache).
-//! - `remap` — PyTorch state-dict key remapping.
+//! - `language` — language tags, their embedding, the FiLM layers and the late fusion.
+//! - `remap` — checkpoint keys to the model's layout.
+//! - `jit` — `GigaAmEncoderJit` (the encoder alone, f32 frames).
+//! - `ctc` — `CTCHead` + `GigaAmCtcJit` (the encoder and both CTC heads in one plan).
+//! - `rnnt` — `RnntHead`, the per-head block decode and its JITs.
+//! - `transcribe` — `GigaAmTranscriber`.
 //! - `error` — `Error` / `Result`.
 
 mod config;
-mod ctc;
-pub(crate) mod encoder;
+pub(crate) mod ctc;
 mod error;
 mod jit;
+mod language;
 mod model;
 pub(crate) mod remap;
 pub(crate) mod rnnt;
-pub mod stream;
 pub(crate) mod transcribe;
+pub(crate) mod zapformer;
 
 pub(crate) use config::subsampled_len;
-pub use config::{ConvNormType, GigaAmConfig, StreamingConfig, SubsamplingMode, TransducerConfig};
+pub use config::{
+    Activation, FrontendConfig, GigaAmConfig, HeadName, HeadsConfig, LanguageConfig, StackConfig, TransducerConfig,
+    ZapformerConfig,
+};
 pub use error::{Error, Result};
 pub use jit::GigaAmEncoderJit;
-pub use model::{GigaAm, Head, RnntRuntime};
+pub use language::Language;
+pub use model::{GigaAm, Heads, TUNED_TARGET_SECS, Tokenizers};
 pub use transcribe::{GigaAmTranscriber, TranscribeError, TranscribeOpts, Word};

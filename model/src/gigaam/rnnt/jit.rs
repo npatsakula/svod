@@ -1,13 +1,14 @@
 //! `jit_wrapper!`-generated K-step block JIT for RN-T device-resident decode
 //! (`super::block::forward_block`): all loop state device-local; the host
-//! reads three tapes + one flag per block.
+//! reads three tapes + one flag per block. One plan per head.
 
 use svod_macros::jit_wrapper;
 
-use crate::gigaam::model::GigaAm;
+use super::block::RnntBlock;
+use super::head::RnntHead;
 
 jit_wrapper! {
-    RnntBlockJit<const W: usize>(GigaAm) {
+    RnntBlockJit<const W: usize>(RnntBlock) {
         inputs { enc: Tensor, valid: Tensor }
         // The five carried states recycle in the JIT's own input buffers:
         // `execute()` stores each block's final value where the next block's
@@ -19,7 +20,7 @@ jit_wrapper! {
             // WIND decode window. Byte-identical output for any W>=1 (a pure
             // perf knob, optimum is GPU-dependent); `DECODE_WINDOW` is the
             // validated default this backend instantiates in production.
-            let out: crate::gigaam::error::Result<_> =
+            let out: crate::gigaam::Result<_> =
                 crate::gigaam::rnnt::block::forward_block::<W>(model, enc, time, prev, symbols, valid, h, c);
             out
         }
@@ -27,13 +28,12 @@ jit_wrapper! {
 }
 
 jit_wrapper! {
-    RnntEncProjJit(GigaAm) {
+    RnntEncProjJit(RnntHead) {
         enc: Tensor,
 
         build(enc) {
-            // [B, T, E] -> [B, T, J] joint encoder projection, once per wave.
-            let (rnnt_head, _) = model.head.expect_rnnt("RnntEncProjJit")?;
-            let out: crate::gigaam::error::Result<_> = rnnt_head.joint.project_encoder(enc);
+            // [B, T, E] -> [B, T, J] joint encoder projection, once per batch.
+            let out: crate::gigaam::Result<_> = model.joint.project_encoder(enc);
             out
         }
     }

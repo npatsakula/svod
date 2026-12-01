@@ -2,24 +2,28 @@
 //! per-window half of the long-form ASR pipeline.
 //!
 //! [`GigaAmTranscriber`] turns each decode-window of audio into a
-//! [`Transcript`](svod_arch::pipelines::audio::Transcript) (text + window-
-//! relative word times); the arch pipeline owns the splitting, decode-window
-//! geometry, core-crop, and stitching. Every JIT is prepared eagerly at
-//! construction, sized to the splitter's `max_chunk_samples`. Pair it with a
+//! [`Decode`](svod_arch::pipelines::audio::Decode): the `e2e` head's transcript
+//! as the primary and the `raw` head's as the alternative beside it, words
+//! relative to the window. The arch pipeline owns the splitting, the
+//! decode-window geometry, the core-crop and the stitching. Every JIT is
+//! prepared eagerly at construction, sized to the splitter's
+//! `max_chunk_samples`. Pair it with a
 //! [`Splitter`](svod_arch::pipelines::audio::Splitter) in an
 //! [`Asr`](svod_arch::pipelines::audio::Asr).
 //!
-//! It hides the CTC vs RN-T asymmetry: the fused encoder+head JIT (CTC) vs the
-//! standalone encoder + deferred lane-wave block decode (RN-T), SentencePiece
-//! `▁ → space` post-processing, the encoder-output transpose RN-T needs, and
-//! the CTC `frames_to_words` grouping all live inside [`HeadDecoder`].
+//! CTC fuses the encoder and both heads into one plan and reads back only the
+//! log-probabilities. RN-T runs the encoder alone and hands its frames to each
+//! head's projection and block-decode plans on the device; only tokens come
+//! back.
 
 use std::time::{Duration, Instant};
 
 use bon::bon;
 use snafu::{ResultExt, Snafu};
-use svod_arch::ctc::CtcDecoder;
-use svod_arch::pipelines::audio::RunOptions;
+use svod_arch::ctc::{BeamDecoder, BeamOpts, CtcDecoder};
+use svod_arch::pipelines::audio::{
+    Alternative, Decode, RunOptions, Transcriber, Transcript, Transcripts, words_to_text,
+};
 use svod_arch::rnnt::{RnntDecoder, RnntOpts};
 use svod_runtime::{RunProfile, StageProfile};
 use svod_tensor::PrepareConfig;
@@ -29,9 +33,9 @@ pub use svod_arch::rnnt::Word;
 use crate::audio::{EncoderBounds, MelJit, MelSpectrogram};
 use crate::gigaam::ctc::GigaAmCtcJit;
 use crate::gigaam::jit::GigaAmEncoderJit;
-use crate::gigaam::model::{GigaAm, Head};
+use crate::gigaam::model::{GigaAm, Heads};
 use crate::gigaam::rnnt::RnntBlockBackend;
-use crate::gigaam::{SubsamplingMode, subsampled_len};
+use crate::gigaam::{HeadName, subsampled_len};
 use crate::jit::InputSpec;
 use crate::state::scoped;
 
@@ -60,12 +64,11 @@ use crate::state::scoped;
 /// (e.g. `FireRedVadSplitter`), not here.
 #[derive(Clone, Debug)]
 pub struct TranscribeOpts {
-    /// Promote the model's config-default CTC decoder to a beam decoder
-    /// (no-op for RN-T).
+    /// Promote the CTC decoders to beam decoders (no-op for RN-T).
     pub beam_decode: bool,
     /// Per-allocation budget for the SDPA scores buffer. Caps `max_batch`
-    /// so two simultaneously live `[B, H, T_sub², dtype]` scores tensors
-    /// stay under `2 × max_scores_mib` MiB.
+    /// so two simultaneously live scores tensors stay under `2 × max_scores_mib`
+    /// MiB.
     pub max_scores_mib: usize,
 }
 
@@ -98,14 +101,12 @@ impl TranscribeOpts {
     }
 }
 
-/// Per-head decoder + JIT state. CTC needs a bounds-tied head JIT (Conv1d
-/// projection); RN-T's block JIT rides with [`RnntBlockBackend`].
-/// One instance per `Transcriber`, so the variant-size disparity is
-/// irrelevant — boxing would just add an allocation.
+/// The plans and decoders of both heads. One instance per transcriber, so the
+/// variant-size disparity is irrelevant — boxing would just add an allocation.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum HeadDecoder {
-    Ctc { jit: GigaAmCtcJit, decoder: CtcDecoder },
-    Rnnt { backend: RnntBlockBackend, decoder: RnntDecoder },
+    Ctc { jit: GigaAmCtcJit, decoders: [CtcDecoder; 2] },
+    Rnnt { jit: GigaAmEncoderJit, backends: [RnntBlockBackend; 2], decoders: [RnntDecoder; 2], lanes: usize },
 }
 
 /// CTC equivalent of [`RnntDecoder::frames_to_words`].
@@ -153,9 +154,17 @@ fn rnnt_decode_err(e: svod_arch::rnnt::RnntDecodeError<crate::jit::JitError>) ->
     TranscribeError::RnntDecode { source: Box::new(e) }
 }
 
-/// [`Transcriber::transcribe_windows`] output: uncropped per-window transcripts
-/// (words relative to each window) plus the optional per-stage GPU profile.
-type WindowDecode = Result<(Vec<svod_arch::pipelines::audio::Decode>, Option<RunProfile>), TranscribeError>;
+/// One window's transcript from each head, in `HeadName` order.
+type HeadTexts = [(String, Vec<Word>); 2];
+
+/// `[make(E2e), make(Raw)]`.
+fn pair<T>(mut make: impl FnMut(HeadName) -> Result<T, TranscribeError>) -> Result<[T; 2], TranscribeError> {
+    Ok([make(HeadName::E2e)?, make(HeadName::Raw)?])
+}
+
+/// [`Transcriber::transcribe_windows`] output: the per-window decodes plus the
+/// optional per-stage GPU profile.
+type WindowDecode = Result<(Vec<Decode>, Option<RunProfile>), TranscribeError>;
 
 // ─── Errors ───────────────────────────────────────────────────────────────
 
@@ -202,7 +211,7 @@ pub enum TranscribeError {
 /// with a [`Splitter`](svod_arch::pipelines::audio::Splitter) in an
 /// [`Asr`](svod_arch::pipelines::audio::Asr). Every JIT is prepared eagerly at
 /// construction, sized to the `max_chunk_samples` the splitter will emit
-/// (clamped to the encoder's hard ceiling).
+/// (clamped to the encoder's capacity).
 pub struct GigaAmTranscriber {
     model: GigaAm,
     mel: MelSpectrogram,
@@ -215,7 +224,6 @@ pub struct GigaAmTranscriber {
     /// frame count is zero, so the mel graph masks them to zero.
     framed: Vec<f32>,
     head_decoder: HeadDecoder,
-    encoder_jit: Option<GigaAmEncoderJit>,
     max_batch: usize,
     max_t_mel: usize,
 }
@@ -227,44 +235,38 @@ impl GigaAmTranscriber {
     /// shared via `Tensor` handle Arcs).
     pub fn new(model: GigaAm, opts: TranscribeOpts, max_chunk_samples: usize) -> Result<Self, TranscribeError> {
         let mel = model.mel_spectrogram();
-
-        let subsampling_factor = model.config.subsampling_factor;
-        let hop_length = model.config.hop_length;
-        let model_bounds = EncoderBounds {
-            sample_rate: model.config.sample_rate as u32,
-            hop_length,
-            subsampling_factor,
-            max_mel_frames: model.config.max_mel_frames,
+        let cfg = &model.config;
+        let bounds = EncoderBounds {
+            sample_rate: cfg.sample_rate as u32,
+            hop_length: cfg.hop_length,
+            subsampling_factor: cfg.subsampling_factor,
+            max_mel_frames: cfg.max_mel_frames,
             // Internal JIT-sizing bounds only; not used for chunking.
             recommended_target_secs: None,
         };
         // Clamp the splitter's emission ceiling to encoder capacity, then round
         // up to the next power of two so the JIT codegen sees a clean
         // factorisation.
-        let chunk_samples_cap = max_chunk_samples.min(model_bounds.max_samples());
-        let chunk_mel = (chunk_samples_cap / hop_length).saturating_add(2 * subsampling_factor);
-        let max_t_mel = chunk_mel.max(1).next_power_of_two().min(model.config.max_mel_frames).max(subsampling_factor);
+        let chunk_samples_cap = max_chunk_samples.min(bounds.max_samples());
+        let chunk_mel = (chunk_samples_cap / cfg.hop_length).saturating_add(2 * cfg.subsampling_factor);
+        let max_t_mel = chunk_mel.max(1).next_power_of_two().min(cfg.max_mel_frames).max(cfg.subsampling_factor);
 
-        // SDPA scores `[B, H, T_sub², dtype]` are live twice during attention;
-        // budget `max_batch` so they stay under `2 * max_scores_mib`.
-        let t_sub_max = (max_t_mel / subsampling_factor).max(1);
-        let scores_dtype_bytes = model.encoder.input_dtype().bytes();
-        let bytes_per_batch = model.config.n_heads * t_sub_max * t_sub_max * scores_dtype_bytes;
+        // SDPA scores `[B, H, T', T']` are live twice during attention (once
+        // per stack at its own rate); budget `max_batch` so they stay under
+        // `2 * max_scores_mib`.
+        let t_sub_max = (max_t_mel / cfg.subsampling_factor).max(1);
+        let bytes_per_batch = cfg.encoder.scores_len(t_sub_max) * model.encoder.input_dtype().bytes();
         let target_scores_bytes = opts.max_scores_mib * 1024 * 1024;
-        let max_batch_by_memory = (target_scores_bytes / bytes_per_batch.max(1)).max(1);
-        let max_batch = max_batch_by_memory.min(model.config.max_batch_size);
+        let max_batch = (target_scores_bytes / bytes_per_batch.max(1)).max(1).min(cfg.max_batch_size);
 
-        // Device-local output: the [B, T_sub, vocab] log-probs come back in
-        // one copy over the copy engine. Decoding straight from the host-mapped
-        // BAR costs a PCIe round trip per float — 6 s of a 13 s run on a
-        // discrete AMD card.
+        // Device-local output: the log-probs and frames come back in one copy
+        // over the copy engine rather than through uncached reads of the
+        // host-mapped BAR.
         let prepare_config = PrepareConfig::device_local();
-        // The encoder's mel input is device-local: it is only ever written by
-        // an on-device copy from the mel JIT's output.
-        let mel_spec = InputSpec::f32(&[max_batch, model.config.n_mels, max_t_mel]).device_local();
+        let mel_spec = InputSpec::f32(&[max_batch, cfg.n_mels, max_t_mel]).device_local();
         let lengths_spec = InputSpec::i32(&[max_batch]);
         // Framed rows long enough for exactly `max_t_mel` frames.
-        let framed_len = (max_t_mel - 1) * hop_length + model.config.n_fft;
+        let framed_len = (max_t_mel - 1) * cfg.hop_length + cfg.n_fft;
         let mut mel_jit = MelJit::new(mel.clone());
         scoped("mel", || {
             mel_jit.prepare_with_config(
@@ -275,61 +277,61 @@ impl GigaAmTranscriber {
         })?;
         let framed = vec![0.0f32; max_batch * framed_len];
 
-        // The standalone encoder JIT exists only for the RN-T path (it shares
-        // the encoder with the predictor/joint step JITs). CTC fuses the
-        // encoder into `GigaAmCtcJit`, so `encoder_jit` stays `None` there —
-        // that fusion is what keeps the encoder output on-device.
-        let mut encoder_jit: Option<GigaAmEncoderJit> = None;
-
-        let head_decoder = match &model.head {
-            Head::Ctc(_) => {
-                let decoder = if opts.beam_decode {
-                    match &model.config.decoder {
-                        CtcDecoder::Greedy(g) => CtcDecoder::Beam(Box::new(svod_arch::ctc::BeamDecoder::new(
-                            g.vocabulary().to_vec(),
-                            svod_arch::ctc::BeamOpts::default(),
+        let head_decoder = match &model.heads {
+            Heads::Ctc { .. } => {
+                let decoders = pair(|head| {
+                    // Both heads' decoders are CTC ones: the config's heads are of one kind.
+                    let decoder = model.config.heads.decoder(head).expect("a CTC model's head has a CTC decoder");
+                    Ok(match (&opts.beam_decode, decoder) {
+                        (true, CtcDecoder::Greedy(greedy)) => CtcDecoder::Beam(Box::new(BeamDecoder::new(
+                            greedy.vocabulary().to_vec(),
+                            BeamOpts::default(),
                         ))),
-                        other => other.clone(),
-                    }
-                } else {
-                    model.config.decoder.clone()
-                };
+                        _ => decoder.clone(),
+                    })
+                })?;
                 let mut jit = GigaAmCtcJit::new(model.clone());
                 // The stage name the profiler groups by is the root of every
                 // origin path the capture below mints.
                 scoped("ctc_head", || jit.prepare_with_config(mel_spec, lengths_spec, &prepare_config))?;
-                HeadDecoder::Ctc { jit, decoder }
+                HeadDecoder::Ctc { jit, decoders }
             }
-            Head::Rnnt { runtime, .. } => {
-                let mut enc = GigaAmEncoderJit::new(model.clone());
-                // Device-local output: the [B, T_sub, d_model] readback goes
-                // over the SDMA copy queue instead of uncached reads through
-                // the host-mapped BAR.
-                let enc_config = PrepareConfig::device_local();
-                scoped("encoder", || enc.prepare_with_config(mel_spec, lengths_spec, &enc_config))?;
-                encoder_jit = Some(enc);
-                // Decode lanes are independent of the encoder batch: wider
-                // waves amortize the per-step launch floor over more chunks
-                // (steps per wave = max frames in the wave, not the sum).
-                // State per lane is tiny; 64 lanes cost 1.3x a 32-lane block
-                // for 2x the chunks (RTX 3060), halving the wave count.
-                const DECODE_LANES: usize = 64;
-                let subs_kernel = match model.config.subsampling_mode {
-                    SubsamplingMode::Conv1d => model.config.subs_kernel_size,
-                    SubsamplingMode::Conv2d => 3,
-                };
-                let max_t_sub = subsampled_len(subs_kernel, max_t_mel);
-                let backend =
-                    scoped("decode", || RnntBlockBackend::from_model(model.clone(), DECODE_LANES, max_t_sub))?;
-                let decoder = RnntDecoder::new(
-                    runtime.vocabulary.clone(),
-                    RnntOpts { max_symbols_per_step: runtime.max_symbols_per_step },
-                );
-                HeadDecoder::Rnnt { backend, decoder }
+            Heads::Rnnt { .. } => {
+                // Device-local output: the `[B, T, d_model]` buffer is copied
+                // into the heads' projections on the device, never read by the host.
+                let mut jit = GigaAmEncoderJit::new(model.clone());
+                scoped("encoder", || jit.prepare_with_config(mel_spec, lengths_spec, &prepare_config))?;
+                // Decode lanes are whole encoder batches: a wave holds `lanes / max_batch`
+                // of them. State per lane is tiny; 64 lanes cost 1.3x a 32-lane
+                // block for 2x the chunks (RTX 3060), halving the wave count.
+                let lanes = DECODE_LANES.max(max_batch).div_ceil(max_batch) * max_batch;
+                let max_t_sub = subsampled_len(3, max_t_mel);
+                let backends = pair(|head| {
+                    let (head, transducer) = (
+                        model.heads.rnnt(head).context(ModelSnafu)?,
+                        model.config.heads.transducer(head).expect("an RNN-T model's head has a transducer"),
+                    );
+                    Ok(RnntBlockBackend::from_head(
+                        head.clone(),
+                        transducer.max_symbols_per_step,
+                        lanes,
+                        max_batch,
+                        max_t_sub,
+                    )?)
+                })?;
+                let decoders = pair(|head| {
+                    let transducer =
+                        model.config.heads.transducer(head).expect("an RNN-T model's head has a transducer");
+                    Ok(RnntDecoder::new(
+                        transducer.vocabulary.clone(),
+                        RnntOpts { max_symbols_per_step: transducer.max_symbols_per_step },
+                    ))
+                })?;
+                HeadDecoder::Rnnt { jit, backends, decoders, lanes }
             }
         };
 
-        Ok(Self { model, mel, mel_jit, framed, head_decoder, encoder_jit, max_batch, max_t_mel })
+        Ok(Self { model, mel, mel_jit, framed, head_decoder, max_batch, max_t_mel })
     }
 
     /// Windows one compiled dispatch decodes. Every dispatch runs at this batch
@@ -339,49 +341,39 @@ impl GigaAmTranscriber {
     }
 }
 
-/// What the model says of one window: its transcript, and nothing else.
-fn decode(text: String, words: Vec<Word>) -> svod_arch::pipelines::audio::Decode {
-    use svod_arch::pipelines::audio::{Decode, Transcript, Transcripts};
-    Decode {
-        transcripts: Transcripts::primary_only(Transcript::new(text, words, Vec::new())),
-        language: None,
-        consumed_sec: None,
-    }
-}
+/// Decode lanes of a wave: at least this many, so the per-block readback and
+/// launch floor are amortized over whole encoder batches.
+const DECODE_LANES: usize = 64;
 
-impl svod_arch::pipelines::audio::Transcriber for GigaAmTranscriber {
+impl Transcriber for GigaAmTranscriber {
     type Error = TranscribeError;
 
     fn sample_rate(&self) -> u32 {
         self.model.config.sample_rate as u32
     }
 
-    /// Encode + decode each decode-window's audio into uncropped per-window
-    /// transcripts (word times relative to the window start). Owns the full
-    /// batched encoder + per-head decode (CTC fused; RN-T deferred lane-wave)
-    /// and the per-stage profile; the trait's `transcribe_chunks` default does
-    /// the core-crop and stitch.
+    /// Encode + decode each decode-window's audio into its heads' transcripts
+    /// (word times relative to the window start). Owns the full batched encoder
+    /// and per-head decode (CTC fused; RN-T in device-resident waves) and the
+    /// per-stage profile; the trait's `transcribe_chunks` default does the
+    /// core-crop and stitch.
     fn transcribe_windows(&mut self, windows: &[&[f32]], opts: RunOptions) -> WindowDecode {
         let profile = opts.profile;
-        use svod_arch::pipelines::audio::words_to_text;
 
         // No windows (silence-only audio): nothing to encode. Guards the
-        // `num_chunks.div_ceil(max_batch) - 1` batch-index math below.
+        // batch-index math below.
         if windows.is_empty() {
             return Ok((Vec::new(), profile.then(RunProfile::default)));
         }
 
-        let sample_rate_hz = self.model.config.sample_rate;
-        let d_model = self.model.config.d_model;
-        let subs_kernel_size = match self.model.config.subsampling_mode {
-            SubsamplingMode::Conv1d => self.model.config.subs_kernel_size,
-            SubsamplingMode::Conv2d => 3,
+        let cfg = &self.model.config;
+        let sample_rate_hz = cfg.sample_rate;
+        let max_t_sub = subsampled_len(3, self.max_t_mel);
+        let (max_t_mel, max_batch) = (self.max_t_mel, self.max_batch);
+        // Seconds per encoder frame of a window: its length over the frames it kept.
+        let frame_shift = |mel_len: usize, window: &[f32]| {
+            (window.len() as f32 / sample_rate_hz as f32) / (subsampled_len(3, mel_len).max(1) as f32)
         };
-        let max_t_mel = self.max_t_mel;
-        let max_batch = self.max_batch;
-        // The JIT runs at constant shape `[max_batch, *, max_t_mel]`, so the
-        // encoder output buffer is always `[max_batch, max_t_sub, *]`.
-        let max_t_sub = subsampled_len(subs_kernel_size, max_t_mel);
 
         let mel_lens: Vec<usize> = windows.iter().map(|w| self.mel.num_frames(w.len())).collect();
         // A window longer than the JIT was sized for would overrun the mel
@@ -392,17 +384,18 @@ impl svod_arch::pipelines::audio::Transcriber for GigaAmTranscriber {
             return CapacityExceededSnafu { mel_frames, max_t_mel }.fail();
         }
         let num_chunks = windows.len();
-        let mut transcripts = Vec::with_capacity(num_chunks);
-        // RN-T: encoder frames accumulated across all encode batches, decoded
-        // afterwards in backend-wide lane waves (fills `transcripts` in order).
-        let mut all_frames: Vec<Vec<f32>> = Vec::new();
-        let mut all_valid: Vec<usize> = Vec::new();
+        // Per window, per head: its text and its words on the window's clock.
+        let mut out: Vec<HeadTexts> = vec![std::array::from_fn(|_| (String::new(), Vec::new())); num_chunks];
+
         // Per-stage wall-clock, accumulated across batches. The JITs submit
         // async; the GPU drains on the first host read, so each stage timer is
         // bounded by its drain point.
         let (mut t_mel, mut t_encoder, mut t_decode) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
         let profile_batch = profile.then(|| 3.min(num_chunks.div_ceil(max_batch).saturating_sub(1)) * max_batch);
         let mut prof = profile.then(RunProfile::default);
+        // RN-T: the wave of lanes filling across encoder batches.
+        let (mut filled, mut wave) = (0usize, Vec::new());
+
         for chunk_batch_start in (0..num_chunks).step_by(max_batch) {
             let b = (num_chunks - chunk_batch_start).min(max_batch);
             let chunk_lengths: Vec<usize> = (0..b).map(|bi| mel_lens[chunk_batch_start + bi]).collect();
@@ -421,10 +414,8 @@ impl svod_arch::pipelines::audio::Transcriber for GigaAmTranscriber {
             let batch_mels = self.mel_jit.output()?;
             t_mel += t_stage.elapsed();
 
-            // CTC's `GigaAmCtcJit` is the fused encoder+head (log-probs, no host
-            // round-trip); RN-T runs the standalone encoder JIT, decoded later.
             match &mut self.head_decoder {
-                HeadDecoder::Ctc { jit, decoder } => {
+                HeadDecoder::Ctc { jit, decoders } => {
                     let t_pack = Instant::now();
                     jit.mel_mut()?.copy_from(batch_mels)?;
                     pack_lengths_buffer(jit.lengths_host_write::<i32>()?, &chunk_lengths);
@@ -439,96 +430,84 @@ impl svod_arch::pipelines::audio::Transcriber for GigaAmTranscriber {
                     } else {
                         jit.execute()?;
                     }
-                    let total_vocab = decoder.total_vocab();
-                    let item_stride = max_t_sub * total_vocab;
-                    // One prefix copyout drains the fused encoder+head dispatch
-                    // and skips the inactive lanes of a partial last batch.
-                    let mut raw = vec![0f32; b * item_stride];
-                    jit.log_probs()?.copyout_prefix(bytemuck::cast_slice_mut(&mut raw))?;
                     t_encoder += t_enc.elapsed();
-                    let flat: &[f32] = &raw;
-                    for (bi, mel_len) in chunk_lengths.iter().enumerate() {
-                        let actual_sub = subsampled_len(subs_kernel_size, *mel_len);
-                        // Frames span the decode window; frame_shift maps a frame
-                        // index to window-relative seconds.
-                        let window_len = windows[chunk_batch_start + bi].len();
-                        let frame_shift = (window_len as f32 / sample_rate_hz as f32) / (actual_sub.max(1) as f32);
-                        let item_slice = &flat[bi * item_stride..bi * item_stride + item_stride];
 
-                        let t_dec = Instant::now();
-                        let (text, frames) = decoder
-                            .decode_with_timestamps(item_slice, max_t_sub, actual_sub)
-                            .context(CtcDecodeSnafu)?;
-                        t_decode += t_dec.elapsed();
-
-                        let words = ctc_frames_to_words(&text, &frames, frame_shift);
-                        transcripts.push(decode(text, words));
+                    for (head, (log_probs, decoder)) in
+                        [jit.e2e()?, jit.raw()?].into_iter().zip(decoders.iter_mut()).enumerate()
+                    {
+                        let item_stride = max_t_sub * decoder.total_vocab();
+                        // One prefix copyout per head drains the fused dispatch
+                        // and skips the inactive lanes of a partial last batch.
+                        let mut raw = vec![0f32; b * item_stride];
+                        log_probs.copyout_prefix(bytemuck::cast_slice_mut(&mut raw))?;
+                        for (bi, mel_len) in chunk_lengths.iter().enumerate() {
+                            let t_dec = Instant::now();
+                            let (text, frames) = decoder
+                                .decode_with_timestamps(
+                                    &raw[bi * item_stride..][..item_stride],
+                                    max_t_sub,
+                                    subsampled_len(3, *mel_len),
+                                )
+                                .context(CtcDecodeSnafu)?;
+                            t_decode += t_dec.elapsed();
+                            let window = chunk_batch_start + bi;
+                            let words = ctc_frames_to_words(&text, &frames, frame_shift(*mel_len, windows[window]));
+                            out[window][head] = (text, words);
+                        }
                     }
                 }
-                HeadDecoder::Rnnt { .. } => {
-                    let enc_jit = self.encoder_jit.as_mut().expect("RN-T path has a standalone encoder JIT");
+                HeadDecoder::Rnnt { jit, backends, decoders, lanes } => {
                     let t_pack = Instant::now();
-                    enc_jit.mel_mut()?.copy_from(batch_mels)?;
-                    pack_lengths_buffer(enc_jit.lengths_host_write::<i32>()?, &chunk_lengths);
+                    jit.mel_mut()?.copy_from(batch_mels)?;
+                    pack_lengths_buffer(jit.lengths_host_write::<i32>()?, &chunk_lengths);
                     t_mel += t_pack.elapsed();
 
                     let t_enc = Instant::now();
                     if profile_batch == Some(chunk_batch_start) {
-                        let kernels = enc_jit.execute_profiled()?;
+                        let kernels = jit.execute_profiled()?;
                         if let Some(p) = &mut prof {
                             p.push(StageProfile::gpu("encoder", Duration::ZERO, kernels));
                         }
                     } else {
-                        enc_jit.execute()?;
+                        jit.execute()?;
                     }
-                    let item_stride = max_t_sub * d_model;
-                    // Frame-major [B, max_t_sub, d_model]: one contiguous prefix
-                    // copyout drains the dispatch and skips inactive lanes.
-                    let mut raw = vec![0f32; b * item_stride];
-                    enc_jit.frames()?.copyout_prefix(bytemuck::cast_slice_mut(&mut raw))?;
+                    // Each head takes the frames on the device into its next free lanes.
+                    let frames = jit.frames()?;
+                    for backend in backends.iter_mut() {
+                        backend.bind_frames(filled, frames)?;
+                    }
                     t_encoder += t_enc.elapsed();
-                    let flat: &[f32] = &raw;
-                    // Lanes decouple from the encoder batch: collect every
-                    // chunk's frames, decode them in one wide wave after the loop.
-                    for (bi, mel_len) in chunk_lengths.iter().enumerate() {
-                        let actual_sub = subsampled_len(subs_kernel_size, *mel_len);
-                        let base = bi * item_stride;
-                        all_frames.push(flat[base..base + actual_sub * d_model].to_vec());
-                        all_valid.push(actual_sub);
+
+                    filled += b;
+                    wave.extend(chunk_batch_start..chunk_batch_start + b);
+                    // A full wave, or the last one, is decoded: per lane in a wave, steps
+                    // take as long as the lane with the most frames.
+                    if filled == *lanes || chunk_batch_start + b == num_chunks {
+                        let valid: Vec<usize> = wave.iter().map(|&w| subsampled_len(3, mel_lens[w])).collect();
+                        for (head, (backend, decoder)) in backends.iter_mut().zip(decoders.iter()).enumerate() {
+                            let t_dec = Instant::now();
+                            backend.set_valid(&valid)?;
+                            let decoded = decoder.decode_batch_blocks(&valid, backend).map_err(rnnt_decode_err)?;
+                            t_decode += t_dec.elapsed();
+                            for (slot, (_pieces, emissions)) in decoded.into_iter().enumerate() {
+                                let window = wave[slot];
+                                let words =
+                                    decoder.frames_to_words(&emissions, frame_shift(mel_lens[window], windows[window]));
+                                out[window][head] = (words_to_text(&words), words);
+                            }
+                        }
+                        filled = 0;
+                        wave.clear();
                     }
                 }
             }
         }
 
-        // RN-T: decode every chunk in lane waves as wide as the backend
-        // (steps per wave = the wave's max frames, not the sum over batches).
-        if let HeadDecoder::Rnnt { backend, decoder } = &mut self.head_decoder {
-            let lanes = svod_arch::rnnt::BatchBlockStep::batch(backend);
-            for wave_start in (0..all_frames.len()).step_by(lanes) {
-                let wave_end = (wave_start + lanes).min(all_frames.len());
-                let valid = &all_valid[wave_start..wave_end];
-
-                let t_dec = Instant::now();
-                backend.bind_batch(&all_frames[wave_start..wave_end], valid)?;
-                let lane_results = decoder.decode_batch_blocks(valid, backend).map_err(rnnt_decode_err)?;
-                t_decode += t_dec.elapsed();
-
-                for (li, (_raw, emissions)) in lane_results.into_iter().enumerate() {
-                    let window_len = windows[wave_start + li].len();
-                    let frame_shift = (window_len as f32 / sample_rate_hz as f32) / (valid[li].max(1) as f32);
-                    // `frames_to_words` converts SentencePiece boundaries into
-                    // exact leading-space fragments for direct reconstruction.
-                    let words = decoder.frames_to_words(&emissions, frame_shift);
-                    transcripts.push(decode(words_to_text(&words), words));
-                }
-            }
-        }
-
-        if let HeadDecoder::Rnnt { backend, .. } = &self.head_decoder {
-            let s = &backend.stats;
-            let block_steps = svod_arch::rnnt::BatchBlockStep::block_steps(backend) as u64;
-            let lanes = svod_arch::rnnt::BatchBlockStep::batch(backend) as u64;
-            let frames_total: usize = all_valid.iter().sum();
+        if let HeadDecoder::Rnnt { backends, lanes, .. } = &self.head_decoder {
+            let s = &backends[0].stats;
+            let block_steps = svod_arch::rnnt::BatchBlockStep::block_steps(&backends[0]) as u64;
+            let lanes = *lanes as u64;
+            let frames_total: usize = mel_lens.iter().map(|&len| subsampled_len(3, len)).sum();
             tracing::info!(
                 target: "svod_model::gigaam::transcribe",
                 n_blocks = s.n_blocks,
@@ -538,7 +517,7 @@ impl svod_arch::pipelines::audio::Transcriber for GigaAmTranscriber {
                 frames_total,
                 exec_ms = s.t_exec.as_secs_f64() * 1e3,
                 read_ms = s.t_read.as_secs_f64() * 1e3,
-                "rnnt block stats",
+                "rnnt block stats (e2e head)",
             );
         }
 
@@ -560,7 +539,21 @@ impl svod_arch::pipelines::audio::Transcriber for GigaAmTranscriber {
             p.stages.insert(0, StageProfile::host("mel", t_mel));
         }
 
-        Ok((transcripts, prof))
+        let decodes = out
+            .into_iter()
+            .map(|[(e2e, e2e_words), (raw, raw_words)]| Decode {
+                transcripts: Transcripts {
+                    primary: Transcript::new(e2e, e2e_words, Vec::new()),
+                    alternatives: vec![Alternative {
+                        name: HeadName::Raw.to_string(),
+                        transcript: Transcript::new(raw, raw_words, Vec::new()),
+                    }],
+                },
+                language: self.model.language.as_ref().map(|language| language.tag.clone()),
+                consumed_sec: None,
+            })
+            .collect();
+        Ok((decodes, prof))
     }
 }
 
