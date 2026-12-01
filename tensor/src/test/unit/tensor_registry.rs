@@ -97,7 +97,7 @@ fn storage_is_released_with_its_node() {
         vec![4],
         Default::default(),
     );
-    bind_storage(&uop, Arc::new(buffer));
+    first_bind(&uop, Arc::new(buffer));
     let storage = Arc::downgrade(&storage_of(&uop).expect("bound"));
     assert!(storage.upgrade().is_some());
 

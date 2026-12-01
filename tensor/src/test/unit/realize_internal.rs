@@ -32,8 +32,8 @@ fn test_build_schedule_input_buffers_collects_nonzero_mselect_shard() {
     let shard1 = UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 4, DType::Float32);
     let buffer0 = cpu_buffer(4);
     let buffer1 = cpu_buffer(4);
-    crate::tensor_registry::bind_storage(&shard0, buffer0.clone());
-    crate::tensor_registry::bind_storage(&shard1, buffer1.clone());
+    crate::tensor_registry::first_bind(&shard0, buffer0.clone());
+    crate::tensor_registry::first_bind(&shard1, buffer1.clone());
 
     let selected = UOp::mstack(SmallVec::from_vec(vec![shard0, shard1.clone()])).mselect(1);
     let body = UOp::sink(vec![UOp::native_const(0.0f32)]);

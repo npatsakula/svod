@@ -180,12 +180,13 @@ pub struct KernelInfo {
 /// c.realize().unwrap();  // Executes the computation
 /// ```
 ///
-/// Cloning shares the entry, so a realized buffer is visible through every
-/// clone — realization is recorded in the registry, not per handle.
+/// Cloning shares the entry, so a realized graph is visible through every
+/// clone: the entry, not the handle, is what a rewrite updates.
 #[derive(Clone)]
 pub struct Tensor {
-    /// Registry entry holding the computation graph and its realized buffer
-    /// (supports global substitution).
+    /// The registry entry: the computation graph, rewritable in place for a
+    /// global substitution. The tensor holds no storage of its own — the
+    /// BUFFER node the graph resolves to does.
     entry: Arc<tensor_registry::TensorEntry>,
 }
 
@@ -281,6 +282,10 @@ impl Tensor {
     }
 
     /// Create an uninitialized buffer-backed tensor with the given shape and dtype.
+    ///
+    /// Uninitialized means it: the storage may be recycled from a freed tensor
+    /// and hold that tensor's bytes until every element is written. [`Tensor::zeros`]
+    /// for storage that starts at zero.
     ///
     /// Only the BUFFER UOp is created; its storage is bound the first time a
     /// plan is prepared over it and is then shared by every graph that

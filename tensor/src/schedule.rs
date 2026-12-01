@@ -762,9 +762,9 @@ pub struct ScheduleItem {
     /// Device buffers for this callable (in order expected by codegen)
     pub buffers: Vec<Buffer>,
 
-    /// UOp IDs under which each buffer was registered in buffer index.
-    /// Same length as `buffers`. Used for cleanup - to remove buffers from
-    /// the global registry, we need to know what key they were registered under.
+    /// The UOp ID of the BUFFER node whose storage each buffer holds, same
+    /// length as `buffers`: how the plan maps a kernel's buffers back to
+    /// their graph identities.
     pub buffer_uop_ids: Vec<u64>,
 
     /// Fixed variable values for this specific kernel invocation.

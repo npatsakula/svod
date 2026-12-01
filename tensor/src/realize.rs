@@ -144,7 +144,11 @@ fn realized_identity(old_uop: &Arc<UOp>, output_buf: Buffer) -> Result<(Arc<UOp>
         let node = view.base();
         let storage =
             crate::tensor_registry::storage_of(&node).expect("assign target storage is bound before scheduling");
-        debug_assert_eq!(storage.id(), output_buf.id(), "in-place assign output must be its target storage");
+        debug_assert_eq!(
+            storage.storage_id(),
+            output_buf.storage_id(),
+            "in-place assign output must be its target storage"
+        );
         return Ok((node, view.clone(), storage));
     }
     let dtype = old_uop.dtype();
@@ -156,11 +160,11 @@ fn realized_identity(old_uop: &Arc<UOp>, output_buf: Buffer) -> Result<(Arc<UOp>
 }
 
 /// Bind storage to every graph-level BUFFER of `sink` before scheduling. A
-/// placeholder (`Tensor::empty`) carries none until first use; binding it in
-/// the global registry makes the identity mean one storage for every plan and
-/// tensor referencing it: a store realized through it is what later readers
-/// see, and a host write through `with_host_write` reaches the plans prepared
-/// from it. Matches Tinygrad, where a BUFFER uop owns its `Buffer`.
+/// placeholder (`Tensor::empty`) carries none until first use; binding it to
+/// the node makes the identity mean one storage for every plan and tensor
+/// referencing it: a store realized through it is what later readers see, and
+/// a host write through `with_host_write` reaches the plans prepared from it.
+/// Matches Tinygrad, where a BUFFER uop owns its `Buffer`.
 fn bind_graph_buffers(sink: &Arc<UOp>) -> Result<()> {
     for node in sink.toposort() {
         let Op::Buffer(ops::Buffer { arg, .. }) = node.op() else { continue };
@@ -173,7 +177,7 @@ fn bind_graph_buffers(sink: &Arc<UOp>) -> Result<()> {
         let buffer = Buffer::new(allocator, arg.dtype.clone(), vec![size], Default::default());
         // Allocated storage is an input to every plan: the memory planner never packs it.
         buffer.ensure_allocated().context(DeviceSnafu)?;
-        crate::tensor_registry::bind_storage(&node, Arc::new(buffer));
+        crate::tensor_registry::first_bind(&node, Arc::new(buffer));
     }
     Ok(())
 }
@@ -337,11 +341,8 @@ impl Tensor {
         Ok(report)
     }
 
-    /// Finalize realization: bind output buffer to tensor.
-    ///
-    /// Note: intermediate buffer cleanup is deferred to `realize()` so it
-    /// runs AFTER `apply_map_to_tensors`. This ensures other tensors can still
-    /// find buffers during the substitution window.
+    /// Finalize realization: the output's BUFFER node takes the plan's output
+    /// storage, and the tensor's graph becomes that node.
     fn finalize_realize(&self, plan: &ExecutionPlan, uop: &Arc<UOp>) -> Result<()> {
         let output_buf = plan.output_buffer().expect("realized plan must have an output buffer").clone();
         trace!(buffer.id = ?output_buf.id(), buffer.size = output_buf.size(), "Realized output buffer");
@@ -1021,10 +1022,9 @@ pub(crate) fn restore_post_schedule_pre_schedule(
     }
 }
 
-/// Collect every BUFFER reachable from the callable sources that has a
-/// buffer registered in the tensor registry (`from_slice_on()` and
-/// `realize()` register theirs), in one walk over all items, so schedule
-/// creation never needs global registry lookups of its own.
+/// Collect every BUFFER reachable from the callable sources that owns a
+/// storage (inputs and realized tensors bind theirs), in one walk over all
+/// items, so schedule creation never needs a lookup per kernel.
 fn build_schedule_input_buffers(pre_schedule: &crate::schedule::PreSchedule) -> crate::schedule::InputBuffers {
     let mut inputs = crate::schedule::InputBuffers::new();
     let mut reach = crate::schedule::ReachOnce::new();
@@ -1558,7 +1558,7 @@ fn prepare_execution_plan(
 
     // Step 1: Add all buffers to the plan
     // Buffers in each ScheduleItem are already in the correct order (from collect_callable_buffers).
-    // We track buffers by their UOp ID (what they were registered under in tensor_registry's buffer index).
+    // We track buffers by the UOp ID of the BUFFER node whose storage they hold.
     let mut uop_id_to_idx: HashMap<u64, usize> = HashMap::new();
     let mut storage_to_idx: HashMap<BufferStorageKey, usize> = HashMap::new();
 

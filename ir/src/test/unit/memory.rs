@@ -292,3 +292,35 @@ fn storage_is_released_when_the_node_dies_inside_a_deep_chain() {
     drop(root);
     assert_eq!(drops.load(Ordering::SeqCst), 1, "the drain released it");
 }
+
+/// A storage release may panic — a backend free runs under the slot — and the
+/// drain must not stay flagged: every later graph on the thread would only
+/// enqueue and never drain, an unbounded and silent leak. The buffer must die
+/// inside the drain, so the chains are real parents over it (an identity
+/// `try_reshape` is the same node).
+#[test]
+fn a_panic_releasing_a_storage_does_not_strand_later_graphs() {
+    #[derive(Debug)]
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("a backend free failed");
+        }
+    }
+    let doomed = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    doomed.bind_storage(Arc::new(PanicOnDrop)).unwrap();
+    let root = doomed.neg().neg();
+    drop(doomed);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(root)));
+    assert!(caught.is_err(), "the storage's release panicked inside the drain");
+
+    // The thread still drains what it tears down.
+    let node = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let (storage, drops) = probe();
+    node.bind_storage(storage.clone()).unwrap();
+    let root = node.neg().neg();
+    drop((node, storage));
+    assert_eq!(drops.load(Ordering::SeqCst), 0, "the chain holds the buffer");
+    drop(root);
+    assert_eq!(drops.load(Ordering::SeqCst), 1, "the later graph was drained, not stranded in the queue");
+}

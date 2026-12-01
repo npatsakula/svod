@@ -166,7 +166,9 @@ impl NativeDevice {
 
 impl Buffer {
     /// A weak handle on this buffer's storage: alive while any handle — a
-    /// tensor's node, a plan, a view — still holds the device memory.
+    /// tensor's node, a plan, a view — still holds it. What it observes is
+    /// the last handle letting go; the allocator may then keep the memory
+    /// for reuse before the backend sees it again.
     pub fn storage_weak(&self) -> StorageWeak {
         StorageWeak { data: Arc::downgrade(&self.data) }
     }
@@ -897,8 +899,9 @@ impl Buffer {
 }
 
 /// A weak handle on a [`Buffer`]'s storage, from [`Buffer::storage_weak`]: the
-/// observation point for when device memory is actually released, which is the
-/// last handle's drop and not any one tensor's.
+/// observation point for when no handle holds the storage any more — the last
+/// handle's drop, not any one tensor's. Device memory is released to the
+/// backend when the allocator's pool lets go of it, which may be later.
 #[derive(Clone, Debug)]
 pub struct StorageWeak {
     data: Weak<BufferData>,

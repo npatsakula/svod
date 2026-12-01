@@ -329,7 +329,11 @@ impl UOp {
 
     /// Bind `storage` to this runtime BUFFER node. Bound once, like the node's
     /// identity: a later binder gets its own value back and must release it —
-    /// the rule `BufferData::ensure_allocated` follows for the allocation itself.
+    /// the rule `BufferData::ensure_allocated` follows for the allocation
+    /// itself. A node holds one type of storage (`svod-tensor` binds
+    /// `Arc<Buffer>`): [`storage`](Self::storage) for any other type finds
+    /// nothing, so binding a second type is a caller's mistake, not a second
+    /// slot.
     pub fn bind_storage<T: std::any::Any + Send + Sync>(&self, storage: Arc<T>) -> Result<(), Arc<T>> {
         debug_assert!(self.is_runtime_buffer(), "storage binds to a runtime BUFFER only: {self:?}");
         let erased: Arc<dyn std::any::Any + Send + Sync> = storage;
@@ -407,12 +411,21 @@ impl Drop for UOp {
         });
         // Nested drop inside an active drain: the drainer owns `op` now.
         let Some(root_op) = root_op else { return };
+        // A dying node's storage drops with it, and a backend free may panic.
+        // Left set, the flag would make every later graph on this thread only
+        // enqueue and never drain: an unbounded, silent leak. Reset on unwind.
+        struct ResetOnUnwind;
+        impl Drop for ResetOnUnwind {
+            fn drop(&mut self) {
+                TEARDOWN.with(|state| state.borrow_mut().0 = false);
+            }
+        }
+        let _reset = ResetOnUnwind;
         // Drop payloads OUTSIDE the RefCell borrow: each may re-enter
         // `UOp::drop` for children, which locks TEARDOWN again to enqueue.
         drop(root_op);
         while let Some(op) = TEARDOWN.with(|state| state.borrow_mut().1.pop()) {
             drop(op);
         }
-        TEARDOWN.with(|state| state.borrow_mut().0 = false);
     }
 }

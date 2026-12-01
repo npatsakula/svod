@@ -1,9 +1,9 @@
 //! A BUFFER's storage is owned by its node: it dies with the last graph that
 //! references it, synchronously — and never before.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
+use std::sync::{OnceLock, Weak};
 
 use proptest::prelude::*;
 use svod_device::StorageWeak;
@@ -13,7 +13,7 @@ use svod_ir::UOp;
 use crate::Tensor;
 use crate::data::TensorView;
 use crate::error::ErrorKind;
-use crate::tensor_registry::{bind_storage, rebind_storage, register_tensor, storage_of};
+use crate::tensor_registry::{first_bind, rebind_storage, register_tensor, storage_of};
 use crate::weight_cache::WeightKey;
 
 /// A weak handle on `t`'s storage: alive while any handle — the tensor's node,
@@ -138,7 +138,7 @@ proptest! {
 fn rebinding_a_bound_node_never_hides_its_storage() {
     let node = UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 4, DType::Float32);
     let buffer = cpu_buffer(4);
-    bind_storage(&node, buffer.clone());
+    first_bind(&node, buffer.clone());
     let done = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let readers: Vec<_> = (0..3)
@@ -181,8 +181,8 @@ fn binding_the_same_storage_again_is_a_no_op(times: usize) {
 fn a_racy_first_bind_loser_releases_its_allocation() {
     let node = UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 4, DType::Float32);
     let (winner, loser) = (cpu_buffer(4), cpu_buffer(4));
-    bind_storage(&node, winner.clone());
-    bind_storage(&node, loser.clone());
+    first_bind(&node, winner.clone());
+    first_bind(&node, loser.clone());
     assert!(Arc::ptr_eq(&storage_of(&node).unwrap(), &winner));
 
     let loser_storage = loser.storage_weak();
@@ -229,15 +229,15 @@ impl Drop for ReleaseProbe {
 fn replacing_a_graph_releases_its_storage_outside_the_write_lock() {
     let node = UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 4, DType::Float32);
     let storage = cpu_buffer(4);
-    bind_storage(&node, storage.clone());
+    first_bind(&node, storage.clone());
     let released = storage.storage_weak();
     drop(storage);
 
+    // A real parent over the buffer, carrying the probe: the buffer dies when
+    // the graph does (an identity `try_reshape` would be the same node).
     let probe = Arc::new(ReleaseProbe { entry: OnceLock::new() });
-    let reshaped = node.try_reshape(&svod_ir::shape::Shape::from_iter([svod_ir::SInt::Const(4)])).unwrap();
+    let graph = node.neg().with_metadata_raw(probe.clone());
     drop(node);
-    let graph = reshaped.with_metadata_raw(probe.clone());
-    drop(reshaped);
     let entry = register_tensor(graph);
     probe.entry.set(Arc::downgrade(&entry)).expect("wired once");
     // The graph must hold the probe alone, or its drop — the observation — never runs.
@@ -285,4 +285,49 @@ fn a_view_is_send_and_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<TensorView<f32>>();
     assert_send_sync::<crate::Tensor>();
+}
+
+/// `array_view` validates with the primitive every read goes through: a
+/// device-local storage is refused up front, not accepted and then panicked
+/// on at the first index.
+#[test]
+fn a_device_local_storage_is_not_viewable() {
+    let spec = svod_device::BufferSpec { cpu_access: false, ..Default::default() };
+    let t = Tensor::empty_dynamic_spec(&[svod_ir::SInt::Const(4)], DType::Float32, spec).unwrap();
+    let error = t.array_view::<f32>().unwrap_err();
+    assert!(matches!(error.kind(), ErrorKind::Device { source: svod_device::Error::NotCpuAccessible }), "{error}");
+}
+
+/// A graph a rewrite replaces dies outside every entry's write lock. (Today
+/// the rewrite's own snapshot holds the old graphs through its loop as well,
+/// so this pins the property rather than discriminating the fix.)
+#[test]
+fn a_replaced_graph_dies_outside_the_write_lock() {
+    struct ReleaseProbe(OnceLock<Vec<Weak<crate::tensor_registry::TensorEntry>>>);
+    impl Drop for ReleaseProbe {
+        fn drop(&mut self) {
+            for entry in self.0.get().into_iter().flatten().filter_map(Weak::upgrade) {
+                assert!(entry.uop.try_write().is_some(), "a replaced graph died under an entry's write lock");
+            }
+        }
+    }
+
+    let probe = Arc::new(ReleaseProbe(OnceLock::new()));
+    let shape = svod_ir::shape::Shape::from_iter([svod_ir::SInt::Const(4)]);
+    let shared = UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 4, DType::Float32).with_metadata_raw(probe.clone());
+    let graph = shared.try_reshape(&shape).unwrap();
+    drop(shared);
+    let entries = [register_tensor(graph.clone()), register_tensor(graph.clone())];
+    probe.0.set(entries.iter().map(Arc::downgrade).collect()).unwrap();
+    drop(probe);
+
+    // The rewrite replaces both entries' graphs; its map holds the last
+    // reference to the old one, so the probe fires when it goes — with both
+    // entries alive and unlocked.
+    let replacement = UOp::const_(DType::Float32, svod_ir::ConstValue::Float(1.0));
+    let becomes = std::collections::HashMap::from([(svod_ir::UOpKey(graph.clone()), replacement.clone())]);
+    drop(graph);
+    crate::tensor_registry::apply_map_to_tensors(&becomes);
+    drop(becomes);
+    assert!(entries.iter().all(|entry| Arc::ptr_eq(&entry.uop.read(), &replacement)), "both entries were rewritten");
 }

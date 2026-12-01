@@ -9,8 +9,8 @@
 //!
 //! # Thread Safety
 //!
-//! All operations are lock-free and thread-safe. Uses papaya's epoch-based reclamation
-//! for concurrent access and parking_lot::RwLock for interior UOp mutation.
+//! Thread-safe: papaya's epoch-based reclamation for the weak map, and a
+//! parking_lot::RwLock for the in-place rewrite of an entry's graph.
 //!
 //! # Memory Management (Tinygrad-aligned)
 //!
@@ -73,23 +73,25 @@ pub struct TensorEntry {
 // - Dead weak refs are swept once the map outgrows its live tensors
 static TENSORS: OnceLock<PapayaMap<u64, Weak<TensorEntry>>> = OnceLock::new();
 
-/// The map length at which the next sweep of dead `TENSORS` entries happens.
+/// Tensors created so far, and the count at which the next sweep of dead
+/// `TENSORS` entries happens.
+static CREATED: AtomicUsize = AtomicUsize::new(0);
 static SWEEP_AT: AtomicUsize = AtomicUsize::new(64);
 
-/// Drop the entries whose tensor is gone, once the map has grown past its
-/// last live count. Every realize walks the whole map to find the tensors a
-/// rewrite touches, so the walk must scale with the live tensors, not with
-/// every tensor ever created; a tensor's death is silent — a `Weak` with no
-/// hook — hence a periodic sweep rather than an event. Amortized O(1) per
-/// tensor: the map never exceeds twice its live count (plus a floor).
+/// Drop the entries whose tensor is gone, once enough tensors have been
+/// created since the last sweep. Every realize walks the whole map to find the
+/// tensors a rewrite touches, so the map must scale with the live tensors,
+/// not with every tensor ever created; a tensor's death is silent — a `Weak`
+/// with no hook — hence a periodic sweep rather than an event. Driven by
+/// creation, the one thing that grows the map, so a workload that only ever
+/// prepares is swept too. Amortized O(1) per tensor: at most max(64, twice the
+/// live count) tensors are created between sweeps.
 fn sweep_dead_entries() {
     let map = tensors();
-    if map.len() < SWEEP_AT.load(Ordering::Relaxed) {
-        return;
-    }
     let guard = map.guard();
     map.retain(|_, weak| weak.strong_count() != 0, &guard);
-    SWEEP_AT.store((map.len() * 2).max(64), Ordering::Relaxed);
+    let next = CREATED.load(Ordering::Relaxed) + (map.len() * 2).max(64);
+    SWEEP_AT.store(next, Ordering::Relaxed);
 }
 
 fn tensors() -> &'static PapayaMap<u64, Weak<TensorEntry>> {
@@ -115,6 +117,10 @@ pub fn register_tensor(uop: Arc<UOp>) -> Arc<TensorEntry> {
     // Store weak ref in registry - entry stays alive as long as caller holds Arc
     let guard = tensors().guard();
     tensors().insert(id, Arc::downgrade(&entry), &guard);
+    drop(guard);
+    if CREATED.fetch_add(1, Ordering::Relaxed) >= SWEEP_AT.load(Ordering::Relaxed) {
+        sweep_dead_entries();
+    }
 
     entry
 }
@@ -132,11 +138,12 @@ pub fn buffer_of(uop: &Arc<UOp>) -> Option<Buffer> {
     storage_of(uop).map(|storage| (*storage).clone())
 }
 
-/// First bind of a node that may still be unbound — `bind_graph_buffers`
+/// The first bind of a node that may still be unbound — `bind_graph_buffers`
 /// racing other prepares of graphs that share a placeholder. The node is bound
-/// once; the loser gets its own storage back, and that allocation frees here,
+/// once; the loser's storage is dropped here, freeing the allocation it made,
 /// the rule `BufferData::ensure_allocated` follows for the allocation itself.
-pub fn bind_storage(node: &Arc<UOp>, storage: Arc<Buffer>) {
+/// Silent by design: the winner's storage is the one every reader resolves.
+pub fn first_bind(node: &Arc<UOp>, storage: Arc<Buffer>) {
     let _ = node.bind_storage(storage);
 }
 
@@ -155,7 +162,7 @@ pub fn rebind_storage(node: &Arc<UOp>, storage: Arc<Buffer>) -> crate::error::Re
         }
         .fail()
         .map_err(Into::into),
-        None => unreachable!("a node that refused a bind owns a storage"),
+        None => unreachable!("a node that refused a bind owns a storage of another type"),
     }
 }
 
@@ -215,7 +222,6 @@ fn apply_map_to_tensors_inner(
         return;
     }
 
-    sweep_dead_entries();
     let map = tensors();
     let guard = map.guard();
 
@@ -269,7 +275,9 @@ fn apply_map_to_tensors_inner(
     //
     // A replaced graph may hold the last reference to a BUFFER node, whose
     // storage is released with it — never under the entry's write lock, so the
-    // old graphs are dropped after the loop.
+    // old graphs are dropped after the loop. (Today the `sources` snapshot
+    // also holds them through the loop; the explicit drop keeps the invariant
+    // local to this loop rather than resting on that.)
     let mut replaced = Vec::new();
     if let Op::Sink(ops::Sink { sources: new_sources, .. }) = new_sink.op() {
         for (entry, (old, new)) in affected.iter().zip(sources.iter().zip(new_sources.iter())) {
