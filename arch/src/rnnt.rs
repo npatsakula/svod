@@ -95,8 +95,11 @@ pub struct Word {
 
 /// A phrase-level segment of a transcript with `[start, end)` time in seconds.
 /// Produced by timestamp-token splitting (e.g. Whisper's `<|t0|> text <|t1|>`
-/// pairs). The containing result defines the time origin: decode-window-relative
-/// in `Transcript`, core-relative in `ChunkResult`.
+/// pairs). The containing transcript defines the time origin through its
+/// [`TimeBase`](crate::pipelines::audio::TimeBase): decode-window-relative on a
+/// `Transcript<Window>`, core-relative on a `Transcript<Core>` (a
+/// `ChunkResult`), from the audio's start on a `Transcript<Audio>` (a
+/// `Transcription`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Segment {
     pub text: String,

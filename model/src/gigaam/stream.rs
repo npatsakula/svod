@@ -376,7 +376,7 @@ impl GigaAmStreamer {
                 ctc_frames_to_words(&text, &frames, shift)
             }
         };
-        Transcript { text: words_to_text(&words), words, ..Default::default() }
+        Transcript::new(words_to_text(&words), words, Vec::new())
     }
 
     /// What each lane feeds the next step, or nothing for every lane.

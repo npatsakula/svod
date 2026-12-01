@@ -2,25 +2,38 @@
 //!
 //! The orchestration is host-side and model-agnostic. A model implements only
 //! its irreducible part — a [`Vad`] produces per-frame probabilities, a
-//! [`Transcriber`] turns one decode-window of audio into text + word times —
-//! and the heavy machinery (chunking, decode-window geometry, core-crop, and
-//! stitching) lives in trait defaults here.
+//! [`Transcriber`] turns one decode-window of audio into a [`Decode`] (text,
+//! word times, and the alternatives beside them) — and the heavy machinery
+//! (chunking, decode-window geometry, core-crop, and stitching) lives in trait
+//! defaults here.
 //!
 //! ```text
-//! Vad::probs ─▶ chunks_from_probs ─▶ [AudioChunk]          (VadSplitter)
+//! Vad::probs ─▶ chunks_from_probs ─▶ [AudioChunk]            (VadSplitter)
 //!                                        │
 //!                                        ▼
-//!   Transcriber::transcribe_windows(decode windows) ─▶ [Transcript]
+//!   Transcriber::transcribe_windows(decode windows) ─▶ [Decode]     Window time
 //!                                        │  crop to core + stitch (default)
 //!                                        ▼
-//!                                  Transcription
+//!                                   [ChunkResult]                  Core time
+//!                                        │  stitch
+//!                                        ▼
+//!                                  Transcription                  Audio time
 //! ```
+//!
+//! A transcript is typed by where its seconds are counted from
+//! ([`TimeBase`]): a model's own output is on [`Window`], a chunk's share of
+//! it on [`Core`], the stitched result on [`Audio`]. At every level the
+//! primary transcript and its named alternatives are the same shape, and
+//! [`Transcribed`] reads either off a [`Decode`], a [`ChunkResult`] or a
+//! [`Transcription`].
 //!
 //! All audio crosses the boundary as host `&[f32]` (see the module rationale):
 //! decode windows are zero-copy sub-slices of the waveform, and the crate stays
 //! free of the Tensor/device stack. The model owns audio → mel → device tensor
 //! internally.
 
+use std::fmt::Debug;
+use std::marker::PhantomData;
 use std::ops::Range;
 use std::time::Instant;
 
@@ -35,75 +48,336 @@ use crate::vad::{AudioChunk, ChunkerOpts, chunks_from_probs, strict_chunk_sample
 
 // ─── Results ────────────────────────────────────────────────────────────────
 
-/// One decode-window's transcription, with word times **relative to the window
-/// start** (`0.0` == `decode_start`). Returned by a [`Transcriber`]; the
-/// pipeline crops these to the chunk's core before emitting.
+/// Where a transcript's seconds are counted from.
+///
+/// A [`Transcript`] carries its base as a type parameter, so one counted from
+/// a window's start cannot stand where one counted from the audio's is wanted.
+/// The only ways across are [`Transcript::to_core`] ([`Window`] → [`Core`])
+/// and [`Transcript::onto`] ([`Core`] → [`Audio`]). Sealed: [`Window`],
+/// [`Core`] and [`Audio`] are the only bases.
+pub trait TimeBase: sealed::Sealed + Copy + Debug + Default + PartialEq + Eq + 'static {}
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// From the decode window's start: a model's own output.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Window;
+
+/// From the speech chunk's core start: one chunk's share of a decode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Core;
+
+/// From the audio's start: the stitched result's timeline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Audio;
+
+impl sealed::Sealed for Window {}
+impl sealed::Sealed for Core {}
+impl sealed::Sealed for Audio {}
+
+impl TimeBase for Window {}
+impl TimeBase for Core {}
+impl TimeBase for Audio {}
+
+/// One head's transcript of one span of audio. Times are seconds on the base
+/// `T` ([`TimeBase`]); `words` and `segments` are empty for a model that
+/// produced none.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Transcript {
-    /// Uncropped text decoded for this window.
+pub struct Transcript<T: TimeBase = Window> {
     pub text: String,
-    /// Word timings relative to the decode-window start.
+    /// Word timings on base `T`.
     pub words: Vec<Word>,
-    /// Phrase-level segments from timestamp-token splitting (Whisper). Empty for
-    /// models that don't produce segments. Like `words`, times are
-    /// window-relative.
+    /// Phrase-level segments from timestamp-token splitting (Whisper), on base
+    /// `T`. Empty for models that don't produce them.
     pub segments: Vec<Segment>,
+    /// The base, as the type. Private, so no struct literal can claim a base:
+    /// [`Core`] is reached through [`Transcript::to_core`] and [`Audio`]
+    /// through [`Transcript::onto`].
+    base: PhantomData<T>,
+}
+
+impl Transcript<Window> {
+    /// A model's own output for one decode window, its times counted from the
+    /// window's start.
+    pub fn new(text: impl Into<String>, words: Vec<Word>, segments: Vec<Segment>) -> Self {
+        Self { text: text.into(), words, segments, base: PhantomData }
+    }
+
+    /// This chunk's core share. The core starts `core_offset_sec` into the
+    /// window and spans `core_duration_sec`: the words and segments whose
+    /// midpoint lies in it are kept and re-based to the core start, clamped to
+    /// its bounds — so a word decoded in the pad or pre-roll context (or
+    /// duplicated in two adjacent windows) survives in at most one chunk. The
+    /// text is what the cropped words spell, or the whole text trimmed when no
+    /// word survived (a model that only gives whole-window text).
+    pub fn to_core(self, core_offset_sec: f32, core_duration_sec: f32) -> Transcript<Core> {
+        let words = crop_words_to_core(self.words, core_offset_sec, core_duration_sec);
+        let segments = crop_segments_to_core(self.segments, core_offset_sec, core_duration_sec);
+        let text = if words.is_empty() { self.text.trim().to_string() } else { words_to_text(&words) };
+        Transcript { text, words, segments, base: PhantomData }
+    }
+}
+
+impl Transcript<Core> {
+    /// Onto the audio's timeline, this core starting `at_sec` seconds in.
+    pub fn onto(mut self, at_sec: f32) -> Transcript<Audio> {
+        for span in &mut self.words {
+            span.start += at_sec;
+            span.end += at_sec;
+        }
+        for span in &mut self.segments {
+            span.start += at_sec;
+            span.end += at_sec;
+        }
+        Transcript { text: self.text, words: self.words, segments: self.segments, base: PhantomData }
+    }
+}
+
+impl<T: TimeBase> Transcript<T> {
+    /// This transcript, then `later`: texts joined by one space with the
+    /// empties dropped; words and segments concatenated.
+    pub fn joined(mut self, later: Self) -> Self {
+        if !later.text.is_empty() {
+            if !self.text.is_empty() {
+                self.text.push(' ');
+            }
+            self.text.push_str(&later.text);
+        }
+        self.words.extend(later.words);
+        self.segments.extend(later.segments);
+        self
+    }
+}
+
+/// Crop decoded words back to a chunk's core and drop the rest.
+///
+/// Word times are relative to the decode-window start; the core begins
+/// `core_offset_sec` into the window and spans `core_duration` seconds. A word
+/// is kept iff its midpoint falls inside the core — so a word produced in the
+/// pad/pre-roll context (or duplicated in two adjacent decode windows) survives
+/// in at most one chunk. Survivors are re-based to core-relative time.
+fn crop_words_to_core(words: Vec<Word>, core_offset_sec: f32, core_duration: f32) -> Vec<Word> {
+    words
+        .into_iter()
+        .filter_map(|mut w| {
+            let rel_start = w.start - core_offset_sec;
+            let rel_end = w.end - core_offset_sec;
+            let mid = 0.5 * (rel_start + rel_end);
+            if !(0.0..core_duration).contains(&mid) {
+                return None;
+            }
+            w.start = rel_start.clamp(0.0, core_duration);
+            w.end = rel_end.clamp(w.start, core_duration);
+            Some(w)
+        })
+        .collect()
+}
+
+/// Crop decoded segments back to a chunk's core and drop the rest. Same
+/// midpoint-keep logic as [`crop_words_to_core`], applied to [`Segment`]s.
+fn crop_segments_to_core(segments: Vec<Segment>, core_offset_sec: f32, core_duration: f32) -> Vec<Segment> {
+    segments
+        .into_iter()
+        .filter_map(|mut s| {
+            let rel_start = s.start - core_offset_sec;
+            let rel_end = s.end - core_offset_sec;
+            let mid = 0.5 * (rel_start + rel_end);
+            if !(0.0..core_duration).contains(&mid) {
+                return None;
+            }
+            s.start = rel_start.clamp(0.0, core_duration);
+            s.end = rel_end.clamp(s.start, core_duration);
+            Some(s)
+        })
+        .collect()
+}
+
+/// Concatenate exact word fragments and trim only the complete text boundary.
+/// Whitespace-only fragments are ignored; meaningful internal whitespace stays
+/// exactly where the producing tokenizer placed it.
+pub fn words_to_text(words: &[Word]) -> String {
+    let mut text = String::new();
+    for word in words {
+        if !word.text.trim().is_empty() {
+            text.push_str(&word.text);
+        }
+    }
+    text.trim().to_string()
+}
+
+/// A transcript under a head's name, beside the primary one: a dual-head
+/// model's further head decoding the same audio (GigaAM's `raw` next to its
+/// `e2e`). Cropped and stitched exactly like the primary.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Alternative<T: TimeBase> {
+    pub name: String,
+    pub transcript: Transcript<T>,
+}
+
+/// The primary transcript and the alternatives beside it, on one time base.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Transcripts<T: TimeBase> {
+    pub primary: Transcript<T>,
+    /// Empty for a single-head model.
+    pub alternatives: Vec<Alternative<T>>,
+}
+
+impl<T: TimeBase> Transcripts<T> {
+    /// `primary`, and nothing beside it.
+    pub fn primary_only(primary: Transcript<T>) -> Self {
+        Self { primary, alternatives: Vec::new() }
+    }
+
+    /// The alternative named `name`.
+    pub fn alternative(&self, name: &str) -> Option<&Transcript<T>> {
+        self.alternatives.iter().find(|a| a.name == name).map(|a| &a.transcript)
+    }
+}
+
+impl Transcripts<Window> {
+    /// Every track cropped to the core ([`Transcript::to_core`]): one code path
+    /// for the primary and each alternative.
+    pub fn to_core(self, core_offset_sec: f32, core_duration_sec: f32) -> Transcripts<Core> {
+        Transcripts {
+            primary: self.primary.to_core(core_offset_sec, core_duration_sec),
+            alternatives: self
+                .alternatives
+                .into_iter()
+                .map(|a| Alternative {
+                    name: a.name,
+                    transcript: a.transcript.to_core(core_offset_sec, core_duration_sec),
+                })
+                .collect(),
+        }
+    }
+}
+
+impl Transcripts<Audio> {
+    /// `later`'s core-relative transcripts, its chunk starting `at_sec` seconds
+    /// into the audio, stitched after what is here ([`Transcript::onto`],
+    /// [`Transcript::joined`]). An alternative sits where a chunk first named
+    /// it; a chunk lacking the name adds nothing to it.
+    fn stitch(&mut self, later: &Transcripts<Core>, at_sec: f32) {
+        self.primary = std::mem::take(&mut self.primary).joined(later.primary.clone().onto(at_sec));
+        for alternative in &later.alternatives {
+            let transcript = alternative.transcript.clone().onto(at_sec);
+            match self.alternatives.iter_mut().find(|a| a.name == alternative.name) {
+                Some(seen) => seen.transcript = std::mem::take(&mut seen.transcript).joined(transcript),
+                None => self.alternatives.push(Alternative { name: alternative.name.clone(), transcript }),
+            }
+        }
+    }
+}
+
+/// One decode window's output: its transcripts — seconds from the window's
+/// start — and what the decode says of itself.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Decode {
+    pub transcripts: Transcripts<Window>,
     /// Detected/source language code (e.g. `"ru"`) when the transcriber resolves
     /// one, `None` otherwise. Populated by models that run language detection
-    /// (Whisper); left empty by models that don't.
+    /// (Whisper); left `None` by models that don't.
     pub language: Option<String>,
     /// Seconds of the window the decode consumed, for a model that opts into
     /// [`WindowAdvance`]: the read head advances by this. `None` falls back to
-    /// the end of the last segment.
+    /// the end of the last segment of the primary transcript.
     pub consumed_sec: Option<f32>,
 }
 
-/// One speech region's final transcript. `start_sec`/`end_sec` reference the
-/// original audio; `words` (when present) are core-relative — add `start_sec`
-/// for an absolute timeline.
+/// One speech region's share of the decode: its transcripts cropped to the
+/// chunk's core, times in seconds from the core's start. `start_sec`/`end_sec`
+/// reference the original audio — add `start_sec` to get there.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChunkResult {
     pub start_sec: f32,
     pub end_sec: f32,
-    pub text: String,
-    pub words: Option<Vec<Word>>,
-    /// Phrase-level segments (when `RunOptions::segments` is set), cropped to
-    /// the chunk's core. Times are core-relative (add `start_sec` for absolute).
-    pub segments: Option<Vec<Segment>>,
+    pub transcripts: Transcripts<Core>,
 }
 
-/// Aggregated pipeline output: chunk texts joined by single spaces (empties
-/// dropped), the per-chunk results, and the optional per-stage [`RunProfile`]
-/// the transcriber collected. Profile stages are free-form and extensible, so
-/// any model or caller can add custom ones.
+/// Aggregated pipeline output: the whole utterance's transcripts on the
+/// audio's timeline, the per-chunk results, and the optional per-stage
+/// [`RunProfile`] the transcriber collected. Profile stages are free-form and
+/// extensible, so any model or caller can add custom ones.
 #[derive(Debug, Default)]
 pub struct Transcription {
-    pub text: String,
+    /// Times are seconds from the audio's start: each chunk's share placed at
+    /// its `start_sec`, for the primary and every alternative alike.
+    pub transcripts: Transcripts<Audio>,
     pub chunks: Vec<ChunkResult>,
     pub profile: Option<RunProfile>,
 }
 
 impl Transcription {
-    /// Stitch per-chunk results: texts joined by single spaces, empties dropped.
+    /// Stitch per-chunk results: the primary's and each alternative's texts
+    /// joined by single spaces with the empties dropped, and their words and
+    /// segments each chunk's share placed at its `start_sec`. Alternatives sit
+    /// in the order the chunks first named them.
     pub fn from_chunks(chunks: Vec<ChunkResult>, profile: Option<RunProfile>) -> Self {
-        let text = chunks.iter().map(|c| c.text.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
-        Self { text, chunks, profile }
+        let mut transcripts = Transcripts::default();
+        for chunk in &chunks {
+            transcripts.stitch(&chunk.transcripts, chunk.start_sec);
+        }
+        Self { transcripts, chunks, profile }
     }
 }
 
-/// Per-call run switches, orthogonal to a [`Transcriber`]'s construction config
-/// (sizing, decoder choice). All default to `false`, so one built [`Asr`]
-/// serves profiled/unprofiled, words-on/off, and segments-on/off runs without
+/// Every level exposes the same surface — a [`Decode`], a [`ChunkResult`] and
+/// a [`Transcription`] alike — so the primary stays a one-liner at call sites
+/// (`result.text()`, `result.words()`, `result.alternative("raw")`).
+pub trait Transcribed<T: TimeBase> {
+    fn transcripts(&self) -> &Transcripts<T>;
+    fn text(&self) -> &str {
+        &self.transcripts().primary.text
+    }
+    fn words(&self) -> &[Word] {
+        &self.transcripts().primary.words
+    }
+    fn segments(&self) -> &[Segment] {
+        &self.transcripts().primary.segments
+    }
+    fn alternative(&self, name: &str) -> Option<&Transcript<T>> {
+        self.transcripts().alternative(name)
+    }
+    fn alternatives(&self) -> &[Alternative<T>] {
+        &self.transcripts().alternatives
+    }
+}
+
+impl Transcribed<Window> for Decode {
+    fn transcripts(&self) -> &Transcripts<Window> {
+        &self.transcripts
+    }
+}
+
+impl Transcribed<Core> for ChunkResult {
+    fn transcripts(&self) -> &Transcripts<Core> {
+        &self.transcripts
+    }
+}
+
+impl Transcribed<Audio> for Transcription {
+    fn transcripts(&self) -> &Transcripts<Audio> {
+        &self.transcripts
+    }
+}
+
+/// Per-call compute switches handed to a [`Transcriber`], orthogonal to its
+/// construction config (sizing, decoder choice). All default to `false`, so
+/// one built [`Asr`] serves profiled/unprofiled and words-on/off runs without
 /// rebuilding.
+///
+/// `words` and `segments` tell a model whether to do the work behind them —
+/// Whisper's aligned transcriber skips word alignment when `words` is false.
+/// They gate no *surfacing*: the pipeline crops and stitches whatever a model
+/// produced, and a result's `words`/`segments` are empty exactly when the model
+/// gave none.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RunOptions {
-    /// Surface per-word timestamps on [`ChunkResult::words`]. The core-crop runs
-    /// regardless (it owns each chunk's text); this only decides whether the
-    /// cropped words are returned.
+    /// Ask the model for per-word timestamps.
     pub words: bool,
-    /// Surface phrase-level [`Segment`]s on [`ChunkResult::segments`]. Like
-    /// `words`, the split runs regardless; this only decides whether the cropped
-    /// segments are returned.
+    /// Ask the model for phrase-level [`Segment`]s.
     pub segments: bool,
     /// Collect a per-stage [`RunProfile`] on [`Transcription::profile`].
     pub profile: bool,
@@ -151,64 +425,6 @@ impl WindowAdvance {
         }
         covered_sec.max(window_sec * self.min_advance_fraction).min(window_sec)
     }
-}
-
-// ─── Word crop / stitch (pure host machinery) ────────────────────────────────
-
-/// Crop decoded words back to a chunk's core and drop the rest.
-///
-/// Word times are relative to the decode-window start; the core begins
-/// `core_offset_sec` into the window and spans `core_duration` seconds. A word
-/// is kept iff its midpoint falls inside the core — so a word produced in the
-/// pad/pre-roll context (or duplicated in two adjacent decode windows) survives
-/// in at most one chunk. Survivors are re-based to core-relative time.
-pub fn crop_words_to_core(words: Vec<Word>, core_offset_sec: f32, core_duration: f32) -> Vec<Word> {
-    words
-        .into_iter()
-        .filter_map(|mut w| {
-            let rel_start = w.start - core_offset_sec;
-            let rel_end = w.end - core_offset_sec;
-            let mid = 0.5 * (rel_start + rel_end);
-            if !(0.0..core_duration).contains(&mid) {
-                return None;
-            }
-            w.start = rel_start.clamp(0.0, core_duration);
-            w.end = rel_end.clamp(w.start, core_duration);
-            Some(w)
-        })
-        .collect()
-}
-
-/// Crop decoded segments back to a chunk's core and drop the rest. Same
-/// midpoint-keep logic as [`crop_words_to_core`], applied to [`Segment`]s.
-pub fn crop_segments_to_core(segments: Vec<Segment>, core_offset_sec: f32, core_duration: f32) -> Vec<Segment> {
-    segments
-        .into_iter()
-        .filter_map(|mut s| {
-            let rel_start = s.start - core_offset_sec;
-            let rel_end = s.end - core_offset_sec;
-            let mid = 0.5 * (rel_start + rel_end);
-            if !(0.0..core_duration).contains(&mid) {
-                return None;
-            }
-            s.start = rel_start.clamp(0.0, core_duration);
-            s.end = rel_end.clamp(s.start, core_duration);
-            Some(s)
-        })
-        .collect()
-}
-
-/// Concatenate exact word fragments and trim only the complete text boundary.
-/// Whitespace-only fragments are ignored; meaningful internal whitespace stays
-/// exactly where the producing tokenizer placed it.
-pub fn words_to_text(words: &[Word]) -> String {
-    let mut text = String::new();
-    for word in words {
-        if !word.text.trim().is_empty() {
-            text.push_str(&word.text);
-        }
-    }
-    text.trim().to_string()
 }
 
 // ─── VAD ─────────────────────────────────────────────────────────────────────
@@ -377,12 +593,13 @@ impl Splitter for FixedLengthSplitter {
 
 // ─── Transcriber (per-window model) ───────────────────────────────────────────
 
-/// Transcribes a decode-window of audio → text + word times relative to the
-/// window. Implement [`transcribe_windows`](Transcriber::transcribe_windows)
-/// (batched, the model owns its batch geometry); the single-window method is a
-/// sequential fallback. The pipeline machinery — decode-window slicing,
-/// core-crop, and stitching — is the [`transcribe_chunks`](Transcriber::transcribe_chunks)
-/// default and needs no model code.
+/// Transcribes a decode-window of audio → a [`Decode`]: text + word times
+/// relative to the window, under the model's heads. Implement
+/// [`transcribe_windows`](Transcriber::transcribe_windows) (batched, the model
+/// owns its batch geometry); the single-window method is a sequential fallback.
+/// The pipeline machinery — decode-window slicing, core-crop, and stitching —
+/// is the [`transcribe_chunks`](Transcriber::transcribe_chunks) default and
+/// needs no model code.
 pub trait Transcriber {
     type Error: std::error::Error + 'static;
 
@@ -393,28 +610,29 @@ pub trait Transcriber {
     fn sample_rate(&self) -> u32;
 
     /// Transcribe every decode window (the model owns internal batching),
-    /// returning uncropped per-window transcripts plus the per-stage
-    /// [`RunProfile`] — populated only when `opts.profile` is set. `opts` carries the
-    /// per-call switches, so one transcriber serves profiled/unprofiled and
-    /// words-on/off runs. Defaults to
-    /// looping [`Self::transcribe_window`] and **merging** its per-window profiles (via
-    /// [`RunProfile::merge`]); override for a model that batches the encoder and
-    /// profiles the batch as a whole.
+    /// returning each window's uncropped [`Decode`] — its transcripts on
+    /// [`Window`] time, plus the language and consumed seconds the decode
+    /// reports — and the per-stage [`RunProfile`], populated only when
+    /// `opts.profile` is set. `opts` carries the per-call switches, so one
+    /// transcriber serves profiled/unprofiled and words-on/off runs. Defaults to
+    /// looping [`Self::transcribe_window`] and **merging** its per-window
+    /// profiles (via [`RunProfile::merge`]); override for a model that batches
+    /// the encoder and profiles the batch as a whole.
     fn transcribe_windows(
         &mut self,
         windows: &[&[f32]],
         opts: RunOptions,
-    ) -> Result<(Vec<Transcript>, Option<RunProfile>), Self::Error> {
-        let mut transcripts = Vec::with_capacity(windows.len());
+    ) -> Result<(Vec<Decode>, Option<RunProfile>), Self::Error> {
+        let mut decodes = Vec::with_capacity(windows.len());
         let mut prof: Option<RunProfile> = None;
         for w in windows {
-            let (transcript, stage) = self.transcribe_window(w, opts)?;
-            transcripts.push(transcript);
+            let (decode, stage) = self.transcribe_window(w, opts)?;
+            decodes.push(decode);
             if let Some(stage) = stage {
                 prof.get_or_insert_with(RunProfile::default).merge(stage);
             }
         }
-        Ok((transcripts, prof))
+        Ok((decodes, prof))
     }
 
     /// Transcribe one window + its optional profile (sequential fallback).
@@ -423,21 +641,22 @@ pub trait Transcriber {
         &mut self,
         window: &[f32],
         opts: RunOptions,
-    ) -> Result<(Transcript, Option<RunProfile>), Self::Error> {
-        let (mut transcripts, prof) = self.transcribe_windows(&[window], opts)?;
-        Ok((transcripts.pop().unwrap_or_default(), prof))
+    ) -> Result<(Decode, Option<RunProfile>), Self::Error> {
+        let (mut decodes, prof) = self.transcribe_windows(&[window], opts)?;
+        Ok((decodes.pop().unwrap_or_default(), prof))
     }
 
     /// Opt in to advancing by what each window decoded rather than by the
-    /// splitter's stride. `None` (the default) takes every window's transcript as
+    /// splitter's stride. `None` (the default) takes every window's decode as
     /// covering its whole core. Models whose decode can end early — Whisper,
     /// which stops at its last emitted timestamp — return `Some`.
     fn window_advance(&self) -> Option<WindowAdvance> {
         None
     }
 
-    /// Decode each chunk's window, crop its words back to the core, stitch, and
-    /// carry the profile (per [`RunOptions`]). Pure host machinery over
+    /// Decode each chunk's window, crop its transcripts back to the core,
+    /// stitch them onto the audio's timeline, and carry the profile (per
+    /// [`RunOptions`]). Pure host machinery over
     /// [`Self::transcribe_windows`]; models don't override.
     fn transcribe_chunks(
         &mut self,
@@ -465,16 +684,15 @@ pub trait Transcriber {
             let mut seek = region.start;
             while seek < region.end {
                 let decode_end = seek.saturating_add(region.window_len).min(waveform.len());
-                let (mut transcripts, window_profile) =
-                    self.transcribe_windows(&[&waveform[seek..decode_end]], opts)?;
+                let (mut decodes, window_profile) = self.transcribe_windows(&[&waveform[seek..decode_end]], opts)?;
                 if let Some(stage) = window_profile {
                     prof.get_or_insert_with(RunProfile::default).merge(stage);
                 }
-                let transcript = transcripts.pop().unwrap_or_default();
+                let decode = decodes.pop().unwrap_or_default();
 
                 let window_sec = (decode_end - seek) as f32 / sample_rate;
-                let covered =
-                    transcript.consumed_sec.unwrap_or_else(|| transcript.segments.last().map_or(0.0, |s| s.end));
+                let segments = &decode.transcripts.primary.segments;
+                let covered = decode.consumed_sec.unwrap_or_else(|| segments.last().map_or(0.0, |s| s.end));
                 let step = advance.advance_sec(covered, window_sec);
                 let step = (((step * sample_rate) as usize).max(1)).min(decode_end - seek);
 
@@ -486,7 +704,7 @@ pub trait Transcriber {
                     waveform.len(),
                     sample_rate,
                 );
-                results.push(geom.finish(transcript, opts));
+                results.push(geom.finish(decode));
                 seek = seek.saturating_add(step);
             }
         }
@@ -506,8 +724,8 @@ pub trait Transcriber {
         let metas: Vec<ChunkWindow> =
             chunks.iter().map(|chunk| ChunkWindow::new(chunk, waveform.len(), sample_rate)).collect();
         let windows: Vec<&[f32]> = metas.iter().map(|m| &waveform[m.decode_range()]).collect();
-        let (transcripts, prof) = self.transcribe_windows(&windows, opts)?;
-        let results: Vec<ChunkResult> = transcripts.into_iter().zip(&metas).map(|(t, m)| m.finish(t, opts)).collect();
+        let (decodes, prof) = self.transcribe_windows(&windows, opts)?;
+        let results: Vec<ChunkResult> = decodes.into_iter().zip(&metas).map(|(d, m)| m.finish(d)).collect();
         Ok(Transcription::from_chunks(results, prof))
     }
 }
@@ -575,20 +793,15 @@ impl ChunkWindow {
         self.end_sec - self.start_sec
     }
 
-    /// Crop this window's transcript to the core and emit the chunk's result.
-    pub fn finish(&self, transcript: Transcript, opts: RunOptions) -> ChunkResult {
-        let core_duration = self.core_duration();
-        let words = crop_words_to_core(transcript.words, self.core_offset_sec, core_duration);
-        let segments = crop_segments_to_core(transcript.segments, self.core_offset_sec, core_duration);
-        // Cropped fragments own the core text when available; otherwise retain
-        // models that only provide complete-window text.
-        let text = if words.is_empty() { transcript.text.trim().to_string() } else { words_to_text(&words) };
+    /// Crop this window's transcripts to the core — the primary and each of its
+    /// alternatives alike — and emit the chunk's result. What the decode says
+    /// of itself (`language`, `consumed_sec`) is the walk's to use, not the
+    /// chunk's to carry.
+    pub fn finish(&self, decode: Decode) -> ChunkResult {
         ChunkResult {
             start_sec: self.start_sec,
             end_sec: self.end_sec,
-            text,
-            words: opts.words.then_some(words),
-            segments: opts.segments.then_some(segments),
+            transcripts: decode.transcripts.to_core(self.core_offset_sec, self.core_duration()),
         }
     }
 }

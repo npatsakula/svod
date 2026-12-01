@@ -27,7 +27,7 @@ use std::time::Instant;
 
 use clap::{Parser, ValueEnum};
 
-use svod_arch::pipelines::audio::{Asr, RunOptions};
+use svod_arch::pipelines::audio::{Asr, RunOptions, Transcribed};
 use svod_dtype::DType;
 use svod_model::audio::EncoderBounds;
 use svod_model::firered_vad::FireRedVadSplitter;
@@ -177,14 +177,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.timestamps {
         for chunk in &result.chunks {
             let off = chunk.start_sec;
-            for w in chunk.words.iter().flatten() {
+            for w in chunk.words() {
                 println!("  [{:>6.2} - {:>6.2}] {}", w.start + off, w.end + off, w.text);
             }
         }
     } else {
         for chunk in &result.chunks {
-            if !chunk.text.is_empty() {
-                println!("  [{:>6.1}s] {}", chunk.start_sec, chunk.text);
+            if !chunk.text().is_empty() {
+                println!("  [{:>6.1}s] {}", chunk.start_sec, chunk.text());
             }
         }
     }
@@ -205,7 +205,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    println!("\n--- Transcript ---\n{}", result.text);
+    println!("\n--- Transcript ---\n{}", result.text());
     println!(
         "\nTotal: {:.2}s; transcribe: {:.2}s; loop RTF: {:.4}x",
         t_total.elapsed().as_secs_f32(),

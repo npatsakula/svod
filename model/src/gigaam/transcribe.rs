@@ -155,7 +155,7 @@ fn rnnt_decode_err(e: svod_arch::rnnt::RnntDecodeError<crate::jit::JitError>) ->
 
 /// [`Transcriber::transcribe_windows`] output: uncropped per-window transcripts
 /// (words relative to each window) plus the optional per-stage GPU profile.
-type WindowDecode = Result<(Vec<svod_arch::pipelines::audio::Transcript>, Option<RunProfile>), TranscribeError>;
+type WindowDecode = Result<(Vec<svod_arch::pipelines::audio::Decode>, Option<RunProfile>), TranscribeError>;
 
 // ─── Errors ───────────────────────────────────────────────────────────────
 
@@ -339,6 +339,16 @@ impl GigaAmTranscriber {
     }
 }
 
+/// What the model says of one window: its transcript, and nothing else.
+fn decode(text: String, words: Vec<Word>) -> svod_arch::pipelines::audio::Decode {
+    use svod_arch::pipelines::audio::{Decode, Transcript, Transcripts};
+    Decode {
+        transcripts: Transcripts::primary_only(Transcript::new(text, words, Vec::new())),
+        language: None,
+        consumed_sec: None,
+    }
+}
+
 impl svod_arch::pipelines::audio::Transcriber for GigaAmTranscriber {
     type Error = TranscribeError;
 
@@ -353,7 +363,7 @@ impl svod_arch::pipelines::audio::Transcriber for GigaAmTranscriber {
     /// the core-crop and stitch.
     fn transcribe_windows(&mut self, windows: &[&[f32]], opts: RunOptions) -> WindowDecode {
         let profile = opts.profile;
-        use svod_arch::pipelines::audio::{Transcript, words_to_text};
+        use svod_arch::pipelines::audio::words_to_text;
 
         // No windows (silence-only audio): nothing to encode. Guards the
         // `num_chunks.div_ceil(max_batch) - 1` batch-index math below.
@@ -382,7 +392,7 @@ impl svod_arch::pipelines::audio::Transcriber for GigaAmTranscriber {
             return CapacityExceededSnafu { mel_frames, max_t_mel }.fail();
         }
         let num_chunks = windows.len();
-        let mut transcripts: Vec<Transcript> = Vec::with_capacity(num_chunks);
+        let mut transcripts = Vec::with_capacity(num_chunks);
         // RN-T: encoder frames accumulated across all encode batches, decoded
         // afterwards in backend-wide lane waves (fills `transcripts` in order).
         let mut all_frames: Vec<Vec<f32>> = Vec::new();
@@ -452,7 +462,7 @@ impl svod_arch::pipelines::audio::Transcriber for GigaAmTranscriber {
                         t_decode += t_dec.elapsed();
 
                         let words = ctc_frames_to_words(&text, &frames, frame_shift);
-                        transcripts.push(Transcript { text, words, ..Default::default() });
+                        transcripts.push(decode(text, words));
                     }
                 }
                 HeadDecoder::Rnnt { .. } => {
@@ -509,7 +519,7 @@ impl svod_arch::pipelines::audio::Transcriber for GigaAmTranscriber {
                     // `frames_to_words` converts SentencePiece boundaries into
                     // exact leading-space fragments for direct reconstruction.
                     let words = decoder.frames_to_words(&emissions, frame_shift);
-                    transcripts.push(Transcript { text: words_to_text(&words), words, ..Default::default() });
+                    transcripts.push(decode(words_to_text(&words), words));
                 }
             }
         }
