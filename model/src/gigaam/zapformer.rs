@@ -415,10 +415,9 @@ impl Convolution {
         let (dim, kernel) = (x.dim_const(2)?, self.depthwise_conv.weight.dim_const(2)? as isize);
         let proj = scoped("in_proj", || project(x, &self.in_proj))?;
         let (h, gate) = (proj.narrow(-1, 0, dim)?, proj.narrow(-1, dim, dim)?);
-        // The mask as a product, which zeroes the same frames: a `where` over the
-        // projection, read through the convolution's crops, trips the scheduler's
-        // `where_on_load_index_transform` on short inputs.
-        let h = h.cast(DType::Float32).try_mul(&valid.cast(DType::Float32).try_unsqueeze(-1)?)?;
+        // Zero past a lane's length, in f32: the convolution, the mean, the sum
+        // and the gating all run there.
+        let h = h.cast(DType::Float32).where_(&valid.try_unsqueeze(-1)?, 0.0f32)?;
         // Over every valid frame: the attention window is the whole sequence.
         let weights = self.weighted_mean.weights.cast(DType::Float32);
         let mean = h.masked_mean(valid, 1)?.try_mul(&weights)?;
