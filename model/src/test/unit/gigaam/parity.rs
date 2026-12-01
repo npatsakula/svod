@@ -14,11 +14,11 @@ use std::path::{Path, PathBuf};
 
 use svod_arch::pipelines::audio::{RunOptions, Transcriber};
 use svod_arch::rnnt::{RnntDecoder, RnntOpts};
-use svod_dtype::{DType, DeviceSpec};
+use svod_dtype::DType;
 use svod_tensor::Tensor;
 use svod_tensor::jit::InputSpec;
 
-use super::lens;
+use super::{lens, on_a_device};
 use crate::gigaam::ctc::GigaAmCtcJit;
 use crate::gigaam::rnnt::RnntBlockBackend;
 use crate::gigaam::{GigaAm, GigaAmEncoderJit, GigaAmTranscriber, HeadName, Language, TranscribeOpts, subsampled_len};
@@ -223,12 +223,6 @@ fn label(name: &str, language: Option<&str>) -> String {
     language.map_or_else(|| name.to_string(), |tag| format!("{tag}: {name}"))
 }
 
-/// Whether this process computes on a CUDA device: the f16 tests are the CUDA ones,
-/// upstream's f16 path being the CUDA one.
-fn cuda() -> bool {
-    matches!(svod_dtype::default_device::default_device(), DeviceSpec::Cuda { .. })
-}
-
 // ---------------------------------------------------------------------------
 // The mel front end
 // ---------------------------------------------------------------------------
@@ -299,16 +293,16 @@ fn encoder_and_heads_match_pytorch_in_f32(golden: Golden) {
     assert!(over_limits.is_empty(), "{}", over_limits.join("\n"));
 }
 
-/// The same in f16 on a CUDA device, against the f16 golden: within `MAX_MULTIPLE` of
+/// The same in f16 on a device, against the f16 golden: within `MAX_MULTIPLE` of
 /// PyTorch's own f16 drift at its largest and `MEAN_MULTIPLE` of it on average, the
 /// drift read off PyTorch's f16 and f32 goldens stage by stage.
 #[test_case::test_case(V4_RNNT; "v4 rnnt")]
 #[test_case::test_case(V4_CTC; "v4 ctc")]
 #[test_case::test_case(MULTILINGUAL; "multilingual")]
-#[ignore = "heavy: a real checkpoint and its golden; SVOD_DEVICE=CUDA:0"]
+#[ignore = "heavy: a real checkpoint and its golden; a device: SVOD_DEVICE=CUDA:0 or AMD:0"]
 fn encoder_and_heads_match_pytorch_in_f16(golden: Golden) {
-    if !cuda() {
-        eprintln!("skipped: the f16 path is the CUDA one (SVOD_DEVICE=CUDA:0)");
+    if !on_a_device() {
+        eprintln!("skipped: the f16 tests need a device (SVOD_DEVICE=CUDA:0, or AMD:0)");
         return;
     }
     /// A largest deviation may be this multiple of PyTorch's own: a few near-cancellations
@@ -506,15 +500,15 @@ fn decode_is_the_reference(golden: Golden) {
     }
 }
 
-/// As [`decode_is_the_reference`], in f16 on a CUDA device, against the f16 golden's: the
+/// As [`decode_is_the_reference`], in f16 on a device, against the f16 golden's: the
 /// same tokens, each within a frame of the reference's.
 #[test_case::test_case(V4_RNNT; "v4 rnnt")]
 #[test_case::test_case(V4_CTC; "v4 ctc")]
 #[test_case::test_case(MULTILINGUAL; "multilingual")]
-#[ignore = "heavy: a real checkpoint and its golden; SVOD_DEVICE=CUDA:0"]
+#[ignore = "heavy: a real checkpoint and its golden; a device: SVOD_DEVICE=CUDA:0 or AMD:0"]
 fn decode_is_the_reference_in_f16(golden: Golden) {
-    if !cuda() {
-        eprintln!("skipped: the f16 path is the CUDA one (SVOD_DEVICE=CUDA:0)");
+    if !on_a_device() {
+        eprintln!("skipped: the f16 tests need a device (SVOD_DEVICE=CUDA:0, or AMD:0)");
         return;
     }
     for language in languages(golden) {

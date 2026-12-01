@@ -4,10 +4,11 @@
 //! then shapes, kernels, strides and paddings at random.
 
 use proptest::prelude::*;
-use svod_dtype::{DType, DeviceSpec};
+use svod_dtype::DType;
 use svod_tensor::Tensor;
 use test_case::test_case;
 
+use super::on_a_device;
 use crate::gigaam::zapformer::Conv;
 
 /// `[B, H, W, channels]`, or a kernel's `[out, in, rows, cols]`.
@@ -165,15 +166,15 @@ proptest::proptest! {
     }
 }
 
-/// In f16 on a CUDA device — where the encoder's taps are tile kernels or f32 product
+/// In f16 on a device — where the encoder's taps are tile kernels or f32 product
 /// chains — still PyTorch's convolution to within f16.
 #[test_case(Case { input: [2, 11, 9, 1], kernel: [16, 1, 3, 3], stride: 1, padding: [[2, 0], [1, 1]] }; "the stem, causal")]
 #[test_case(Case { input: [2, 11, 9, 16], kernel: [32, 16, 3, 3], stride: 2, padding: [[1, 1], [0, 0]] }; "the second convolution, odd frames")]
 #[test_case(Case { input: [2, 11, 9, 8], kernel: [8, 1, 3, 3], stride: 1, padding: [[2, 0], [1, 1]] }; "the block's depthwise, causal")]
 #[test_case(Case { input: [2, 11, 1, 8], kernel: [8, 1, 5, 1], stride: 1, padding: [[2, 2], [0, 0]] }; "the conv module's, over time alone")]
 fn the_convolution_is_pytorchs_in_f16(case: Case) {
-    if !matches!(svod_dtype::default_device::default_device(), DeviceSpec::Cuda { .. }) {
-        eprintln!("skipped: the f16 kernels are the CUDA ones (SVOD_DEVICE=CUDA:0)");
+    if !on_a_device() {
+        eprintln!("skipped: the f16 tests need a device (SVOD_DEVICE=CUDA:0, or AMD:0)");
         return;
     }
     check(&case, DType::Float16, 3e-2);

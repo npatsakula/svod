@@ -39,6 +39,14 @@ use crate::state::StateDict;
 
 use super::max_abs_delta;
 
+/// Whether this process computes on a device rather than the host. The f16 tests
+/// are the device ones: their goldens are PyTorch's f16 on CUDA, and they hold
+/// svod's f16 to a multiple of PyTorch's own f16 drift, on whatever device
+/// computes it.
+pub(super) fn on_a_device() -> bool {
+    !matches!(svod_dtype::default_device::default_device(), svod_dtype::DeviceSpec::Cpu)
+}
+
 /// Pins the threading contract a serving pipeline relies on: each built
 /// transcriber and VAD splitter moves to a per-device worker thread.
 #[test]
