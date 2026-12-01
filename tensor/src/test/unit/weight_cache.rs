@@ -31,21 +31,20 @@ fn same_provenance_shares_immutable_storage() {
     assert_ne!(again.storage_id(), old);
 }
 
-/// A weight's storage goes back to the device when its last owner drops, not
-/// into the allocator's reuse pool: there, a model cast to f16 would keep every
-/// f32 checkpoint weight until some allocation failed.
+/// A weight's storage returns to the allocator's pool like any other when its
+/// last owner drops — the pool's byte budget, not a per-buffer exemption, is
+/// what bounds retention — and a weight uploads its every byte, so a recycled
+/// block's stale contents never show through one.
 #[test]
-fn a_dropped_weight_is_not_pooled_for_reuse() {
-    // A size no other test allocates, so only the weight can fill its pool slot.
+fn a_reloaded_weight_uploads_every_byte() {
     let bytes = [5u8; 4_099];
-    let key = WeightKey { dtype: DType::UInt8, shape: vec![bytes.len()], ..key("w_unpooled") };
-    drop(shared_weight_buffer(key, &bytes));
+    let key = WeightKey { dtype: DType::UInt8, shape: vec![bytes.len()], ..key("w_recycled") };
+    drop(shared_weight_buffer(key.clone(), &bytes));
 
-    let allocator = svod_device::registry::cpu().unwrap();
-    let next = Buffer::new(allocator, DType::UInt8, vec![bytes.len()], Default::default());
     let mut out = [0u8; 4_099];
-    next.copyout(&mut out).unwrap();
-    assert_eq!(out, [0u8; 4_099], "a pooled weight is handed out again, contents and all");
+    let fresh = [7u8; 4_099];
+    shared_weight_buffer(key, &fresh).copyout(&mut out).unwrap();
+    assert_eq!(out, fresh, "the reload shows its own bytes, not the block's previous ones");
 }
 
 #[test]

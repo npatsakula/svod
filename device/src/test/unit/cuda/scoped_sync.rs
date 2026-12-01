@@ -245,7 +245,7 @@ fn managed_host_views_wait_the_producer() {
 #[test]
 fn recycled_allocations_wait_the_previous_owner() {
     let Some(slow) = Slow::new() else { return };
-    let alloc: Arc<dyn Allocator> = Arc::new(crate::allocator::LruAllocator::new(Box::new((*slow.alloc).clone())));
+    let alloc: Arc<dyn Allocator> = Arc::new(crate::allocator::BufferPool::new(Box::new((*slow.alloc).clone())));
     let spec = BufferSpec { cpu_access: false, ..BufferSpec::default() };
     let input = upload(&slow.alloc, &values(5.0));
     let first = Buffer::new(alloc.clone(), DType::Float32, vec![N], spec);

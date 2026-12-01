@@ -2901,8 +2901,8 @@ fn create_queue(
         let xccs = dev.node.num_xcc.max(1) as usize;
         let ctx_save_restore_size = wg_data_size + ctl_stack_size;
         let cwsr_buffer_size = ((ctx_save_restore_size + debug_memory_size) * xccs).next_multiple_of(0x1000);
-        let plain = BufferSpec { cpu_access: false, nolru: true, ..Default::default() };
-        let eop_buf = AmdBufferGuard::new(allocator.alloc(0x1000, &plain, /*zero=*/ false)?);
+        let plain = BufferSpec { cpu_access: false, ..Default::default() };
+        let eop_buf = AmdBufferGuard::new(allocator.alloc_direct(0x1000, &plain, /*zero=*/ false)?);
         // ctx-save MUST be host-visible and zeroed: we write the per-XCC CWSR
         // header (`HsaUserContextSaveAreaHeader`) the CP reads on every context
         // save/restore (MES preempts a busy queue as routine runlist scheduling).

@@ -344,8 +344,8 @@ impl AmdProgram {
         // Allocate VRAM for the code object (EXECUTABLE flag is set on every
         // AmdAllocator alloc; clang's amdgcn output runs on the GPU side).
         let size = parsed.image.len().next_multiple_of(0x1000);
-        let opts = BufferSpec { cpu_access: true, nolru: true, ..Default::default() };
-        let code_buf = AmdBufferGuard::new(allocator.alloc(size, &opts, /*zero=*/ false)?);
+        let opts = BufferSpec { cpu_access: true, ..Default::default() };
+        let code_buf = AmdBufferGuard::new(allocator.alloc_direct(size, &opts, /*zero=*/ false)?);
         let (code_gpu, code_host) = match code_buf.buffer() {
             RawBuffer::AmdDevice { gpu_addr, host_ptr: Some(h), .. } => (*gpu_addr, *h),
             _ => return Err(Error::NotHostVisible { what: "code object" }),

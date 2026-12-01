@@ -125,7 +125,7 @@ fn buffer_spec_selects_the_memory_kind(spec: BufferSpec, expected: CudaMemory, h
 #[test]
 fn zero_initializes_fresh_and_recycled_allocations() {
     let Some(alloc) = cuda_alloc_or_skip() else { return };
-    let alloc: Arc<dyn Allocator> = Arc::new(crate::allocator::LruAllocator::new(Box::new((*alloc).clone())));
+    let alloc: Arc<dyn Allocator> = Arc::new(crate::allocator::BufferPool::new(Box::new((*alloc).clone())));
     let spec = device_local();
     let mut first = Buffer::new_with_zero_init(alloc.clone(), DType::UInt8, vec![256], spec, true);
     first.ensure_allocated().unwrap();

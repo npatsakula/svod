@@ -175,50 +175,53 @@ alone.
 
 **Verify:** as step 2.
 
-## Step 4 — Allocator: size-classed, byte-budgeted pool; `free` never blocks
+## Step 4 — Allocator: best-fit pool under a byte budget; `free` never blocks
 
-**4.1 Split kind from policy** (`device/src/allocator.rs`): `BufferSpec` keeps only the
-memory-kind fields that make storage non-interchangeable (`uncached`, `cpu_access`,
-`host`); drop `nolru`. `Buffer::new_pinned(..)` sets `pinned: bool` on `BufferData`
-(`buffer.rs:42-67`) — a policy, not a key. Update the four users: `weight_cache.rs:83`
-becomes a plain `Buffer::new`; `amd/program.rs:347`, `amd/queue.rs:2904`,
-`amd/sqtt.rs:284` become `new_pinned`.
+**4.1 `nolru` leaves `BufferSpec`** — a policy never belonged in the reuse key — and
+`Buffer`/`BufferData` carry no flag: the three AMD infrastructure sites (code object,
+queue rings, SQTT window) never went through `Buffer` or `Allocator::free` at all; `nolru`
+only ever meant "do not hand me a recycled block". That is now explicit:
+`Allocator::alloc_direct` / `free_direct`, straight to the backend, outside the pool and
+its accounting. Weights pool like everything else (`weight_cache.rs`).
 
-**4.2 Replace `LruAllocator` with `BufferPool`** (`device/src/pool.rs`, new; the
-decorator stays the registry's wrapper so `Arc<dyn Allocator>` is unchanged):
-- key = `(size class, BufferSpec)`; classes are powers of two from 512 B (PyTorch's
-  `kMinBlockSize`), so a freed 1.1 MiB buffer serves a 1 MiB request — the end of
-  exact-size slab proliferation;
-- `free` = push, plus the storage's completion token (`record_completion` already
-  records producers). Never calls the backend. Never waits.
-- `alloc` = best-fit pop (smallest class ≥ size), skipping entries whose token is not
-  complete instead of waiting on the head (tinygrad's stranded-list pitfall,
-  `device.py:260-261`); fence (`wait_storage`) stays where it is today for the popped
-  entry; on backend failure run the ladder: trim LRU tail → release oversize entries →
-  `empty_cache` (sync + backend `_free`) → retry once → error;
-- `budget_bytes` (env-configurable; default chosen from 0.2's measurements, not "all
-  RAM" — MLX's mlx-lm #1757) with LRU-tail eviction on the allocation path only;
-- `Allocator::stats() -> AllocatorStats { allocated_bytes, reserved_bytes, pooled_bytes,
-  pool_entries }` and `Allocator::empty_cache()` as public API (JAX `AllocatorStats`,
-  PyTorch `memory_allocated`/`memory_reserved`); step 0's counters become these.
-- `Allocator::free` keeps its signature (one caller: `BufferData`).
+**4.2 `LruAllocator` becomes `BufferPool`** (`device/src/allocator.rs`; still the
+registry's wrapper, so `Arc<dyn Allocator>` is unchanged):
+- a request takes the **smallest free block of its spec that fits, never one more than
+  twice its size** — PyTorch's block-pool rule: distinct sizes do not strand, a large
+  block is not spent on a small one, and nothing is rounded, so a block always holds
+  exactly what the backend allocated. (Size classes were the first attempt and were
+  wrong: classing blocks by actual size let a 1100-byte block serve a 2000-byte request
+  — heap corruption, caught by the suite as `corrupted size vs. prev_size`; rounding
+  every allocation up to a power of two would cost up to 2× memory on large tensors.)
+- `free` only pushes. Reuse is gated on hand-out as before: the popped block's recorded
+  producers are waited for, and it is re-zeroed when `zero` was asked.
+- **Byte budget** (`SVOD_POOL_BUDGET_MB`, default 1 GiB) with **hysteresis**: past the
+  budget, the next allocation — a hit included — releases the least recently freed
+  blocks until the pool is back under half of it, so a workload at the budget does not
+  pay a backend release per allocation. `free` never evicts: a backend release can wait
+  on the device.
+- **Ladder** when the backend cannot allocate: release the older half and retry, then
+  everything and retry, then the backend's error.
+- `Allocator::stats() -> AllocatorStats { allocated_bytes, pooled_bytes, pool_entries }`
+  and `Allocator::empty_cache()` are public — the observation points a leak or a
+  retention shows up in.
 
-**4.3 Tests** (`device/src/test/unit/pool.rs`, new; `proptest`):
-- any freed buffer of class C satisfies any later request ≤ its size with the same
-  `BufferSpec`; different `BufferSpec` never reuses;
-- `free` on a `FailOnFreeBackend` never reaches the backend unless `pinned`;
-- after any `alloc`, `pooled_bytes ≤ budget`; eviction order is LRU-tail first;
-- the ladder releases in order and only as far as needed (counting backend);
-- completion-gated pop: a token still in flight is skipped, a later ready entry is used;
-- `zero` re-zeroes a popped buffer (existing `zero_cached` behaviour).
-Update `test/unit/{allocator,buffer,registry}.rs`, `cuda/allocator.rs`,
-`amd/allocator.rs`; add a `weight_cache` test that weights are pooled and released at the
-budget.
+**4.3 Deferred, deliberately:** skipping an entry whose producers are still in flight
+(instead of waiting on it at hand-out) needs a non-blocking `storage_retired` probe on
+both GPU backends' scoped-sync paths, which cannot be verified without a GPU; the
+existing wait-at-hand-out stays. Also noted: a CPU `Buffer::new` (no `zero_init`) used to
+come back zeroed by accident of fresh pages and may now recycle stale bytes — which is
+the documented contract and what the GPU backends always did.
 
-**Verify:** `cargo test -p svod-device`; `SVOD_DEVICE=CUDA` (or `AMD`) `cargo test -p
-svod-tk --release --lib` — on a fresh tune store run `device_costs_are_physical` alone
-first (CLAUDE.md); the GigaAM/XLM-R load reproducer shows `allocated_bytes` returning to
-baseline and `pooled_bytes` flat across shape-changing phases.
+**4.4 Tests** (`device/src/test/unit/pool.rs`, a counting backend that records what
+reaches it and can refuse allocations): best-fit reuse across sizes; the 2× cap (unit
+and `proptest` over the fit rule); specs never share; `free` never reaches the backend;
+the trim's hysteresis and its steady state; the ladder's half-then-everything order;
+direct allocations bypass pool and accounting; stats. The weight-cache test that asserted
+the `nolru` exemption asserts what survives instead: a reload uploads every byte.
+
+**Verify:** `cargo test -p svod-device`; `SVOD_DEVICE=… cargo test -p svod-tk --release
+--lib` (host variant where no GPU is attached); the model suite.
 
 ## Step 5 — Globals own no resources
 
