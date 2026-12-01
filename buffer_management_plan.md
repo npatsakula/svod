@@ -179,10 +179,11 @@ alone.
 
 **4.1 `nolru` leaves `BufferSpec`** — a policy never belonged in the reuse key — and
 `Buffer`/`BufferData` carry no flag: the three AMD infrastructure sites (code object,
-queue rings, SQTT window) never went through `Buffer` or `Allocator::free` at all; `nolru`
-only ever meant "do not hand me a recycled block". That is now explicit:
-`Allocator::alloc_direct` / `free_direct`, straight to the backend, outside the pool and
-its accounting. Weights pool like everything else (`weight_cache.rs`).
+queue rings, SQTT window) hold a bare `AmdAllocator` and free through the device, so
+`nolru` was already inert there; it only ever meant "do not hand me a recycled block".
+That intent is now explicit: `Allocator::alloc_direct` / `free_direct`, straight to the
+backend through every decorator, outside the pool and its accounting. Weights pool like
+everything else (`weight_cache.rs`).
 
 **4.2 `LruAllocator` becomes `BufferPool`** (`device/src/allocator.rs`; still the
 registry's wrapper, so `Arc<dyn Allocator>` is unchanged):
@@ -195,13 +196,17 @@ registry's wrapper, so `Arc<dyn Allocator>` is unchanged):
   every allocation up to a power of two would cost up to 2× memory on large tensors.)
 - `free` only pushes. Reuse is gated on hand-out as before: the popped block's recorded
   producers are waited for, and it is re-zeroed when `zero` was asked.
-- **Byte budget** (`SVOD_POOL_BUDGET_MB`, default 1 GiB) with **hysteresis**: past the
-  budget, the next allocation — a hit included — releases the least recently freed
+- **Byte budget** (`SVOD_POOL_BUDGET_MB`, default 1 GiB, 0 keeps nothing) with
+  **hysteresis**: past the budget, the next allocation releases the least recently freed
   blocks until the pool is back under half of it, so a workload at the budget does not
   pay a backend release per allocation. `free` never evicts: a backend release can wait
-  on the device.
-- **Ladder** when the backend cannot allocate: release the older half and retry, then
-  everything and retry, then the backend's error.
+  on the device. The allocation takes its block from the pool *first* and trims after,
+  so a block the request fits is never released in front of it (on AMD a release is a
+  full device drain). `empty_cache` drains the maps outright.
+- **Ladder** when the backend is out of memory (`Error::is_out_of_memory`): release the
+  older half and retry, then everything and retry, then the backend's error. Any other
+  backend error is returned as is — releasing the pool for a poisoned context would send
+  every block through a failing free and quarantine the lot.
 - `Allocator::stats() -> AllocatorStats { allocated_bytes, pooled_bytes, pool_entries }`
   and `Allocator::empty_cache()` are public — the observation points a leak or a
   retention shows up in.
@@ -225,11 +230,11 @@ the `nolru` exemption asserts what survives instead: a reload uploads every byte
 
 ## Step 5 — Globals own no resources
 
-**5.1** `TENSORS` sweep: in `apply_map_to_tensors_inner` (`tensor_registry.rs:328`),
-when `map.len()` reaches a stored threshold, `map.retain(|_, weak| weak.strong_count() >
-0)` and set the threshold to `max(64, 2 × len_after)`. Test: after dropping a batch of
-tensors and realizing one more, `tensors_len()` is back to the live count and the realize
-does not scale with dropped tensors (count `SubtreeMemo` visits).
+**5.1** `TENSORS` sweep, driven by creation (the one thing that grows the map, so a
+workload that only ever prepares is swept too): `register_tensor` counts creations and,
+at a stored threshold, `retain`s the entries whose `Weak` still upgrades, then sets the
+threshold to `created + max(64, 2 × live)`. Test: ten thousand dropped tensors do not
+survive the sweep.
 
 **5.2** Delete callerless API after a workspace grep: `gc_dead_refs`,
 `gc_unused_tensors`, `live_uop_ids` (`hash_consing.rs:227`), any remaining
@@ -270,3 +275,39 @@ project); `SCHEDULE_CACHE`/`MOVEMENT_CACHE`/`RESHAPE_CACHE` eviction; stream-ord
 CUDA/HIP pools as the base allocator (becomes attractive once the pool is a clean
 decorator); donation; folding `UOp`'s nine lazy caches into a sidecar (would shrink every
 node by far more than the slot costs; independent).
+
+## Review (two independent read-only reviews at `2a399f97`)
+
+Both reviewers independently re-derived the soundness of the fit rule, the ledger, the
+hash-consing blindness, drop-once and the bind race, and found no bug there. What they
+did find, and what was done:
+
+- **Bug** — `TensorView` validated with `Buffer::as_array` but indexed with
+  `Buffer::as_slice`, which disagree in `device` (`cpu_access`, read-only mappings): a
+  device-local CPU buffer built a view that panicked at its first index. One primitive
+  now (`as_slice`, which takes a read-only mapping), `device/src/buffer.rs`.
+- **Abort** — `UOp::drop`'s `TEARDOWN` flag was reset only on the normal path; a storage
+  released under the slot can panic (a backend free runs there), and the stuck flag
+  deferred every later teardown on the thread into the queue, whose drops at thread exit
+  aborted the process. A reset-on-unwind guard; the test aborts on the old code.
+- **Pool** — `trim` before `pop` could release the block the request was about to hit
+  (a device drain each on AMD); the ladder drained the pool on *any* backend error;
+  `empty_cache` paid `evict_while`'s scan per entry; `alloc_direct` pooled again under
+  another decorator; a zero-size block pooled invisibly to the budget; `size * 2`
+  overflowed; a bad `SVOD_POOL_BUDGET_MB` silently meant 1 GiB. All fixed (`969f7d7f`),
+  with the tests the review specified: best-fit among several fitting blocks, eviction
+  by time freed, `Drop` releasing everything, a recycled hand-out accounted, a recycled
+  block zeroed to its last byte, an oversized block released first, the ladder with one
+  entry, zero size and zero budget.
+- **Sweep** — ran from a rewrite only, so a `prepare()`-only workload was never swept;
+  creation-driven now (`d534e59d`).
+- **Documented, not changed** — each `TensorView` index re-fences the storage (a wait
+  per element on a GPU; loops take `view()` once); a CPU `Buffer::new` without
+  `zero_init` may hand `Tensor::empty` a freed tensor's bytes (the contract, and what
+  the GPU backends always did; `Tensor::empty` says so); the phase-4 drop-after-lock
+  change is defensive today (the rewrite's snapshot also holds the old graphs) and has
+  a pinning test rather than a discriminating one.
+- **Corrected while writing the tests** — an identity `try_reshape` returns the same
+  `Arc`; two chain tests had been leaning on that without knowing.
+- **Not verifiable here** — `recycled`'s fence/zero paths on AMD/CUDA/Metal, the
+  per-index wait cost on a real backend, and the ladder on a poisoned context.
