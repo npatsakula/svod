@@ -664,15 +664,18 @@ pub trait Transcriber {
         chunks: &[AudioChunk],
         opts: RunOptions,
     ) -> Result<Transcription, Self::Error> {
-        // No speech regions (silence/empty audio): skip the empty
-        // `transcribe_windows` call entirely (some models index off the batch
-        // count and would underflow on zero windows).
+        // A chunk without a sample inside the waveform has nothing to decode: no
+        // window opens for it, on either path. (Some models index off the batch
+        // count and would underflow on zero windows.)
+        let within = |at: usize| at.min(waveform.len());
+        let chunks: Vec<AudioChunk> =
+            chunks.iter().copied().filter(|chunk| within(chunk.start_sample) < within(chunk.end_sample)).collect();
         if chunks.is_empty() {
             return Ok(Transcription::default());
         }
         let sample_rate = self.sample_rate() as f32;
         let Some(advance) = self.window_advance() else {
-            return self.transcribe_windows_striding(waveform, chunks, opts);
+            return self.transcribe_windows_striding(waveform, &chunks, opts);
         };
 
         // Adjacent chunks tile one stretch of audio, so the read head carries
@@ -680,7 +683,7 @@ pub trait Transcriber {
         // where a window must. A gap between chunks (a VAD's silence) ends one.
         let mut results: Vec<ChunkResult> = Vec::with_capacity(chunks.len());
         let mut prof: Option<RunProfile> = None;
-        for region in coalesce_regions(chunks, waveform.len()) {
+        for region in coalesce_regions(&chunks, waveform.len()) {
             let mut seek = region.start;
             while seek < region.end {
                 let decode_end = seek.saturating_add(region.window_len).min(waveform.len());

@@ -1,6 +1,7 @@
 use std::convert::Infallible;
 
 use proptest::prelude::*;
+use test_case::test_case;
 
 use crate::pipelines::audio::{
     Alternative, Asr, Audio, ChunkResult, Core, Decode, FixedLengthSplitter, RunOptions, RunProfile, Splitter,
@@ -431,9 +432,14 @@ fn two_head_chunks() -> Vec<AudioChunk> {
     vec![AudioChunk::with_decode(10, 20, 5, 25), AudioChunk::with_decode(30, 40, 28, 42)]
 }
 
+/// The two-head model over its two chunks: what the four tests below read.
+fn two_head_transcription() -> Transcription {
+    two_head_asr().transcribe_chunks(&[0.0_f32; 50], &two_head_chunks(), RunOptions::default()).unwrap()
+}
+
 #[test]
 fn transcribe_chunks_carries_cropped_alternatives_on_core_time() {
-    let out = two_head_asr().transcribe_chunks(&[0.0_f32; 50], &two_head_chunks(), RunOptions::default()).unwrap();
+    let out = two_head_transcription();
     let [first, second] = [&out.chunks[0], &out.chunks[1]];
 
     // Chunk 0's core is [5, 15) in window time.
@@ -461,7 +467,7 @@ fn names<Base: TimeBase, T: Transcribed<Base>>(of: &T) -> Vec<&str> {
 
 #[test]
 fn transcription_stitches_each_alternative_onto_the_audio_timeline() {
-    let out = two_head_asr().transcribe_chunks(&[0.0_f32; 50], &two_head_chunks(), RunOptions::default()).unwrap();
+    let out = two_head_transcription();
 
     // Core-relative + the chunk's start, for the primary and every head alike.
     assert_eq!(out.text(), "a1 b1");
@@ -488,14 +494,14 @@ fn alternatives_keep_the_order_the_chunks_first_named_them() {
     // Chunk 0 named `second` then `raw`; chunk 1 named `text_only` then `raw`.
     // First appearance wins — not the last chunk's order (`text_only`, `raw`),
     // and not an alphabetical one.
-    let out = two_head_asr().transcribe_chunks(&[0.0_f32; 50], &two_head_chunks(), RunOptions::default()).unwrap();
+    let out = two_head_transcription();
     assert_eq!(names(&out), ["second", "raw", "text_only"]);
     assert_eq!(names(&out.chunks[1]), ["text_only", "raw"], "the chunk's own list is untouched");
 }
 
 #[test]
 fn a_chunk_lacking_an_alternative_adds_nothing_to_it() {
-    let out = two_head_asr().transcribe_chunks(&[0.0_f32; 50], &two_head_chunks(), RunOptions::default()).unwrap();
+    let out = two_head_transcription();
 
     // `second` is chunk 0's alone and `text_only` chunk 1's: neither picked up
     // text, words or segments from the chunk that didn't name it.
@@ -515,45 +521,36 @@ fn a_chunk_lacking_an_alternative_adds_nothing_to_it() {
 
 // ─── Splitters ────────────────────────────────────────────────────────────────
 
+/// The VAD's probabilities become chunks; the splitter's bound is the
+/// chunker's strict one, and its profile stage is `vad`.
 #[test]
 fn vad_splitter_runs_probs_then_chunks() {
     let mut splitter = VadSplitter::new(MockVad { probs: vec![1.0; 4], samples_per_prob: 1 }, fast_chunker_opts());
     let chunks = splitter.split(&[0.0_f32; 4]).unwrap();
     assert_eq!(chunks, vec![AudioChunk::new(0, 4)]);
-}
-
-#[test]
-fn fixed_length_splitter_strides_aligned_with_unaligned_tail() {
-    let mut splitter = FixedLengthSplitter::new(10, 4);
-    let chunks = splitter.split(&[0.0_f32; 26]).unwrap();
-    // window 10 floored to align 4 → 8; final tail keeps its remainder.
-    assert_eq!(chunks, vec![AudioChunk::new(0, 8), AudioChunk::new(8, 16), AudioChunk::new(16, 26)]);
-    assert_eq!(splitter.max_chunk_samples(), 10, "window ≥ align → window");
-}
-
-#[test]
-fn fixed_length_splitter_empty_waveform() {
-    let mut splitter = FixedLengthSplitter::new(10, 1);
-    assert!(splitter.split(&[]).unwrap().is_empty());
-}
-
-#[test]
-fn fixed_length_splitter_align_exceeds_window_overshoots_terminally() {
-    // align > window: span floors to 0, widened to align. The overshoot chunk is
-    // always terminal and ends past the waveform — transcribe_chunks clamps the
-    // slice. max_chunk_samples is then the larger of the two (align).
-    let mut splitter = FixedLengthSplitter::new(2, 16);
-    assert_eq!(splitter.max_chunk_samples(), 16);
-    let chunks = splitter.split(&[0.0_f32; 20]).unwrap();
-    assert_eq!(chunks, vec![AudioChunk::new(0, 16), AudioChunk::new(16, 32)]);
-}
-
-#[test]
-fn vad_splitter_max_chunk_bound_and_label() {
-    let splitter = VadSplitter::new(MockVad { probs: vec![1.0; 4], samples_per_prob: 1 }, fast_chunker_opts());
     // strict_chunk_sample_bound((15+2)*1 + 0 + 2*1) = 19 from fast_chunker_opts.
     assert_eq!(splitter.max_chunk_samples(), 19);
     assert_eq!(splitter.profile_label(), "vad");
+}
+
+/// A `FixedLengthSplitter` of `window` samples floored to `align` over a
+/// waveform of `waveform` samples: its chunks, and `max_chunk_samples`, the
+/// larger of the window and the align. With an align past the window a span
+/// floors to 0 and widens to the align, so the overshoot chunk is terminal and
+/// ends past the waveform — `transcribe_chunks` clamps the slice.
+#[test_case(10, 4, 26, &[AudioChunk::new(0, 8), AudioChunk::new(8, 16), AudioChunk::new(16, 26)], 10; "aligned, with an unaligned tail")]
+#[test_case(10, 1, 0, &[], 10; "an empty waveform")]
+#[test_case(2, 16, 20, &[AudioChunk::new(0, 16), AudioChunk::new(16, 32)], 16; "an align past the window")]
+fn fixed_length_splitter_strides(
+    window: usize,
+    align: usize,
+    waveform: usize,
+    expected: &[AudioChunk],
+    max_chunk: usize,
+) {
+    let mut splitter = FixedLengthSplitter::new(window, align);
+    assert_eq!(splitter.split(&vec![0.0_f32; waveform]).unwrap(), expected);
+    assert_eq!(splitter.max_chunk_samples(), max_chunk);
 }
 
 // ─── Asr composer end-to-end ──────────────────────────────────────────────────
@@ -713,17 +710,24 @@ fn assemble_sizes_transcriber_from_splitter_bound() {
 // ─── Window advance (the seek walk) ───────────────────────────────────────────
 
 /// Answers one preset decode per `transcribe_windows` call and records the
-/// window lengths it was handed, so a test can drive and observe the seek walk.
-/// 1 sample = 1 s.
+/// window lengths it was handed, so a test can drive and observe the seek
+/// walk. A sample a second unless `at_rate` says otherwise.
 struct WalkTranscriber {
     answers: std::collections::VecDeque<Decode>,
     advance: Option<WindowAdvance>,
+    rate: u32,
     window_lens: Vec<usize>,
 }
 
 impl WalkTranscriber {
     fn new(advance: Option<WindowAdvance>, answers: Vec<Decode>) -> Self {
-        Self { answers: answers.into(), advance, window_lens: Vec::new() }
+        Self { answers: answers.into(), advance, rate: 1, window_lens: Vec::new() }
+    }
+
+    /// Transcribing at `rate` samples a second.
+    fn at_rate(mut self, rate: u32) -> Self {
+        self.rate = rate;
+        self
     }
 }
 
@@ -745,7 +749,7 @@ fn consumed(text: &str, consumed: f32, segment_end: f32) -> Decode {
 impl Transcriber for WalkTranscriber {
     type Error = Infallible;
     fn sample_rate(&self) -> u32 {
-        1
+        self.rate
     }
     fn window_advance(&self) -> Option<WindowAdvance> {
         self.advance
@@ -758,57 +762,6 @@ impl Transcriber for WalkTranscriber {
         self.window_lens.extend(windows.iter().map(|w| w.len()));
         Ok((windows.iter().map(|_| self.answers.pop_front().unwrap_or_default()).collect(), None))
     }
-}
-
-#[test]
-fn the_next_window_starts_where_the_last_decode_stopped() {
-    let waveform = vec![0.0_f32; 60];
-    // One fixed 30 s stride over 60 s: two chunks, one contiguous region.
-    let chunks = vec![AudioChunk::new(0, 30), AudioChunk::new(30, 60)];
-    let mut t = WalkTranscriber::new(
-        Some(WindowAdvance::default()),
-        vec![reached("a", 20.0), reached("b", 25.0), reached("c", 30.0)],
-    );
-    let out = t.transcribe_chunks(&waveform, &chunks, RunOptions::default()).unwrap();
-
-    // Advances 20 then 25, so windows open at 0, 20, 45 - never re-decoding
-    // ground the previous window already owned.
-    assert_eq!(out.chunks.iter().map(|c| c.start_sec).collect::<Vec<_>>(), vec![0.0, 20.0, 45.0]);
-    assert_eq!(out.text(), "a b c");
-    // The last window is clipped by the waveform, not by the stride.
-    assert_eq!(t.window_lens, vec![30, 30, 15]);
-}
-
-#[test]
-fn a_reported_consumption_outranks_the_last_segments_end() {
-    let waveform = vec![0.0_f32; 60];
-    let chunks = vec![AudioChunk::new(0, 30), AudioChunk::new(30, 60)];
-    // Segments that stop at 5 s would advance by the floor (half a window);
-    // the reported consumption walks 20 then 25 instead.
-    let mut t = WalkTranscriber::new(
-        Some(WindowAdvance::default()),
-        vec![consumed("a", 20.0, 5.0), consumed("b", 25.0, 5.0), consumed("c", 30.0, 5.0)],
-    );
-    let out = t.transcribe_chunks(&waveform, &chunks, RunOptions::default()).unwrap();
-
-    assert_eq!(out.chunks.iter().map(|c| c.start_sec).collect::<Vec<_>>(), vec![0.0, 20.0, 45.0]);
-    assert_eq!(t.window_lens, vec![30, 30, 15]);
-    assert_eq!(out.text(), "a b c");
-}
-
-#[test]
-fn a_decode_that_says_nothing_about_its_reach_advances_a_whole_stride() {
-    // Neither `consumed_sec` nor a segment to fall back on: nothing says the
-    // window fell short, so the read head moves the full window — it neither
-    // stalls nor inches forward on a failed decode.
-    let waveform = vec![0.0_f32; 60];
-    let chunks = vec![AudioChunk::new(0, 30), AudioChunk::new(30, 60)];
-    let mut t =
-        WalkTranscriber::new(Some(WindowAdvance::default()), vec![decode("a", Vec::new()), decode("b", Vec::new())]);
-    let out = t.transcribe_chunks(&waveform, &chunks, RunOptions::default()).unwrap();
-    assert_eq!(t.window_lens, vec![30, 30]);
-    assert_eq!(out.chunks.iter().map(|c| c.start_sec).collect::<Vec<_>>(), vec![0.0, 30.0]);
-    assert_eq!(out.text(), "a b");
 }
 
 #[test]
@@ -867,45 +820,160 @@ fn a_seek_window_keeps_only_what_lies_before_its_advance() {
     assert_eq!(raw.words, vec![word(" a", 1.0, 2.0), word(" y", 21.0, 22.0)]);
 }
 
-#[test]
-fn a_window_that_covers_itself_advances_a_whole_stride() {
-    let waveform = vec![0.0_f32; 60];
-    let chunks = vec![AudioChunk::new(0, 30), AudioChunk::new(30, 60)];
-    let mut t = WalkTranscriber::new(Some(WindowAdvance::default()), vec![reached("a", 29.5), reached("b", 30.0)]);
-    let out = t.transcribe_chunks(&waveform, &chunks, RunOptions::default()).unwrap();
-    assert_eq!(t.window_lens, vec![30, 30], "half a second short is trailing silence, not dropped speech");
-    assert_eq!(out.chunks.iter().map(|c| c.start_sec).collect::<Vec<_>>(), vec![0.0, 30.0]);
+/// One seek walk: `chunks` over a waveform of `samples` samples (a sample a
+/// second), each window answered by the next of `decodes`, under `advance` —
+/// or, under `None`, once at the splitter's boundaries. What it comes to: the
+/// windows decoded, where each chunk's core starts, and the stitched text.
+#[test_case(
+    60,
+    &[(0, 30), (30, 60)],
+    Some(WindowAdvance::default()),
+    vec![reached("a", 20.0), reached("b", 25.0), reached("c", 30.0)],
+    vec![30, 30, 15],
+    vec![0.0, 20.0, 45.0],
+    "a b c";
+    "the next window starts where the last decode stopped"
+)]
+#[test_case(
+    60,
+    &[(0, 30), (30, 60)],
+    Some(WindowAdvance::default()),
+    vec![consumed("a", 20.0, 5.0), consumed("b", 25.0, 5.0), consumed("c", 30.0, 5.0)],
+    vec![30, 30, 15],
+    vec![0.0, 20.0, 45.0],
+    "a b c";
+    "a reported consumption outranks the last segment's end"
+)]
+#[test_case(
+    60,
+    &[(0, 30), (30, 60)],
+    Some(WindowAdvance::default()),
+    vec![decode("a", Vec::new()), decode("b", Vec::new())],
+    vec![30, 30],
+    vec![0.0, 30.0],
+    "a b";
+    "a decode that says nothing about its reach advances a whole stride"
+)]
+#[test_case(
+    60,
+    &[(0, 30), (30, 60)],
+    Some(WindowAdvance::default()),
+    vec![reached("a", 29.5), reached("b", 30.0)],
+    vec![30, 30],
+    vec![0.0, 30.0],
+    "a b";
+    "a window that covers itself to within the gap advances a whole stride"
+)]
+#[test_case(
+    60,
+    &[(0, 60)],
+    Some(WindowAdvance::default()),
+    vec![reached("a", 1.0), reached("b", 30.0)],
+    vec![60, 30],
+    vec![0.0, 30.0],
+    "a b";
+    "a decode that reaches almost nothing still advances half a window"
+)]
+#[test_case(
+    100,
+    &[(0, 20), (60, 80)],
+    Some(WindowAdvance::default()),
+    vec![reached("a", 20.0), reached("b", 20.0)],
+    vec![20, 20],
+    vec![0.0, 60.0],
+    "a b";
+    "a gap between chunks ends a region"
+)]
+#[test_case(
+    60,
+    &[(0, 30), (30, 60)],
+    None,
+    vec![reached("a", 10.0), reached("b", 10.0)],
+    vec![30, 30],
+    vec![0.0, 30.0],
+    "a b";
+    "without the opt in, chunks are decoded at the splitter's boundaries"
+)]
+fn the_seek_walk(
+    samples: usize,
+    chunks: &[(usize, usize)],
+    advance: Option<WindowAdvance>,
+    decodes: Vec<Decode>,
+    window_lens: Vec<usize>,
+    starts: Vec<f32>,
+    text: &str,
+) {
+    let chunks: Vec<AudioChunk> = chunks.iter().map(|&(start, end)| AudioChunk::new(start, end)).collect();
+    let mut t = WalkTranscriber::new(advance, decodes);
+    let out = t.transcribe_chunks(&vec![0.0_f32; samples], &chunks, RunOptions::default()).unwrap();
+    assert_eq!(out.chunks.iter().map(|c| c.start_sec).collect::<Vec<_>>(), starts);
+    assert_eq!(out.text(), text);
+    assert_eq!(t.window_lens, window_lens);
 }
 
-#[test]
-fn a_decode_that_reaches_almost_nothing_still_advances_half_a_window() {
-    let waveform = vec![0.0_f32; 60];
-    let chunks = vec![AudioChunk::new(0, 60)];
-    // Reaching 1 s of 60 would otherwise mean sixty windows for sixty seconds.
-    let mut t = WalkTranscriber::new(Some(WindowAdvance::default()), vec![reached("a", 1.0), reached("b", 30.0)]);
-    t.transcribe_chunks(&waveform, &chunks, RunOptions::default()).unwrap();
-    assert_eq!(t.window_lens.len(), 2, "the advance floor bounds windows at twice the minimum");
+/// The walk at a real sample rate, 16 kHz, over a four-second window: a
+/// decode covering the window to within `min_gap_sec` — a second — advances
+/// a whole window, and so does one covering nothing; between the floor, half
+/// the window, and that, it advances by what the decode covered, in whole
+/// samples — the fraction of one is dropped, not rounded. Each core ends
+/// where the next window opens.
+#[test_case(3.0, vec![64_000], vec![(0.0, 4.0)]; "a second short of the window: trailing silence")]
+#[test_case(3.5, vec![64_000], vec![(0.0, 4.0)]; "half a second short")]
+#[test_case(0.0, vec![64_000], vec![(0.0, 4.0)]; "nothing covered")]
+#[test_case(-0.5, vec![64_000], vec![(0.0, 4.0)]; "a negative reach")]
+#[test_case(2.5, vec![64_000, 24_000], vec![(0.0, 2.5), (2.5, 4.0)]; "two seconds and a half: a whole number of samples")]
+#[test_case(2.0 + 3.0 / 1024.0, vec![64_000, 31_954], vec![(0.0, 2.002_875), (2.002_875, 4.0)]; "two seconds and 3/1024: 32 046.875 samples, truncated to 32 046")]
+fn the_walk_advances_in_whole_samples_at_16_khz(covered_sec: f32, window_lens: Vec<usize>, spans: Vec<(f32, f32)>) {
+    const RATE: usize = 16_000;
+    let mut t = WalkTranscriber::new(Some(WindowAdvance::default()), vec![consumed("a", covered_sec, 0.0)])
+        .at_rate(RATE as u32);
+    let out =
+        t.transcribe_chunks(&vec![0.0_f32; 4 * RATE], &[AudioChunk::new(0, 4 * RATE)], RunOptions::default()).unwrap();
+    assert_eq!(t.window_lens, window_lens);
+    assert_eq!(out.chunks.iter().map(|c| (c.start_sec, c.end_sec)).collect::<Vec<_>>(), spans);
 }
 
+/// A chunk without samples is no window, on either path: never handed to the
+/// model, absent from the results.
 #[test]
-fn a_gap_between_chunks_ends_a_region() {
-    let waveform = vec![0.0_f32; 100];
-    // A VAD's two utterances with silence between them: the read head must not
-    // walk from the first into the silence.
-    let chunks = vec![AudioChunk::new(0, 20), AudioChunk::new(60, 80)];
-    let mut t = WalkTranscriber::new(Some(WindowAdvance::default()), vec![reached("a", 20.0), reached("b", 20.0)]);
-    let out = t.transcribe_chunks(&waveform, &chunks, RunOptions::default()).unwrap();
-    assert_eq!(out.chunks.iter().map(|c| c.start_sec).collect::<Vec<_>>(), vec![0.0, 60.0]);
+fn a_chunk_without_samples_opens_no_window() {
+    let chunks = vec![AudioChunk::new(0, 10), AudioChunk::new(10, 10), AudioChunk::new(20, 30)];
+    let (a, b) = (decode("a", vec![word(" a", 0.0, 1.0)]), decode("b", vec![word(" b", 0.0, 1.0)]));
+
+    let mut walk = WalkTranscriber::new(Some(WindowAdvance::default()), vec![a.clone(), b.clone()]);
+    let out = walk.transcribe_chunks(&[0.0_f32; 30], &chunks, RunOptions::default()).unwrap();
+    assert_eq!(walk.window_lens, vec![10, 10], "the empty chunk opens no window");
+    assert_eq!(out.chunks.iter().map(|c| c.start_sec).collect::<Vec<_>>(), vec![0.0, 20.0]);
+    assert_eq!(out.text(), "a b");
+
+    let mut striding = WalkTranscriber::new(None, vec![a, b]);
+    let out = striding.transcribe_chunks(&[0.0_f32; 30], &chunks, RunOptions::default()).unwrap();
+    assert_eq!(striding.window_lens, vec![10, 10], "the empty chunk's window is handed to the model");
+    assert_eq!(
+        out.chunks.iter().map(|c| (c.start_sec, c.end_sec)).collect::<Vec<_>>(),
+        vec![(0.0, 10.0), (20.0, 30.0)]
+    );
+    assert_eq!(out.text(), "a b");
 }
 
-#[test]
-fn without_the_opt_in_chunks_are_decoded_at_the_splitters_boundaries() {
-    let waveform = vec![0.0_f32; 60];
-    let chunks = vec![AudioChunk::new(0, 30), AudioChunk::new(30, 60)];
-    let mut t = WalkTranscriber::new(None, vec![reached("a", 10.0), reached("b", 10.0)]);
-    let out = t.transcribe_chunks(&waveform, &chunks, RunOptions::default()).unwrap();
-    assert_eq!(t.window_lens, vec![30, 30], "one batched pass, no seek walk");
-    assert_eq!(out.chunks.iter().map(|c| c.start_sec).collect::<Vec<_>>(), vec![0.0, 30.0]);
+/// Two chunks that overlap are two windows, each decoded whole — at the
+/// splitter's boundaries and under the walk alike, since only chunks that
+/// touch share a region — so what the overlap spells is in the result twice,
+/// at its own time each.
+#[test_case(None; "at the splitter's boundaries")]
+#[test_case(Some(WindowAdvance::default()); "under the walk")]
+fn overlapping_chunks_are_decoded_twice(advance: Option<WindowAdvance>) {
+    let chunks = vec![AudioChunk::new(0, 10), AudioChunk::new(5, 15)];
+    // The same second of audio, [6, 7), as each window sees it.
+    let mut t = WalkTranscriber::new(
+        advance,
+        vec![decode("", vec![word(" w", 6.0, 7.0)]), decode("", vec![word(" w", 1.0, 2.0)])],
+    );
+    let out = t.transcribe_chunks(&[0.0_f32; 20], &chunks, RunOptions::default()).unwrap();
+    assert_eq!(t.window_lens, vec![10, 10]);
+    assert_eq!(out.chunks.iter().map(|c| (c.start_sec, c.end_sec)).collect::<Vec<_>>(), vec![(0.0, 10.0), (5.0, 15.0)]);
+    assert_eq!(out.words(), vec![word(" w", 6.0, 7.0), word(" w", 6.0, 7.0)]);
+    assert_eq!(out.text(), "w w");
 }
 
 // ─── Per-call switches reach the model ────────────────────────────────────────
