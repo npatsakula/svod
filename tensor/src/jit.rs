@@ -130,6 +130,28 @@ pub enum JitError {
 
 pub type Result<T> = std::result::Result<T, JitError>;
 
+/// What every `jit_wrapper!` plan offers what feeds it: its declared inputs
+/// by name, and the run. The macro implements it for every wrapper it
+/// expands, so a pipeline writes one feed-and-run over `impl JitPlan` and
+/// drives any model's plan, in this workspace or out of it. Inputs declared
+/// as arrays are indexed rather than named, and stay off it.
+pub trait JitPlan {
+    /// The declared inputs' names, in declaration order.
+    const INPUTS: &'static [&'static str];
+
+    /// The declared input `name`'s buffer: the next batch goes into it.
+    fn input_mut(&mut self, name: &'static str) -> Result<&mut rt::Buffer>;
+
+    /// A typed host view over the declared input `name`.
+    fn input_host_write<T: rt::HasDType + Copy>(&mut self, name: &'static str) -> Result<rt::HostWrite<'_, T>>;
+
+    /// The plan, once.
+    fn execute(&mut self) -> Result<()>;
+
+    /// The plan, once, its kernels' profile in dispatch order.
+    fn execute_profiled(&mut self) -> Result<Vec<rt::KernelProfile>>;
+}
+
 /// One dimension of a captured output shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dim {
