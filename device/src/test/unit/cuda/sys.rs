@@ -34,7 +34,9 @@ fn kernel_node_params_matches_cuda_h() {
 /// Every NVIDIA-defined value hand-written into `cuda::sys` equals the toolkit
 /// header's, and the two structs agree in size, alignment and every offset.
 /// The header's names are reached by path, never glob-imported: its
-/// `CUresult` is the enum's `c_uint`, not the newtype.
+/// `CUresult` is the enum's `c_uint`, not the newtype — and its tag is
+/// `cudaError_enum`; the `CU_MEMHOSTALLOC_*` flags are macros, so bindgen
+/// emits them at the module root.
 #[cfg(svod_cuda_toolkit)]
 #[test]
 fn hand_written_cuda_values_match_the_toolkit_header() {
@@ -48,24 +50,24 @@ fn hand_written_cuda_values_match_the_toolkit_header() {
         )*};
     }
     same! {
-        sys::CUresult::SUCCESS.0 => toolkit::CUresult_enum::CUDA_SUCCESS,
-        sys::CUresult::INVALID_VALUE.0 => toolkit::CUresult_enum::CUDA_ERROR_INVALID_VALUE,
-        sys::CUresult::OUT_OF_MEMORY.0 => toolkit::CUresult_enum::CUDA_ERROR_OUT_OF_MEMORY,
-        sys::CUresult::DEINITIALIZED.0 => toolkit::CUresult_enum::CUDA_ERROR_DEINITIALIZED,
-        sys::CUresult::ECC_UNCORRECTABLE.0 => toolkit::CUresult_enum::CUDA_ERROR_ECC_UNCORRECTABLE,
-        sys::CUresult::NOT_FOUND.0 => toolkit::CUresult_enum::CUDA_ERROR_NOT_FOUND,
-        sys::CUresult::NOT_READY.0 => toolkit::CUresult_enum::CUDA_ERROR_NOT_READY,
-        sys::CUresult::ILLEGAL_ADDRESS.0 => toolkit::CUresult_enum::CUDA_ERROR_ILLEGAL_ADDRESS,
-        sys::CUresult::LAUNCH_OUT_OF_RESOURCES.0 => toolkit::CUresult_enum::CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES,
-        sys::CUresult::LAUNCH_TIMEOUT.0 => toolkit::CUresult_enum::CUDA_ERROR_LAUNCH_TIMEOUT,
-        sys::CUresult::ASSERT.0 => toolkit::CUresult_enum::CUDA_ERROR_ASSERT,
-        sys::CUresult::HARDWARE_STACK_ERROR.0 => toolkit::CUresult_enum::CUDA_ERROR_HARDWARE_STACK_ERROR,
-        sys::CUresult::ILLEGAL_INSTRUCTION.0 => toolkit::CUresult_enum::CUDA_ERROR_ILLEGAL_INSTRUCTION,
-        sys::CUresult::MISALIGNED_ADDRESS.0 => toolkit::CUresult_enum::CUDA_ERROR_MISALIGNED_ADDRESS,
-        sys::CUresult::INVALID_ADDRESS_SPACE.0 => toolkit::CUresult_enum::CUDA_ERROR_INVALID_ADDRESS_SPACE,
-        sys::CUresult::INVALID_PC.0 => toolkit::CUresult_enum::CUDA_ERROR_INVALID_PC,
-        sys::CUresult::LAUNCH_FAILED.0 => toolkit::CUresult_enum::CUDA_ERROR_LAUNCH_FAILED,
-        sys::CUresult::UNKNOWN.0 => toolkit::CUresult_enum::CUDA_ERROR_UNKNOWN,
+        sys::CUresult::SUCCESS.0 => toolkit::cudaError_enum::CUDA_SUCCESS,
+        sys::CUresult::INVALID_VALUE.0 => toolkit::cudaError_enum::CUDA_ERROR_INVALID_VALUE,
+        sys::CUresult::OUT_OF_MEMORY.0 => toolkit::cudaError_enum::CUDA_ERROR_OUT_OF_MEMORY,
+        sys::CUresult::DEINITIALIZED.0 => toolkit::cudaError_enum::CUDA_ERROR_DEINITIALIZED,
+        sys::CUresult::ECC_UNCORRECTABLE.0 => toolkit::cudaError_enum::CUDA_ERROR_ECC_UNCORRECTABLE,
+        sys::CUresult::NOT_FOUND.0 => toolkit::cudaError_enum::CUDA_ERROR_NOT_FOUND,
+        sys::CUresult::NOT_READY.0 => toolkit::cudaError_enum::CUDA_ERROR_NOT_READY,
+        sys::CUresult::ILLEGAL_ADDRESS.0 => toolkit::cudaError_enum::CUDA_ERROR_ILLEGAL_ADDRESS,
+        sys::CUresult::LAUNCH_OUT_OF_RESOURCES.0 => toolkit::cudaError_enum::CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES,
+        sys::CUresult::LAUNCH_TIMEOUT.0 => toolkit::cudaError_enum::CUDA_ERROR_LAUNCH_TIMEOUT,
+        sys::CUresult::ASSERT.0 => toolkit::cudaError_enum::CUDA_ERROR_ASSERT,
+        sys::CUresult::HARDWARE_STACK_ERROR.0 => toolkit::cudaError_enum::CUDA_ERROR_HARDWARE_STACK_ERROR,
+        sys::CUresult::ILLEGAL_INSTRUCTION.0 => toolkit::cudaError_enum::CUDA_ERROR_ILLEGAL_INSTRUCTION,
+        sys::CUresult::MISALIGNED_ADDRESS.0 => toolkit::cudaError_enum::CUDA_ERROR_MISALIGNED_ADDRESS,
+        sys::CUresult::INVALID_ADDRESS_SPACE.0 => toolkit::cudaError_enum::CUDA_ERROR_INVALID_ADDRESS_SPACE,
+        sys::CUresult::INVALID_PC.0 => toolkit::cudaError_enum::CUDA_ERROR_INVALID_PC,
+        sys::CUresult::LAUNCH_FAILED.0 => toolkit::cudaError_enum::CUDA_ERROR_LAUNCH_FAILED,
+        sys::CUresult::UNKNOWN.0 => toolkit::cudaError_enum::CUDA_ERROR_UNKNOWN,
         sys::attribute::MAX_THREADS_PER_BLOCK => toolkit::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
         sys::attribute::MAX_SHARED_MEMORY_PER_BLOCK => toolkit::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
         sys::attribute::WARP_SIZE => toolkit::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_WARP_SIZE,
@@ -120,8 +122,8 @@ fn hand_written_cuda_values_match_the_toolkit_header() {
         CU_STREAM_NON_BLOCKING => toolkit::CUstream_flags_enum::CU_STREAM_NON_BLOCKING,
         CU_EVENT_DEFAULT => toolkit::CUevent_flags_enum::CU_EVENT_DEFAULT,
         CU_EVENT_DISABLE_TIMING => toolkit::CUevent_flags_enum::CU_EVENT_DISABLE_TIMING,
-        CU_MEMHOSTALLOC_PORTABLE => toolkit::CUmemhostAlloc_flags_enum::CU_MEMHOSTALLOC_PORTABLE,
-        CU_MEMHOSTALLOC_DEVICEMAP => toolkit::CUmemhostAlloc_flags_enum::CU_MEMHOSTALLOC_DEVICEMAP,
+        CU_MEMHOSTALLOC_PORTABLE => toolkit::CU_MEMHOSTALLOC_PORTABLE,
+        CU_MEMHOSTALLOC_DEVICEMAP => toolkit::CU_MEMHOSTALLOC_DEVICEMAP,
         CU_MEM_ATTACH_GLOBAL => toolkit::CUmemAttach_flags_enum::CU_MEM_ATTACH_GLOBAL,
         CU_POINTER_ATTRIBUTE_MEMORY_TYPE => toolkit::CUpointer_attribute_enum::CU_POINTER_ATTRIBUTE_MEMORY_TYPE,
     }
@@ -149,8 +151,9 @@ fn hand_written_cuda_values_match_the_toolkit_header() {
 }
 
 /// The C compiler's `_Alignof(CUtensorMap)`, the one header fact bindgen
-/// cannot see: `cuda.h` puts the 128-byte alignment on the *typedef*, which
-/// bindgen does not model (it reports the struct's own 8).
+/// cannot be relied on for: `cuda.h` puts the 128-byte alignment either on
+/// the *typedef*, which bindgen does not model (it reports the struct's own
+/// 8), or — as 13.0 does — on the first member, which it does.
 #[cfg(svod_cuda_toolkit)]
 #[test]
 fn tensor_map_alignment_matches_the_c_compiler() {

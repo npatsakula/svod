@@ -107,7 +107,10 @@ fn main() {
     // variable into this script's dep-info, so cargo re-runs it when the
     // value changes or the variable goes away. Only the enums and the two
     // structs `sys.rs` mirrors are emitted, as `ModuleConsts` so each header
-    // value is reached by its own name (`CUresult_enum::CUDA_SUCCESS`).
+    // value is reached by its own name — under the tag `cuda.h` gives it,
+    // `cudaError_enum::CUDA_SUCCESS` for `CUresult`. The `CU_MEMHOSTALLOC_*`
+    // flags are `#define`s there, not an enum, so they are allowlisted as
+    // vars and land at the module root (`CU_MEMHOSTALLOC_PORTABLE`).
     let toolkit = option_env!("CUDA_PATH")
         .map(PathBuf::from)
         .into_iter()
@@ -124,7 +127,8 @@ fn main() {
             .allowlist_type("CUfunction_attribute")
             .allowlist_type("CUjit_option")
             .allowlist_type("CUtensorMap.*")
-            .allowlist_type("CUstream_flags|CUevent_flags|CUmemhostAlloc_flags|CUmemAttach_flags|CUpointer_attribute")
+            .allowlist_type("CUstream_flags|CUevent_flags|CUmemAttach_flags|CUpointer_attribute")
+            .allowlist_var("CU_MEMHOSTALLOC_.*")
             .allowlist_type("CUDA_KERNEL_NODE_PARAMS_v2")
             .default_enum_style(bindgen::EnumVariation::ModuleConsts)
             .layout_tests(false)
