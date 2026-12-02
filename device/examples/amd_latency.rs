@@ -183,7 +183,9 @@ fn dispatch(alloc: &AmdAllocator, threads: usize) {
     }
 }
 
-/// CPU time the calling thread has used.
+/// CPU time the calling thread has used. Zero off Linux: `RUSAGE_THREAD` is
+/// not a macOS constant, and this example runs on Linux (KFD) only.
+#[cfg(target_os = "linux")]
 fn thread_cpu() -> Duration {
     // SAFETY: getrusage writes the struct it is given.
     let usage = unsafe {
@@ -193,6 +195,11 @@ fn thread_cpu() -> Duration {
     };
     let time = |t: libc::timeval| Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000);
     time(usage.ru_utime) + time(usage.ru_stime)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn thread_cpu() -> Duration {
+    Duration::ZERO
 }
 
 /// A wait that sleeps uses a sliver of a core; one kept polling by progress
