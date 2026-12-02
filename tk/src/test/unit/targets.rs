@@ -280,18 +280,19 @@ fn a_bulk_store_fences_in_every_thread_before_its_barrier() {
 
     let ir = low.text(&target).unwrap();
     // The first line holding `needle`; the copies as the backend writes them,
-    // an intrinsic today or inline asm.
+    // an intrinsic today or inline asm. The fence and the wait clobber memory
+    // (`~{memory}`): a doubled brace in the template would be no clobber.
     let line = |needle: &str| ir.lines().position(|l| l.contains(needle)).unwrap_or_else(|| panic!("{needle} in {ir}"));
     let copies = |l: &str| {
         l.contains("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group")
             || l.contains("call void @llvm.nvvm.cp.async.bulk.tensor.s2g.tile.2d(")
     };
-    let fence = line("call void asm sideeffect \"fence.proxy.async.shared::cta;\"");
+    let fence = line(r#"call void asm sideeffect "fence.proxy.async.shared::cta;", "~{memory}"()"#);
     // The barrier's call, not its declaration in the module's prefix.
     let barrier = line("call void @llvm.nvvm.barrier0()");
     let elect = barrier + ir.lines().skip(barrier).position(|l| l.contains("br i1")).expect("the election's branch");
     let copy = ir.lines().position(copies).unwrap_or_else(|| panic!("the bulk store in {ir}"));
-    let wait = line("cp.async.bulk.wait_group.read 0;");
+    let wait = line(r#"cp.async.bulk.wait_group.read 0;", "~{memory}"()"#);
     assert!(fence < barrier && barrier < elect && elect < copy && copy < wait, "{ir}");
 }
 
@@ -569,6 +570,13 @@ fn every_family_lowers_keeps_its_numbers_and_compiles(target: Target, facts: Fac
             check(ir.contains("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group") == flushed, "the bulk store");
             check(ir.contains("cp.async.bulk.wait_group.read 0;") == flushed, "the bulk store's wait, for its reads");
             check(!ir.contains("cp.async.bulk.wait_group 0;"), "a full wait for the writes, not the reads alone");
+            // Both clobber memory: a doubled brace in the template is no clobber.
+            let clobbered = [
+                r#"asm sideeffect "fence.proxy.async.shared::cta;", "~{memory}"()"#,
+                r#"cp.async.bulk.wait_group.read 0;", "~{memory}"()"#,
+            ];
+            check(clobbered.iter().all(|n| ir.contains(n)) == flushed, "the store's fence and wait clobber memory");
+            check(!ir.contains("~{{memory}}"), "no doubled brace in a clobber");
             if flushed {
                 // The tile stored into its slot, the branch choosing the bulk
                 // store, every thread's fence, the pass's barrier, the copy.
