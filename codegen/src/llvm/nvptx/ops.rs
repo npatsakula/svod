@@ -319,6 +319,46 @@ pub fn shfl_bfly(value: &Arc<UOp>, lane_mask: &Arc<UOp>) -> Arc<UOp> {
     shfl(ShflMode::Bfly, value, lane_mask)
 }
 
+/// `vote.any.sync` over the full warp: whether any lane's `lane` is set,
+/// alike for every lane.
+pub fn vote_any(lane: &Arc<UOp>) -> Arc<UOp> {
+    UOp::custom(
+        smallvec![lane.clone()],
+        "declare i1 @llvm.nvvm.vote.any.sync(i32, i1)\ncall i1 @llvm.nvvm.vote.any.sync(i32 -1, i1 {0})".to_string(),
+        DType::Bool,
+    )
+}
+
+/// `bar.warp.sync`: the warp's own barrier, ordering its lanes' shared
+/// accesses before `last` against those after it.
+pub fn warp_barrier(last: &Arc<UOp>) -> Arc<UOp> {
+    UOp::custom(
+        smallvec![last.clone()],
+        "declare void @llvm.nvvm.bar.warp.sync(i32)\ncall void @llvm.nvvm.bar.warp.sync(i32 -1)".to_string(),
+        DType::Void,
+    )
+}
+
+/// An f32 `2^x` as the hardware instruction alone (`ex2.approx.ftz.f32`).
+pub fn ex2_approx(x: &Arc<UOp>) -> Arc<UOp> {
+    UOp::custom(
+        smallvec![x.clone()],
+        "declare float @llvm.nvvm.ex2.approx.ftz.f(float)\ncall float @llvm.nvvm.ex2.approx.ftz.f(float {0})"
+            .to_string(),
+        DType::Float32,
+    )
+}
+
+/// An f32 `x / y` as the hardware's approximate quotient (`div.approx.f32`).
+pub fn div_approx(x: &Arc<UOp>, y: &Arc<UOp>) -> Arc<UOp> {
+    UOp::custom(
+        smallvec![x.clone(), y.clone()],
+        "declare float @llvm.nvvm.div.approx.f(float, float)\ncall float @llvm.nvvm.div.approx.f(float {0}, float {1})"
+            .to_string(),
+        DType::Float32,
+    )
+}
+
 /// `%globaltimer`: the nanosecond GPU clock, for in-kernel stamp probes.
 pub fn globaltimer() -> Arc<UOp> {
     UOp::custom(

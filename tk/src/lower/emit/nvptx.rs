@@ -1,5 +1,5 @@
-//! NVPTX instruction bodies: `ldmatrix` gathers, `ld.global.cg` loads, the
-//! warpgroup products over shared descriptors and a warp's own barrier.
+//! NVPTX instruction bodies: `ldmatrix` gathers, `ld.global.cg` loads and
+//! the warpgroup products over shared descriptors.
 
 use svod_codegen::llvm::nvptx::smem::{ld_global_cg_16, ldmatrix};
 use svod_ir::WmmaMetadata;
@@ -224,33 +224,4 @@ impl Emit<'_> {
         }
         Ok(())
     }
-}
-
-/// An f32 `2^x` as the hardware instruction alone (`ex2.approx.ftz.f32`).
-pub(super) fn exp2_f32(x: &Arc<UOp>) -> Arc<UOp> {
-    UOp::custom(
-        smallvec![x.clone()],
-        "declare float @llvm.nvvm.ex2.approx.ftz.f(float)\ncall float @llvm.nvvm.ex2.approx.ftz.f(float {0})"
-            .to_string(),
-        DType::Float32,
-    )
-}
-
-/// An f32 `x / y` as the hardware's approximate quotient (`div.approx.f32`).
-pub(super) fn div_f32(x: &Arc<UOp>, y: &Arc<UOp>) -> Arc<UOp> {
-    UOp::custom(
-        smallvec![x.clone(), y.clone()],
-        "declare float @llvm.nvvm.div.approx.f(float, float)\ncall float @llvm.nvvm.div.approx.f(float {0}, float {1})"
-            .to_string(),
-        DType::Float32,
-    )
-}
-
-/// A warp's own barrier over its shared accesses (`bar.warp.sync`), after `last`.
-pub(super) fn warp_barrier(last: &Arc<UOp>) -> Arc<UOp> {
-    UOp::custom(
-        smallvec![last.clone()],
-        "declare void @llvm.nvvm.bar.warp.sync(i32)\ncall void @llvm.nvvm.bar.warp.sync(i32 -1)".to_string(),
-        DType::Void,
-    )
 }

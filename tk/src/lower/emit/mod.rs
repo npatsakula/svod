@@ -9,6 +9,7 @@ use std::sync::Arc;
 use smallvec::smallvec;
 use svod_codegen::llvm::Location;
 use svod_codegen::llvm::common::gpu::specific_ptr;
+use svod_codegen::llvm::nvptx::ops::warp_barrier;
 use svod_codegen::llvm::nvptx::smem::{
     bulk_store_fence, bulk_store_wait, bulk_tensor_load, bulk_tensor_store, cp_async_commit, cp_async_wait,
     mbarrier_arrive, mbarrier_arrive_expect, mbarrier_init, mbarrier_wait,
@@ -968,7 +969,7 @@ impl<'a> Emit<'a> {
                 let tag = self.next_tag();
                 self.last.clone().fenced_barrier(smallvec![], BarrierFence::Local).rtag(Some(smallvec![tag as usize]))
             }
-            Sync::Barrier { scope: Scope::Warp } if target.sync.warp_barrier => nvptx::warp_barrier(&self.last),
+            Sync::Barrier { scope: Scope::Warp } if target.sync.warp_barrier => warp_barrier(&self.last),
             Sync::Barrier { scope: Scope::Warp } => return Ok(()),
             Sync::Arrive if target.sync.split_barrier => {
                 let tag = self.next_tag();
