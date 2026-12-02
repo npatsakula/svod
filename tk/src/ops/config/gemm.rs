@@ -641,7 +641,10 @@ impl GemmProblem {
         let twinned = ranked.into_iter().flat_map(|(cost, _, cfg)| {
             let split = splits.get(&cfg.tile()).filter(|(_, s)| GemmCfg { tail: None, ..*s } == cfg);
             let target = &planner.device.target;
-            let fits = |twin: GemmCfg| (cfg.core == Core::Group && twin.fits(target)).then_some((cost, twin));
+            let fits = |twin: GemmCfg| {
+                (cfg.core == Core::Group && Self::feasible(&twin, target, &self.statics()).is_ok())
+                    .then_some((cost, twin))
+            };
             let bulk = cfg.schedule.as_ring().map(|(depth, unroll, _)| Schedule::bulk(depth, unroll));
             let bulk = bulk.map(|schedule| GemmCfg { schedule, ..cfg });
             let twins = [

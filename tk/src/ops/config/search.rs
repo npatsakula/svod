@@ -258,6 +258,9 @@ pub(crate) trait Tiled: Copy + Eq + Hash + Send + Field {
 
     /// The configs of `ranked` sharing this tile, each under this config's
     /// variant (a split count the tuner added): every pipeline of the tile.
+    /// A family's `ranked` lists a tile's variants — the kinds
+    /// [`represents`](Self::represents) refuses — right behind the pipeline
+    /// they twin, so they reach the tuner as twins and never alone.
     fn twins(&self, ranked: &[Self]) -> Vec<Self>;
 
     /// Whether the config may stand for its tile in the shortlist and the

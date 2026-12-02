@@ -111,7 +111,9 @@ fn the_ranking_drops_what_a_lane_cannot_hold(target: Target, gated: bool) {
 /// A warpgroup pipeline whose ring holds its output tile is ranked with its
 /// staged twin right behind it, which stands for no tile and so is never
 /// the untuned pick; a ring too small for the tile, a tail split and the
-/// warp-level core carry none.
+/// warp-level core carry none. A ring of products in flight carries its
+/// bulk-filled twin alike where the target fills in bulk, and every variant
+/// follows a config of its tile.
 #[test_case(crate::sweep::hopper(), true; "sm_90")]
 #[test_case(sm86(), false; "sm_86")]
 #[test_case(amd(AmdArch::Gfx942, 304), false; "gfx942")]
@@ -131,6 +133,37 @@ fn a_staged_store_is_a_twin_of_its_warpgroup_pipeline(target: Target, staged: bo
         assert_eq!(ranked.contains(&twin), c.stages_output(2), "{c:?}");
     }
     assert!(config::representatives(&ranked).iter().all(|c| c.store == Store::Direct));
+    let bulk = |c: &GemmCfg| matches!(c.schedule, Schedule::Bulk { .. });
+    for c in ranked.iter().filter(|c| c.core == Core::Group && c.tail.is_none() && !bulk(c)) {
+        let filled = target.sync.slot_barrier && crate::schedule::in_flight(target.fill, Core::Group, c.stages());
+        assert_eq!(c.twins(&ranked).iter().any(bulk), filled, "{c:?}");
+    }
+    variants_follow(&ranked);
+}
+
+/// Every config of a ranking that stands for no tile follows, on its own
+/// tile, one that does: a variant reaches the tuner only as a twin.
+fn variants_follow<C: Tiled + std::fmt::Debug>(ranked: &[C]) {
+    for (i, c) in ranked.iter().enumerate().filter(|(_, c)| !c.represents()) {
+        assert!(ranked[..i].iter().any(|b| b.represents() && b.tile() == c.tile()), "{c:?} alone");
+    }
+}
+
+/// A bulk twin holds its slots' barriers, a kilobyte beside its pipeline's
+/// ring: a pipeline whose ring fills the target's shared memory is ranked
+/// without it, as admission would refuse it (the twin lowers there all the
+/// same, so the lowering alone would offer it).
+#[test]
+fn a_bulk_twin_needs_its_barriers_in_shared_memory() {
+    let hopper = crate::sweep::hopper();
+    let plain = planner(hopper.clone()).gemm_ranked(1, 4096, 4096, 4096, &Epilogue::DEFAULT);
+    let Some(&base) = plain.iter().find(|c| c.core == Core::Group && c.represents()) else { panic!("{plain:?}") };
+    let tight = Target { smem_bytes: base.smem_bytes(false, 2), ..hopper };
+    let bulk = GemmCfg { schedule: Schedule::bulk(base.stages(), base.unroll()), ..base };
+    assert!(bulk.fits(&tight), "the twin lowers: only its barriers are past the room");
+    assert!(config::GemmProblem::feasible(&bulk, &tight, &(1, None)).is_err());
+    let ranked = planner(tight).gemm_ranked(1, 4096, 4096, 4096, &Epilogue::DEFAULT);
+    assert!(ranked.contains(&base) && !ranked.contains(&bulk), "{ranked:?}");
 }
 
 /// Under sm_86's shared memory and under a static 48 KB cap alike.
@@ -2083,6 +2116,7 @@ fn a_wide_block_keeps_to_eight_row_warps() {
     let wide = ranked.iter().find(|c| c.bq == 256).expect("a block of 256 queries ranked");
     assert_eq!(wide.warp_rows, 2 * WARP_ROWS);
     assert!(wide.represents(), "{wide:?}");
+    variants_follow(&ranked);
 }
 
 /// On a target with the warpgroup core the attention lattice spans both
@@ -2124,6 +2158,7 @@ fn the_warpgroup_core_is_a_tile_of_its_own() {
         representatives(&ranked).len(),
         ranked.iter().filter(|c| c.warp_rows == narrowest_warp_rows(c.core, WARP_ROWS, c.bq) && !bulk(c)).count()
     );
+    variants_follow(&ranked);
 }
 
 /// A bulk-filled attention twin needs key blocks that tile the keys: a last
