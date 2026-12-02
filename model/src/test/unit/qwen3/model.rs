@@ -353,19 +353,24 @@ fn a_sequence_past_the_context_is_rejected() {
     model.forward(&Tensor::from_slice([0i32; 4]).try_reshape([1isize, 4]).unwrap()).expect("four tokens fit");
 }
 
-/// Norm weights kept at a different precision from the stream are the graph
-/// path's business: the heads op rejects the mismatch, so the prologue must
-/// take the graph and `forward` must still produce a hidden state.
+/// Unequal `eps` keep the projections apart: `prologue` norms and rotates on
+/// the graph, and must land where the fused GEMM does to the store's rounding
+/// (the reference is the model itself, as `residual_stream_matches_the_eager_layer_chain`).
 #[test]
-fn a_norm_weight_off_the_stream_dtype_falls_back_to_the_graph() {
-    let mut model = Qwen3Model::empty(Qwen3Config { dtype: crate::default_compute_dtype(), ..fusable_cfg() }).unwrap();
-    for layer in &mut model.layers {
-        layer.input_layernorm.weight = layer.input_layernorm.weight.cast(DType::Float32);
-        layer.post_attention_layernorm.weight = layer.post_attention_layernorm.weight.cast(DType::Float32);
-        layer.attention.q_norm.weight = layer.attention.q_norm.weight.cast(DType::Float32);
-    }
+fn unequal_eps_take_the_prologue_and_match_the_fused_path() {
     let ids = Tensor::from_slice((0..128i32).collect::<Vec<_>>()).try_reshape([1isize, 128]).unwrap();
-    let out =
-        realized(&model.forward(&ids).expect("the graph path takes what the kernels will not").cast(DType::Float32));
-    assert!(out.iter().all(|x| x.is_finite()));
+    let fused = Qwen3Model::empty(Qwen3Config { dtype: crate::default_compute_dtype(), ..fusable_cfg() }).unwrap();
+    let mut apart = fused.clone();
+    for layer in &mut apart.layers {
+        layer.attention.k_norm.eps *= 2.0;
+    }
+    let forward = |m: &Qwen3Model| realized(&m.forward(&ids).unwrap().cast(DType::Float32).contiguous());
+    let (want, got) = (forward(&fused), forward(&apart));
+    let scale = want.iter().fold(0f32, |a, b| a.max(b.abs())).max(f32::MIN_POSITIVE);
+    let err = got.iter().zip(&want).fold(0f32, |a, (g, w)| a.max((g - w).abs())) / scale;
+    // f32 differs by summation order alone; a 16-bit stream rounds the projections
+    // once more in the prologue (after the GEMM, again after the norm), past
+    // the eager chain's band.
+    let tol = if fused.config.dtype == DType::Float32 { 1e-4 } else { 3e-2 };
+    assert!(err < tol, "the prologue's graph diverges from the fused path: relative error {err} (tol {tol})");
 }

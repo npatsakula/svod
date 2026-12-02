@@ -25,13 +25,15 @@ pub struct Qwen3Attention {
     /// `q_proj.weight` over `k_proj.weight` over `v_proj.weight`.
     pub qkv_weight: Tensor,
     pub o_proj_weight: Tensor,
-    pub q_norm: RmsNorm,
-    pub k_norm: RmsNorm,
+    /// Read by the crate alone: [`Self::head_norm`] is rebuilt from them in
+    /// `load_state_dict`, so a weight set past it would leave the fused GEMM
+    /// norming by the old one.
+    pub(crate) q_norm: RmsNorm,
+    pub(crate) k_norm: RmsNorm,
     /// `q_norm`'s weight a query head over `k_norm`'s a key head, `[(H + Hkv)·Dh]`.
     head_norm: Tensor,
 }
 
-/// The norm weight of each normed column of the fused projection.
 fn head_norm(q: &RmsNorm, k: &RmsNorm, heads: usize, kv_heads: usize) -> svod_tensor::error::Result<Tensor> {
     Ok(Tensor::cat(&[&q.weight.repeat(&[heads.into()])?, &k.weight.repeat(&[kv_heads.into()])?], 0)?.contiguous())
 }
