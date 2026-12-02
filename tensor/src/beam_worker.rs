@@ -30,9 +30,7 @@ type Result<T> = std::result::Result<T, BeamWorker>;
 
 pub const BEAM_WORKER_PROTOCOL_VERSION: u32 = 2;
 
-/// Names the Unix socket a started worker serves. Set only on a worker, and
-/// spelled once more as a C string in `worker_socket`, which runs before
-/// `main` and cannot read this constant's storage.
+/// Names the Unix socket a started worker serves. Set only on a worker.
 pub const WORKER_SOCKET_ENV: &str = "SVOD_BEAM_WORKER_SOCKET";
 
 /// The constructor ran in this process. Whether that makes a worker of it is
@@ -72,19 +70,11 @@ extern "C" fn worker_entry() {
     std::process::exit(0);
 }
 
-/// The socket a started worker was given, read through libc: `std::env` is
-/// not filled in before `main`.
+/// The socket a started worker was given, if any: an empty value is none.
 #[cfg(unix)]
 fn worker_socket() -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    // SAFETY: a static string, and `getenv` only reads the environment.
-    let value = unsafe { libc::getenv(c"SVOD_BEAM_WORKER_SOCKET".as_ptr().cast()) };
-    if value.is_null() {
-        return None;
-    }
-    // SAFETY: `getenv` returns a pointer into the environment.
-    let bytes = unsafe { std::ffi::CStr::from_ptr(value) }.to_bytes();
-    (!bytes.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+    let socket = std::env::var_os(WORKER_SOCKET_ENV).filter(|value| !value.is_empty())?;
+    Some(PathBuf::from(socket))
 }
 
 /// The dispositions `std::rt::init` gives a program that reaches `main`, which

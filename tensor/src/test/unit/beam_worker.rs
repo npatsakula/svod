@@ -17,7 +17,7 @@ fn overdue(timeout: Duration) -> BusyTask {
 #[cfg(unix)]
 /// A response written exactly on the deadline is already in the channel,
 /// so it must be delivered instead of dropping the candidate and SIGKILLing a
-/// healthy helper.
+/// healthy worker.
 #[test]
 fn a_response_on_the_deadline_is_delivered_not_timed_out() {
     let timeout = Duration::from_millis(50);
@@ -43,7 +43,7 @@ fn an_empty_channel_past_the_deadline_times_out() {
 fn a_closed_worker_fails_the_slot_regardless_of_the_deadline() {
     let timeout = Duration::from_millis(50);
     let (send, responses) = mpsc::channel();
-    send.send(Err(std::io::Error::other("stdout closed"))).unwrap();
+    send.send(Err(std::io::Error::other("socket closed"))).unwrap();
     assert!(matches!(poll_slot(&responses, Some(&overdue(timeout)), timeout), SlotOutcome::Failed(Some(_))));
 
     let (send, responses) = mpsc::channel::<std::io::Result<WorkerResponse>>();
@@ -330,7 +330,7 @@ fn cuda_worker_init(gpu_arch: Option<GpuArch>, compiler_key: &str) -> WorkerInit
 }
 
 /// The CUDA arm needs the compute capability on the wire: without it the
-/// helper reports itself unavailable instead of guessing an arch.
+/// worker reports itself unavailable instead of guessing an arch.
 #[test]
 fn cuda_worker_without_an_arch_is_unavailable() {
     let Err(error) = worker_codegen(&cuda_worker_init(None, "nvptx-clang:none")) else { panic!("no arch on the wire") };
