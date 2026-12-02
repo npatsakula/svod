@@ -735,8 +735,8 @@ mod started {
 
     /// Start this program as a worker and hand back its slot: the connection the
     /// worker made, and its process group, which `terminate` kills. The handshake
-    /// — the connection and the readiness frame — is bounded by `accept_timeout`.
-    fn spawn_worker(exe: &Path, init: &WorkerInit, accept_timeout: Duration) -> Result<SpawnedWorker> {
+    /// — the connection and the readiness frame — is bounded by [`HANDSHAKE`].
+    fn spawn_worker(exe: &Path, init: &WorkerInit) -> Result<SpawnedWorker> {
         let bound =
             worker_listener().map_err(|source| BeamWorker::Frame { source, what: "bind the BEAM worker socket" })?;
         let socket = &bound.path;
@@ -752,14 +752,14 @@ mod started {
         command.env(WORKER_SOCKET_ENV, socket).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::inherit());
         let mut child =
             command.spawn().map_err(|source| BeamWorker::SpawnWorker { source, path: exe.display().to_string() })?;
-        let connected = accept_worker(&bound.listener, Instant::now() + accept_timeout, &mut child);
+        let connected = accept_worker(&bound.listener, Instant::now() + HANDSHAKE, &mut child);
         // Connected or not, the slot stops listening here.
         drop(bound);
         let handshake = connected
             .map_err(|source| BeamWorker::Frame { source, what: "accept the BEAM worker's connection" })
             .and_then(|mut stream| {
                 stream
-                    .set_read_timeout(Some(accept_timeout))
+                    .set_read_timeout(Some(HANDSHAKE))
                     .map_err(|source| BeamWorker::Frame { source, what: "bound the BEAM worker handshake" })?;
                 let ready = write_frame(&mut stream, init)
                     .map_err(|source| BeamWorker::Frame { source, what: "initialize BEAM worker" })
@@ -846,8 +846,6 @@ mod started {
         workers: Vec<SpawnedWorker>,
         max_tasks_per_child: usize,
         timeout: Duration,
-        /// The bound on a worker's handshake, as on its jobs.
-        accept_timeout: Duration,
     }
 
     impl Pool {
@@ -856,11 +854,10 @@ mod started {
             for _ in 0..count.max(1) {
                 // Should a later one fail to start, the ones already started
                 // are dropped, and so terminated, on the way out.
-                workers.push(spawn_worker(&exe, &init, accept_timeout_of(timeout))?);
+                workers.push(spawn_worker(&exe, &init)?);
             }
             Ok(Self {
                 max_tasks_per_child: init.beam.max_tasks_per_child.max(1),
-                accept_timeout: accept_timeout_of(timeout),
                 timeout,
                 workers,
                 init,
@@ -876,7 +873,7 @@ mod started {
         fn replace(&mut self, slot: usize) -> Option<BeamWorker> {
             let mut old = self.workers.swap_remove(slot);
             old.terminate();
-            match spawn_worker(&self.exe, &self.init, self.accept_timeout) {
+            match spawn_worker(&self.exe, &self.init) {
                 Ok(spawned) => {
                     self.workers.push(spawned);
                     None
@@ -1040,12 +1037,15 @@ mod started {
             },
         }
     }
-
-    /// A job with no timeout still cannot wait on a handshake forever.
-    fn accept_timeout_of(timeout: Duration) -> Duration {
-        if timeout.is_zero() { Duration::from_secs(60) } else { timeout }
-    }
 }
+
+/// The bound on a worker's handshake, apart from the compile bound on its
+/// jobs: a worker's start is its program's whole start — every constructor the
+/// program links, and on Metal the device — which says nothing about how long
+/// a kernel may compile, and a worker that hangs is waited out in full only
+/// when it does not exit first ([`started::accept_worker`] finds that).
+#[cfg(unix)]
+const HANDSHAKE: Duration = Duration::from_secs(60);
 
 /// How the pool's candidates are compiled.
 enum Backend {
