@@ -3,7 +3,15 @@ use std::mem::{offset_of, size_of};
 
 use test_case::test_case;
 
-use crate::cuda::sys::{CUdeviceptr, CUresult, CUstream, CUtensorMap, CudaKernelNodeParams, SYMBOLS, api, tensor_map};
+use crate::cuda::sys::{CUdeviceptr, CUresult, CUstream, CUtensorMap, CudaKernelNodeParams, SYMBOLS, api};
+
+/// The toolkit header's declarations, bindgen'd by `build.rs` where a CUDA
+/// toolkit is installed; the module is absent elsewhere.
+#[cfg(svod_cuda_toolkit)]
+mod toolkit {
+    #![allow(non_upper_case_globals, non_camel_case_types, non_snake_case, dead_code, unused_imports)]
+    include!(concat!(env!("OUT_DIR"), "/cuda_sys.rs"));
+}
 
 /// `CUDA_KERNEL_NODE_PARAMS_v2` as `cuda.h` lays it out on LP64.
 #[test]
@@ -23,49 +31,149 @@ fn kernel_node_params_matches_cuda_h() {
     assert_eq!((size_of::<CUtensorMap>(), std::mem::align_of::<CUtensorMap>()), (128, 128));
 }
 
-/// The C compiler's view of the same layouts, when the toolkit headers are
-/// installed (`/opt/cuda`, `/usr/local/cuda`); the Rust asserts above stand
-/// alone elsewhere.
+/// Every NVIDIA-defined value hand-written into `cuda::sys` equals the toolkit
+/// header's, and the two structs agree in size, alignment and every offset.
+/// The header's names are reached by path, never glob-imported: its
+/// `CUresult` is the enum's `c_uint`, not the newtype.
+#[cfg(svod_cuda_toolkit)]
 #[test]
-fn kernel_node_params_matches_the_c_compiler() {
-    let Some(include) = ["/opt/cuda/include", "/usr/local/cuda/include"]
-        .into_iter()
-        .find(|dir| std::path::Path::new(dir).join("cuda.h").exists())
-    else {
-        eprintln!("skipping C layout probe: no cuda.h");
-        return;
-    };
-    let dir = std::env::temp_dir().join(format!("svod-cuda-layout-{}", std::process::id()));
+fn hand_written_cuda_values_match_the_toolkit_header() {
+    use crate::cuda::sys;
+    use sys::{CU_EVENT_DEFAULT, CU_EVENT_DISABLE_TIMING, CU_MEMHOSTALLOC_DEVICEMAP, CU_MEMHOSTALLOC_PORTABLE};
+    use sys::{CU_MEM_ATTACH_GLOBAL, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, CU_STREAM_NON_BLOCKING};
+
+    macro_rules! same {
+        ($($hand:expr => $header:path),* $(,)?) => {$(
+            assert_eq!($hand as i64, $header as i64, stringify!($header));
+        )*};
+    }
+    same! {
+        sys::CUresult::SUCCESS.0 => toolkit::CUresult_enum::CUDA_SUCCESS,
+        sys::CUresult::INVALID_VALUE.0 => toolkit::CUresult_enum::CUDA_ERROR_INVALID_VALUE,
+        sys::CUresult::OUT_OF_MEMORY.0 => toolkit::CUresult_enum::CUDA_ERROR_OUT_OF_MEMORY,
+        sys::CUresult::DEINITIALIZED.0 => toolkit::CUresult_enum::CUDA_ERROR_DEINITIALIZED,
+        sys::CUresult::ECC_UNCORRECTABLE.0 => toolkit::CUresult_enum::CUDA_ERROR_ECC_UNCORRECTABLE,
+        sys::CUresult::NOT_FOUND.0 => toolkit::CUresult_enum::CUDA_ERROR_NOT_FOUND,
+        sys::CUresult::NOT_READY.0 => toolkit::CUresult_enum::CUDA_ERROR_NOT_READY,
+        sys::CUresult::ILLEGAL_ADDRESS.0 => toolkit::CUresult_enum::CUDA_ERROR_ILLEGAL_ADDRESS,
+        sys::CUresult::LAUNCH_OUT_OF_RESOURCES.0 => toolkit::CUresult_enum::CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES,
+        sys::CUresult::LAUNCH_TIMEOUT.0 => toolkit::CUresult_enum::CUDA_ERROR_LAUNCH_TIMEOUT,
+        sys::CUresult::ASSERT.0 => toolkit::CUresult_enum::CUDA_ERROR_ASSERT,
+        sys::CUresult::HARDWARE_STACK_ERROR.0 => toolkit::CUresult_enum::CUDA_ERROR_HARDWARE_STACK_ERROR,
+        sys::CUresult::ILLEGAL_INSTRUCTION.0 => toolkit::CUresult_enum::CUDA_ERROR_ILLEGAL_INSTRUCTION,
+        sys::CUresult::MISALIGNED_ADDRESS.0 => toolkit::CUresult_enum::CUDA_ERROR_MISALIGNED_ADDRESS,
+        sys::CUresult::INVALID_ADDRESS_SPACE.0 => toolkit::CUresult_enum::CUDA_ERROR_INVALID_ADDRESS_SPACE,
+        sys::CUresult::INVALID_PC.0 => toolkit::CUresult_enum::CUDA_ERROR_INVALID_PC,
+        sys::CUresult::LAUNCH_FAILED.0 => toolkit::CUresult_enum::CUDA_ERROR_LAUNCH_FAILED,
+        sys::CUresult::UNKNOWN.0 => toolkit::CUresult_enum::CUDA_ERROR_UNKNOWN,
+        sys::attribute::MAX_THREADS_PER_BLOCK => toolkit::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
+        sys::attribute::MAX_SHARED_MEMORY_PER_BLOCK => toolkit::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
+        sys::attribute::WARP_SIZE => toolkit::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_WARP_SIZE,
+        sys::attribute::MULTIPROCESSOR_COUNT => toolkit::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
+        sys::attribute::MAX_THREADS_PER_MULTIPROCESSOR => toolkit::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR,
+        sys::attribute::MAX_SHARED_MEMORY_PER_BLOCK_OPTIN => toolkit::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
+        sys::attribute::MAX_BLOCKS_PER_MULTIPROCESSOR => toolkit::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR,
+        sys::attribute::MAX_SHARED_MEMORY_PER_MULTIPROCESSOR => toolkit::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR,
+        sys::attribute::MAX_REGISTERS_PER_MULTIPROCESSOR => toolkit::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR,
+        sys::attribute::COMPUTE_CAPABILITY_MAJOR => toolkit::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+        sys::attribute::COMPUTE_CAPABILITY_MINOR => toolkit::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+        sys::attribute::MANAGED_MEMORY => toolkit::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_MANAGED_MEMORY,
+        sys::attribute::CONCURRENT_MANAGED_ACCESS => toolkit::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS,
+        sys::attribute::MAX_REGISTERS_PER_BLOCK => toolkit::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK,
+        sys::attribute::CLOCK_RATE => toolkit::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_CLOCK_RATE,
+        sys::attribute::MEMORY_CLOCK_RATE => toolkit::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE,
+        sys::attribute::GLOBAL_MEMORY_BUS_WIDTH => toolkit::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH,
+        sys::attribute::L2_CACHE_SIZE => toolkit::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE,
+        sys::attribute::ASYNC_ENGINE_COUNT => toolkit::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT,
+        sys::attribute::SINGLE_TO_DOUBLE_PRECISION_PERF_RATIO => toolkit::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_SINGLE_TO_DOUBLE_PRECISION_PERF_RATIO,
+        sys::attribute::MAX_PERSISTING_L2_CACHE_SIZE => toolkit::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE,
+        sys::attribute::RESERVED_SHARED_MEMORY_PER_BLOCK => toolkit::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_RESERVED_SHARED_MEMORY_PER_BLOCK,
+        sys::attribute::CLUSTER_LAUNCH => toolkit::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_CLUSTER_LAUNCH,
+        sys::attribute::TENSOR_MAP_ACCESS_SUPPORTED => toolkit::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_TENSOR_MAP_ACCESS_SUPPORTED,
+        sys::attribute::MULTICAST_SUPPORTED => toolkit::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED,
+        sys::func_attribute::MAX_THREADS_PER_BLOCK => toolkit::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
+        sys::func_attribute::SHARED_SIZE_BYTES => toolkit::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES,
+        sys::func_attribute::LOCAL_SIZE_BYTES => toolkit::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES,
+        sys::func_attribute::NUM_REGS => toolkit::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_NUM_REGS,
+        sys::func_attribute::MAX_DYNAMIC_SHARED_SIZE_BYTES => toolkit::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+        sys::jit_option::INFO_LOG_BUFFER => toolkit::CUjit_option_enum::CU_JIT_INFO_LOG_BUFFER,
+        sys::jit_option::INFO_LOG_BUFFER_SIZE_BYTES => toolkit::CUjit_option_enum::CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES,
+        sys::jit_option::ERROR_LOG_BUFFER => toolkit::CUjit_option_enum::CU_JIT_ERROR_LOG_BUFFER,
+        sys::jit_option::ERROR_LOG_BUFFER_SIZE_BYTES => toolkit::CUjit_option_enum::CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES,
+        sys::tensor_map::DATA_TYPE_UINT8 => toolkit::CUtensorMapDataType_enum::CU_TENSOR_MAP_DATA_TYPE_UINT8,
+        sys::tensor_map::DATA_TYPE_UINT16 => toolkit::CUtensorMapDataType_enum::CU_TENSOR_MAP_DATA_TYPE_UINT16,
+        sys::tensor_map::DATA_TYPE_UINT32 => toolkit::CUtensorMapDataType_enum::CU_TENSOR_MAP_DATA_TYPE_UINT32,
+        sys::tensor_map::DATA_TYPE_INT32 => toolkit::CUtensorMapDataType_enum::CU_TENSOR_MAP_DATA_TYPE_INT32,
+        sys::tensor_map::DATA_TYPE_UINT64 => toolkit::CUtensorMapDataType_enum::CU_TENSOR_MAP_DATA_TYPE_UINT64,
+        sys::tensor_map::DATA_TYPE_INT64 => toolkit::CUtensorMapDataType_enum::CU_TENSOR_MAP_DATA_TYPE_INT64,
+        sys::tensor_map::DATA_TYPE_FLOAT16 => toolkit::CUtensorMapDataType_enum::CU_TENSOR_MAP_DATA_TYPE_FLOAT16,
+        sys::tensor_map::DATA_TYPE_FLOAT32 => toolkit::CUtensorMapDataType_enum::CU_TENSOR_MAP_DATA_TYPE_FLOAT32,
+        sys::tensor_map::DATA_TYPE_FLOAT64 => toolkit::CUtensorMapDataType_enum::CU_TENSOR_MAP_DATA_TYPE_FLOAT64,
+        sys::tensor_map::DATA_TYPE_BFLOAT16 => toolkit::CUtensorMapDataType_enum::CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
+        sys::tensor_map::SWIZZLE_NONE => toolkit::CUtensorMapSwizzle_enum::CU_TENSOR_MAP_SWIZZLE_NONE,
+        sys::tensor_map::SWIZZLE_32B => toolkit::CUtensorMapSwizzle_enum::CU_TENSOR_MAP_SWIZZLE_32B,
+        sys::tensor_map::SWIZZLE_64B => toolkit::CUtensorMapSwizzle_enum::CU_TENSOR_MAP_SWIZZLE_64B,
+        sys::tensor_map::SWIZZLE_128B => toolkit::CUtensorMapSwizzle_enum::CU_TENSOR_MAP_SWIZZLE_128B,
+        sys::tensor_map::INTERLEAVE_NONE => toolkit::CUtensorMapInterleave_enum::CU_TENSOR_MAP_INTERLEAVE_NONE,
+        sys::tensor_map::L2_PROMOTION_NONE => toolkit::CUtensorMapL2promotion_enum::CU_TENSOR_MAP_L2_PROMOTION_NONE,
+        sys::tensor_map::FLOAT_OOB_FILL_NONE => toolkit::CUtensorMapFloatOOBfill_enum::CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
+        CU_STREAM_NON_BLOCKING => toolkit::CUstream_flags_enum::CU_STREAM_NON_BLOCKING,
+        CU_EVENT_DEFAULT => toolkit::CUevent_flags_enum::CU_EVENT_DEFAULT,
+        CU_EVENT_DISABLE_TIMING => toolkit::CUevent_flags_enum::CU_EVENT_DISABLE_TIMING,
+        CU_MEMHOSTALLOC_PORTABLE => toolkit::CUmemhostAlloc_flags_enum::CU_MEMHOSTALLOC_PORTABLE,
+        CU_MEMHOSTALLOC_DEVICEMAP => toolkit::CUmemhostAlloc_flags_enum::CU_MEMHOSTALLOC_DEVICEMAP,
+        CU_MEM_ATTACH_GLOBAL => toolkit::CUmemAttach_flags_enum::CU_MEM_ATTACH_GLOBAL,
+        CU_POINTER_ATTRIBUTE_MEMORY_TYPE => toolkit::CUpointer_attribute_enum::CU_POINTER_ATTRIBUTE_MEMORY_TYPE,
+    }
+    assert_eq!(size_of::<toolkit::CUtensorMap>(), size_of::<CUtensorMap>());
+    assert_eq!(size_of::<toolkit::CUDA_KERNEL_NODE_PARAMS_v2>(), size_of::<CudaKernelNodeParams>());
+    assert_eq!(
+        std::mem::align_of::<toolkit::CUDA_KERNEL_NODE_PARAMS_v2>(),
+        std::mem::align_of::<CudaKernelNodeParams>()
+    );
+    macro_rules! same_offset {
+        ($($header:ident => $hand:ident),* $(,)?) => {$(
+            assert_eq!(
+                offset_of!(toolkit::CUDA_KERNEL_NODE_PARAMS_v2, $header),
+                offset_of!(CudaKernelNodeParams, $hand),
+                stringify!($header)
+            );
+        )*};
+    }
+    same_offset! {
+        func => func, gridDimX => grid_dim_x, gridDimY => grid_dim_y, gridDimZ => grid_dim_z,
+        blockDimX => block_dim_x, blockDimY => block_dim_y, blockDimZ => block_dim_z,
+        sharedMemBytes => shared_mem_bytes, kernelParams => kernel_params, extra => extra,
+        kern => kern, ctx => ctx,
+    }
+}
+
+/// The C compiler's `_Alignof(CUtensorMap)`, the one header fact bindgen
+/// cannot see: `cuda.h` puts the 128-byte alignment on the *typedef*, which
+/// bindgen does not model (it reports the struct's own 8).
+#[cfg(svod_cuda_toolkit)]
+#[test]
+fn tensor_map_alignment_matches_the_c_compiler() {
+    let dir = std::env::temp_dir().join(format!("svod-cuda-align-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let source = dir.join("layout.c");
+    let source = dir.join("align.c");
     std::fs::write(
         &source,
-        "#include <cuda.h>\n#include <stdio.h>\n#include <stddef.h>\nint main(void){\n\
-         printf(\"%zu %zu %zu %zu %zu %d %d %d %d %d %d %d %d\\n\", sizeof(CUDA_KERNEL_NODE_PARAMS_v2),\n\
-         offsetof(CUDA_KERNEL_NODE_PARAMS_v2, kernelParams), offsetof(CUDA_KERNEL_NODE_PARAMS_v2, extra),\n\
-         offsetof(CUDA_KERNEL_NODE_PARAMS_v2, kern), offsetof(CUDA_KERNEL_NODE_PARAMS_v2, ctx),\n\
-         (int)sizeof(CUtensorMap), CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, CU_TENSOR_MAP_SWIZZLE_128B,\n\
-         CU_STREAM_NON_BLOCKING, CU_EVENT_DISABLE_TIMING, CU_MEMHOSTALLOC_DEVICEMAP,\n\
-         CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CU_FUNC_ATTRIBUTE_NUM_REGS);\n\
-         return 0;}\n",
+        "#include <cuda.h>\n#include <stdio.h>\nint main(void){printf(\"%zu %zu\\n\", sizeof(CUtensorMap), _Alignof(CUtensorMap));return 0;}\n",
     )
     .unwrap();
-    let binary = dir.join("layout");
-    let compiled =
-        std::process::Command::new("cc").arg(format!("-I{include}")).arg(&source).arg("-o").arg(&binary).status();
-    if !compiled.is_ok_and(|status| status.success()) {
-        eprintln!("skipping C layout probe: cc unavailable");
-        return;
-    }
+    let binary = dir.join("align");
+    let compiled = std::process::Command::new("cc")
+        .arg(format!("-I{}", env!("SVOD_CUDA_INCLUDE")))
+        .arg(&source)
+        .arg("-o")
+        .arg(&binary)
+        .status();
+    assert!(compiled.is_ok_and(|status| status.success()), "cc must compile the cuda.h alignment probe");
     let output = std::process::Command::new(&binary).output().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     let text = String::from_utf8_lossy(&output.stdout);
-    let values: Vec<usize> = text.split_whitespace().map(|v| v.parse().unwrap()).collect();
-    let tensor_map =
-        [size_of::<CUtensorMap>(), tensor_map::DATA_TYPE_BFLOAT16 as usize, tensor_map::SWIZZLE_128B as usize];
-    assert_eq!(values[..5], [72, 40, 48, 56, 64], "{text}");
-    assert_eq!(values[5..8], tensor_map, "{text}");
-    assert_eq!(values[8..], [1, 2, 2, 75, 4], "{text}");
+    assert_eq!(text.trim(), "128 128", "{text}");
 }
 
 #[test]
