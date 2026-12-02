@@ -349,7 +349,11 @@ fn cuda_worker_codegen_reproduces_the_parent_identity() {
         eprintln!("skipped: no CUDA device");
         return;
     };
-    let (parent_renderer, parent) = svod_runtime::create_cuda_codegen(0, arch).unwrap();
+    // A device without the toolkit that compiles for it: nothing to reproduce.
+    let Ok((parent_renderer, parent)) = svod_runtime::create_cuda_codegen(0, arch) else {
+        eprintln!("skipped: no CUDA toolchain");
+        return;
+    };
     let codegen = worker_codegen(&cuda_worker_init(Some(GpuArch::Cuda(arch)), parent.cache_key())).unwrap();
     assert_eq!(codegen.compiler.cache_key(), parent.cache_key());
     let parent_profile =
