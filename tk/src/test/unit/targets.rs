@@ -158,6 +158,166 @@ pub(super) fn built<T>(made: Result<T, impl std::fmt::Display>, missing: &[&str]
     Ok(None)
 }
 
+/// Every read in a kernel's text is reached by where its value is defined:
+/// the dominance the LLVM verifier checks, read off the text's own blocks
+/// (their branches and `phi`s) where no clang is installed to refuse the
+/// module. An inline asm's `ptrtoint` operand is one node a pointer, and a
+/// ring's fills all read their slot's: listed at its first user, it sat
+/// inside that fill's `if (tid == 0)`, which dominates no sibling's (the
+/// next copy's, the next trip's). The failures, a read each.
+pub(super) fn unreached_reads(ir: &str) -> Vec<String> {
+    use std::collections::HashMap;
+    /// The SSA names in `text`: outside its string literals, and not the
+    /// labels a `br` names.
+    fn names(text: &str) -> Vec<&str> {
+        let (bytes, mut out, mut quoted, mut i) = (text.as_bytes(), vec![], false, 0);
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' if i == 0 || bytes[i - 1] != b'\\' => quoted = !quoted,
+                b'%' if !quoted && !text[..i].ends_with("label ") => {
+                    let end = (i + 1..bytes.len())
+                        .take_while(|&j| bytes[j].is_ascii_alphanumeric() || b"$._".contains(&bytes[j]))
+                        .last();
+                    if let Some(end) = end {
+                        out.push(&text[i..end + 1]);
+                        i = end + 1;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        out
+    }
+    /// The blocks a terminator branches to, by label (a loop's latch branch
+    /// carries its metadata after them).
+    fn targets(term: &str) -> Vec<&str> {
+        term.split("label %")
+            .skip(1)
+            .map(|t| t.split(|c: char| !(c.is_alphanumeric() || "_.$".contains(c))).next().unwrap())
+            .collect()
+    }
+    let lines: Vec<&str> = ir.lines().map(str::trim).collect();
+    let open = lines.iter().position(|l| l.starts_with("define ")).expect("a kernel's definition");
+    let params = names(lines[open]);
+    // The body's blocks in text order, the entry's first, each with its
+    // instructions; the entry's label is empty where the text names it nothing.
+    let (mut code, mut labels): (Vec<Vec<&str>>, Vec<&str>) = (vec![vec![]], vec![""]);
+    for line in &lines[open + 1..] {
+        if *line == "}" {
+            break;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        match line
+            .strip_suffix(':')
+            .filter(|l| !l.is_empty() && l.chars().all(|c| c.is_alphanumeric() || "_.$".contains(c)))
+        {
+            Some(label) => {
+                if !(code.last().unwrap().is_empty() && labels.last().unwrap().is_empty()) {
+                    code.push(vec![]);
+                    labels.push("");
+                }
+                *labels.last_mut().unwrap() = label;
+            }
+            None => code.last_mut().unwrap().push(line),
+        }
+    }
+    let at: HashMap<&str, usize> = labels.iter().enumerate().map(|(i, l)| (*l, i)).collect();
+    let next: Vec<Vec<usize>> =
+        code.iter().map(|b| b.last().map_or_else(Vec::new, |l| targets(l)).iter().map(|t| at[t]).collect()).collect();
+    // The dominators, the iterative intersection over the reachable blocks in
+    // reverse post-order (an unreachable block stays dominated by all).
+    let (n, words) = (code.len(), code.len().div_ceil(64));
+    let (mut order, mut seen, mut stack) = (Vec::with_capacity(n), vec![false; n], vec![(0usize, 0usize)]);
+    seen[0] = true;
+    while let Some((b, at_next)) = stack.pop() {
+        if at_next == next[b].len() {
+            order.push(b);
+            continue;
+        }
+        stack.push((b, at_next + 1));
+        if !seen[next[b][at_next]] {
+            seen[next[b][at_next]] = true;
+            stack.push((next[b][at_next], 0));
+        }
+    }
+    order.reverse();
+    let preds: Vec<Vec<usize>> =
+        (0..n).map(|b| (0..n).filter(|&p| seen[p] && next[p].contains(&b)).collect()).collect();
+    let mut dom = vec![vec![!0u64; words]; n];
+    dom[0] = vec![0; words];
+    dom[0][0] = 1;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &order[1..] {
+            let mut d = vec![!0u64; words];
+            for &p in &preds[b] {
+                for w in 0..words {
+                    d[w] &= dom[p][w];
+                }
+            }
+            d[b / 64] |= 1 << (b % 64);
+            if d != dom[b] {
+                dom[b] = d;
+                changed = true;
+            }
+        }
+    }
+    let dominates = |d: usize, b: usize| dom[b][d / 64] >> (d % 64) & 1 == 1;
+    /// A line's definition: the name it defines and its right-hand side.
+    fn defined(line: &str) -> Option<(&str, &str)> {
+        line.split_once(" = ").filter(|(l, _)| l.starts_with('%') && !l.contains(' '))
+    }
+    let defs: HashMap<&str, (usize, usize)> = code
+        .iter()
+        .enumerate()
+        .flat_map(|(b, block)| {
+            block.iter().enumerate().filter_map(move |(i, l)| defined(l).map(|(name, _)| (name, (b, i))))
+        })
+        .collect();
+    let mut failed = vec![];
+    for (b, block) in code.iter().enumerate() {
+        for (i, line) in block.iter().enumerate() {
+            let rhs = defined(line).map_or(*line, |(_, rhs)| rhs);
+            // A `phi` reads each incoming value at its predecessor's end.
+            let reads: Vec<(&str, Option<usize>)> = if rhs.starts_with("phi ") {
+                rhs.split('[')
+                    .skip(1)
+                    .filter_map(|pair| {
+                        let (value, pred) = pair.split_once(']')?.0.rsplit_once(", ")?;
+                        let pred = at[pred.trim().trim_start_matches('%')];
+                        Some((names(value), pred))
+                    })
+                    .flat_map(|(names, p)| names.into_iter().map(move |v| (v, Some(p))))
+                    .collect()
+            } else {
+                names(rhs).into_iter().map(|v| (v, None)).collect()
+            };
+            for (name, from) in reads {
+                let Some(&(d, j)) = defs.get(name) else {
+                    if !params.contains(&name) {
+                        failed.push(format!("{name} is read in {} but defined nowhere: {line}", labels[b]));
+                    }
+                    continue;
+                };
+                let reached = match from {
+                    Some(p) => d == p || dominates(d, p),
+                    None if d == b => j < i,
+                    None => dominates(d, b),
+                };
+                if !reached {
+                    failed.push(format!("{name} of {} is read in {}: {line}", labels[d], labels[b]));
+                }
+            }
+        }
+    }
+    failed
+}
+
 /// The AMDGPU assembly of `ir`, `None` where clang cannot target `arch`.
 pub(super) fn amd_asm(ir: &str, arch: AmdArch) -> Option<String> {
     let asm = built(svod_runtime::amd::compile_ir_to_amd_asm(ir, arch), NO_AMDGPU).unwrap_or_else(|e| panic!("{e}"));
@@ -294,6 +454,62 @@ fn a_bulk_store_fences_in_every_thread_before_its_barrier() {
     let copy = ir.lines().position(copies).unwrap_or_else(|| panic!("the bulk store in {ir}"));
     let wait = line(r#"cp.async.bulk.wait_group.read 0;", "~{memory}"()"#);
     assert!(fence < barrier && barrier < elect && elect < copy && copy < wait, "{ir}");
+}
+
+/// A bulk ring's fills, its arrive and its waits read one `ptrtoint` of
+/// their slot's barrier and of each tile's panel, and every copy of the
+/// kernel one of its tensor maps: listed where the pointer's inputs live,
+/// so every election reading them is reached by it. Listed at its first
+/// user instead, each sat inside that fill's `if (tid == 0)`, which
+/// dominates no sibling election — the next tile's, the next copy's, the
+/// next trip's — and clang refused the module at sm_90a (`Instruction does
+/// not dominate all uses!`): no bulk kernel built. Read off the text here,
+/// where no clang is installed; the family sweep below compiles it where
+/// one is.
+#[test]
+fn the_bulk_copies_addresses_are_reached_by_every_election_reading_them() {
+    use crate::kernels::gemm::{GemmCfg, TileOrder};
+    let target = hopper();
+    let device = declared(target.clone());
+    // The bulk GEMM as the bench traces it — a two-panel B, four unrolled
+    // copies and a rolled remainder, a bulk store under a branch — and
+    // without the store.
+    let configs = [Store::Bulk, Store::Direct].map(|store| GemmCfg {
+        tile: [128, 256, 64],
+        warps: [8, 1],
+        core: Core::Group,
+        schedule: Schedule::bulk(4, true),
+        order: TileOrder::DEFAULT,
+        tail: None,
+        store,
+    });
+    for cfg in configs {
+        let spec = assumed(
+            GemmSpec {
+                m: 8192,
+                n: 4096,
+                k: 1024,
+                batch: Batch::Static(1),
+                epilogue: Epilogue::DEFAULT,
+                windows: Default::default(),
+            },
+            cfg,
+        );
+        let ir = render(gemm::<BF16>(&spec), &cfg.lowering(&device));
+        let loads = ir.matches("cp.async.bulk.tensor.2d.shared::cluster.global.tile").count();
+        assert_eq!(loads, 10, "four copies and the remainder's trip, two tiles each");
+        assert!(unreached_reads(&ir).is_empty(), "{:?}: {:?}", cfg.store, unreached_reads(&ir));
+        // One address a tensor map, listed once in the prologue, ahead of
+        // the first branch: not a copy's own, under its election.
+        let first_br = ir.lines().position(|l| l.trim_start().starts_with("br ")).expect("a branch");
+        let addresses: Vec<usize> =
+            ir.lines().enumerate().filter(|(_, l)| l.contains("ptrtoint ptr %data")).map(|(i, _)| i).collect();
+        assert_eq!(addresses.len(), ir.matches("\"nvvm.grid_constant\"").count(), "an address a map, once");
+        assert!(
+            addresses.iter().all(|&at| at < first_br),
+            "the maps' addresses {addresses:?} before the first branch {first_br}"
+        );
+    }
 }
 
 /// A product's proxy fence follows what the generic proxy wrote of its
@@ -478,6 +694,11 @@ fn every_family_lowers_keeps_its_numbers_and_compiles(target: Target, facts: Fac
         }
 
         let ir = low.text(&target).unwrap();
+        // Every read is reached by its definition, read off the text where
+        // no clang is installed to refuse the module ([`unreached_reads`]).
+        for unread in unreached_reads(&ir) {
+            check(false, &unread);
+        }
         let tr_loads = ir.matches("@llvm.amdgcn.global.load.tr.b128.").count();
         let transposing = match rings.1 {
             Some(Axis::Row) => target.tr_load,

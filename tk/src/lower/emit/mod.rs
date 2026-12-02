@@ -8,10 +8,9 @@ use std::sync::Arc;
 
 use smallvec::smallvec;
 use svod_codegen::llvm::Location;
-use svod_codegen::llvm::common::gpu::specific_ptr;
-use svod_codegen::llvm::nvptx::ops::warp_barrier;
+use svod_codegen::llvm::nvptx::ops::{shared_address, warp_barrier};
 use svod_codegen::llvm::nvptx::smem::{
-    bulk_store_wait, bulk_tensor_load, bulk_tensor_store, cp_async_commit, cp_async_wait, mbarrier_arrive,
+    bulk_store_wait, bulk_tensor_load, bulk_tensor_store, cp_async_commit, cp_async_wait, map_address, mbarrier_arrive,
     mbarrier_arrive_expect, mbarrier_init, mbarrier_wait, proxy_fence,
 };
 use svod_codegen::llvm::nvptx::wgmma;
@@ -1040,24 +1039,29 @@ impl<'a> Emit<'a> {
         Ok(())
     }
 
-    /// The tensor-map parameter of `map`, one per distinct map.
+    /// The tensor-map parameter of `map`, one per distinct map, its address
+    /// for the bulk copies listed with it: a parameter's, so the prologue's.
     fn tensor_map(&mut self, map: svod_ir::TensorMap) -> Arc<UOp> {
         if let Some((_, param)) = self.maps.iter().find(|(known, _)| *known == map) {
             return param.clone();
         }
         let slot = self.params.len() + self.prog.vars.len() + self.maps.len();
         let param = self.hoist(UOp::tensor_map_param(slot, map.clone()));
+        self.hoist(map_address(&param));
         self.maps.push((map, param.clone()));
         param
     }
 
-    /// The barrier object `bar` names, its shared address listed here: ahead
-    /// of the branch that elects a thread.
+    /// The barrier object `bar` names, its shared address listed where the
+    /// object's inputs live: one node a slot, read by every asm naming it
+    /// (the arrive, each copy completing on it, the wait), so listed ahead
+    /// of the branches that elect a thread or guard a trip, none of which
+    /// dominates its siblings.
     fn slot_bar(&mut self, bar: SlotBar) -> Arc<UOp> {
         let slot = self.sc(bar.slot);
         let bars = self.smem[bar.bars.index()].clone();
         let object = self.access(&bars, &slot, 1);
-        self.hoist(specific_ptr(&object, AddrSpace::Local));
+        self.hoist(shared_address(&object));
         object
     }
 

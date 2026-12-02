@@ -217,7 +217,12 @@ fn render_barrier(kernel: &mut Vec<String>) -> Option<()> {
 // ── Warp-level builders (typed CUSTOM nodes) ──────────────────────────────
 
 /// The 32-bit shared-window address of a shared pointer: what an inline-asm
-/// `mbarrier` or TMA operand takes.
+/// `mbarrier` or TMA operand takes. One node a pointer, so every asm naming
+/// the same barrier or tile reads one `ptrtoint`: the emitter lists it where
+/// the pointer's inputs live, for a node nobody lists lands at its first
+/// user — inside the one election that issued it, which no sibling election
+/// (the next copy's, the next trip's) is dominated by, and the verifier
+/// refuses the module.
 pub fn shared_address(ptr: &Arc<UOp>) -> Arc<UOp> {
     UOp::custom(
         smallvec![specific_ptr(ptr, AddrSpace::Local)],

@@ -194,7 +194,9 @@ impl Emit<'_> {
             .map(|p| {
                 let (at, _) = self.address(&d, &Coord::plain(c32(0), c32(p * panel)));
                 let to = self.access(&d.buf, &at, 1);
-                self.hoist(specific_ptr(&to, AddrSpace::Local));
+                // The panel's shared address, listed where the panel's offset
+                // lives: every copy of the tile reads it, under its own election.
+                self.hoist(shared_address(&to));
                 let x = self.hoist(add(&x, &c32(p * panel)));
                 (to, [x, y.clone()])
             })

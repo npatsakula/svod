@@ -229,8 +229,10 @@ pub fn bulk_tensor_load(
 }
 
 /// The generic address of a tensor-map PARAM: the `b64` operand a TMA
-/// instruction takes for the descriptor in the parameter space.
-fn map_address(map: &Arc<UOp>) -> Arc<UOp> {
+/// instruction takes for the descriptor in the parameter space. One node a
+/// map, so the emitter lists it where the parameter lives ([`shared_address`]
+/// says why), and every copy's asm reads it there.
+pub fn map_address(map: &Arc<UOp>) -> Arc<UOp> {
     UOp::custom(smallvec![map.clone()], "ptrtoint ptr {0} to i64".to_string(), DType::Int64)
 }
 
