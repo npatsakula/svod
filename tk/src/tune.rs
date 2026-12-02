@@ -1247,8 +1247,8 @@ pub fn profile(candidate: Candidate, opts: &ProfileOptions) -> Result<Vec<RunPro
 
 /// A candidate's programs each [traced](crate::trace) over `runs` launches
 /// on scratch buffers, under the timing lock: the program and lowering that
-/// ran, and its report (`None` where no block was sampled).
-pub fn trace(candidate: Candidate, runs: usize) -> Result<Vec<(Candidate, Option<Report>)>, Error> {
+/// ran, and its report.
+pub fn trace(candidate: Candidate, runs: usize) -> Result<Vec<(Candidate, Report)>, Error> {
     let pool = ScratchPool::default();
     let _device = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
     let traced = candidate.into_iter().enumerate().map(|(program, (prog, lowering))| {
@@ -1270,7 +1270,7 @@ pub fn trace(candidate: Candidate, runs: usize) -> Result<Vec<(Candidate, Option
             let words: Vec<i64> = bytes.chunks(8).map(|b| i64::from_le_bytes(b.try_into().expect("a word"))).collect();
             crate::trace::tally(&mut sums, &words);
         }
-        let report = Report::decode(&t.listing, t.prog.warps as usize, &sums);
+        let report = Report::decode(&t.listing, t.prog.warps as usize, &sums).context(UnstampedSnafu { program })?;
         Ok((vec![(t.prog, t.lowering)], report))
     });
     traced.collect()
@@ -1298,6 +1298,8 @@ pub enum Error {
         #[snafu(source(from(svod_runtime::Error, Box::new)))]
         source: Box<svod_runtime::Error>,
     },
+    #[snafu(display("program {program}: a traced launch stamped nothing: the stamps never ran"))]
+    Unstamped { program: usize },
 }
 
 /// Each prepared plan's best device time in ns, timed as [`measure`] times a

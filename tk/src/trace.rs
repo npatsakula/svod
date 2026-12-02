@@ -105,8 +105,10 @@ pub struct Report {
 
 impl Report {
     /// The trace parameter's words [tallied](tally) over launches of a
-    /// program of `warps` warps listed as `listing`; `None` where no block
-    /// was sampled.
+    /// program of `warps` warps listed as `listing`: `None` where no block
+    /// stamped — a grid of no blocks, or stamps that never ran, which the
+    /// caller that launched tells apart. Stamps with no cycles between them
+    /// are refused: a counter moves between a stamp's read and its store.
     pub fn decode(listing: &str, warps: usize, words: &[(f64, f64)]) -> Option<Self> {
         let split = |row: usize| words[row * warps..][..warps].iter().copied();
         let lines: Vec<&str> = listing.lines().collect();
@@ -115,9 +117,10 @@ impl Report {
         let bare = lines.len() + 2;
         let cycles: f64 = (0..=lines.len()).chain([bare]).flat_map(split).map(|(c, _)| c).sum();
         let ns: f64 = split(lines.len() + 1).map(|(ns, _)| ns).sum();
-        if blocks == 0.0 || cycles == 0.0 {
+        if blocks == 0.0 {
             return None;
         }
+        assert!(cycles > 0.0, "a trace of {blocks} sampled blocks and no cycles: the stamps never ran");
         // A warp's cycles in a row as nanoseconds a block.
         let scale = ns / cycles / blocks;
         let row = |row: usize, text: &str| {

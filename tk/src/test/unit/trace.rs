@@ -70,6 +70,19 @@ fn a_word_past_its_reach_in_one_launch_is_refused() {
     tally(&mut [(0.0, 0.0)], &[i64::MIN + 1]);
 }
 
+/// Stamps with no cycles between them: a counter that never moved, refused
+/// where the block's nanoseconds alone would scale the rows.
+#[test]
+#[should_panic(expected = "sampled blocks and no cycles")]
+fn stamps_without_cycles_are_refused() {
+    // Three stamps a block in the tail, the bare row and the nanoseconds; no counter but the timer moved.
+    let mut sums = vec![(0.0, 0.0); rows(2) * 2];
+    for (row, time) in [(0, 0.0), (3, 500.0), (4, 0.0)] {
+        sums[row * 2] = (time, 3.0);
+    }
+    Report::decode("load\n  … mma [steady]\n", 2, &sums);
+}
+
 proptest! {
     /// A printed report reads back to the digits it prints, and against
     /// itself every statement stands still, the `n`th of a text beside the
@@ -147,8 +160,9 @@ fn traced_families_match_the_interpreter_and_account_for_their_blocks() {
         }
         let warps = t.prog.warps as usize;
         assert!(words[..warps].iter().all(|w| w / COUNT == words[0] / COUNT), "{name}: warps sampled apart");
-        // A grid whose every index sum misses the sample holds no report.
-        let Some(report) = Report::decode(&t.listing, warps, &tallied(&words)) else { continue };
+        // Block (0, 0, 0) is sampled in every grid: no stamp after a launch is a tracer that never ran.
+        let report = Report::decode(&t.listing, warps, &tallied(&words))
+            .unwrap_or_else(|| panic!("{name}: a launched trace holds no stamp"));
         let net: f64 = report.rows.iter().map(|r| report.net(r)).sum();
         assert!(net > 0.0 && net <= report.block_ns, "{name}: rows {net} ns of a {} ns block", report.block_ns);
     }

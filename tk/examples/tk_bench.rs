@@ -796,7 +796,6 @@ fn trace_bench(args: &Args) -> Result<()> {
         for (program, (stamped, report)) in tune::trace(candidate()?, RUNS)?.into_iter().enumerate() {
             let stamped = timed_candidates(vec![stamped]).pop().and_then(|t| t.1);
             let ns = |t: Option<Duration>| t.map_or("failed".into(), |t| t.as_nanos().to_string());
-            let Some(report) = report else { return Err(format!("{name}: no block was sampled").into()) };
             // The blocks running at once, about: a stamped kernel that holds fewer than the bare one is another kernel.
             let blocks = report.blocks as f64 / RUNS as f64 * svod_tk::trace::EVERY as f64;
             let at_once = stamped.map_or(f64::NAN, |t| blocks * report.block_ns / t.as_nanos() as f64);
