@@ -627,28 +627,36 @@ mod started {
 
     use super::*;
 
-    /// A worker slot's socket: one file per worker under the temporary directory,
-    /// gone once the slot no longer listens.
+    /// A worker slot's socket: a directory of this user's own under the
+    /// temporary directory, holding the one socket, both gone once the slot no
+    /// longer listens.
     pub(super) struct WorkerListener {
         pub(super) listener: std::os::unix::net::UnixListener,
         pub(super) path: PathBuf,
+        directory: PathBuf,
     }
 
     impl Drop for WorkerListener {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_dir(&self.directory);
         }
     }
 
+    /// The socket is bound inside a directory made 0700 first: whoever
+    /// connects is taken for the worker, and no other user may reach the
+    /// socket, plant one under its name, or find a name of theirs to collide
+    /// with — the name is this process's id and a count.
     pub(super) fn worker_listener() -> std::io::Result<WorkerListener> {
         use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::DirBuilderExt;
         static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "svod-beam-{}-{}.sock",
+        let directory = std::env::temp_dir().join(format!(
+            "svod-beam-{}-{}",
             std::process::id(),
             SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
+        let path = directory.join("worker.sock");
         // The address holds `sun_path` bytes, the terminator counted on macOS.
         let address = std::mem::size_of::<libc::sockaddr_un>() - std::mem::offset_of!(libc::sockaddr_un, sun_path);
         if path.as_os_str().as_bytes().len() >= address {
@@ -657,13 +665,13 @@ mod started {
                 format!("{} is too long for a socket address", path.display()),
             ));
         }
-        // The name is this process's, so a file under it is one a worker that
-        // died with its parent left behind, before this pid came round again.
-        let _ = std::fs::remove_file(&path);
+        // The name is this process's, so a directory under it is one a worker
+        // that died with its parent left behind, before this pid came round
+        // again.
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::DirBuilder::new().mode(0o700).create(&directory)?;
         let listener = std::os::unix::net::UnixListener::bind(&path)?;
-        // Whoever connects first is taken for the worker: only this user may.
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        Ok(WorkerListener { listener, path })
+        Ok(WorkerListener { listener, path, directory })
     }
 
     /// The worker's connection, or an error once `deadline` passes: the program
@@ -686,8 +694,13 @@ mod started {
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(error) => return Err(error),
             }
-            if let Some(status) = child.try_wait()? {
-                return Err(std::io::Error::other(format!("the worker exited with {status} before it connected")));
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    return Err(std::io::Error::other(format!("the worker exited with {status} before it connected")));
+                }
+                Ok(None) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
             }
             if Instant::now() >= deadline {
                 return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the worker did not connect"));
@@ -755,9 +768,9 @@ mod started {
         let handshake = connected
             .map_err(|source| BeamWorker::Frame { source, what: "accept the BEAM worker's connection" })
             .and_then(|mut stream| {
-                stream
-                    .set_read_timeout(Some(HANDSHAKE))
-                    .map_err(|source| BeamWorker::Frame { source, what: "bound the BEAM worker handshake" })?;
+                for bound in [stream.set_read_timeout(Some(HANDSHAKE)), stream.set_write_timeout(Some(HANDSHAKE))] {
+                    bound.map_err(|source| BeamWorker::Frame { source, what: "bound the BEAM worker handshake" })?;
+                }
                 let ready = write_frame(&mut stream, init)
                     .map_err(|source| BeamWorker::Frame { source, what: "initialize BEAM worker" })
                     .and_then(|()| {
@@ -773,9 +786,10 @@ mod started {
                 // on a socket whose peer is gone; that stream is dropped below,
                 // so it keeps the bound, and the worker's reason survives.
                 if ready.as_ref().is_ok_and(|ready| ready.error.is_none()) {
-                    stream
-                        .set_read_timeout(None)
-                        .map_err(|source| BeamWorker::Frame { source, what: "unbound the BEAM worker socket" })?;
+                    for unbound in [stream.set_read_timeout(None), stream.set_write_timeout(None)] {
+                        unbound
+                            .map_err(|source| BeamWorker::Frame { source, what: "unbound the BEAM worker socket" })?;
+                    }
                 }
                 ready.map(|ready| (stream, ready))
             });
@@ -783,8 +797,12 @@ mod started {
             Ok(connected) => connected,
             Err(error) => {
                 // Started, it is a worker whatever happens next: it must not
-                // outlive a handshake it lost.
-                terminate_group(&mut child);
+                // outlive a handshake it lost. One `accept_worker` found exited
+                // it reaped, before it could have run a compiler; its pid is
+                // another's by now, possibly, and is not signalled.
+                if !matches!(child.try_wait(), Ok(Some(_))) {
+                    terminate_group(&mut child);
+                }
                 return Err(BeamWorker::WorkerUnavailable { reason: format!("the worker did not start: {error}") });
             }
         };
@@ -792,8 +810,13 @@ mod started {
             terminate_group(&mut child);
             return Err(BeamWorker::WorkerUnavailable { reason: format!("initialization failed: {error}") });
         }
-        let output =
-            stream.try_clone().map_err(|source| BeamWorker::Frame { source, what: "share the BEAM worker socket" })?;
+        let output = match stream.try_clone() {
+            Ok(output) => output,
+            Err(source) => {
+                terminate_group(&mut child);
+                return Err(BeamWorker::Frame { source, what: "share the BEAM worker socket" });
+            }
+        };
         let (send, responses) = mpsc::channel();
         let reader = std::thread::spawn(move || {
             loop {
@@ -825,11 +848,14 @@ mod started {
         })
     }
 
-    /// Kill a started worker's process group and reap it.
+    /// Kill a started worker's process group and reap it. The worker is not
+    /// reaped here before the signal — `accept_worker` is the only reaper, and
+    /// a worker it found exited is not passed here — so the pid is still the
+    /// worker's, and an in-flight clang grandchild cannot survive a lost
+    /// handshake or a worker's replacement.
     fn terminate_group(child: &mut Child) {
         // SAFETY: a signal to the group the worker was started in, which is not
-        // reaped yet: an in-flight clang grandchild cannot survive a lost
-        // handshake or worker replacement.
+        // reaped yet.
         unsafe {
             libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
         }
@@ -917,7 +943,11 @@ mod started {
                             SlotOutcome::Failed(error) => Some(
                                 error.unwrap_or_else(|| std::io::Error::other("the BEAM worker closed its socket")),
                             ),
-                            _ => None,
+                            // An idle slot answers nothing: a response here would be one for a job never sent.
+                            outcome => {
+                                debug_assert!(matches!(outcome, SlotOutcome::Idle), "{outcome:?} on an idle slot");
+                                None
+                            }
                         };
                         let job = WorkerJob { index: next, opts: candidates[next].clone() };
                         let sent = match dead {
@@ -1010,6 +1040,7 @@ mod started {
     }
 
     /// What one poll of a worker slot found.
+    #[derive(Debug)]
     pub(super) enum SlotOutcome {
         Response(Box<WorkerResponse>),
         /// The worker's socket errored or closed; `None` for a disconnected channel.

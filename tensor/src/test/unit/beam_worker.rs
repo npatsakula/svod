@@ -139,14 +139,18 @@ fn a_worker_that_exits_before_it_connects_is_reported_at_once() {
 }
 
 #[cfg(unix)]
-/// Whoever connects first is taken for the worker, so nothing but this user
-/// may: the socket file is bound with its group and other bits clear.
+/// Whoever connects is taken for the worker, so nothing but this user may
+/// reach it: the socket sits in a directory closed to group and other, gone
+/// with it.
 #[test]
 fn a_slots_socket_is_this_users_alone() {
     use std::os::unix::fs::PermissionsExt;
     let bound = worker_listener().expect("a worker socket");
-    let mode = std::fs::metadata(&bound.path).expect("the socket file").permissions().mode();
+    let directory = bound.path.parent().expect("the socket's directory").to_path_buf();
+    let mode = std::fs::metadata(&directory).expect("the directory").permissions().mode();
     assert_eq!(mode & 0o077, 0, "{mode:o}");
+    drop(bound);
+    assert!(!directory.exists(), "the directory outlived its listener");
 }
 
 #[cfg(unix)]
