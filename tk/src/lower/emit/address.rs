@@ -5,7 +5,7 @@ use svod_ir::ops;
 
 use crate::layout::Dim::{Col, Lane, Reg, Row, Warp};
 use crate::layout::Layout;
-use crate::layouts::Swizzle;
+use crate::layouts::{Swizzle, panel_cols};
 
 use super::*;
 
@@ -152,7 +152,7 @@ impl Emit<'_> {
                 let bytes = view.dtype.bytes();
                 // A row past the widest swizzle span is kept as column panels.
                 let panel = (self.along(view).0 == Axis::Col)
-                    .then(|| self.panel_cols(view.shape.cols, bytes))
+                    .then(|| panel_cols(self.low.core, view.shape.cols, bytes))
                     .flatten()
                     .map(|pc| pc as i64);
                 let (panel_off, cols) = match panel {
@@ -277,16 +277,6 @@ impl Emit<'_> {
             Some(Place::Smem { alloc, .. }) => self.prog.smem[alloc.index()].storage.halves,
             _ => None,
         }
-    }
-
-    /// The width in elements of the column panels a shared row of `cols`
-    /// elements is stored as: under the warpgroup core a row longer than the
-    /// widest swizzle span (128 bytes) is kept as panels of that span, each
-    /// a row-major region of its own, so a descriptor's canonical layout
-    /// reaches every row; `None` keeps the row whole.
-    pub(super) fn panel_cols(&self, cols: usize, bytes: usize) -> Option<usize> {
-        let (row, span) = (cols * bytes, Swizzle::B128.span());
-        (self.low.core == Core::Group && row > span && row.is_multiple_of(span)).then_some(span / bytes)
     }
 
     /// The register runs of `l` a view is accessed by: 16-byte vectors along

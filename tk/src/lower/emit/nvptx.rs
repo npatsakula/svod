@@ -6,7 +6,7 @@ use svod_ir::WmmaMetadata;
 
 use crate::layout::Dim::Lane;
 use crate::layout::Layout;
-use crate::layouts::Swizzle;
+use crate::layouts::{Swizzle, panel_cols};
 use snafu::OptionExt;
 
 use super::*;
@@ -100,7 +100,7 @@ impl Emit<'_> {
     /// is the lowering's own (the hardware applies it to the absolute
     /// address, so the ring's slots start on 1024-byte boundaries) over the
     /// operand's rows, or over its column panels where a row is longer than
-    /// the widest span ([`Self::panel_cols`]). The chain is fenced and
+    /// the widest span ([`crate::layouts::panel_cols`]). The chain is fenced and
     /// committed inside the one statement (`codegen::llvm::nvptx::wgmma`) and
     /// waited for there too, unless the block holds the
     /// [`Sync::WaitProducts`] that waits for it later; its fence is written
@@ -133,7 +133,7 @@ impl Emit<'_> {
                 UnsupportedSnafu { what: "a column-major shared operand" }
             );
             let (rows, e) = (view.shape.rows, view.dtype.bytes());
-            let pc = this.panel_cols(view.shape.cols, e).unwrap_or(view.shape.cols);
+            let pc = panel_cols(this.low.core, view.shape.cols, e).unwrap_or(view.shape.cols);
             let swizzle = Swizzle::spans(pc, e)
                 .then(|| match Swizzle::of_row(pc, e) {
                     Swizzle::B32 => wgmma::Swizzle::B32,

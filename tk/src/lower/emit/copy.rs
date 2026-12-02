@@ -162,7 +162,10 @@ impl Emit<'_> {
 
     /// The tensor map and parameter of the bulk copy `frame` between shared
     /// tile `shared` and global view `global`, and each panel's shared
-    /// address with its column and row in the tensor.
+    /// address with its column and row in the tensor. The tile is row-major
+    /// without exchanged halves by [`crate::layouts::infer`]'s rule for a
+    /// tile a bulk copy moves, and a target without slot barriers expands
+    /// none: the refusal guards that, nothing more.
     #[allow(clippy::type_complexity)]
     fn bulk_panels(
         &mut self,

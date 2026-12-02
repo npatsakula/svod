@@ -8,7 +8,7 @@ use svod_ir::{TensorMap, TensorMapSwizzle};
 
 use crate::atoms::Core;
 use crate::ir::{Phase, Place, Program, Scalar, ScalarId, ValId};
-use crate::layouts::Swizzle;
+use crate::layouts::{Swizzle, panel_cols};
 
 /// Why a fill stays its threads' 16-byte chunks, or a shared tile is not
 /// stored whole ([`stored`]).
@@ -69,10 +69,10 @@ pub fn stored<P: Phase>(prog: &Program<P>, core: Core, dst: ValId, src: ValId) -
 }
 
 /// The bulk copy between shared tile `dst` and global view `src` on `core`,
-/// whose shared rows past the widest swizzle span are panels of it.
-/// A row bound fixed at recording is no refusal: the copy brings the tile's
-/// whole rows in, past the bound too, for the kernel to drop
-/// ([`NotBulk::VariableBound`]).
+/// whose shared rows past the widest swizzle span are panels of it
+/// ([`panel_cols`]). A row bound fixed at recording is no refusal: the copy
+/// brings the tile's whole rows in, past the bound too, for the kernel to
+/// drop ([`NotBulk::VariableBound`]).
 pub fn frame<P: Phase>(prog: &Program<P>, core: Core, dst: ValId, src: ValId) -> Result<Frame, NotBulk> {
     let (d, s) = (prog.value(dst), prog.value(src));
     let Place::Global { param, stride, bounds, rows, period, .. } = &s.place else { unreachable!("a global view") };
@@ -86,13 +86,7 @@ pub fn frame<P: Phase>(prog: &Program<P>, core: Core, dst: ValId, src: ValId) ->
     snafu::ensure!(bounds[0].is_none_or(|bound| !variable(prog, bound)), VariableBoundSnafu);
     let (bytes, elems) = (s.dtype.bytes(), prog.params[param.index()].elems);
     let row = constant(stride[0]).filter(|row| *row > 0 && elems.is_multiple_of(*row)).ok_or(NotBulk::Stride)?;
-    let cols = d.shape.cols;
-    let span = Swizzle::B128.span();
-    let panel = if core == Core::Group && cols * bytes > span && (cols * bytes).is_multiple_of(span) {
-        span / bytes
-    } else {
-        cols
-    };
+    let panel = panel_cols(core, d.shape.cols, bytes).unwrap_or(d.shape.cols);
     let swizzle = match Swizzle::of_row(panel, bytes) {
         Swizzle::None => TensorMapSwizzle::None,
         Swizzle::B32 => TensorMapSwizzle::B32,
@@ -107,7 +101,7 @@ pub fn frame<P: Phase>(prog: &Program<P>, core: Core, dst: ValId, src: ValId) ->
                 _ => NotBulk::Tile,
             }
         })?;
-    Ok(Frame { map, row, panels: cols / panel })
+    Ok(Frame { map, row, panels: d.shape.cols / panel })
 }
 
 /// Whether scalar `id` reads a parameter or the launch.
