@@ -614,6 +614,20 @@ fn the_next_sequence_never_reaches_the_output(schedule: Schedule, t: usize, batc
     assert!(got[..first].iter().all(|g| g.is_finite()) && worst < 2e-2, "max abs diff {worst}, or a non-finite output");
 }
 
+/// A ring filled in bulk takes whole key blocks: keys ending inside one
+/// under no key lengths would have the block's bulk copy bring in the next
+/// sequence's rows, so the kernel refuses the schedule (the planner never
+/// offers it; a config pinned by hand does).
+#[test]
+#[should_panic(
+    expected = "a ring filled in bulk takes whole key blocks: 100 keys over blocks of 64 without key lengths"
+)]
+fn a_bulk_ring_refuses_keys_ragged_without_their_lengths() {
+    let spec = masked(128, 100, 64, 64, 64, NONE);
+    let spec = reassumed(spec, |c| FaCfg { core: Core::Group, schedule: Schedule::bulk(2, false), ..c });
+    flash_attention(&spec);
+}
+
 /// `spec`'s kernel on the device against the program in the interpreter
 /// (within 2e-2 of it), its bf16 output's bits returned.
 fn on_device(spec: &Admitted<'static, AttnSpec>, lens: &[i64], target: Target) -> Vec<u16> {

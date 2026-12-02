@@ -319,9 +319,10 @@ impl AttentionProblem {
     /// shortlist holds the one-row representatives and the twins stage times
     /// the variant beside them for the contender tiles. A warpgroup ring
     /// carries its bulk-filled twin ([`Schedule::Bulk`]) alike, where the
-    /// target fills in bulk and its key blocks tile the keys: a last block
-    /// past them would bring in the next sequence's values, whose zero
-    /// weights still carry a non-finite one into the output.
+    /// target fills in bulk and its key blocks tile the keys, as the kernel
+    /// insists ([`crate::kernels::attention`]): a last block past them would
+    /// bring in the next sequence's values, whose zero weights still carry a
+    /// non-finite one into the output.
     pub(crate) fn ranked(&self, planner: &Planner) -> Vec<FaCfg> {
         let feasible = planner.feasible(self);
         let priced = |f: &Feasible<FaCfg>| planner.price_of(self, f).map(|(cost, regs)| (cost, regs, f.cfg));

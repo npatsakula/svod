@@ -23,9 +23,11 @@ pub enum NotBulk {
     /// A column bound, past which the chunks land as zeros.
     #[snafu(display("it has a column bound"))]
     ColumnBound,
-    /// A row bound read from a parameter or the launch: the rows past it
-    /// are data a bulk copy would bring in, where the chunks re-read the last
-    /// valid row.
+    /// A row bound read from a parameter or the launch: the tensor map's
+    /// extent cannot follow it. One fixed at recording leaves the copy
+    /// bulk, and the rows past it are the parameter's next rows, not the
+    /// last valid one a chunk re-reads: the kernel drops them, a zero
+    /// weight being no drop where a row may be non-finite.
     #[snafu(display("its row bound is read at run time"))]
     VariableBound,
     /// A row bound on a store: a bulk copy cuts a tile at the parameter's
@@ -68,6 +70,9 @@ pub fn stored<P: Phase>(prog: &Program<P>, core: Core, dst: ValId, src: ValId) -
 
 /// The bulk copy between shared tile `dst` and global view `src` on `core`,
 /// whose shared rows past the widest swizzle span are panels of it.
+/// A row bound fixed at recording is no refusal: the copy brings the tile's
+/// whole rows in, past the bound too, for the kernel to drop
+/// ([`NotBulk::VariableBound`]).
 pub fn frame<P: Phase>(prog: &Program<P>, core: Core, dst: ValId, src: ValId) -> Result<Frame, NotBulk> {
     let (d, s) = (prog.value(dst), prog.value(src));
     let Place::Global { param, stride, bounds, rows, period, .. } = &s.place else { unreachable!("a global view") };

@@ -550,6 +550,30 @@ fn a_rolled_schedule_rolls_either_ring(schedule: Schedule) -> Schedule {
     schedule.rolled()
 }
 
+/// A ring asking to fill in bulk over keys that end inside a key block
+/// under loaded lengths: every key copy is refused a bulk frame, so the
+/// ring is the plain ring's program whole.
+#[test]
+fn a_bulk_ring_over_loaded_lengths_is_the_plain_ring() {
+    let cfg = |schedule| FaCfg { core: Core::Group, schedule, ..FaCfg::new(128, 32, 3) };
+    let spec = AttnSpec {
+        batch: crate::kernels::Batch::Static(1),
+        t: 128,
+        tk: 96 + 20,
+        heads: 2,
+        kv_heads: 1,
+        d: 64,
+        mask: AttnMask { key_lens: true, ..AttnMask::default() },
+        cache: None,
+        packed: false,
+        scale: 0.125,
+    };
+    let slots = SyncCaps { slot_barrier: true, ..SyncCaps::default() };
+    let prog =
+        |schedule| expand(attention::<BF16>(&assumed(spec.clone(), cfg(schedule))), Fill::CpAsync, Core::Group, slots);
+    assert_eq!(prog(Schedule::bulk(3, false)), prog(Schedule::ring(3, false)));
+}
+
 /// A nearest kernel of `k` scores a row over a register-staged ring of
 /// `stages` slots, lane queues two wide and four deep, as the k = 16 picks.
 fn listing(k: usize, stages: usize) -> Program {

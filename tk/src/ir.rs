@@ -585,9 +585,11 @@ pub enum Schedule {
     PingPong { kslice: NonZeroUsize },
     /// A [`Schedule::Ring`] one thread fills a slot at a time, each fill
     /// completing on the slot's own barrier ([`CopyMode::Bulk`]), where the
-    /// target has slot barriers and the ring leaves its products in flight;
-    /// its copies no bulk copy moves ([`crate::lower::bulk::NotBulk`]), and
-    /// all of them elsewhere, are the ring's.
+    /// target has slot barriers and the ring runs once a block; elsewhere
+    /// it is the plain ring's. A copy no bulk copy moves
+    /// ([`crate::lower::bulk::NotBulk`]) stays its threads' chunks beside
+    /// the fills; a row bound fixed at recording leaves its copy bulk, the
+    /// rows past it the kernel's to drop.
     Bulk { depth: NonZeroUsize, unroll: bool },
 }
 

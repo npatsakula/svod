@@ -532,6 +532,13 @@ fn attention_body<'k, T: Half>(k: &mut Kernel<'k>, spec: &Admitted<AttnSpec>) {
     let b = bb.clone().unwrap_or(Sc::from(0));
     // Keys past the length are masked; keys past `tk` too when blocks overhang it.
     let keys_masked = key_lens || !tk.is_multiple_of(bkv);
+    // A bulk fill brings a key block's whole rows in, the next sequence's
+    // past a ragged end among them, where a chunk re-reads the last key's;
+    // under key lengths every such copy is refused a bulk frame instead.
+    assert!(
+        tk.is_multiple_of(bkv) || key_lens || !matches!(ring, Schedule::Bulk { .. }),
+        "a ring filled in bulk takes whole key blocks: {tk} keys over blocks of {bkv} without key lengths"
+    );
     let len = match lens {
         Some(lens) => k.load_scalar(lens, b.clone()).min(tk),
         None => Sc::from(tk),
