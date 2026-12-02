@@ -6,9 +6,10 @@
 //! here: its template lands and fences the ring around every consume, so the
 //! pass fences only where the ring meets the code around the pipeline and
 //! what a consume body does with other tiles. Every commit and wait the
-//! templates do not emit is this pass's own.
+//! templates do not emit is this pass's own. On the laid program,
+//! [`proxy_fences`] says which products the generic proxy's writes reach.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use snafu::ensure;
 
@@ -212,4 +213,75 @@ fn walk(prog: &Program, block: Block, mut state: State, scope: Scope, divergent:
         out.push(stmt);
     }
     Ok((Block(out), state))
+}
+
+/// The products of a laid program that read shared memory the generic proxy
+/// wrote last: a product on the warpgroup core reads through the async proxy,
+/// past a proxy fence. Each allocation's last writer is followed in program
+/// order — a bulk copy's the async proxy's, every other write the generic
+/// proxy's — as [`insert_barriers`] follows effects: a loop's end flows back
+/// to its start and a branch's arms merge, so the epilogue's store of a tile
+/// into a ring slot fences no product that ran before it.
+pub fn proxy_fences(prog: &Program<Laid>) -> HashSet<ValId> {
+    let mut fenced = HashSet::new();
+    writers(prog, prog.body.clone(), HashMap::new(), &mut fenced);
+    fenced
+}
+
+/// Through `block` under `last`, each product noting itself in `fenced` when
+/// an arm marked an operand's allocation generic (`true`); the writers at its
+/// end.
+fn writers(
+    prog: &Program<Laid>,
+    block: Block<Laid>,
+    mut last: HashMap<SmemId, bool>,
+    fenced: &mut HashSet<ValId>,
+) -> HashMap<SmemId, bool> {
+    let alloc = |v: ValId| match prog.value(v).place {
+        Place::Smem { alloc, .. } => Some(alloc),
+        _ => None,
+    };
+    // What either arm wrote last: generic where any arm did.
+    let join = |a: &mut HashMap<SmemId, bool>, b: HashMap<SmemId, bool>| {
+        for (s, generic) in b {
+            *a.entry(s).or_insert(false) |= generic;
+        }
+    };
+    for stmt in block.0 {
+        match stmt {
+            Stmt::Let { dst, op: TileOp::Mma { a, b, .. } } => {
+                if [a, b].into_iter().filter_map(alloc).any(|s| last.get(&s) == Some(&true)) {
+                    fenced.insert(dst);
+                }
+            }
+            Stmt::Copy { dst, mode, .. } => {
+                if let Some(s) = alloc(dst) {
+                    last.insert(s, !matches!(mode, CopyMode::Bulk { .. }));
+                }
+            }
+            Stmt::If { then, otherwise, .. } => {
+                let mut arms = writers(prog, then, last.clone(), fenced);
+                join(&mut arms, writers(prog, otherwise, last, fenced));
+                last = arms;
+            }
+            Stmt::Loop(l) => {
+                // As [`insert_barriers`]: the body's end flows back to its
+                // start, and the state before the loop flows past it.
+                let before = last.clone();
+                let back = writers(prog, l.body.clone(), last.clone(), fenced);
+                join(&mut last, back);
+                last = writers(prog, l.body, last, fenced);
+                join(&mut last, before);
+            }
+            Stmt::Warps { body } => {
+                let end = writers(prog, body, last.clone(), fenced);
+                join(&mut last, end);
+            }
+            Stmt::Pipeline(never) => match never {},
+            // A product's accumulators and every other value are registers; a
+            // sync orders threads, not proxies.
+            Stmt::Let { .. } | Stmt::Sync(_) => {}
+        }
+    }
+    last
 }

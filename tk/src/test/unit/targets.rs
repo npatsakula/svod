@@ -295,6 +295,59 @@ fn a_bulk_store_fences_in_every_thread_before_its_barrier() {
     assert!(fence < barrier && barrier < elect && elect < copy && copy < wait, "{ir}");
 }
 
+/// A product's proxy fence follows what the generic proxy wrote of its
+/// operands before it, not anything written anywhere: a ring filled in bulk
+/// leaves its products unfenced though the epilogue stores its tile into a
+/// slot afterwards; a ring filled by chunks fences every product.
+#[test]
+fn products_fence_only_what_the_generic_proxy_wrote_before_them() {
+    use crate::kernels::gemm::{GemmCfg, TileOrder};
+    let target = hopper();
+    let device = declared(target.clone());
+    let lowered = |schedule, store| {
+        let cfg = GemmCfg {
+            tile: [128, 128, 64],
+            warps: [8, 1],
+            core: Core::Group,
+            schedule,
+            order: TileOrder::DEFAULT,
+            tail: None,
+            store,
+        };
+        assert!(cfg.fits(&target), "{cfg:?}");
+        let spec = assumed(
+            GemmSpec {
+                m: 130,
+                n: 256,
+                k: 192,
+                batch: Batch::Static(1),
+                epilogue: Epilogue::DEFAULT,
+                windows: Default::default(),
+            },
+            cfg,
+        );
+        lowered_tile(gemm::<BF16>(&spec), &cfg.lowering(&device))
+    };
+    let products = |tile: &Program<crate::ir::Laid>| {
+        tile.walk().filter(|(_, s)| matches!(s, crate::ir::Stmt::Let { op: crate::ir::TileOp::Mma { .. }, .. })).count()
+    };
+    for (schedule, store, fenced) in [
+        (Schedule::ring(4, false), Store::Staged, true),
+        (Schedule::bulk(4, false), Store::Staged, false),
+        (Schedule::bulk(4, false), Store::Bulk, false),
+        (Schedule::ring(4, false), Store::Bulk, true),
+    ] {
+        let tile = lowered(schedule, store);
+        let products = products(&tile);
+        assert!(products > 0, "{schedule:?} {store:?}: no product");
+        assert_eq!(
+            crate::lower::sync::proxy_fences(&tile).len(),
+            if fenced { products } else { 0 },
+            "{schedule:?} {store:?}"
+        );
+    }
+}
+
 /// What a target's families show beyond their numbers.
 struct Facts {
     /// The axis a register-staged attention's value ring lies along (its key
@@ -482,10 +535,15 @@ fn every_family_lowers_keeps_its_numbers_and_compiles(target: Target, facts: Fac
             check(loads == usize::from(name.ends_with("staged") || flushed), "an operand was loaded into registers");
             check(ir.contains("wgmma.mma_async.sync.aligned.m64n"), "no warpgroup product");
             check(!ir.contains("@llvm.nvvm.mma.") && !ir.contains("ldmatrix"), "a warp-level product");
-            // Only what the generic proxy wrote is fenced: a ring filled in
-            // bulk that holds no staged tile is the async proxy's alone.
-            let generic = !name.ends_with(" bulk");
-            check(ir.contains("wgmma.fence") && ir.contains("fence.proxy.async") == generic, "the chain's fences");
+            // A product fences only what the generic proxy wrote of its
+            // operands before it: a ring filled in bulk is the async proxy's,
+            // whoever stores a tile into a slot afterwards; a ring filled by
+            // chunks fences every product.
+            let chunk_fills = !name.contains(" bulk");
+            let chain = "asm sideeffect \"fence.proxy.async.shared::cta;\\0Awgmma.fence";
+            check(ir.contains(chain) == chunk_fills, "the chain's proxy fence");
+            check(ir.contains("asm sideeffect \"wgmma.fence") == !chunk_fills, "an unfenced chain");
+            check(ir.contains("wgmma.fence"), "no warpgroup fence");
             let in_flight =
                 prog.walk().any(|(_, s)| matches!(s, crate::ir::Stmt::Pipeline(p) if p.schedule.stages() >= 3));
             check(ir.contains("@llvm.nvvm.wgmma.wait_group") == in_flight, "the template's wait");

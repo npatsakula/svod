@@ -3,7 +3,7 @@
 //! index; every statement's instructions are listed in program order, so no
 //! toposort decides anything.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use smallvec::smallvec;
@@ -205,6 +205,9 @@ struct Emit<'a> {
     /// The block being emitted holds a [`Sync::WaitProducts`]: its warpgroup
     /// products issue without waiting, that statement is their wait.
     async_products: bool,
+    /// The products whose shared operands the generic proxy wrote last
+    /// ([`crate::lower::sync::proxy_fences`]).
+    fenced: HashSet<ValId>,
     /// Whether the loop being emitted holds a product, innermost last: the
     /// ranges opened over one that does are the schedule's own decision to
     /// stay rolled, carried to the renderer ([`Marks::rolled`]).
@@ -295,6 +298,9 @@ impl<'a> Emit<'a> {
         for id in 0..prog.scalars.len() {
             reads_row(prog, ScalarId(id as u32), &mut row_dep);
         }
+        // Decided once over the laid program: a product's fence follows what
+        // the generic proxy wrote of its operands before it.
+        let fenced = crate::lower::sync::proxy_fences(prog);
         Self {
             prog,
             index,
@@ -327,6 +333,7 @@ impl<'a> Emit<'a> {
             blocks: [None, None, None],
             scope: Scope::Block,
             async_products: false,
+            fenced,
             rolling: vec![],
             range_id: 0,
             reg_slot: 0,
