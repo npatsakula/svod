@@ -114,10 +114,28 @@ fn a_program_without_the_constructor_is_not_armed() {
 #[test]
 fn the_handshake_gives_up_at_its_deadline() {
     let bound = worker_listener().expect("a worker socket");
+    let mut hanging = Command::new("sleep").arg("5").spawn().expect("a program that hangs before it connects");
     let started = Instant::now();
-    let error = accept_worker(&bound.listener, started + Duration::from_millis(80)).expect_err("nothing connects");
+    let error = accept_worker(&bound.listener, started + Duration::from_millis(80), &mut hanging)
+        .expect_err("nothing connects");
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
     assert!(started.elapsed() >= Duration::from_millis(80), "gave up early");
+    hanging.kill().expect("end the hanging program");
+    hanging.wait().expect("reap it");
+}
+
+#[cfg(unix)]
+/// A worker that exits before it connects — one killed at `exec` — is reported
+/// at once with its status, not left to the deadline.
+#[test]
+fn a_worker_that_exits_before_it_connects_is_reported_at_once() {
+    let bound = worker_listener().expect("a worker socket");
+    let mut exited = Command::new("sh").args(["-c", "exit 3"]).spawn().expect("a program that exits at once");
+    let started = Instant::now();
+    let error = accept_worker(&bound.listener, started + Duration::from_secs(5), &mut exited).expect_err("it exited");
+    assert!(error.to_string().contains("exit status: 3"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(2), "reported at its exit, not at the deadline");
+    exited.wait().expect("reap it");
 }
 
 #[cfg(unix)]

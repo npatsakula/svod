@@ -663,10 +663,13 @@ mod started {
 
     /// The worker's connection, or an error once `deadline` passes: the program
     /// started could be one whose other constructors hang, so the handshake is
-    /// never waited on without a bound.
+    /// never waited on without a bound. A worker that exits first is reported
+    /// at once, with its status, not at the deadline: a program file
+    /// overwritten in place is signed no more, and macOS kills it at `exec`.
     pub(super) fn accept_worker(
         listener: &std::os::unix::net::UnixListener,
         deadline: Instant,
+        child: &mut Child,
     ) -> std::io::Result<std::os::unix::net::UnixStream> {
         listener.set_nonblocking(true)?;
         loop {
@@ -677,6 +680,9 @@ mod started {
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(error) => return Err(error),
+            }
+            if let Some(status) = child.try_wait()? {
+                return Err(std::io::Error::other(format!("the worker exited with {status} before it connected")));
             }
             if Instant::now() >= deadline {
                 return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the worker did not connect"));
@@ -738,7 +744,7 @@ mod started {
         command.env(WORKER_SOCKET_ENV, socket).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::inherit());
         let mut child =
             command.spawn().map_err(|source| BeamWorker::SpawnWorker { source, path: exe.display().to_string() })?;
-        let connected = accept_worker(&bound.listener, Instant::now() + accept_timeout);
+        let connected = accept_worker(&bound.listener, Instant::now() + accept_timeout, &mut child);
         // Connected or not, the slot stops listening here.
         drop(bound);
         let handshake = connected
