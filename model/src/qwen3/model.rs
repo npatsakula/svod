@@ -110,7 +110,7 @@ pub struct Packing<'a> {
 }
 
 impl Qwen3Model {
-    /// Fails when the rope tables cannot be realized on the default device.
+    /// Fails on a `head_dim` below 2 or odd, and when the rope tables cannot be realized on the default device.
     pub fn empty(config: Qwen3Config) -> Result<Self> {
         let dtype = config.dtype.clone();
         let embeddings = crate::init::embedding(config.vocab_size, config.hidden_size, dtype.clone());
@@ -181,7 +181,8 @@ impl Qwen3Model {
     }
 
     /// [`Self::forward_packed`] at the tokens `at` `(B, S)` alone, `(B, S, D)`:
-    /// the last layer projects and transforms only those.
+    /// the last layer runs [`Qwen3DecoderLayer`]'s `forward_at`, so every token
+    /// is attended to and only those are transformed.
     pub fn forward_packed_at(&self, input_ids: &Tensor, packing: &Packing, at: &Tensor) -> Result<Tensor> {
         let rope = self.rope_at(packing.positions)?;
         self.stack(input_ids, &rope, Some(packing.seg_start), Some(at))

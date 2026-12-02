@@ -170,7 +170,13 @@ pub fn linear(x: &Tensor, w: &Tensor, opts: Linear) -> Result<Tensor> {
         false => cfgs,
     };
     if let Some(r) = opts.rope.filter(|_| rope.is_none() || cfgs.is_empty()) {
-        tracing::debug!(target: super::PLAN, op = OP, "graph rotation: no tile turns");
+        // `rope` is `None` when its tables were refused (`tables` above), `cfgs` empty when no tile carries the turn.
+        let why = if rope.is_none() {
+            "tables off the stream dtype, or by token under a bound batch"
+        } else {
+            "no tile turns"
+        };
+        tracing::debug!(target: super::PLAN, op = OP, "graph rotation: {why}");
         let y = linear(x, w, Linear { rope: None, into: None, ..opts })?;
         let y = turned(&y, r).context(GraphSnafu { op: OP })?;
         return match opts.into {

@@ -26,6 +26,7 @@ pub struct Qwen3Embedding {
 }
 
 impl Qwen3Embedding {
+    /// Fails as [`Qwen3Model::empty`] does.
     pub fn empty(config: Qwen3Config) -> Result<Self> {
         Ok(Self { model: Qwen3Model::empty(config)?, normalize: true })
     }

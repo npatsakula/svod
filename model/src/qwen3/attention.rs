@@ -3,14 +3,15 @@
 //!
 //! The checkpoint's `q_proj`/`k_proj`/`v_proj` read the same input, so they are
 //! stacked into one `[(H + 2·Hkv)·Dh, D]` weight at load; the state dict keeps
-//! the published three-key layout. The single GEMM norms and rotates `q` and
-//! `k` as it stores them and attention reads the three in place; heads are
-//! sequence-major, `[B, L, H, Dh]`, so the head merge is a plain reshape.
+//! the published three-key layout. One dtype and one `eps` permitting, the
+//! single GEMM norms and rotates `q` and `k` as it stores them and attention
+//! reads the three in place; the graph does both after the GEMM otherwise.
+//! Heads are sequence-major, `[B, L, H, Dh]`, so the head merge is a plain reshape.
 
 use svod_ir::SInt;
 use svod_tensor::Tensor;
 use svod_tensor::nn::{Layer, Module, RmsNorm, StateDict, get_tensor, prefixed};
-use svod_tk::ops::{self, Attn, Qkv, Rotary};
+use svod_tk::ops::{self, Attn, Rotary};
 
 use crate::init::fan_in_uniform;
 
@@ -105,12 +106,19 @@ impl Qwen3Attention {
         Ok(ops::linear(&attn, &self.o_proj_weight, ops::Linear { residual: Some(&residual), ..Default::default() })?)
     }
 
-    /// The heads' mixed values before `o_proj`, `(B, L, H·Dh)`.
+    /// The heads' mixed values before `o_proj`, `(B, L, H·Dh)`: the GEMM norms
+    /// and rotates as it stores where the norm weights, the rope tables and
+    /// the stream share a dtype and one `eps` (a tile that cannot carry the
+    /// norm rotates on the graph inside `ops::linear`); the graph does both
+    /// after the GEMM otherwise.
     fn mix(&self, x: &Tensor, rope: &(Tensor, Tensor), seg_start: Option<&Tensor>) -> Result<Tensor> {
         let (b, l) = (x.dim(0)?, x.dim(1)?);
         let opts = Attn { causal: true, seg_start, ..Attn::default() };
-        let attn = if self.q_norm.eps == self.k_norm.eps {
-            let (heads, norm) = (self.num_heads + self.num_kv_heads, Some((&self.head_norm, self.q_norm.eps)));
+        let (q_norm, k_norm) = (&self.q_norm, &self.k_norm);
+        let carried = q_norm.eps == k_norm.eps
+            && [&q_norm.weight, &k_norm.weight, &rope.0, &rope.1].iter().all(|t| t.dtype() == x.dtype());
+        let attn = if carried {
+            let (heads, norm) = (self.num_heads + self.num_kv_heads, Some((&self.head_norm, q_norm.eps)));
             let rope = Rotary { cos: &rope.0, sin: &rope.1, heads, head_dim: self.head_dim, norm };
             let qkv = ops::linear(x, &self.qkv_weight, ops::Linear { rope: Some(rope), ..Default::default() })?;
             ops::attention_packed(&qkv, self.num_heads, self.num_kv_heads, opts)?
@@ -122,27 +130,12 @@ impl Qwen3Attention {
         Ok(attn.try_reshape([b, l, SInt::Const(self.num_heads * self.head_dim)])?)
     }
 
-    /// The fused GEMM output `[B, L, (H + 2·Hkv)·Dh]` → the three sequence-major
-    /// head tensors attention consumes: `q`/`k` normed over `Dh`, then rotated.
-    ///
-    /// `ops::heads` shares one `eps` and rejects norm weights or rope tables
-    /// off `qkv`'s dtype (which the graph accepts), so those take the split /
-    /// norm / rope graph here.
+    /// The plain GEMM output `[B, L, (H + 2·Hkv)·Dh]` → the three sequence-major
+    /// head tensors attention consumes: split, `q`/`k` normed over `Dh` on the
+    /// graph, then rotated — the graph takes the dtypes and the two `eps` as
+    /// they are.
     fn prologue(&self, qkv: &Tensor, (cos, sin): &(Tensor, Tensor)) -> Result<(Tensor, Tensor, Tensor)> {
         let (q_norm, k_norm) = (&self.q_norm, &self.k_norm);
-        let one_dtype = [&q_norm.weight, &k_norm.weight, cos, sin].iter().all(|t| t.dtype() == qkv.dtype());
-        if one_dtype && q_norm.eps == k_norm.eps {
-            let split = Qkv {
-                heads: self.num_heads,
-                kv_heads: self.num_kv_heads,
-                head_dim: self.head_dim,
-                q_norm: Some(&q_norm.weight),
-                k_norm: Some(&k_norm.weight),
-                eps: q_norm.eps,
-                rope: Some((cos, sin)),
-            };
-            return Ok(ops::heads(qkv, split)?);
-        }
         let (b, l) = (qkv.dim(0)?, qkv.dim(1)?);
         let parts = qkv.split(&self.qkv_rows(), -1)?;
         let heads = |p: &Tensor, h: usize| -> Result<Tensor> {

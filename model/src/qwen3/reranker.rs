@@ -41,6 +41,7 @@ pub struct Qwen3Reranker {
 }
 
 impl Qwen3Reranker {
+    /// Fails as [`Qwen3Model::empty`] does.
     pub fn empty(config: Qwen3Config) -> Result<Self> {
         let model = Qwen3Model::empty(config)?;
         let hidden = model.config.hidden_size;

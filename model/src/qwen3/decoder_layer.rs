@@ -65,7 +65,8 @@ impl Qwen3DecoderLayer {
     }
 
     /// [`Self::forward_packed`] for the tokens at `at` `(B, S)` alone,
-    /// `(B, S, D)`: what a stack's last layer owes a pooled output.
+    /// `(B, S, D)`: every token is attended to ([`Qwen3Attention::forward_at`]),
+    /// only those are projected and fed forward.
     pub(crate) fn forward_at(
         &self,
         x: &Tensor,
