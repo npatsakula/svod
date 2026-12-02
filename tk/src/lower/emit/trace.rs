@@ -104,18 +104,22 @@ impl Emit<'_> {
     }
 
     /// `now` less what `slot` holds, and one hit, added to `row`'s word of this warp.
+    /// The address is listed in the stamp's branch: of the parameter and the
+    /// entry's `warp`, so every branch reaches its inputs, and a register
+    /// only where a stamp runs.
     fn charged(&mut self, slot: i64, row: u32, now: Arc<UOp>) -> Vec<Arc<UOp>> {
         let tag = self.next_tag();
         let was = load_at(&self.slot(slot), tag);
         let hit = UOp::const_(DType::Int64, ConstValue::Int(COUNT));
         let word = now.try_sub(&was).expect("elapsed").try_add(&hit).expect("word");
         let words = self.trace.as_ref().expect("a trace").words.clone();
-        let warp = add(&self.warp, &c32(i64::from(row) * i64::from(self.prog.warps)));
-        let at = self.access(&words, &warp, 1);
+        // A tag a stamp: unrolled copies stamp one row in sibling branches, each needing its own.
+        let tag = self.next_tag();
+        let warp =
+            add(&self.warp, &c32(i64::from(row) * i64::from(self.prog.warps))).rtag(Some(smallvec![tag as usize]));
+        let at = crate::index::access(&words, &warp, 1);
         let add = red_add(&at, &word);
-        // The address is one node for every stamp of the row: listed where they all reach it.
-        self.hoist(add.op().sources()[0].clone());
-        vec![now, was, word, add]
+        vec![now, was, word, warp, at, add.op().sources()[0].clone(), add]
     }
 
     fn gated(&mut self, us: impl FnOnce(&mut Self) -> Vec<Arc<UOp>>) {

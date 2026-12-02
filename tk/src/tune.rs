@@ -1258,6 +1258,7 @@ pub fn trace(candidate: Candidate, runs: usize) -> Result<Vec<(Candidate, Report
             lowered.map_err(|source| launch::Error::Lower { name, source: Box::new(source) }).context(LaunchSnafu)?;
         let words = pool.buffers(&t.prog.params).pop().expect("the trace parameter");
         let (mut plan, vars) = scratch_plan(t.prog.clone(), &t.lowering, &pool)?;
+        tracing::debug!(target: crate::ops::PLAN, program, resources = ?resources(&plan), "traced");
         let vars: Vec<(&str, i64)> = vars.iter().map(|(n, v)| (n.as_str(), *v)).collect();
         let elems = t.prog.params.last().expect("the trace parameter").elems;
         let (mut buffer, mut bytes, zeros) =
