@@ -389,8 +389,9 @@ pub fn clock64() -> Arc<UOp> {
 
 /// `red.global.add.u64 [at], value`: `value` added to the word at the global
 /// `at`, atomically and returning nothing, so the thread does not wait for the
-/// memory. `at` is typed global, so the operand is a global address by
-/// construction rather than an identity-mapped generic one. The `~{memory}`
+/// memory. `at` is typed global, and its address reaches the operand through
+/// the one conversion a `"l"` operand needs (`cvta.to.global`), not a generic
+/// pointer assumed to lie in the global window. The `~{memory}`
 /// clobber is load-bearing: the asm writes the word at `$0`, memory LLVM
 /// can only learn of through the clobber — without it a load of that word
 /// may move above the reduction.

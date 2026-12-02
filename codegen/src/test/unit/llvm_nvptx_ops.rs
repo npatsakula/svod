@@ -515,7 +515,9 @@ fn nvptx_clock64_reads_the_cycle_counter_once_a_stamp_and_a_reduction_adds_it() 
         for needle in ["%clock64", "red.global.add.u64"] {
             assert!(ptx.contains(needle), "missing {needle}:\n{ptx}");
         }
-        assert!(!ptx.contains("cvta.to.global"), "a global address needs no conversion:\n{ptx}");
+        // A typed global pointer reaches the `"l"` operand through the one conversion
+        // it needs, a global-space address into a generic one.
+        assert_eq!(ptx.matches("cvta.to.global").count(), 1, "the global address's one conversion:\n{ptx}");
     }
 }
 
