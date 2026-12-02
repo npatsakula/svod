@@ -846,6 +846,8 @@ mod started {
         workers: Vec<SpawnedWorker>,
         max_tasks_per_child: usize,
         timeout: Duration,
+        /// `BEAM_DEBUG`: a dropped candidate is said on stderr.
+        debug: bool,
     }
 
     impl Pool {
@@ -858,6 +860,7 @@ mod started {
             }
             Ok(Self {
                 max_tasks_per_child: init.beam.max_tasks_per_child.max(1),
+                debug: std::env::var_os("BEAM_DEBUG").is_some(),
                 timeout,
                 workers,
                 init,
@@ -925,7 +928,7 @@ mod started {
                             None => write_frame(&mut self.workers[slot].input, &job),
                         };
                         if let Err(error) = sent {
-                            if std::env::var_os("BEAM_DEBUG").is_some() {
+                            if self.debug {
                                 eprintln!("[BEAM drop] worker_io: {error}");
                             }
                             unreplaced = self.replace(slot);
@@ -962,14 +965,17 @@ mod started {
                             }
                         }
                         SlotOutcome::Failed(error) => {
-                            let failed = self.workers[slot].busy.take();
-                            if failed.is_some() {
+                            // Progress is a job ended; a worker lost with no job
+                            // costs a spawn and the pass's sleep, never a busy
+                            // loop of starts.
+                            let lost = self.workers[slot].busy.take().is_some();
+                            progress |= lost;
+                            if lost {
                                 finished += 1;
                             }
-                            progress = true;
                             unreplaced = self.replace(slot);
                             if let Some(error) = error
-                                && std::env::var_os("BEAM_DEBUG").is_some()
+                                && self.debug
                             {
                                 eprintln!("[BEAM drop] worker_io: {error}");
                             }
@@ -979,7 +985,7 @@ mod started {
                             let task = self.workers[slot].busy.take().expect("timeout implies a busy task");
                             finished += 1;
                             progress = true;
-                            if std::env::var_os("BEAM_DEBUG").is_some() {
+                            if self.debug {
                                 eprintln!("[BEAM drop] worker_timeout candidate={}", task.index);
                             }
                             unreplaced = self.replace(slot);
