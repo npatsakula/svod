@@ -240,7 +240,11 @@ fn a_bulk_store_under_a_branch_shares_its_election_with_a_later_one() {
         k.flush(out, staged);
     });
     let ir = render(prog, &Lowering { core: Core::Group, ..Lowering::new(&declared(target)) });
-    assert_eq!(ir.matches("@llvm.nvvm.cp.async.bulk.tensor.s2g.tile.2d(").count(), 3, "a declaration and two stores");
+    assert_eq!(
+        ir.matches("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [$0, {$1, $2}], [$3];").count(),
+        2,
+        "two stores"
+    );
     built(svod_runtime::cuda::compile_ir_to_ptx(&ir, arch), NO_NVPTX).unwrap_or_else(|e| panic!("{e}"));
 }
 
@@ -407,7 +411,10 @@ fn every_family_lowers_keeps_its_numbers_and_compiles(target: Target, facts: Fac
         if name.starts_with("group attention") {
             let (bulk, bias) = (name.contains(" bulk"), name.ends_with(" bias"));
             check(ir.contains("wgmma.mma_async.sync.aligned.m64n"), "no warpgroup product");
-            check(ir.contains("@llvm.nvvm.cp.async.bulk.tensor.g2s.tile.2d(") == bulk, "the bulk fill");
+            check(
+                ir.contains("cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes") == bulk,
+                "the bulk fill",
+            );
             // Filled in bulk alone, the ring is the async proxy's: no proxy
             // fence before a product; and two warpgroups leave its slots
             // rather than meet at a block barrier each trip.
@@ -439,14 +446,17 @@ fn every_family_lowers_keeps_its_numbers_and_compiles(target: Target, facts: Fac
             // A ring filled in bulk moves both operands by tensor map, on
             // its slots' barriers, and no thread copies a chunk.
             let bulk = name.contains(" bulk");
-            check(ir.contains("@llvm.nvvm.cp.async.bulk.tensor.g2s.tile.2d(") == bulk, "the bulk copies");
+            check(
+                ir.contains("cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes") == bulk,
+                "the bulk copies",
+            );
             check(ir.contains("mbarrier.try_wait.parity") == bulk, "the slot barriers");
             check(ir.contains("@llvm.nvvm.cp.async.cg.shared.global") != bulk, "the threads' chunks");
             // A tile stored in bulk leaves by the output's tensor map, the
             // thread waiting for its copies.
             let maps = 2 * usize::from(bulk) + usize::from(flushed);
             check(ir.matches("\"nvvm.grid_constant\"").count() == maps, "a tensor map an operand, and the output");
-            check(ir.contains("@llvm.nvvm.cp.async.bulk.tensor.s2g.tile.2d(") == flushed, "the bulk store");
+            check(ir.contains("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group") == flushed, "the bulk store");
             check(ir.contains("cp.async.bulk.wait_group 0;") == flushed, "the bulk store's wait");
         }
 

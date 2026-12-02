@@ -8,11 +8,11 @@
 use std::sync::Arc;
 
 use smallvec::smallvec;
-use svod_dtype::{DType, ScalarDType};
+use svod_dtype::{AddrSpace, DType, ScalarDType};
 use svod_ir::{BinaryOp, Op, UnaryOp, prelude::*};
 
 use crate::common::{shaped_dtype, value_width};
-use crate::llvm::common::gpu::{AXIS_LETTERS, parse_special_axis, render_define_local};
+use crate::llvm::common::gpu::{AXIS_LETTERS, parse_special_axis, render_define_local, specific_ptr};
 use crate::llvm::common::{LlvmTarget, RenderContext, ldt};
 use crate::llvm::cpu;
 use crate::llvm::nvptx::wmma;
@@ -215,6 +215,16 @@ fn render_barrier(kernel: &mut Vec<String>) -> Option<()> {
 }
 
 // ── Warp-level builders (typed CUSTOM nodes) ──────────────────────────────
+
+/// The 32-bit shared-window address of a shared pointer: what an inline-asm
+/// `mbarrier` or TMA operand takes.
+pub fn shared_address(ptr: &Arc<UOp>) -> Arc<UOp> {
+    UOp::custom(
+        smallvec![specific_ptr(ptr, AddrSpace::Local)],
+        "ptrtoint ptr addrspace(3) {0} to i32".to_string(),
+        DType::Int32,
+    )
+}
 
 /// The lane-selection mode of a `shfl.sync.*.b32` warp shuffle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

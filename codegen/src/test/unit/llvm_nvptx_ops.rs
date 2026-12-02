@@ -4,6 +4,7 @@ use svod_ir::{BarrierFence, TensorMapSwizzle, UOp};
 use super::*;
 use crate::Renderer;
 use crate::llvm::LlvmTextRenderer;
+use crate::llvm::nvptx::smem::{bulk_tensor_load, mbarrier_arrive_expect, mbarrier_init, mbarrier_wait};
 
 pub(crate) const SM75: CudaArch = CudaArch { major: 7, minor: 5 };
 pub(crate) const SM86: CudaArch = CudaArch { major: 8, minor: 6 };
@@ -130,53 +131,38 @@ fn nvptx_emits_kernel_abi_datalayout_and_launch_bound() {
     }
 }
 
-/// One thread TMA-loads the 16x8 f32 box at (16, 8) of the map over slot 0
-/// into shared memory, completing on an mbarrier, waited on by every lane.
-const TMA_LOAD: &str = "declare void @llvm.nvvm.mbarrier.init.shared(ptr addrspace(3), i32)
-declare i64 @llvm.nvvm.mbarrier.arrive.expect.tx.scope.cta.space.cta(ptr addrspace(3), i32)
-declare void @llvm.nvvm.cp.async.bulk.tensor.g2s.tile.2d(ptr addrspace(7), ptr addrspace(3), ptr, i32, i32, i16, i64, i1, i1, i32)
-declare i1 @llvm.nvvm.mbarrier.try.wait.parity.scope.cta.space.cta(ptr addrspace(3), i32)
-call void @llvm.nvvm.mbarrier.init.shared(ptr addrspace(3) {1}, i32 1)
-%tma.state = call i64 @llvm.nvvm.mbarrier.arrive.expect.tx.scope.cta.space.cta(ptr addrspace(3) {1}, i32 512)
-%tma.dst = addrspacecast ptr addrspace(3) {0} to ptr addrspace(7)
-call void @llvm.nvvm.cp.async.bulk.tensor.g2s.tile.2d(ptr addrspace(7) %tma.dst, ptr addrspace(3) {1}, ptr {2}, i32 16, i32 8, i16 0, i64 0, i1 0, i1 0, i32 0)
-br label %tma.wait
-tma.wait:
-%tma.done = call i1 @llvm.nvvm.mbarrier.try.wait.parity.scope.cta.space.cta(ptr addrspace(3) {1}, i32 0)
-br i1 %tma.done, label %tma.ready, label %tma.wait
-tma.ready:";
-
 /// `out[lane] = box[lane]`, the box loaded through a tensor-map PARAM in
-/// slot 1 over the f32 storage in slot 0, which the load keeps as a source.
+/// slot 1 over the f32 storage in slot 0, which the load keeps as a source:
+/// the slot barrier its copy completes on is initialized, arrived at with
+/// the box's bytes and waited on by parity, each through its builder.
 fn tma_kernel() -> Arc<UOp> {
-    use crate::llvm::common::gpu::specific_ptr;
     let map = svod_ir::TensorMap::new(0, ScalarDType::Float32, [64, 32], [16, 8], TensorMapSwizzle::None).unwrap();
     let tile = UOp::buffer(0, 128, DType::Float32, AddrSpace::Local, None);
     let barrier = UOp::buffer(1, 1, DType::Int64, AddrSpace::Local, None);
-    let first = |buffer: &Arc<UOp>| {
-        let at = UOp::index().buffer(buffer.clone()).indices(vec![UOp::native_const(0i32)]).call().unwrap();
-        specific_ptr(&at, AddrSpace::Local)
-    };
-    let load = UOp::custom(
-        smallvec::smallvec![
-            first(&tile),
-            first(&barrier),
-            UOp::tensor_map_param(1, map),
-            UOp::param(0, 64 * 32, DType::Float32, None)
-        ],
-        TMA_LOAD.to_string(),
-        DType::Void,
+    let first =
+        |buffer: &Arc<UOp>| UOp::index().buffer(buffer.clone()).indices(vec![UOp::native_const(0i32)]).call().unwrap();
+    let barrier = barrier.after(smallvec::smallvec![mbarrier_init(&first(&barrier), 1)]);
+    let barrier = barrier.after(smallvec::smallvec![mbarrier_arrive_expect(&first(&barrier), 16 * 8 * 4)]);
+    let at = [UOp::native_const(16i32), UOp::native_const(8i32)];
+    let load = bulk_tensor_load(
+        &first(&tile),
+        &first(&barrier),
+        &UOp::tensor_map_param(1, map),
+        [&at[0], &at[1]],
+        &UOp::param(0, 64 * 32, DType::Float32, None),
     );
     let lane = UOp::special(UOp::native_const(128i32), "lidx0".to_string());
-    let loaded = tile.after(smallvec::smallvec![load]);
+    let wait = mbarrier_wait(&first(&barrier), &UOp::native_const(0i32));
+    let loaded = tile.after(smallvec::smallvec![load]).after(smallvec::smallvec![wait]);
     let value = UOp::load().index(UOp::index().buffer(loaded).indices(vec![lane.clone()]).call().unwrap()).call();
     UOp::sink(vec![indexed(2, DType::Float32, lane).store(value)])
 }
 
 /// A tensor-map PARAM is a `byval` `[128 x i8]` that `nvvm.grid_constant`
 /// keeps in the parameter space: its PTX is a 64-aligned 128-byte `.param`
-/// whose own address feeds the TMA copy, never a copy in a local depot (whose
-/// generic address TMA faults on).
+/// whose own address feeds the TMA copy — the asm's `l` operand, converted
+/// with `cvta.param.u64` — never a copy in a local depot (whose generic
+/// address TMA faults on).
 #[test]
 fn nvptx_tensor_map_param_stays_in_the_param_space() {
     let hopper = CudaArch::from_compute_capability(9, 0);

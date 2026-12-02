@@ -1,10 +1,10 @@
-//! Warpgroup matrix products for NVPTX (`wgmma.mma_async`, sm_90a): the one
-//! place that writes PTX by hand. LLVM 22 exposes the warpgroup fence, commit
-//! and wait as intrinsics but no `mma_async` form, so a product is an inline
-//! `asm` block holding a whole K chain between its fence and its wait: the
-//! accumulator registers are tied in and out of the one statement, so
-//! nothing the compiler schedules can touch them while the core still owns
-//! them (ptxas would otherwise serialize the chain and warn).
+//! Warpgroup matrix products for NVPTX (`wgmma.mma_async`, sm_90a): PTX
+//! written by hand, as the TMA copies of `smem` are. LLVM 22 exposes the
+//! warpgroup fence, commit and wait as intrinsics but no `mma_async` form,
+//! so a product is an inline `asm` block holding a whole K chain between its
+//! fence and its wait: the accumulator registers are tied in and out of the
+//! one statement, so nothing the compiler schedules can touch them while the
+//! core still owns them (ptxas would otherwise serialize the chain and warn).
 //!
 //! The core reads shared memory through the async proxy, so a chain opens
 //! with `fence.proxy.async` over what the generic proxy stored there.
@@ -18,10 +18,10 @@
 use std::sync::Arc;
 
 use smallvec::smallvec;
-use svod_dtype::{AddrSpace, DType, ScalarDType};
+use svod_dtype::{DType, ScalarDType};
 use svod_ir::{WmmaMetadata, prelude::*};
 
-use crate::llvm::common::gpu::{specific_ptr, wmma_operand_dtype};
+use crate::llvm::common::gpu::wmma_operand_dtype;
 use crate::llvm::common::{RenderContext, ldt};
 use crate::llvm::nvptx::wmma::{Wire, join_fragment, split_fragment};
 
@@ -112,14 +112,8 @@ fn void_call(intrinsic: &str, args: &str, params: &str) -> Arc<UOp> {
     )
 }
 
-/// The 32-bit shared-window address of a shared pointer.
-pub fn shared_address(ptr: &Arc<UOp>) -> Arc<UOp> {
-    UOp::custom(
-        smallvec![specific_ptr(ptr, AddrSpace::Local)],
-        "ptrtoint ptr addrspace(3) {0} to i32".to_string(),
-        DType::Int32,
-    )
-}
+/// The 32-bit shared-window address a descriptor is built over.
+pub use crate::llvm::nvptx::ops::shared_address;
 
 /// The matrix descriptor of a shared operand at the 32-bit shared
 /// `address`: its 16-byte units in bits 0–13, the leading byte offset in

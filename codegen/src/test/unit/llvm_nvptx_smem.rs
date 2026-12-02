@@ -284,7 +284,7 @@ fn ld_global_cg_16_loads_four_words_at_l2() {
 
 /// A slot barrier end to end on Hopper: initialized, arrived at with the
 /// bytes its fill moves, and waited for by parity in one retry loop, each on
-/// the barrier object's shared address.
+/// the barrier object's shared address, each an instruction written by hand.
 #[test]
 fn a_slot_barrier_compiles_to_ptx() {
     let l = lane();
@@ -300,24 +300,74 @@ fn a_slot_barrier_compiles_to_ptx() {
 
     let rendered = render_nvptx_linearized(&sink, SM90, "nvptx_slot_barrier");
     for needle in [
-        "call void @llvm.nvvm.mbarrier.init.shared(ptr addrspace(3) %",
-        ", i32 1)",
-        "call i64 @llvm.nvvm.mbarrier.arrive.expect.tx.scope.cta.space.cta(ptr addrspace(3) %",
-        ", i32 4096)",
+        "call void asm sideeffect \"mbarrier.init.shared::cta.b64 [$0], 1;\", \"r,~{memory}\"(i32 %",
+        "call void asm sideeffect \"mbarrier.arrive.expect_tx.shared::cta.b64 _, [$0], 4096;\", \"r,~{memory}\"(i32 %",
         "WAIT: mbarrier.try_wait.parity.shared::cta.b64 p, [$0], $1;\\0A@!p bra WAIT;",
         "\"r,r,~{memory}\"(i32 %",
     ] {
         assert!(rendered.code.contains(needle), "missing {needle}:\n{}", rendered.code);
     }
+    assert!(!rendered.code.contains("@llvm.nvvm.mbarrier."), "an mbarrier is inline asm:\n{}", rendered.code);
     let Some(ptx) = assert_ptx_compiles(&rendered.code, SM90) else { return };
     for needle in [
-        "mbarrier.init.shared.b64",
-        "mbarrier.arrive.expect_tx.shared.b64",
+        "mbarrier.init.shared::cta.b64",
+        "mbarrier.arrive.expect_tx.shared::cta.b64",
         "mbarrier.try_wait.parity.shared::cta.b64",
         "bra WAIT",
     ] {
         assert!(ptx.contains(needle), "missing {needle}:\n{ptx}");
     }
+}
+
+/// One lane fills a shared tile in bulk through a tensor map: the slot
+/// barrier initialized, arrived at with the bytes the copy moves, the copy
+/// on its own shared address and the map's parameter address, and every
+/// lane waiting on the barrier before reading the tile.
+#[test]
+fn a_bulk_fill_compiles_to_ptx() {
+    let l = lane();
+    let tile = UOp::buffer(0, 256, DType::BFloat16, AddrSpace::Local, None);
+    let bars = UOp::buffer(1, 4, DType::UInt64, AddrSpace::Local, None);
+    let map = svod_ir::TensorMap::new(
+        0,
+        svod_dtype::ScalarDType::BFloat16,
+        [16, 16],
+        [16, 16],
+        svod_ir::TensorMapSwizzle::None,
+    );
+    let map = UOp::tensor_map_param(1, map.unwrap());
+    let buffer = UOp::param(0, 256, DType::BFloat16, None);
+    let (zero, slot) = (UOp::native_const(0i32), UOp::native_const(1i32));
+    let init = mbarrier_init(&shared_at(&bars, slot.clone()), 1);
+    let arrive = mbarrier_arrive_expect(&shared_at(&bars.after(smallvec![init]), slot.clone()), 512);
+    let bars = bars.after(smallvec![arrive]);
+    let copy = bulk_tensor_load(
+        &shared_at(&tile, zero.clone()),
+        &shared_at(&bars, slot.clone()),
+        &map,
+        [&zero, &zero],
+        &buffer,
+    );
+    let wait = mbarrier_wait(&shared_at(&bars.after(smallvec![copy]), slot), &zero);
+    let value = UOp::load().index(shared_at(&tile.after(smallvec![wait]), zero)).call();
+    let sink = UOp::sink(vec![global_at(2, DType::BFloat16, l).store(value)]);
+
+    let rendered = render_nvptx_linearized(&sink, SM90, "nvptx_bulk_fill");
+    let copy = "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes \
+                [$0], [$1, {$2, $3}], [$4];\", \"r,l,r,r,r,~{memory}\"(i32 %";
+    assert!(rendered.code.contains(copy), "missing {copy}:\n{}", rendered.code);
+    assert!(
+        !rendered.code.contains("addrspace(7)"),
+        "the destination is the block's own shared address:\n{}",
+        rendered.code
+    );
+    assert!(!rendered.code.contains("@llvm.nvvm.cp.async.bulk"), "a bulk copy is inline asm:\n{}", rendered.code);
+    let Some(ptx) = assert_ptx_compiles(&rendered.code, SM90) else { return };
+    for needle in ["cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes", "cvta.param.u64"]
+    {
+        assert!(ptx.contains(needle), "missing {needle}:\n{ptx}");
+    }
+    assert!(!ptx.contains("__local_depot"), "the map stays in the parameter space:\n{ptx}");
 }
 
 /// One lane stores a shared tile through a tensor map in bulk: the fence
@@ -344,13 +394,15 @@ fn a_bulk_store_compiles_to_ptx() {
     let rendered = render_nvptx_linearized(&sink, SM90, "nvptx_bulk_store");
     for needle in [
         "fence.proxy.async.shared::cta;",
-        "call void @llvm.nvvm.cp.async.bulk.tensor.s2g.tile.2d(ptr addrspace(3) %",
+        "call void asm sideeffect \"cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [$0, {$1, $2}], [$3];\", \
+         \"l,r,r,r,~{memory}\"(i64 %",
         "cp.async.bulk.commit_group;\\0Acp.async.bulk.wait_group 0;",
     ] {
         assert!(rendered.code.contains(needle), "missing {needle}:\n{}", rendered.code);
     }
     let Some(ptx) = assert_ptx_compiles(&rendered.code, SM90) else { return };
-    for needle in ["cp.async.bulk.tensor.2d.global.shared::cta.tile", "cp.async.bulk.wait_group 0"] {
+    for needle in ["cp.async.bulk.tensor.2d.global.shared::cta.bulk_group", "cp.async.bulk.wait_group 0"] {
         assert!(ptx.contains(needle), "missing {needle}:\n{ptx}");
     }
+    assert!(!ptx.contains("__local_depot"), "the map stays in the parameter space:\n{ptx}");
 }

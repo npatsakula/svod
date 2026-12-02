@@ -742,9 +742,8 @@ fn slot_barriers_emit_on_hopper_alone(target: Target, barriers: bool) {
         crate::lower::emit::emit(&laid, &lowering, params, crate::lower::standalone_device(&lowering)).unwrap();
     let ir = crate::lower::Lowered { program, linear, tile: laid, marks }.text(target).unwrap();
     let needles = [
-        "call void @llvm.nvvm.mbarrier.init.shared(ptr addrspace(3) %",
-        "call i64 @llvm.nvvm.mbarrier.arrive.expect.tx.scope.cta.space.cta(ptr addrspace(3) %",
-        ", i32 4096)",
+        "call void asm sideeffect \"mbarrier.init.shared::cta.b64 [$0], ",
+        "call void asm sideeffect \"mbarrier.arrive.expect_tx.shared::cta.b64 _, [$0], 4096;\", \"r,~{memory}\"(i32 %",
         "mbarrier.try_wait.parity.shared::cta.b64 p, [$0], $1;",
         "mbarrier.arrive.shared::cta.b64 state, [$0];",
     ];
@@ -762,8 +761,9 @@ fn slot_barriers_emit_on_hopper_alone(target: Target, barriers: bool) {
     let ptx = String::from_utf8(ptx).unwrap();
     // One thread initializes and arrives; the barrier is slot 3's object.
     // A barrier its warps leave is made for their count, one arrival each.
-    let inits = ir.lines().filter(|l| l.contains("call void @llvm.nvvm.mbarrier.init.shared("));
-    let counts: Vec<&str> = inits.filter_map(|l| l.trim_end_matches(')').rsplit(", i32 ").next()).collect();
+    let inits = ir.lines().filter(|l| l.contains("mbarrier.init.shared::cta.b64 [$0], "));
+    let counts: Vec<&str> =
+        inits.filter_map(|l| l.split("[$0], ").nth(1).and_then(|count| count.split(';').next())).collect();
     assert_eq!(counts, ["1", warps.to_string().as_str()]);
     assert_eq!(ptx.matches("mbarrier.arrive.expect_tx.shared").count(), 1, "{ptx}");
     assert_eq!(ptx.matches("mbarrier.arrive.shared::cta.b64").count(), 1, "{ptx}");

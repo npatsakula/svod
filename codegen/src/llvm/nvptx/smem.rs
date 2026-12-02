@@ -1,12 +1,17 @@
-//! Shared-memory tile traffic for NVPTX: `cp.async` (asynchronous
-//! global→shared copies, sm_80+) and `ldmatrix` (warp-collective 8x8 b16
-//! fragment loads, sm_75+), as typed `Op::Custom` builders.
+//! Shared-memory tile traffic for NVPTX as typed `Op::Custom` builders:
+//! `cp.async` (sm_80+) and `ldmatrix` (sm_75+), and Hopper's mbarriers and
+//! TMA bulk copies (sm_90).
 //!
 //! Svod pointers stay generic (`ptr`) throughout the body, so every builder
-//! `addrspacecast`s its operands to the `ptr addrspace(3)` / `ptr addrspace(1)`
-//! the intrinsics require; LLVM's address-space inference folds those back onto
-//! the addrspace(3) global / the kernel parameter at `-O3`. Intrinsic names and
-//! signatures verified against clang 22 + ptxas at `sm_86`.
+//! fixes its operands' address spaces; LLVM's address-space inference folds
+//! those back onto the addrspace(3) global / the kernel parameter at `-O3`.
+//! An instruction is an LLVM intrinsic only where CUDA's own headers reach
+//! it through a builtin (`cp.async`, `ldmatrix`, the `cp.async` group waits),
+//! whose forms clang keeps across releases; those are checked per clang by
+//! [`crate::llvm::nvptx::intrinsic_probe`]. The TMA copies and mbarriers are
+//! inline asm pinned to PTX ISA 8.x in CUTLASS's forms — their intrinsics
+//! changed arity or name in three LLVM generations. Verified with clang 22
+//! and 23 + ptxas at sm_86 and sm_90a.
 
 use std::sync::Arc;
 
@@ -16,6 +21,7 @@ use svod_ir::prelude::*;
 
 use crate::llvm::common::gpu::specific_ptr;
 use crate::llvm::common::ldt;
+use crate::llvm::nvptx::ops::shared_address;
 
 /// Cache policy of a `cp.async` copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -118,46 +124,39 @@ pub fn ld_global_cg_16(src_global: &Arc<UOp>) -> [Arc<UOp>; 4] {
     })
 }
 
-/// `mbarrier.init`: the 64-bit barrier object at `bar` (shared memory)
-/// completes a phase once `arrivals` arrivals and every byte they expect
-/// have come in. One thread initializes it; the others see it past a block
-/// barrier. sm_80+; the forms below, sm_90.
+/// `mbarrier.init.shared::cta.b64 [bar], arrivals`: the 64-bit barrier
+/// object at `bar` (shared memory) completes a phase once `arrivals`
+/// arrivals and every byte they expect have come in. One thread
+/// initializes it; the others see it past a block barrier. sm_80+; the
+/// forms below, sm_90. Inline asm, as CUDA's own `__mbarrier_init`.
 pub fn mbarrier_init(bar: &Arc<UOp>, arrivals: u32) -> Arc<UOp> {
     UOp::custom(
-        smallvec![specific_ptr(bar, AddrSpace::Local)],
+        smallvec![shared_address(bar)],
         format!(
-            "declare void @llvm.nvvm.mbarrier.init.shared(ptr addrspace(3), i32)\n\
-             call void @llvm.nvvm.mbarrier.init.shared(ptr addrspace(3) {{0}}, i32 {arrivals})"
+            "call void asm sideeffect \"mbarrier.init.shared::cta.b64 [$0], {arrivals};\", \"r,~{{{{memory}}}}\"(i32 {{0}})"
         ),
         DType::Void,
     )
 }
 
-/// `mbarrier.arrive.expect_tx`: this thread's arrival at `bar`, expecting
-/// `bytes` of bulk copies that name the barrier: the phase completes once
-/// they have landed.
+/// `mbarrier.arrive.expect_tx.shared::cta.b64 _, [bar], bytes`: this
+/// thread's arrival at `bar`, expecting `bytes` of bulk copies that name
+/// the barrier: the phase completes once they have landed.
 pub fn mbarrier_arrive_expect(bar: &Arc<UOp>, bytes: u32) -> Arc<UOp> {
-    let intrinsic = "llvm.nvvm.mbarrier.arrive.expect.tx.scope.cta.space.cta";
     UOp::custom(
-        smallvec![specific_ptr(bar, AddrSpace::Local)],
+        smallvec![shared_address(bar)],
         format!(
-            "declare i64 @{intrinsic}(ptr addrspace(3), i32)\n\
-             call i64 @{intrinsic}(ptr addrspace(3) {{0}}, i32 {bytes})"
+            "call void asm sideeffect \"mbarrier.arrive.expect_tx.shared::cta.b64 _, [$0], {bytes};\", \"r,~{{{{memory}}}}\"(i32 {{0}})"
         ),
-        DType::Int64,
+        DType::Void,
     )
 }
 
 /// `mbarrier.arrive`: this thread's arrival at `bar`, expecting nothing.
 pub fn mbarrier_arrive(bar: &Arc<UOp>) -> Arc<UOp> {
-    let address = UOp::custom(
-        smallvec![specific_ptr(bar, AddrSpace::Local)],
-        "ptrtoint ptr addrspace(3) {0} to i32".to_string(),
-        DType::Int32,
-    );
     let arrive = "{{\\0A.reg .b64 state;\\0Ambarrier.arrive.shared::cta.b64 state, [$0];\\0A}}";
     UOp::custom(
-        smallvec![address],
+        smallvec![shared_address(bar)],
         format!("call void asm sideeffect \"{arrive}\", \"r,~{{{{memory}}}}\"(i32 {{0}})"),
         DType::Void,
     )
@@ -166,34 +165,32 @@ pub fn mbarrier_arrive(bar: &Arc<UOp>) -> Arc<UOp> {
 /// `mbarrier.try_wait.parity` until it succeeds: this thread waits for the
 /// phase of `bar` whose parity is `parity` (an `i32`, 0 or 1; a barrier's
 /// phases alternate from 0). One statement holds the retry loop: the
-/// intrinsic is a single try.
+/// instruction is a single try.
 ///
 /// # Panics
 /// Panics unless `parity` is an `i32` value.
 pub fn mbarrier_wait(bar: &Arc<UOp>, parity: &Arc<UOp>) -> Arc<UOp> {
     assert_eq!(parity.dtype(), DType::Int32, "an mbarrier phase parity is i32");
-    let address = UOp::custom(
-        smallvec![specific_ptr(bar, AddrSpace::Local)],
-        "ptrtoint ptr addrspace(3) {0} to i32".to_string(),
-        DType::Int32,
-    );
     // The braces scope the predicate and the label, so every wait of a
     // kernel may spell them alike; doubled, as CUSTOM placeholders are `{N}`.
     let wait =
         "{{\\0A.reg .pred p;\\0AWAIT: mbarrier.try_wait.parity.shared::cta.b64 p, [$0], $1;\\0A@!p bra WAIT;\\0A}}";
     UOp::custom(
-        smallvec![address, parity.clone()],
+        smallvec![shared_address(bar), parity.clone()],
         format!("call void asm sideeffect \"{wait}\", \"r,r,~{{{{memory}}}}\"(i32 {{0}}, i32 {{1}})"),
         DType::Void,
     )
 }
 
-/// `cp.async.bulk.tensor.2d.shared::cluster.global.tile`: this thread's
-/// bulk copy of the box of tensor map `map` at column `at[0]`, row `at[1]`
-/// (`i32`s) into shared memory at `dst_shared`, its bytes completing on the
-/// barrier `bar` ([`mbarrier_arrive_expect`]). `map` is a tensor-map PARAM
-/// and `buffer` the storage PARAM it maps, which the copy keeps a source.
-/// sm_90.
+/// `cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes
+/// [dst], [map, {col, row}], [bar]`: this thread's bulk copy of the box of
+/// tensor map `map` at column `at[0]`, row `at[1]` (`i32`s) into shared
+/// memory at `dst_shared` — the block's own window of the cluster's, whose
+/// shared address is its cluster one — its bytes completing on the barrier
+/// `bar` ([`mbarrier_arrive_expect`]). The instruction's map operand is the
+/// parameter's generic address. `map` is a tensor-map PARAM and `buffer`
+/// the storage PARAM it maps, kept a source so the storage stays in the
+/// kernel ABI. sm_90. As CUTLASS's `SM90_TMA_LOAD_2D`.
 ///
 /// # Panics
 /// Panics unless both coordinates are `i32` values.
@@ -205,23 +202,26 @@ pub fn bulk_tensor_load(
     buffer: &Arc<UOp>,
 ) -> Arc<UOp> {
     assert!(at.iter().all(|c| c.dtype() == DType::Int32), "a tensor-map coordinate is i32");
-    // The destination is in the cluster's shared window (addrspace 7), of
-    // which the block's own is a part.
-    let dst = UOp::custom(
-        smallvec![specific_ptr(dst_shared, AddrSpace::Local)],
-        "addrspacecast ptr addrspace(3) {0} to ptr addrspace(7)".to_string(),
-        DType::Void.ptr(None, AddrSpace::Local).expect("void is not a pointer"),
-    );
-    let intrinsic = "llvm.nvvm.cp.async.bulk.tensor.g2s.tile.2d";
     UOp::custom(
-        smallvec![dst, specific_ptr(bar, AddrSpace::Local), map.clone(), at[0].clone(), at[1].clone(), buffer.clone()],
-        format!(
-            "declare void @{intrinsic}(ptr addrspace(7), ptr addrspace(3), ptr, i32, i32, i16, i64, i1, i1, i32)\n\
-             call void @{intrinsic}(ptr addrspace(7) {{0}}, ptr addrspace(3) {{1}}, ptr {{2}}, i32 {{3}}, i32 {{4}}, \
-             i16 0, i64 0, i1 false, i1 false, i32 0)"
-        ),
+        smallvec![
+            shared_address(dst_shared),
+            map_address(map),
+            at[0].clone(),
+            at[1].clone(),
+            shared_address(bar),
+            buffer.clone()
+        ],
+        "call void asm sideeffect \"cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes \
+         [$0], [$1, {{$2, $3}}], [$4];\", \"r,l,r,r,r,~{{memory}}\"(i32 {0}, i64 {1}, i32 {2}, i32 {3}, i32 {4})"
+            .to_string(),
         DType::Void,
     )
+}
+
+/// The generic address of a tensor-map PARAM: the `b64` operand a TMA
+/// instruction takes for the descriptor in the parameter space.
+fn map_address(map: &Arc<UOp>) -> Arc<UOp> {
+    UOp::custom(smallvec![map.clone()], "ptrtoint ptr {0} to i64".to_string(), DType::Int64)
 }
 
 fn void_call(intrinsic: &str, args: &str, params: &str, deps: SmallVec<[Arc<UOp>; 4]>) -> Arc<UOp> {
@@ -289,33 +289,25 @@ pub fn ldmatrix(shared_ptr: &Arc<UOp>, count: usize, trans: bool, fragment: DTyp
         .collect()
 }
 
-#[cfg(test)]
-#[path = "../../test/unit/llvm_nvptx_smem.rs"]
-mod tests;
-
 /// One thread's bulk copy of a shared tile into global memory through the
 /// tensor map `map` (`cp.async.bulk.tensor`, shared → global), its box at
 /// column `at[0]`, row `at[1]` of the tensor; what of the box lies past the
 /// tensor is not written. `written` is an index into the parameter the map
 /// describes, which the statement so writes in place
 /// ([`UOp::read_modify_writes`]). The copy joins the thread's bulk group
-/// ([`bulk_store_wait`]).
+/// ([`bulk_store_wait`]). As CUTLASS's `SM90_TMA_STORE_2D`.
+///
+/// # Panics
+/// Panics unless `written` is an [`Op::Index`] and both coordinates are
+/// `i32` values.
 pub fn bulk_tensor_store(src_shared: &Arc<UOp>, map: &Arc<UOp>, at: [&Arc<UOp>; 2], written: &Arc<UOp>) -> Arc<UOp> {
     assert!(matches!(written.op(), Op::Index(..)), "a bulk store names the memory it writes by an index");
     assert!(at.iter().all(|c| c.dtype() == DType::Int32), "a tensor-map coordinate is i32");
-    let intrinsic = "llvm.nvvm.cp.async.bulk.tensor.s2g.tile.2d";
     UOp::custom(
-        smallvec![
-            specific_ptr(src_shared, AddrSpace::Local),
-            map.clone(),
-            at[0].clone(),
-            at[1].clone(),
-            written.clone()
-        ],
-        format!(
-            "declare void @{intrinsic}(ptr addrspace(3), ptr, i32, i32, i64, i1)\n\
-             call void @{intrinsic}(ptr addrspace(3) {{0}}, ptr {{1}}, i32 {{2}}, i32 {{3}}, i64 0, i1 false)"
-        ),
+        smallvec![map_address(map), at[0].clone(), at[1].clone(), shared_address(src_shared), written.clone()],
+        "call void asm sideeffect \"cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [$0, {{$1, $2}}], [$3];\", \
+         \"l,r,r,r,~{{memory}}\"(i64 {0}, i32 {1}, i32 {2}, i32 {3})"
+            .to_string(),
         DType::Void,
     )
 }
@@ -340,3 +332,7 @@ pub fn bulk_store_wait(last: &Arc<UOp>) -> Arc<UOp> {
         DType::Void,
     )
 }
+
+#[cfg(test)]
+#[path = "../../test/unit/llvm_nvptx_smem.rs"]
+mod tests;
