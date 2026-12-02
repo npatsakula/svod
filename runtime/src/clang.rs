@@ -55,6 +55,11 @@ impl ClangToolchain {
         self.llvm_major
     }
 
+    /// The SHA-256 of the executable, which keys the probes persisted of it.
+    pub(crate) fn digest(&self) -> &[u8; 32] {
+        &self.executable_digest
+    }
+
     pub(crate) fn identity(&self) -> &str {
         &self.identity
     }
@@ -286,7 +291,7 @@ pub(crate) fn dump_name(tag: &str, ir: &str, ext: &str) -> String {
 /// (`runtime/support/compiler_cpu.py:8-15`) that is baked into the cache key
 /// (`compiler_llvm.py:46`). We keep `native` and discriminate on the host
 /// instead.
-fn probe_key(executable_digest: &[u8; 32], flags: &[String], host: Option<&[u8; 32]>) -> Option<Vec<u8>> {
+pub(crate) fn probe_key(executable_digest: &[u8; 32], flags: &[String], host: Option<&[u8; 32]>) -> Option<Vec<u8>> {
     let mut input = Vec::with_capacity(executable_digest.len() + flags.len() * 16);
     input.extend_from_slice(executable_digest);
     for flag in flags {

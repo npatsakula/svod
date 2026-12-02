@@ -24,7 +24,7 @@ use svod_ir::UOp;
 use crate::clang::ClangToolchain;
 use svod_codegen::llvm::nvptx::clang_flags;
 
-use crate::cuda::compile::{Ptxas, compile_ir_to_ptx_with, ptxas_flags, validate_ptx};
+use crate::cuda::compile::{Ptxas, compile_ir_to_ptx_with, cuda_toolchain, ptxas_flags, validate_ptx};
 use crate::object_cache::{CompilerIdentity, OBJECT_CACHE_SCHEMA, ObjectCache, ObjectCacheKey};
 
 /// Create a `CUDA:N` device end-to-end (allocator + renderer + compiler +
@@ -75,8 +75,8 @@ pub fn create_cuda_codegen(device_id: usize, arch: CudaArch) -> Result<(Arc<dyn 
     let spec = DeviceSpec::Cuda { device_id };
     let renderer = Arc::new(CudaRendererWrapper { device: spec, arch });
     let cache = ObjectCache::from_env().map_err(runtime_as_device)?.map(Arc::new);
-    let toolchain = ClangToolchain::discover(cache.as_deref()).map_err(runtime_as_device)?;
     let ptxas = Ptxas::discover(cache.as_deref());
+    let toolchain = cuda_toolchain(cache.as_deref(), arch, ptxas.as_ref()).map_err(runtime_as_device)?;
     let identity = cuda_compiler_identity(arch, &toolchain, ptxas.as_ref());
     let cache_key = identity.cache_key();
     let compiler = Arc::new(CudaCompiler { arch, cache, toolchain, ptxas, identity, cache_key });
