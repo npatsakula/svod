@@ -704,3 +704,34 @@ fn program_kernels_share_storage_but_keep_unread_outputs(mode: PlannerMode, reus
         "the sibling keeps its own"
     );
 }
+
+/// A kernel that writes part of its output is the kernel's breach
+/// (`svod_tk`'s outputs are written whole) and the planner cannot see it: the
+/// output is packed like any whole one, so a later item reads the arena's
+/// pattern where nothing was written. This pins that the planner does not
+/// paper over the breach; it cannot catch a real kernel's — run those with
+/// `SVOD_POISON_ARENA=1` — and covers `Arena` alone. The output takes the
+/// storage a kernel's does (bound, not allocated, as [`Tensor::empty`]'s is
+/// before scheduling: an input the planner never packs).
+#[test]
+fn a_partly_written_output_reads_the_arena_where_it_was_not_written() {
+    let a = crate::Tensor::from_slice([3.0f32]);
+    let out = crate::Tensor::empty_dynamic_spec(&[4i64.into()], DType::Float32, Default::default())
+        .unwrap()
+        .custom_kernel(&[&a], |ph| {
+            let at = UOp::index().buffer(ph[0].clone()).indices(vec![UOp::index_const(0)]).call().unwrap();
+            let x = UOp::load()
+                .index(UOp::index().buffer(ph[1].clone()).indices(vec![UOp::index_const(0)]).call().unwrap())
+                .call();
+            UOp::sink(vec![at.store(x)])
+        })
+        .unwrap()
+        .remove(0);
+    let doubled = (&out * &out).unwrap();
+    let config =
+        crate::PrepareConfig { planner_mode: PlannerMode::Arena, disable_schedule_cache: true, ..Default::default() };
+    doubled.realize_with(&config).unwrap();
+    let got = doubled.as_vec::<f32>().unwrap();
+    assert_eq!(got[0], 9.0);
+    assert!(got[1..].iter().all(|x| x.is_nan()), "the unwritten elements read the arena's pattern: {got:?}");
+}

@@ -29,7 +29,7 @@
 mod tlsf;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use snafu::ResultExt;
 use svod_device::Buffer;
@@ -196,6 +196,9 @@ pub enum PlannerExclusionReason {
     Output,
     AliasedStorage,
     NonSinkOperation,
+    /// A graph STORE under a gate writes part of its buffer: not packed. A
+    /// lowered kernel's stores are not seen, so a kernel output is packed
+    /// whole or not at all — writing it whole is the kernel's.
     GatedStore,
     /// A kernel's output no other item reads: kept as its run's storage for
     /// a tensor realized later.
@@ -258,10 +261,11 @@ struct ExcludedBufferIds {
     aliased: HashSet<u64>,
     non_sink: HashSet<u64>,
     /// Written by a gated STORE: only part of the buffer is written. A
-    /// conservative exclusion, not a guarantee: a fresh allocation is not
-    /// zeroed either, so the untouched bytes are undefined both ways, and a
-    /// PROGRAM's guarded stores (under an IF, or in bulk) are not seen here.
-    /// Tinygrad's TLSF planner (`engine/memory.py:17,70`) has no equivalent.
+    /// conservative exclusion, not a guarantee: whether the buffer is a fresh
+    /// allocation or a reused one, the untouched bytes are undefined, and a
+    /// lowered PROGRAM's guarded stores (under an IF, or in bulk) are not
+    /// seen here. Tinygrad's TLSF planner (`tinygrad/schedule/memory.py:12-33` at
+    /// the pin) has no equivalent.
     gated_store: HashSet<u64>,
     /// In one PROGRAM alone: an output of a multi-output kernel nothing here reads.
     lone: HashSet<u64>,
@@ -597,6 +601,15 @@ fn process_events(
 /// no copy/compute lane split or injected dependency is needed.
 type LaneKey = (DeviceSpec, svod_device::BufferSpec);
 
+/// Whether fresh arena storage is filled with `0xff` before use: NaN in every
+/// float, `-1` in every integer, so a kernel that leaves part of an output
+/// unwritten reads it back rather than a zero page. Tests of this crate have
+/// it; another crate's test run asks with `SVOD_POISON_ARENA=1`.
+fn poisoned() -> bool {
+    static POISONED: OnceLock<bool> = OnceLock::new();
+    *POISONED.get_or_init(|| cfg!(test) || std::env::var_os("SVOD_POISON_ARENA").is_some_and(|v| v != "0"))
+}
+
 /// Tinygrad-style arena planner: replaces every plannable buffer with a
 /// `Buffer::view` into a per-device arena allocated by [`tlsf::TlsfAllocator`].
 ///
@@ -682,7 +695,13 @@ fn memory_plan_arena(
         }
         let arena_size = round_up(peak, MIN_BLOCK_SIZE);
         let prototype = lane_proto.get(lane).expect("every populated lane must have a prototype");
-        let arena = Buffer::new(prototype.allocator_arc(), svod_dtype::DType::UInt8, vec![arena_size], lane.1);
+        let mut arena = Buffer::new(prototype.allocator_arc(), svod_dtype::DType::UInt8, vec![arena_size], lane.1);
+        // Best-effort: a lane's device may be absent on a test host, and the fill is a test's aid, not the plan's.
+        if poisoned()
+            && let Err(e) = arena.copyin(&vec![0xff; arena_size])
+        {
+            tracing::debug!(?e, "arena left as allocated: not poisoned");
+        }
         arenas.insert(lane.clone(), arena);
     }
 
