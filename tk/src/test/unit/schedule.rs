@@ -542,6 +542,14 @@ fn a_fill_builds_only_the_rings_it_runs() {
     }
 }
 
+/// A rolled schedule rolls either ring, its fill as it was; two crews stay.
+#[test_case(Schedule::ring(3, true) => Schedule::ring(3, false); "a ring")]
+#[test_case(Schedule::bulk(3, true) => Schedule::bulk(3, false); "a bulk-filled ring")]
+#[test_case(Schedule::ping_pong(2) => Schedule::ping_pong(2); "two crews")]
+fn a_rolled_schedule_rolls_either_ring(schedule: Schedule) -> Schedule {
+    schedule.rolled()
+}
+
 /// A nearest kernel of `k` scores a row over a register-staged ring of
 /// `stages` slots, lane queues two wide and four deep, as the k = 16 picks.
 fn listing(k: usize, stages: usize) -> Program {

@@ -652,11 +652,12 @@ impl Schedule {
         }
     }
 
-    /// The schedule with its ring rolled.
+    /// The schedule with its ring rolled, its fill as it was; two crews stay.
     pub fn rolled(self) -> Self {
         match self {
             Self::Ring { depth, .. } => Self::Ring { depth, unroll: false },
-            pong => pong,
+            Self::Bulk { depth, .. } => Self::Bulk { depth, unroll: false },
+            Self::PingPong { kslice } => Self::PingPong { kslice },
         }
     }
 }
