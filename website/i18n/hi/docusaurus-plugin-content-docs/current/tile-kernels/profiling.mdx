@@ -400,7 +400,7 @@ loop instructions की कीमत लेता है जो tile तक pad
 
 CUDA के पास thread trace नहीं है, और उसके counters तथा PC sampling host के administrator के हैं
 (container में `ERR_NVGPUCTRPERM`)। वहाँ tk kernel खुद को trace करता है: `Lowering::trace` वाला
-lowering हर 16वें block के हर warp की lane 0 पर SM का cycle counter (`%clock64`) पढ़ता है और warp के
+lowering उन blocks के हर warp की lane 0 पर SM का cycle counter (`%clock64`) पढ़ता है जिनके grid indices का योग 16 का गुणज है, और warp के
 पिछले stamp से बीते cycles अभी-अभी पूरे हुए statement के word में जोड़ता है। Copy, sync और रुकने वाला
 product अपना-अपना stamp लेते हैं; उनसे पहले के register statements एक stamp साझा करते हैं, और उनकी
 row `… statement` लिखी जाती है।
@@ -415,8 +415,8 @@ blocks एक साथ चले। हर `trace|` row एक statement है
 सहेजी गई reports को statement के अनुसार साथ रखता है।
 
 तीन सीमाएँ ध्यान रखें। Row एक warp का wall time है, इसलिए उसमें SM के दूसरे warps की प्रतीक्षा शामिल
-है, और उड़ान में छोड़ा गया product अगली rows के नीचे चलता है। Stamps registers लेते हैं: जहाँ `stamped`
-`bare` से बहुत ऊपर है या `at once` बिना stamps वाले kernel के प्रति-SM blocks से कम है, वहाँ stamped
+है, और उड़ान में छोड़ा गया product अगली rows के नीचे चलता है। Stamps registers लेते हैं: जहाँ `at once`
+बिना stamps वाले kernel के प्रति-SM blocks से कम है या `stamped` `bare` से 8 % से ऊपर चलता है (तब एक `perturbed|` row छपती है), वहाँ stamped
 kernel में कम blocks समाते हैं और वह दूसरा kernel है। Statement के भीतर का समय आगे नहीं बँटता।
 
 ## Caveats {/* #caveats */}

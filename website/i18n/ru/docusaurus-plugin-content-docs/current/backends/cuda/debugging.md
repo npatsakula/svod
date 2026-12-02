@@ -24,7 +24,7 @@ sidebar_label: Отладка
 | `SVOD_OBJECT_CACHE` | включён | `0` отключает дисковый кэш скомпилированных объектов |
 | `SVOD_OBJECT_CACHE_DIR` | `$XDG_CACHE_HOME/svod/objects`, иначе `~/.cache/svod/objects` | Переносит кэш в другое место |
 | `SVOD_OBJECT_CACHE_MAX_BYTES` | 1 ГиБ | Бюджет кэша |
-| `CUDA_PATH` | не задана | Последнее место, где ищутся `ptxas` (`$CUDA_PATH/bin`, после `PATH` и `/opt/cuda/bin`) и CUPTI (`$CUDA_PATH/lib64`, `$CUDA_PATH/extras/CUPTI/lib64`) |
+| `CUDA_PATH` | не задана | Последнее место, где ищутся `ptxas` (`$CUDA_PATH/bin`, после `PATH` и `/opt/cuda/bin`) и CUPTI (`$CUDA_PATH/lib64`, `$CUDA_PATH/extras/CUPTI/lib64`); также задаёт `cuda.h` инструментария, с которым сверяется тест на совпадение `cuda::sys` (`$CUDA_PATH/include`, ищется раньше `/opt/cuda` и `/usr/local/cuda`) |
 | `SVOD_PROFILE_ITERS`, `SVOD_ORIGIN`, `SVOD_ORIGIN_DEPTH` | | Рычаги профайлера, см. [Профилирование](./profiling.md) |
 | `RUST_LOG` | не задана | `svod_device=info` несёт строку открытия устройства; `svod_device=debug` добавляет информационный лог JIT, захват графа и откаты переигрывания; `svod_runtime=debug` логирует каждую компиляцию NVPTX (арку и размер IR) и непригодный `ptxas` |
 

@@ -387,8 +387,8 @@ shape before tuning the schedule of a ragged one.
 
 CUDA has no thread trace, and its counters and PC sampling belong to the host's administrator
 (`ERR_NVGPUCTRPERM` in a container). A tk kernel is traced there by itself: a lowering with
-`Lowering::trace` set stamps the SM's cycle counter (`%clock64`) on lane 0 of each warp of every
-16th block, and adds the cycles since the warp's last stamp to the word of the statement that just
+`Lowering::trace` set stamps the SM's cycle counter (`%clock64`) on lane 0 of each warp of the
+blocks whose grid indices sum to a multiple of 16, and adds the cycles since the warp's last stamp to the word of the statement that just
 ended. A copy, a sync and a product that waits take a stamp each; the register statements before one
 share a stamp, and their row reads `… statement`.
 
@@ -403,8 +403,8 @@ A B` sets two kept reports side by side by statement.
 
 Read it with three limits in mind. A row is a warp's wall time, so it holds the time the warp waited
 for the SM's other warps, and a product left in flight runs under the rows after it. The stamps take
-registers: where `stamped` is far above `bare` or `at once` is below the bare kernel's blocks an SM,
-the stamped kernel fits fewer blocks and is another kernel. A statement's time is not split further.
+registers: where `at once` is below the bare kernel's blocks an SM, or `stamped` runs over 8 %
+above `bare` (the tool then prints a `perturbed|` row), the stamped kernel fits fewer blocks and is another kernel. A statement's time is not split further.
 
 ## Caveats
 

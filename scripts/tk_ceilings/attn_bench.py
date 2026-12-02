@@ -10,6 +10,12 @@ Timing: a 0.3 s warmup, then N back-to-back calls under torch.profiler; a call's
 device duration of the kernels it launches (CUPTI stamps, like tk's tuner). Reported: min and mean
 over calls, plus the event-timed mean of back-to-back calls (host gaps included).
 Line format: ref|<backend>|bf16|b{B}h{H}t{T}d{D}{c}|<kernels>|min_ns|TFLOP/s|mean_ns|TFLOP/s|evt_ns|TFLOP/s|maxerr
+
+Requirements: torch with torch.nn.attention (sdpa_kernel) on a CUDA card. fa3 is the FA3 `hopper/`
+  package (`flash_attn_interface`), not pip `flash-attn`, whose `flash_attn` is the fa2 backend.
+  tkhazy imports `_C` from `TK_ATTN_DIR`, the directory of ThunderKittens' built mha_h100 extension.
+Usage: python attn_bench.py [--backends fa3,tkhazy,sdpa-flash,sdpa-cudnn]
+       [--shapes 4x8x2048x64,4x8x2048x128] [--calls 50]      # --shapes BxHxTxD, each plain and causal
 """
 import argparse, json, math, os, sys, tempfile, time
 

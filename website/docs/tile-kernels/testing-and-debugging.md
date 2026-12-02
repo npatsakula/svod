@@ -105,7 +105,8 @@ cargo run -p svod-tk --release --example tk_dump -- --arch gfx942 --op attention
 card, whose probe lines price the ranking; without it the guessed costs do. A store copied from
 an NVIDIA card is read only under that card's `--card`: its file name carries the card's model,
 which `--arch` leaves out (an AMD card's carries none, so `--arch` reads it). `--cfg N` emits the
-N-th ranked config, `--out DIR` names the output directory (`tk_dump`).
+N-th ranked config, `--out DIR` names the output directory (`tk_dump`), `--trace` the program as
+`tk_bench trace` stamps it, for `ptxas -v`'s registers beside the bare kernel's.
 
 `--op` takes `gemm` (`--shape MxNxK`), `attention` (`BxHxTxD`), `norm` (`RxD`), `conv`
 (`BxHxWxCINxCOUT`), `heads` (`BxTxHxKVxD`) or `nearest` (`NxMxD`, `--metric`, `--k K`), each through the op layer's own shape gate and

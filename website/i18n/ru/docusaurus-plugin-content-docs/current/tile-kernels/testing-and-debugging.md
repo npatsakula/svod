@@ -111,7 +111,7 @@ cargo run -p svod-tk --release --example tk_dump -- --arch gfx942 --op attention
 делают угаданные стоимости. Хранилище, скопированное с карты NVIDIA, читается только под её
 `--card`: имя его файла несёт модель карты, которую `--arch` опускает (у карты AMD её нет, так что
 `--arch` его читает). `--cfg N` выпускает N-ю ранжированную конфигурацию, `--out DIR`
-задаёт выходной каталог (`tk_dump`).
+задаёт выходной каталог (`tk_dump`), `--trace` — программу в том виде, в каком её снабжает метками `tk_bench trace`, для регистров по `ptxas -v` рядом с ядром без меток.
 
 `--op` принимает `gemm` (`--shape MxNxK`), `attention` (`BxHxTxD`), `norm` (`RxD`), `conv`
 (`BxHxWxCINxCOUT`), `heads` (`BxTxHxKVxD`) или `nearest` (`NxMxD`, `--metric`, `--k K`), каждый через собственные проверку формы и тюнинг

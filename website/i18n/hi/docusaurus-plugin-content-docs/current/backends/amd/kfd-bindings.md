@@ -16,7 +16,7 @@ buffer में बदल देता है। बैकएंड HIP-based �
 
 KFD का ABI एक C header है, `kfd_ioctl.h`, जिसे kernel से verbatim
 `device/include/kfd_ioctl.h` में vendor किया गया है (upstream AMD फ़ाइल, अपने ABI version
-history के साथ पूरी)। उससे build time पर `bindgen` द्वारा Rust bindings जनरेट होती हैं:
+history के साथ पूरी; हर vendored header का source और license `device/include/README.md` में सूचीबद्ध है)। उससे build time पर `bindgen` द्वारा Rust bindings जनरेट होती हैं:
 
 - `device/build.rs` `bindgen` को हर Unix host पर चलाता है (`bindgen` एक `cfg(unix)`
   build-dependency है), बिना किसी empty-stub branch के। यह **hermetic** है: इसे किसी system

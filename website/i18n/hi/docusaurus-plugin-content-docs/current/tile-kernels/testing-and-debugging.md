@@ -105,7 +105,7 @@ cargo run -p svod-tk --release --example tk_dump -- --arch gfx942 --op attention
 directory है, जिसकी probe lines ranking की कीमत तय करती हैं; उसके बिना guessed costs यह करती हैं।
 NVIDIA card से copy किया गया store उसी card के `--card` के नीचे ही पढ़ा जाता है: उसके file के नाम में
 card का model है, जिसे `--arch` छोड़ देता है (AMD card के नाम में वह नहीं होता, इसलिए `--arch` उसे पढ़
-लेता है)। `--cfg N` N-वाँ ranked config emit करता है, `--out DIR` output directory का नाम देता है (`tk_dump`)।
+लेता है)। `--cfg N` N-वाँ ranked config emit करता है, `--out DIR` output directory का नाम देता है (`tk_dump`), और `--trace` वह program जैसा `tk_bench trace` उसे stamp करता है, ताकि `ptxas -v` के registers bare kernel के बगल में पढ़े जा सकें।
 
 `--op` `gemm` (`--shape MxNxK`), `attention` (`BxHxTxD`), `norm` (`RxD`), `conv`
 (`BxHxWxCINxCOUT`), `heads` (`BxTxHxKVxD`) या `nearest` (`NxMxD`, `--metric`, `--k K`) लेता है, हर एक op layer के अपने shape gate और tuning

@@ -50,10 +50,11 @@ optimization"), `do_linearize` returns before the `SVOD_DUMP_LINEAR` dump (`code
    on `Core::Group` shared operands stay in place) → `sync::insert_barriers` (fences from shared-memory effects) →
    `schedule::expand` (each `Pipeline`'s `Schedule` under the target's `Fill`; on the warpgroup
    core a `cp.async` ring of ≥ 3 slots whose consume only chains products leaves them in flight; `Schedule::Bulk`
-   fills a ring (GEMM's, attention's) by TMA on slot barriers where `SyncCaps::slot_barrier`, sm_90, each fill
-   `lower::bulk::frame` takes, else `NotBulk`, the threads' chunks; filled in bulk alone, its products drop the proxy
-   fence and, where the schedule asks (`Schedule::leaving`, a twin the tuner times against the block-barrier ring), a block of several warpgroups
-   leaves its slots (`Sync::SlotLeave`/`SlotVacant`) for the trip's barrier; a shared tile leaves whole by `Kernel::flush`, one thread's TMA store
+   fills a ring (GEMM's, attention's) by TMA on slot barriers where `SyncCaps::slot_barrier`, sm_90, a ring the whole
+   block runs once, each fill `lower::bulk::frame` takes, else `NotBulk`, the threads' chunks; filled in bulk alone,
+   its products drop the proxy fence, and, where the schedule asks (`Schedule::leaving`, a twin the tuner times against
+   the block-barrier ring), a block of several warpgroups leaves its slots (`Sync::SlotLeave`/`SlotVacant`) for the
+   trip's barrier where products alone read them; a shared tile leaves whole by `Kernel::flush`, one thread's TMA store
    through the output's tensor map, `lower::bulk::stored`) → `layouts::infer`
    (F2 `TileLayout` per register tile, priced relayouts; a product whose result is dealt issues the narrow way,
    `MmaAtom::narrow`; each shared allocation's `Storage`, its axis and bank halves) → `emit::emit` (`lower/emit/{mod,address,
@@ -197,7 +198,7 @@ side (`isa::table`; a `.cubin` through `nvdisasm -c`, a `.co`/`.hsaco` through `
 anything else as SASS/PTX/AMDGCN text; `--fun` is required when the file holds several kernels, the error lists them;
 `reference.*` keeps the text). Compare per main-loop step: matrix
 instructions, global/shared loads and stores, waits and barriers, address arithmetic; plus registers, spills, LDS/smem,
-occupancy. Local toolchains: CUDA 13.4 in `/opt/cuda/bin` (`nvcc`, `ptxas`, `nvdisasm`, `cuobjdump`; `/usr/local/cuda/bin` on the H200 box), ROCm in
+occupancy. Local toolchains: CUDA 13.4 in `/opt/cuda/bin` (`nvcc`, `ptxas`, `nvdisasm`, `cuobjdump`), ROCm in
 `/opt/rocm` (`hipcc`, `roc-obj-ls`/`roc-obj-extract`; `llvm-objdump`, `llvm-readelf`, `llvm-mca` in `/opt/rocm/llvm/bin`).
 Reference sources are local checkouts under `submodules/` (untracked; may be absent on a fresh clone).
 
@@ -216,9 +217,9 @@ rocprof, or tk's probes). `llvm-mca` on AMDGPU is a one-wave, no-memory model an
 ## Tune store
 
 `$SVOD_TK_TUNE_DIR`, else `$XDG_CACHE_HOME/svod/tk_tune`, else `~/.cache/svod/tk_tune`; one file per device
-`<arch>_<sms>sm[_<model>]-v<crate version>.txt` (`sm_90_132sm_h200_nvl-v<crate version>.txt`; `tune::device`: the model is the CUDA driver's name for the card, `atoms::model_of`, so an H200 and an H100 SXM keep separate stores; AMD names none) under a `format 11` line (`tune::FORMAT`); lines
+`<arch>_<sms>sm[_<model>]-v<crate version>.txt` (`sm_90_132sm_h200_nvl-v<crate version>.txt`; `tune::device`: the model is the CUDA driver's name for the card, `atoms::model_of`, so an H200 and an H100 SXM keep separate stores; no AMD target records one) under a `format 11` line (`tune::FORMAT`); lines
 `choice|…` (`idx:code ns` pairs, fastest first, each candidate's config as its family's compact code —
-`Tiled::code`, a GEMM's `w,128,256,64,2,4,r3u,g8,~` ending in its raster and tail split, `~` or `t4`, a nearest's list `~` in registers, `q16` queued or `m,4,2,0` a score matrix), `admitted|…`/`first|…` (`idx:code`), `value|…` (one number; probes in femtoseconds) keyed by op,
+`Tiled::code`, a GEMM's `w,128,256,64,2,4,r3u,g8,~,s` ending in its raster, tail split (`~` or `t4`) and store (`s` staged, `sb` bulk), a nearest's list `~` in registers, `q16` queued or `m,4,2,0` a score matrix), `admitted|…`/`first|…` (`idx:code`), `value|…` (one number; probes in femtoseconds) keyed by op,
 device, dtype, shape, candidate digest, compiler digest and the
 fingerprint of the **emitted kernels** (lowered program + LLVM text), so only a change in what a kernel emits re-measures.
 The emitted fingerprints are memoized per build in `emitted/<build>.txt` (dropped after 7 days unused). A new FORMAT
@@ -243,7 +244,7 @@ does (`tune::measure`: a config's programs from `ops::candidates`, its merge or 
 | `trips` | `residency\|op\|blocks\|trip\|wall\|spread\|base\|measurable` of the trip probes at 1–48 blocks an SM (`probe::trip_at`): what `TRIP_HIDING` is fitted to |
 | `pin --cfg BMxBNxBK:S:WRxWC[:rolled][:group][:bulk][:staged|:flushed],… [--shape MxNxK,…] [--residual] [--gated]` | `pin\|shape\|cfg\|blocks\|measured\|model\|less latency\|less lone trip\|less step` a pinned GEMM config (3-part code unrolled; Whisper's fc2 1500×1280×5120 by default, `--gated` a SwiGLU epilogue): the model's ns with each term zeroed beside the measured ns |
 | `sqtt gemm M N K [--cfg I\|tuned\|CODE,…] [--top N] [--out DIR] [--json] [--attribute]`, `sqtt attention B H T D`, `sqtt nearest N D K`, `sqtt conv H W CIN COUT KERNEL STRIDE`, `sqtt --load DIR`, `sqtt --compare DIR_A DIR_B [--json] [--top N]` | AMD RDNA3/RDNA4 thread trace of each config; see [Thread trace (SQTT)](#thread-trace-sqtt) |
-| `trace gemm M N K [--cfg …] [--residual] [--gated] [--out DIR]`, `trace attention B H T D [--causal]`, `trace --compare A B` | NVIDIA: each config's time by tile statement from `%clock64` stamps (`svod_tk::trace`, `tune::trace`); rows are a warp's wall time, `… stmt` rows hold the register statements before them; `stamped` far above `bare` or a low `at once` means the stamps' registers cost a block an SM (check `ptxas -v`) |
+| `trace gemm M N K [--cfg …] [--residual] [--gated] [--out DIR]`, `trace attention B H T D [--causal]`, `trace --compare A B` | NVIDIA: each config's time by tile statement from `%clock64` stamps on lane 0 of each warp of the blocks whose grid indices sum to a multiple of 16 (`svod_tk::trace`, `tune::trace`); rows are a warp's wall time, `… stmt` rows hold the register statements before them; a low `at once`, or `stamped` over 8 % above `bare` (then a `perturbed\|` row), means the stamps' registers cost a block an SM (check `ptxas -v`) |
 
 The `#[ignore]` probe tests left print and never assert:
 `-- --ignored --nocapture --test-threads=1`.
@@ -268,35 +269,9 @@ into registers costs the matrix pipe ~1/64 cycle a SIMD. A 64×64 warp tile read
 WMMA runs at the 16-bit rate there, so 8-bit search gains only operand bytes), a `ds_load_b128` a product −12 %,
 two −16 %: its GEMM (31 TF tk, 26 hipBLASLt) is bound by memory, not the loop.
 
-**Hopper ceilings (H200 NVL, 132 SMs, 600 W cap, CUDA 13.4; measured 2026-11-19).** `scripts/tk_ceilings`:
-`cublaslt_bench.cu` (`nvcc -O3 -std=c++17 -arch=sm_90a cublaslt_bench.cu -lcublasLt`; every heuristic algorithm, tk's
-operand layout) and `attn_bench.py` (torch + FA3 `hopper/` built with only the bf16 forward hdim64/128
-instantiations, 50 s; ThunderKittens `mha_h100` through `TK_ATTN_DIR`, its grid's `seq_len/192` made a ceil or it
-skips the last rows of T 2048). bf16 TFLOP/s, a kernel's device time alone (CUPTI), tk from `tk_bench`:
-
-| GEMM M×N×K | tk | cuBLASLt | ThunderKittens | tk / best |
-|---|---|---|---|---|
-| 4096³ | 587 | 743 | 706 | 79 % |
-| 8192³ | 639 | 658 | 710 | 90 % |
-| 4096×1024×4096 | 579 | 711 | 683 | 81 % |
-| 8192×8192×1024 | 443 | 669 | 604 | 66 % |
-| 1500×1280×5120 | 413 | 652 | — (needs M % 128) | 63 % |
-
-| Attention H 8, T 2048 | tk | FA3 | cuDNN 9.26 | ThunderKittens | tk / best |
-|---|---|---|---|---|---|
-| B 4, d 64 | 305 | 395 | 407 | 342 | 75 % |
-| B 4, d 64 causal | 196 | 331 | 279 | 210 | 59 % |
-| B 4, d 128 | 354 | 547 | 522 | 495 | 65 % |
-| B 4, d 128 causal | 241 | 471 | 386 | 278 | 51 % |
-| B 16, d 64 | 327 | 425 | 403 | 378 | 77 % |
-| B 16, d 64 causal | 243 | 360 | 340 | 260 | 68 % |
-| B 16, d 128 | 382 | 581 | 538 | 526 | 66 % |
-| B 16, d 128 causal | 286 | 475 | 429 | 354 | 60 % |
-
-The card sits at its power cap under GEMM (SM clock 1215–1500 of 1785 MHz): a GEMM minimum moves ±5–10 % between
-runs and sustained cuBLASLt is ~620–635 TF; attention repeats within ~1 %. ThunderKittens' GEMM takes B as `[K, N]`
-and cuDNN/ThunderKittens attention `[B, H, T, D]` (transposed before timing). tk's 4096³ pick is
-`[128, 256, 64] s4 [8, 1]` on `Core::Group`, behind the ranking's first (`[256, 128, 64] s4 [16, 1]`, 492–544 TF).
+**Hopper ceilings.** `scripts/tk_ceilings` (its `README.md`: build, run, and the H200 NVL numbers of 2026-11-19) times
+cuBLASLt's GEMM and FA3's, cuDNN's and ThunderKittens' attention at `tk_bench`'s shapes and flop counts, a kernel's device time
+alone; the share of them `tk_bench gemm` and `tk_bench attention` reach is how far the card's kernels stand from its peak.
 
 ## Thread trace (SQTT)
 
