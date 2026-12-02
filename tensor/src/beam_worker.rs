@@ -862,19 +862,46 @@ mod started {
             Ok(())
         }
 
+        /// The process of the worker in `slot`, for a test that kills one.
+        #[cfg(test)]
+        pub(super) fn pid(&self, slot: usize) -> Option<u32> {
+            self.workers.get(slot).map(|worker| worker.child.id())
+        }
+
         pub(super) fn run(&mut self, candidates: &[Vec<Opt>], mut completed: impl FnMut(WorkerResponse)) -> Result<()> {
             let mut next = 0usize;
             let mut finished = 0usize;
             while finished < candidates.len() {
-                for worker in &mut self.workers {
-                    if worker.busy.is_none() && next < candidates.len() {
+                let mut slot = 0usize;
+                while slot < self.workers.len() {
+                    if self.workers[slot].busy.is_none() && next < candidates.len() {
+                        // A worker may have died while the previous batch was timed.
+                        // Its channel is drained before a candidate is trusted to
+                        // it, and one found gone is replaced rather than ending the
+                        // search: the candidate stays for the next pass.
+                        let dead = match poll_slot(&self.workers[slot].responses, None, self.timeout) {
+                            SlotOutcome::Failed(error) => Some(
+                                error.unwrap_or_else(|| std::io::Error::other("the BEAM worker closed its socket")),
+                            ),
+                            _ => None,
+                        };
                         let job = WorkerJob { index: next, opts: candidates[next].clone() };
-                        write_frame(&mut worker.input, &job)
-                            .map_err(|source| BeamWorker::Frame { source, what: "send candidate to BEAM worker" })?;
-                        worker.busy = Some(BusyTask { index: next, started: Instant::now() });
-                        worker.tasks += 1;
+                        let sent = match dead {
+                            Some(error) => Err(error),
+                            None => write_frame(&mut self.workers[slot].input, &job),
+                        };
+                        if let Err(error) = sent {
+                            if std::env::var_os("BEAM_DEBUG").is_some() {
+                                eprintln!("[BEAM drop] worker_io: {error}");
+                            }
+                            self.replace(slot)?;
+                            continue;
+                        }
+                        self.workers[slot].busy = Some(BusyTask { index: next, started: Instant::now() });
+                        self.workers[slot].tasks += 1;
                         next += 1;
                     }
+                    slot += 1;
                 }
 
                 let mut progress = false;

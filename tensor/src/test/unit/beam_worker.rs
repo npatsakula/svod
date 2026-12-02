@@ -180,6 +180,34 @@ fn started_workers_answer_every_candidate() {
     assert_eq!(answered, (0..candidates.len()).collect::<Vec<_>>());
 }
 
+/// A worker that died while idle — killed here between two waves, as an OOM
+/// kill or a stray signal would — is replaced, and every candidate of the next
+/// wave is answered; before, the first write to it ended the search.
+#[cfg(unix)]
+#[test]
+fn a_worker_that_died_while_idle_is_replaced() {
+    if !worker_entry_armed() {
+        eprintln!("skipped: this program cannot start itself as a worker");
+        return;
+    }
+    let Some(init) = cpu_worker_init() else { return };
+    let mut pool = WorkerPool::started(2, init, Duration::from_secs(30)).expect("start this program as workers");
+    let Backend::Started(pool) = &mut pool.backend else { panic!("started workers") };
+    let wave: Vec<Vec<svod_schedule::optimizer::Opt>> = vec![vec![], vec![], vec![], vec![]];
+    let mut answered = Vec::new();
+    pool.run(&wave, |response| answered.push(response.index)).expect("the first wave");
+    let pid = pool.pid(0).expect("a worker in slot 0");
+    // SAFETY: a signal to a worker this test started, idle and childless.
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    answered.clear();
+    pool.run(&wave, |response| answered.push(response.index)).expect("the wave after a worker died while idle");
+    answered.sort_unstable();
+    assert_eq!(answered, (0..wave.len()).collect::<Vec<_>>());
+}
+
 /// A worker that fails initialization is reported, not left running.
 #[cfg(unix)]
 #[test]
