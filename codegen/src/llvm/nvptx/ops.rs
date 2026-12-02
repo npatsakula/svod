@@ -382,10 +382,19 @@ pub fn clock64() -> Arc<UOp> {
     )
 }
 
-/// `red.global.add.u64`: `value` added to the word at `at`, atomically and
-/// returning nothing, so the thread does not wait for the memory.
+/// `red.global.add.u64 [at], value`: `value` added to the word at the global
+/// `at`, atomically and returning nothing, so the thread does not wait for the
+/// memory. `at` is typed global, so the operand is a global address by
+/// construction rather than an identity-mapped generic one. The `~{memory}`
+/// clobber is load-bearing: the asm writes the word at `$0`, memory LLVM
+/// can only learn of through the clobber — without it a load of that word
+/// may move above the reduction.
 pub fn red_add(at: &Arc<UOp>, value: &Arc<UOp>) -> Arc<UOp> {
-    let address = UOp::custom(smallvec![at.clone()], "ptrtoint ptr {0} to i64".to_string(), DType::Int64);
+    let address = UOp::custom(
+        smallvec![specific_ptr(at, AddrSpace::Global)],
+        "ptrtoint ptr addrspace(1) {0} to i64".to_string(),
+        DType::Int64,
+    );
     UOp::custom(
         smallvec![address, value.clone()],
         "call void asm sideeffect \"red.global.add.u64 [$0], $1;\", \"l,l,~{{memory}}\"(i64 {0}, i64 {1})".to_string(),

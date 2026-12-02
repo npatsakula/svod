@@ -508,11 +508,24 @@ fn nvptx_clock64_reads_the_cycle_counter_once_a_stamp_and_a_reduction_adds_it() 
     let rendered = render_nvptx_linearized(&UOp::sink(vec![out]), SM86, "nvptx_clock");
     assert_eq!(rendered.code.matches("call i64 @llvm.nvvm.read.ptx.sreg.clock64()").count(), 2, "{}", rendered.code);
     assert_eq!(rendered.code.matches("declare i64 @llvm.nvvm.read.ptx.sreg.clock64()").count(), 1, "{}", rendered.code);
+    // The reduction's operand is the parameter's own global address.
+    let red = "call void asm sideeffect \"red.global.add.u64 [$0], $1;\", \"l,l,~{memory}\"(i64 %";
+    assert!(rendered.code.contains(red) && rendered.code.contains("ptrtoint ptr addrspace(1) %"), "{}", rendered.code);
     if let Some(ptx) = assert_ptx_compiles(&rendered.code, SM86) {
         for needle in ["%clock64", "red.global.add.u64"] {
             assert!(ptx.contains(needle), "missing {needle}:\n{ptx}");
         }
+        assert!(!ptx.contains("cvta.to.global"), "a global address needs no conversion:\n{ptx}");
     }
+}
+
+/// The reduction takes a global address: a shared one is refused.
+#[test]
+#[should_panic(expected = "must resolve to a Global buffer")]
+fn nvptx_red_add_takes_a_global_address() {
+    let shared = UOp::buffer(0, 4, DType::Int64, AddrSpace::Local, None);
+    let at = UOp::index().buffer(shared).indices(vec![UOp::native_const(0i32)]).call().unwrap();
+    red_add(&at, &UOp::native_const(1i64));
 }
 
 /// Register-resident scratch stays a generic `alloca` (PTX `.local`), unlike
