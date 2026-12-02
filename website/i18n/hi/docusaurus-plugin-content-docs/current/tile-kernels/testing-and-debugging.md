@@ -103,7 +103,9 @@ cargo run -p svod-tk --release --example tk_dump -- --arch gfx942 --op attention
 `rtx5090`, `mi300x`, `mi355x`, `rx9070xt`, `strix-halo`); `--arch` `--sms`/`--xcds` के साथ या सूची
 के पहले कार्ड वाले मानों के साथ एक architecture लेता है। `--store` कार्ड से copy की गई tune store
 directory है, जिसकी probe lines ranking की कीमत तय करती हैं; उसके बिना guessed costs यह करती हैं।
-`--cfg N` N-वाँ ranked config emit करता है, `--out DIR` output directory का नाम देता है (`tk_dump`)।
+NVIDIA card से copy किया गया store उसी card के `--card` के नीचे ही पढ़ा जाता है: उसके file के नाम में
+card का model है, जिसे `--arch` छोड़ देता है (AMD card के नाम में वह नहीं होता, इसलिए `--arch` उसे पढ़
+लेता है)। `--cfg N` N-वाँ ranked config emit करता है, `--out DIR` output directory का नाम देता है (`tk_dump`)।
 
 `--op` `gemm` (`--shape MxNxK`), `attention` (`BxHxTxD`), `norm` (`RxD`), `conv`
 (`BxHxWxCINxCOUT`), `heads` (`BxTxHxKVxD`) या `nearest` (`NxMxD`, `--metric`, `--k K`) लेता है, हर एक op layer के अपने shape gate और tuning

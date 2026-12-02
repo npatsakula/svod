@@ -48,10 +48,12 @@ use crate::trace::Report;
 /// is `idx:code ns`, an admitted one `idx:code`: its index into the list
 /// the line's digest names and the config's own code
 /// ([`Field`](crate::ops::config::Field)), so a line's candidates replay without
-/// that list ([`crate::rank`]). A GEMM's code ends in its raster and tail
-/// split (`w,128,256,64,2,4,r3u,g8,~`, [`crate::kernels::gemm::TileOrder`],
-/// [`crate::kernels::gemm::TailSplit`]); a nearest config codes its list as
-/// one field (`~` in registers, `q16` queued, `m` then its listing a score
+/// that list ([`crate::rank`]). A GEMM's code ends in its raster, its tail
+/// split and its store (`w,128,256,64,2,4,r3u,g8,~`: `t4` a tail split, a
+/// trailing `s` a staged store, `sb` one stored in bulk —
+/// [`crate::kernels::gemm::TileOrder`], [`crate::kernels::gemm::TailSplit`],
+/// [`crate::kernels::gemm::Store`]); a nearest config codes its list as one
+/// field (`~` in registers, `q16` queued, `m` then its listing a score
 /// matrix, [`crate::kernels::nearest::Way`]). The digest keys configs by
 /// their derived `Debug` and fingerprints the emitted kernels. A candidate
 /// of several programs is timed with a [`LAUNCH`] between each two
@@ -618,7 +620,11 @@ impl TuneStore {
         self.file(&key.device)
     }
 
-    /// The file of a [`device`]'s entries.
+    /// The file of a [`device`]'s entries, one per device and crate version.
+    /// A CUDA card's file written before its model joined the device's name
+    /// stays beside its successor under the old name: the tuner never opens
+    /// it for the card, and a device named by its arch alone (a model of
+    /// `None`, what `tk_dump --arch` builds) opens that one, not the card's.
     pub(crate) fn file(&self, device: &str) -> Option<PathBuf> {
         let name: String = device.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
         self.root.as_ref().map(|root| root.join(format!("{name}-v{}.txt", env!("CARGO_PKG_VERSION"))))

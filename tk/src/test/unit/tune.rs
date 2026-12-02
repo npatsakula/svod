@@ -17,7 +17,7 @@ use svod_dtype::ScalarDType;
 use svod_runtime::KernelResources;
 use test_case::test_case;
 
-use crate::atoms::{Device, sm86};
+use crate::atoms::{Device, Target, sm86};
 use crate::build::BF16;
 use crate::kernels::Batch;
 use crate::kernels::gemm::{Epilogue, GemmCfg, GemmSpec, Store, TailSplit, gemm};
@@ -503,6 +503,36 @@ fn keys_are_stable(shape: &[usize], candidates: &[usize], compiler: u64, same: b
     assert!(line.contains(&format!("|{:016x}|", base.compiler)), "{line}");
     assert_ne!(line, base.line(Kind::Choice, 4), "the program fingerprint is part of the line");
     assert_ne!(line, base.line(Kind::Admitted, 3), "the kind is part of the line");
+}
+
+/// A card's model is part of its device's name, so of its file's and every
+/// line's: two cards of one arch and SM count keep stores apart, and a device
+/// named by its arch alone — `tk_dump --arch`'s — is a third: a store copied
+/// from the card is read only under its `--card`, and one written before the
+/// model joined the name only under the arch's.
+#[test]
+fn a_cards_model_keeps_its_store_apart() {
+    let (h100, h200) = (Target::card("h100-sxm").unwrap(), Target::card("h200-sxm").unwrap());
+    assert_eq!((h100.arch, h100.sms), (h200.arch, h200.sms));
+    let bare = Target::offline(h200.arch, h200.sms.unwrap(), 1);
+    let device = |t: &Target| tune::device(t);
+    assert_eq!(
+        [device(&h100), device(&h200), device(&bare)],
+        ["sm_90-132sm-h100-80gb-hbm3", "sm_90-132sm-h200", "sm_90-132sm"]
+    );
+    for t in [&h100, &h200, &bare] {
+        assert_eq!(crate::rank::target(&device(t)).as_ref(), Some(t), "{} round-trips", device(t));
+    }
+    let dir = Scratch::new("model-apart");
+    let store = TuneStore::at(Some(dir.to_path_buf()));
+    let key = |t: &Target| TuneKey::new("gemm", t, 0, ScalarDType::BFloat16, &[1, 8, 8, 8], &());
+    let files: Vec<_> = [&h100, &h200, &bare].iter().map(|t| store.file(&device(t)).unwrap()).collect();
+    assert_ne!(files[0], files[1], "an H100's file is not an H200's");
+    assert_ne!(files[1], files[2], "the card's file is not its arch's");
+    assert_ne!(key(&h100).line(Kind::Choice, 1), key(&h200).line(Kind::Choice, 1));
+    write_store(&dir, &device(&bare), FORMAT, &[format!("{} 5", key(&bare).line(Kind::Value, 1))]);
+    assert_eq!(store.entries(&key(&bare)).len(), 1);
+    assert!(store.entries(&key(&h200)).is_empty(), "the card never opens its arch's old file");
 }
 
 /// Two candidates of one shape run on the same scratch buffers, parameter by

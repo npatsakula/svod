@@ -33,11 +33,11 @@ sidebar_label: 调优
 | 项目 | 值 |
 |---|---|
 | 目录 | `$SVOD_TK_TUNE_DIR`，否则 `$XDG_CACHE_HOME/svod/tk_tune`，否则 `~/.cache/svod/tk_tune` |
-| 文件 | 每个设备和 crate 版本一个，例如 `sm_86_28sm_rtx_3060-v<crate 版本>.txt`，以其行格式作为首行（`format 11`）；其他格式或没有该行的文件整个丢弃 |
+| 文件 | 每个设备和 crate 版本一个，例如 `sm_86_28sm_rtx_3060-v<crate 版本>.txt`，以其行格式作为首行（`format 11`）；其他格式或没有该行的文件整个丢弃。NVIDIA 显卡在其型号加入设备名之前写入的文件仍以旧名保留，显卡不会再打开它；将其删除。此后每张 NVIDIA 显卡都会重新探测并调优一次 |
 | 行 | `kind\|op\|device\|dtype\|shape\|candidates\|compiler\|programs numbers`：`choice` 存放运行过的候选，最快者在前，每个为 `index:code ns`，`code` 是配置自身的文本，因此一行无需其排序即可重放（程序发射结果与另一候选相同的候选——比如被调度折叠掉的反滚——按其孪生的 ns 记录，两者共用同一内核）；`value` 存放一个测得的数；`admitted` 存放准入保留的每个配置的 `index:code`；`first` 存放第一个干净配置的 `index:code` |
-| 键 | `tune::TuneKey { op, device, dtype, shape, candidates, compiler }`，其中 `device` 是架构、SM 数量，以及驱动为显卡命名时的型号（`sm_86-28sm-rtx-3060`、`sm_90-132sm-h200-nvl`：H200 的存储与 H100 SXM 的分开），`compiler` 是设备编译器的摘要（`tune::compiler`） |
+| 键 | `tune::TuneKey { op, device, dtype, shape, candidates, compiler }`，其中 `device` 是架构、SM 数量，以及驱动为显卡命名时的型号——NVIDIA 的驱动会命名；AMD 的 KFD 拓扑不报告名称，因此同一架构、同一 CU 数量的两张 AMD 显卡（MI300X、MI325X）共用一个文件——（`sm_86-28sm-rtx-3060`、`sm_90-132sm-h200-nvl`：H200 的存储与 H100 SXM 的分开），`compiler` 是设备编译器的摘要（`tune::compiler`） |
 
-GEMM 选择行（形状 `[batch, m, n, k]`，其编码以光栅顺序和尾部拆分结尾，`~` 表示无拆分）和代价探针值行（每单位飞秒）的形式；摘要和数值为占位符：
+GEMM 选择行（形状 `[batch, m, n, k]`，其编码以光栅顺序、尾部拆分（`t4`，`~` 表示无拆分）和存储方式结尾：`s` 经环暂存，`sb` 从环批量写出，直接存储则无）和代价探针值行（每单位飞秒）的形式；摘要和数值为占位符：
 
 ```text
 choice|linear|sm_86-28sm-rtx-3060|BFloat16|1x4096x4096x4096|<candidates>|<compiler>|<programs> 0:w,128,256,64,2,4,r3u,g8,~ <ns> 3:w,128,128,32,2,2,r3u,g8,~ <ns>

@@ -74,13 +74,14 @@ tile के twins) वे pool के एक को छोड़ बाकी �
 | क्या | मान |
 |---|---|
 | Directory | `$SVOD_TK_TUNE_DIR`, वरना `$XDG_CACHE_HOME/svod/tk_tune`, वरना `~/.cache/svod/tk_tune` |
-| File | हर device और crate version के लिए एक, जैसे `sm_86_28sm_rtx_3060-v<crate version>.txt`, जिसकी शुरुआत उसके line format (`format 11`) से होती है; किसी दूसरे format वाली, या बिना इस line वाली फ़ाइल पूरी हटा दी जाती है |
+| File | हर device और crate version के लिए एक, जैसे `sm_86_28sm_rtx_3060-v<crate version>.txt`, जिसकी शुरुआत उसके line format (`format 11`) से होती है; किसी दूसरे format वाली, या बिना इस line वाली फ़ाइल पूरी हटा दी जाती है। NVIDIA card की वह फ़ाइल जो उसके device के नाम में model आने से पहले लिखी गई थी, पुराने नाम से रहती है और card के लिए कभी नहीं खुलती; इसे हटा दें। इस बदलाव के बाद हर NVIDIA card एक बार फिर probe और tune करता है |
 | Line | `kind\|op\|device\|dtype\|shape\|candidates\|compiler\|programs numbers`: एक `choice` में चले हुए candidates होते हैं, सबसे तेज़ पहले, हर एक `index:code ns`, जहाँ `code` config का अपना text है, इसलिए line अपनी ranking के बिना replay होती है (जिस candidate के programs वही emit करते हैं जो किसी और के करता है — एक unrolling जो schedule चुपके से मिटा देता है — वह अपने twin के ns पर दर्ज है, वह kernel जो दोनों बाँटते हैं); एक `value` में एक मापी गई संख्या; एक `admitted` में admission द्वारा रखे हर config का `index:code`; एक `first` में पहले clean config का `index:code` |
-| Key | `tune::TuneKey { op, device, dtype, shape, candidates, compiler }`, जहाँ `device` arch, SM count और, जहाँ driver card का नाम देता है, उसका model है (`sm_86-28sm-rtx-3060`, `sm_90-132sm-h200-nvl`: H200 का store H100 SXM के store से अलग रहता है) और `compiler` device के compiler का digest है (`tune::compiler`) |
+| Key | `tune::TuneKey { op, device, dtype, shape, candidates, compiler }`, जहाँ `device` arch, SM count और, जहाँ driver card का नाम देता है — NVIDIA का देता है; AMD की KFD topology कोई नाम नहीं बताती, इसलिए एक ही architecture और CU count वाले दो AMD card (MI300X, MI325X) एक फ़ाइल बाँटते हैं — उसका model है (`sm_86-28sm-rtx-3060`, `sm_90-132sm-h200-nvl`: H200 का store H100 SXM के store से अलग रहता है) और `compiler` device के compiler का digest है (`tune::compiler`) |
 
-एक GEMM choice (shape `[batch, m, n, k]`, उसके codes raster और tail split पर ख़त्म होते हैं, बिना
-split के `~`) और एक cost probe की value (हर unit पर femtoseconds) का रूप; digests और संख्याएँ
-placeholders हैं:
+एक GEMM choice (shape `[batch, m, n, k]`, उसके codes raster, tail split (`t4`, बिना split के `~`)
+और store पर ख़त्म होते हैं: `s` ring से होकर staged, `sb` उसी से bulk में stored, direct के लिए कुछ
+नहीं) और एक cost probe की value (हर unit पर femtoseconds) का रूप; digests और संख्याएँ placeholders
+हैं:
 
 ```text
 choice|linear|sm_86-28sm-rtx-3060|BFloat16|1x4096x4096x4096|<candidates>|<compiler>|<programs> 0:w,128,256,64,2,4,r3u,g8,~ <ns> 3:w,128,128,32,2,2,r3u,g8,~ <ns>

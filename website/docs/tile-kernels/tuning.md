@@ -74,12 +74,13 @@ Two guards keep a time honest:
 | What | Value |
 |---|---|
 | Directory | `$SVOD_TK_TUNE_DIR`, else `$XDG_CACHE_HOME/svod/tk_tune`, else `~/.cache/svod/tk_tune` |
-| File | One per device and crate version, e.g. `sm_86_28sm_rtx_3060-v<crate version>.txt`, headed by its line format (`format 11`); a file of another format, or without the line, is dropped whole |
+| File | One per device and crate version, e.g. `sm_86_28sm_rtx_3060-v<crate version>.txt`, headed by its line format (`format 11`); a file of another format, or without the line, is dropped whole. A NVIDIA card's file written before its model joined the device's name stays under the old name and is never opened for the card; delete it. Every NVIDIA card probes and tunes again once after that change |
 | Line | `kind\|op\|device\|dtype\|shape\|candidates\|compiler\|programs numbers`: a `choice` holds the candidates that ran, fastest first, each `index:code ns`, `code` the config's own text, so a line replays without its ranking (a candidate whose programs emit what another's do — an unrolling the schedule folds away — is recorded at its twin's ns, the kernel the two share); a `value` a measured number; an `admitted` the `index:code` of each config admission kept; a `first` the `index:code` of the first clean config |
-| Key | `tune::TuneKey { op, device, dtype, shape, candidates, compiler }`, where `device` is arch, SM count and, where the driver names the card, its model (`sm_86-28sm-rtx-3060`, `sm_90-132sm-h200-nvl`: an H200 keeps a store apart from an H100 SXM's) and `compiler` digests the device's compiler (`tune::compiler`) |
+| Key | `tune::TuneKey { op, device, dtype, shape, candidates, compiler }`, where `device` is arch, SM count and, where the driver names the card — NVIDIA's does; AMD's KFD topology reports no name, so two AMD cards of one architecture and CU count (MI300X, MI325X) share a file — its model (`sm_86-28sm-rtx-3060`, `sm_90-132sm-h200-nvl`: an H200 keeps a store apart from an H100 SXM's) and `compiler` digests the device's compiler (`tune::compiler`) |
 
-The shape of a GEMM choice (shape `[batch, m, n, k]`, its codes ending in the raster and the
-tail split, `~` for none) and of a cost probe's value (femtoseconds per unit); the digests and
+The shape of a GEMM choice (shape `[batch, m, n, k]`, its codes ending in the raster, the tail
+split (`t4`, `~` for none) and the store: `s` staged through the ring, `sb` stored from it in bulk,
+nothing for a direct one) and of a cost probe's value (femtoseconds per unit); the digests and
 numbers are placeholders:
 
 ```text

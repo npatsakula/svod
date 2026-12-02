@@ -492,8 +492,7 @@ coded!(SelectCfg { warps, queue, filter });
 coded!(LaneQueue { width, depth, passes });
 coded!(Forms { truncate_p, sum_after, skip_rescale, raw_max, bias_direct });
 coded!(
-    /// `w,128,256,64,2,4,r3u,g8,~` (`t4` for a tail split four ways, a
-    /// trailing `s` a staged store)
+    /// `w,128,256,64,2,4,r3u,g8,~` (`t4` a tail split, a trailing `s` a staged store, `sb` one stored in bulk)
     GemmCfg { core, tile, warps, schedule, order, tail, store }
 );
 coded!(
@@ -580,8 +579,10 @@ impl Tiled for FaCfg {
             .collect()
     }
 
-    /// Two atom rows per warp are a variant of a tile that holds one (the
-    /// wide core offers one rows per warp a block), a bulk fill of a ring.
+    /// Neither two atom rows per warp nor a bulk fill stands for a tile:
+    /// each is timed only as a twin of the tile's one-row `cp.async`
+    /// pipeline, never taken as the untuned first pick (the wide core runs
+    /// one row per warp a block, so there the rows are no variant).
     fn represents(&self) -> bool {
         let rows = self.core == Core::Wide || self.warp_rows == narrowest_warp_rows(self.core, WARP_ROWS, self.bq);
         rows && !matches!(self.schedule, Schedule::Bulk { .. })

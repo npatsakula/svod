@@ -218,7 +218,9 @@ pub struct Target {
     /// The driver's name for the card as the tune store spells it
     /// ([`model_of`]), where a driver names it: cards of one architecture and
     /// SM count (an H100 SXM and an H200) differ in what their probes measure
-    /// and their tuner picks.
+    /// and their tuner picks. CUDA's driver names its cards; AMD's KFD
+    /// topology reports a PCI id and a family alone, so an AMD card is keyed
+    /// by architecture and CU count (an MI300X and an MI325X share a file).
     pub model: Option<String>,
     /// Crews a block's warps may split into, one stream of clusters offset by
     /// a cluster so one crew's products overlap the other's loads: two where
