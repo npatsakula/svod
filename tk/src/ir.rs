@@ -1107,6 +1107,12 @@ impl<P: Phase> Block<P> {
         visit(self, 0, &mut out);
         out.into_iter()
     }
+
+    /// Whether a statement waits for products left in flight: the register
+    /// statements around one share a stamp ([`crate::trace::shared`]).
+    pub fn waits_products(&self) -> bool {
+        self.0.iter().any(|s| matches!(s, Stmt::Sync(sync) if matches!(<P::Sync as Into<Sync>>::into(*sync), Sync::WaitProducts { .. })))
+    }
 }
 
 impl<P: Phase> Stmt<P> {

@@ -6,7 +6,7 @@ use crate::atoms::{Fill, sm86};
 use crate::interp;
 use crate::lower::Error;
 use crate::sweep::{families, group_families};
-use crate::trace::{BARE, COUNT, Report, rows, tally, traced};
+use crate::trace::{BARE, COUNT, EVERY, Report, rows, tally, traced};
 
 /// `words` of one launch, tallied.
 fn tallied(words: &[i64]) -> Vec<(f64, f64)> {
@@ -118,10 +118,21 @@ fn every_nvidia_family_lowers_traced() {
     each(families(&sm86()).into_iter().chain(families(&hopper())).chain(group).collect(), |name, prog, lowering| {
         let bare = lowered(prog.clone(), &lowering).unwrap();
         let ir = |l: &crate::lower::Lowered| l.text(&lowering.device.target).unwrap();
-        assert!(!ir(&bare).contains("clock64"), "{name}");
+        let bare_ir = ir(&bare);
+        assert!(!bare_ir.contains("clock64"), "{name}");
         let t = traced(prog, &lowering).unwrap();
         assert_eq!(t.listing.lines().count(), bare.tile.walk().count(), "{name}");
         let stamped = ir(&lowered(t.prog, &t.lowering).unwrap());
+        // The gate is `(ctaid.x + ctaid.y + ctaid.z) % EVERY == 0` and lane 0, hoisted once.
+        let extra = |needle: &str| stamped.matches(needle).count() as i64 - bare_ir.matches(needle).count() as i64;
+        assert_eq!(extra("srem i32 "), 1, "{name}: the sample's remainder");
+        // The lane compare is one the kernel may already list (`Sync::SlotLeave` elects lane 0).
+        assert!((1..=2).contains(&extra("icmp eq i32 ")), "{name}: remainder == 0, and lane == 0 unless shared");
+        assert_eq!(extra("and i1 "), 1, "{name}: lane 0 and sampled");
+        assert!(
+            stamped.lines().any(|l| l.contains("= srem i32 ") && l.trim_end().ends_with(&format!(", {EVERY}"))),
+            "{name}: sampled every {EVERY}th block"
+        );
         let own = t.listing.lines().filter(|l| !l.trim_start().starts_with('…')).count();
         // Open, close and the bare stamps beside the statements'.
         let reads = stamped.matches("call i64 @llvm.nvvm.read.ptx.sreg.clock64()").count();

@@ -709,7 +709,7 @@ impl<'a> Emit<'a> {
 
     fn block(&mut self, block: &Block<Laid>) -> Result<()> {
         self.pending.push(vec![]);
-        let waited = block.0.iter().any(|s| matches!(s, Stmt::Sync(Sync::WaitProducts { .. })));
+        let waited = block.waits_products();
         let outer = std::mem::replace(&mut self.async_products, waited);
         for stmt in &block.0 {
             self.stmt(stmt)?;

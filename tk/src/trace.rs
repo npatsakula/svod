@@ -12,7 +12,7 @@ use std::fmt;
 
 use svod_dtype::ScalarDType;
 
-use crate::ir::{Block, Laid, Param, ParamKind, Phase, Program, Stmt, Sync, TileOp};
+use crate::ir::{Block, Laid, Param, ParamKind, Phase, Program, Stmt, TileOp};
 use crate::lower::{self, Lowering, listing::listing};
 
 /// A block is sampled where its grid indices sum to a multiple of this.
@@ -38,8 +38,7 @@ pub const fn rows(lines: usize) -> usize {
 
 pub const BARE: usize = 4;
 
-/// A program with its trace parameter (the last, zeroed by the launch), the
-/// lowering that stamps it and the listing its rows are the lines of.
+/// A program with its trace parameter (the last; the caller zeroes it before every launch), the lowering that stamps it and the listing its rows are the lines of.
 pub struct Traced {
     pub prog: Program,
     pub lowering: Lowering,
@@ -70,7 +69,7 @@ pub(crate) fn shared<P: Phase>(stmt: &Stmt<P>, waited: bool) -> bool {
 
 /// [`shared`] of every statement under `block`, in listing order.
 fn shares(block: &Block<Laid>, out: &mut Vec<bool>) {
-    let waited = block.0.iter().any(|s| matches!(s, Stmt::Sync(Sync::WaitProducts { .. })));
+    let waited = block.waits_products();
     for stmt in &block.0 {
         out.push(shared(stmt, waited));
         stmt.blocks().for_each(|b| shares(b, out));
