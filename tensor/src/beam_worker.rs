@@ -197,7 +197,9 @@ fn hook_in_main_executable() -> bool {
     })
 }
 
-/// This program, as it runs now.
+/// This program, as it runs now. Unix's alone: nowhere else is a program
+/// started again.
+#[cfg(unix)]
 fn self_executable() -> Result<PathBuf> {
     // The running image itself: a file replaced on disk cannot change it.
     #[cfg(target_os = "linux")]
