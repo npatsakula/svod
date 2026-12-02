@@ -467,7 +467,10 @@ impl<'k> Kernel<'k> {
         self.param(name, elems)
     }
 
-    /// A parameter of `elems` elements the kernel writes and never reads.
+    /// A parameter of `elems` elements the kernel writes whole and never
+    /// reads: the memory planner packs it into storage another kernel used
+    /// and cannot see inside a kernel, so an element left unwritten reads
+    /// back as whatever was there.
     pub fn output<T: Elem>(&mut self, name: impl Into<String>, elems: usize) -> ParamRef<'k, T, Out> {
         self.param(name, elems)
     }

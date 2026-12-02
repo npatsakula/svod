@@ -128,7 +128,9 @@ pub fn ld_global_cg_16(src_global: &Arc<UOp>) -> [Arc<UOp>; 4] {
 /// object at `bar` (shared memory) completes a phase once `arrivals`
 /// arrivals and every byte they expect have come in. One thread
 /// initializes it; the others see it past a block barrier. sm_80+; the
-/// forms below, sm_90. Inline asm, as CUDA's own `__mbarrier_init`.
+/// forms below, sm_90. Inline asm, as CUDA's own `__mbarrier_init`. PTX ISA
+/// 8.4 `mbarrier.init`; reference `cuda::ptx::mbarrier_init`, CUTLASS
+/// `ClusterBarrier::init`.
 pub fn mbarrier_init(bar: &Arc<UOp>, arrivals: u32) -> Arc<UOp> {
     UOp::custom(
         smallvec![shared_address(bar)],
@@ -141,7 +143,9 @@ pub fn mbarrier_init(bar: &Arc<UOp>, arrivals: u32) -> Arc<UOp> {
 
 /// `mbarrier.arrive.expect_tx.shared::cta.b64 _, [bar], bytes`: this
 /// thread's arrival at `bar`, expecting `bytes` of bulk copies that name
-/// the barrier: the phase completes once they have landed.
+/// the barrier: the phase completes once they have landed. PTX ISA 8.4
+/// `mbarrier.arrive.expect_tx`; reference `cuda::ptx::mbarrier_arrive_expect_tx`,
+/// CUTLASS `ClusterBarrier::arrive_and_expect_tx`.
 pub fn mbarrier_arrive_expect(bar: &Arc<UOp>, bytes: u32) -> Arc<UOp> {
     UOp::custom(
         smallvec![shared_address(bar)],
@@ -152,7 +156,9 @@ pub fn mbarrier_arrive_expect(bar: &Arc<UOp>, bytes: u32) -> Arc<UOp> {
     )
 }
 
-/// `mbarrier.arrive`: this thread's arrival at `bar`, expecting nothing.
+/// `mbarrier.arrive`: this thread's arrival at `bar`, expecting nothing. PTX
+/// ISA 8.4 `mbarrier.arrive`; reference `cuda::ptx::mbarrier_arrive`, CUTLASS
+/// `ClusterBarrier::arrive`.
 pub fn mbarrier_arrive(bar: &Arc<UOp>) -> Arc<UOp> {
     let arrive = "{{\\0A.reg .b64 state;\\0Ambarrier.arrive.shared::cta.b64 state, [$0];\\0A}}";
     UOp::custom(
@@ -165,7 +171,9 @@ pub fn mbarrier_arrive(bar: &Arc<UOp>) -> Arc<UOp> {
 /// `mbarrier.try_wait.parity` until it succeeds: this thread waits for the
 /// phase of `bar` whose parity is `parity` (an `i32`, 0 or 1; a barrier's
 /// phases alternate from 0). One statement holds the retry loop: the
-/// instruction is a single try.
+/// instruction is a single try. PTX ISA 8.4 `mbarrier.try_wait.parity`;
+/// reference `cuda::ptx::mbarrier_try_wait_parity`, CUTLASS
+/// `ClusterBarrier::wait`.
 ///
 /// # Panics
 /// Panics unless `parity` is an `i32` value.
@@ -190,7 +198,9 @@ pub fn mbarrier_wait(bar: &Arc<UOp>, parity: &Arc<UOp>) -> Arc<UOp> {
 /// `bar` ([`mbarrier_arrive_expect`]). The instruction's map operand is the
 /// parameter's generic address. `map` is a tensor-map PARAM and `buffer`
 /// the storage PARAM it maps, kept a source so the storage stays in the
-/// kernel ABI. sm_90. As CUTLASS's `SM90_TMA_LOAD_2D`.
+/// kernel ABI. sm_90. PTX ISA 8.4 `cp.async.bulk.tensor`; reference
+/// `cuda::ptx::cp_async_bulk_tensor_2d_global_to_shared`, CUTLASS
+/// `SM90_TMA_LOAD_2D`.
 ///
 /// # Panics
 /// Panics unless both coordinates are `i32` values.
@@ -295,7 +305,9 @@ pub fn ldmatrix(shared_ptr: &Arc<UOp>, count: usize, trans: bool, fragment: DTyp
 /// tensor is not written. `written` is an index into the parameter the map
 /// describes, which the statement so writes in place
 /// ([`UOp::read_modify_writes`]). The copy joins the thread's bulk group
-/// ([`bulk_store_wait`]). As CUTLASS's `SM90_TMA_STORE_2D`.
+/// ([`bulk_store_wait`]). PTX ISA 8.4 `cp.async.bulk.tensor`; reference
+/// `cuda::ptx::cp_async_bulk_tensor_2d_shared_to_global`, CUTLASS
+/// `SM90_TMA_STORE_2D`.
 ///
 /// # Panics
 /// Panics unless `written` is an [`Op::Index`] and both coordinates are
@@ -315,7 +327,8 @@ pub fn bulk_tensor_store(src_shared: &Arc<UOp>, map: &Arc<UOp>, at: [&Arc<UOp>; 
 /// What the generic proxy stored in shared memory, fenced for the bulk
 /// copies that read it through the async proxy (`fence.proxy.async`):
 /// ordered behind `after`, the stores. Every writing thread's own; it
-/// synchronizes no threads.
+/// synchronizes no threads. PTX ISA 8.4 `fence.proxy.async`; reference
+/// `cuda::ptx::fence_proxy_async`, CUTLASS `fence_view_async_shared`.
 pub fn proxy_fence(after: &Arc<UOp>) -> Arc<UOp> {
     UOp::custom(
         smallvec![after.clone()],
@@ -327,7 +340,10 @@ pub fn proxy_fence(after: &Arc<UOp>) -> Arc<UOp> {
 /// The thread's bulk stores so far, committed as a group, their reads of the
 /// shared tiles complete (`cp.async.bulk.wait_group.read 0`): a tile is free
 /// to rewrite. Its writes to the parameter are the kernel's, complete at its
-/// end.
+/// end. PTX ISA 8.4 `cp.async.bulk.commit_group`, `cp.async.bulk.wait_group.read`;
+/// reference `cuda::ptx::cp_async_bulk_commit_group`,
+/// `cp_async_bulk_wait_group_read`; CUTLASS `tma_store_wait<0>`, which waits
+/// the reads alone as this does.
 pub fn bulk_store_wait(last: &Arc<UOp>) -> Arc<UOp> {
     UOp::custom(
         smallvec![last.clone()],

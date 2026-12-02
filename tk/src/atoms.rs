@@ -287,8 +287,10 @@ impl Fill {
         (stages >= 1 && self.stages(stages) == stages).then(|| crate::ir::Schedule::ring(stages, unroll))
     }
 
-    /// Whether this fill runs `schedule`: a ring it builds ([`Self::ring`]),
-    /// or two crews, whose one slot any fill stages.
+    /// Whether this fill runs `schedule`: a ring it builds ([`Self::ring`])
+    /// that is never [`crate::ir::Schedule::Bulk`] on [`Self::Staged`], whose
+    /// copies pass through registers, or two crews, whose one slot any fill
+    /// stages.
     pub fn runs(self, schedule: crate::ir::Schedule) -> bool {
         schedule.as_ring().is_none_or(|(depth, _, bulk)| self.stages(depth) == depth && !(bulk && self == Fill::Staged))
     }
@@ -313,8 +315,11 @@ pub struct SyncCaps {
     /// `Sync::Await` → `s_barrier_wait`): RDNA4. Elsewhere an arrive is
     /// nothing and an await the whole barrier.
     pub split_barrier: bool,
-    /// A ring slot's fill completes on a barrier object of its own
-    /// (`Sync::SlotInit`, `SlotArrive`, `SlotWait` → `mbarrier`): Hopper.
+    /// A ring slot's fill completes on a barrier object of its own (the
+    /// six `Sync::SlotInit`/`SlotArrive`/`SlotWait`/`SlotOpen`/`SlotLeave`/
+    /// `SlotVacant` → `mbarrier`), and one thread fills or stores a slot
+    /// whole (`cp.async.bulk.tensor`): Hopper — the bulk copy's sm_90, not
+    /// `mbarrier`'s sm_80.
     pub slot_barrier: bool,
 }
 

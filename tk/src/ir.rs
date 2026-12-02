@@ -794,7 +794,7 @@ pub enum Sync {
     /// One thread of the block makes `bar` a barrier whose every phase one
     /// arrival completes, with the bytes it expects; the block sees it past
     /// its next block barrier. Nothing to a target without slot barriers,
-    /// as the two below.
+    /// as the five below.
     SlotInit { bar: SlotBar },
     /// One thread of the block arrives at `bar` expecting `bytes` of the
     /// slot's fill: the phase completes once they have landed.
@@ -867,6 +867,7 @@ impl<P: Phase> Default for Block<P> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ParamKind {
     In,
+    /// Written whole and never read back ([`crate::build::Kernel::output`]).
     Out,
     /// Written, then read back by the lanes that wrote it ([`crate::build::Kernel::inout`]).
     InOut,

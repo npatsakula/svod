@@ -248,13 +248,6 @@ pub struct MemoryPlannerMetrics {
 // LIVENESS ANALYSIS
 // ============================================================================
 
-/// Analyze buffer liveness across the schedule.
-///
-/// Tracks first and last appearance of each buffer, skipping:
-/// - Already allocated buffers (inputs)
-/// - Output buffers
-/// - Transfer operations
-///
 /// Buffer ids excluded from reuse, grouped by the reason that first applies.
 #[derive(Default)]
 struct ExcludedBufferIds {
