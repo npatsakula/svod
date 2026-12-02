@@ -210,7 +210,9 @@ fn every_group_attention_assembles_for_hopper() {
 }
 
 /// Every election shares one compare of the thread: a bulk store under a
-/// branch leaves it where a later store's election reads it too.
+/// branch leaves it where a later store's election reads it too. Each
+/// store's proxy fence is every thread's, listed before the branch and the
+/// block barrier that precede the election.
 #[test]
 fn a_bulk_store_under_a_branch_shares_its_election_with_a_later_one() {
     use crate::build::{Kernel, Sc};
@@ -245,7 +247,52 @@ fn a_bulk_store_under_a_branch_shares_its_election_with_a_later_one() {
         2,
         "two stores"
     );
+    assert_eq!(ir.matches("fence.proxy.async.shared::cta;").count(), 2, "a fence a flush, every thread's");
     built(svod_runtime::cuda::compile_ir_to_ptx(&ir, arch), NO_NVPTX).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// The store's fence is every thread's and precedes the barrier, the copies
+/// and their wait the elected thread's alone, after it.
+#[test]
+fn a_bulk_store_fences_in_every_thread_before_its_barrier() {
+    use crate::build::{Kernel, Sc};
+    use crate::ir::Shape;
+    use crate::layouts::WarpGrid;
+    let target = hopper();
+    let tile = Shape::new(64, 64);
+    let prog = Kernel::record("flushed", |k| {
+        k.warps(WarpGrid { rows: 4, cols: 1 });
+        k.grid([Sc::from(2), Sc::from(1), Sc::from(1)]);
+        let y = k.output::<BF16>("y", tile.elems());
+        let scratch = k.smem::<BF16>("s", tile.elems());
+        let staged = k.smem_view(scratch, 0, tile);
+        let zeros = k.zeros::<BF16>(tile);
+        k.store(staged, zeros);
+        let out = k.view(y, 0, [tile.cols, 1], tile, [None, None]);
+        k.flush(out, staged);
+    });
+    let low = lowered(prog, &Lowering { core: Core::Group, ..Lowering::new(&declared(target.clone())) }).unwrap();
+    let lines: Vec<String> = crate::lower::listing::listing(&low.tile).lines().map(str::to_owned).collect();
+    let at = |what: &str| lines.iter().position(|l| l.trim() == what).unwrap_or_else(|| panic!("{what} in {lines:?}"));
+    let (write, fence, barrier, store) = (at("lds write s"), at("proxy fence"), at("barrier"), at("store y from s"));
+    assert!(write < fence && fence < barrier && barrier < store, "{lines:?}");
+    assert_eq!(lines.iter().filter(|l| l.trim() == "proxy fence").count(), 1, "{lines:?}");
+
+    let ir = low.text(&target).unwrap();
+    // The first line holding `needle`; the copies as the backend writes them,
+    // an intrinsic today or inline asm.
+    let line = |needle: &str| ir.lines().position(|l| l.contains(needle)).unwrap_or_else(|| panic!("{needle} in {ir}"));
+    let copies = |l: &str| {
+        l.contains("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group")
+            || l.contains("call void @llvm.nvvm.cp.async.bulk.tensor.s2g.tile.2d(")
+    };
+    let fence = line("call void asm sideeffect \"fence.proxy.async.shared::cta;\"");
+    // The barrier's call, not its declaration in the module's prefix.
+    let barrier = line("call void @llvm.nvvm.barrier0()");
+    let elect = barrier + ir.lines().skip(barrier).position(|l| l.contains("br i1")).expect("the election's branch");
+    let copy = ir.lines().position(copies).unwrap_or_else(|| panic!("the bulk store in {ir}"));
+    let wait = line("cp.async.bulk.wait_group.read 0;");
+    assert!(fence < barrier && barrier < elect && elect < copy && copy < wait, "{ir}");
 }
 
 /// What a target's families show beyond their numbers.
@@ -457,7 +504,21 @@ fn every_family_lowers_keeps_its_numbers_and_compiles(target: Target, facts: Fac
             let maps = 2 * usize::from(bulk) + usize::from(flushed);
             check(ir.matches("\"nvvm.grid_constant\"").count() == maps, "a tensor map an operand, and the output");
             check(ir.contains("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group") == flushed, "the bulk store");
-            check(ir.contains("cp.async.bulk.wait_group 0;") == flushed, "the bulk store's wait");
+            check(ir.contains("cp.async.bulk.wait_group.read 0;") == flushed, "the bulk store's wait, for its reads");
+            check(!ir.contains("cp.async.bulk.wait_group 0;"), "a full wait for the writes, not the reads alone");
+            if flushed {
+                // The tile stored into its slot, the branch choosing the bulk
+                // store, every thread's fence, the pass's barrier, the copy.
+                let listing = crate::lower::listing::listing(tile);
+                let lines: Vec<&str> = listing.lines().map(str::trim_start).collect();
+                let at = lines.iter().position(|l| l.starts_with("store c from ")).expect("the bulk store");
+                check(
+                    lines[at - 4].starts_with("lds write ")
+                        && lines[at - 3].starts_with("if/else")
+                        && [lines[at - 2], lines[at - 1]] == ["proxy fence [epilogue]", "barrier [epilogue]"],
+                    &format!("the store's fence and barrier: {:?}", &lines[at.saturating_sub(6)..=at]),
+                );
+            }
         }
 
         match target.arch {

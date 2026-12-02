@@ -312,22 +312,26 @@ pub fn bulk_tensor_store(src_shared: &Arc<UOp>, map: &Arc<UOp>, at: [&Arc<UOp>; 
     )
 }
 
-/// What the generic proxy stored in shared memory at and past `shared`,
-/// fenced for the bulk copies that read it through the async proxy
-/// (`fence.proxy.async`).
-pub fn bulk_store_fence(shared: &Arc<UOp>) -> Arc<UOp> {
+/// What the generic proxy stored in shared memory, fenced for the bulk
+/// copies that read it through the async proxy (`fence.proxy.async`):
+/// ordered behind `after`, the stores. Every writing thread's own; it
+/// synchronizes no threads.
+pub fn proxy_fence(after: &Arc<UOp>) -> Arc<UOp> {
     UOp::custom(
-        smallvec![specific_ptr(shared, AddrSpace::Local)],
-        "call void asm sideeffect \"fence.proxy.async.shared::cta;\", \"~{{{{memory}}}}\"()".to_string(),
+        smallvec![after.clone()],
+        "call void asm sideeffect \"fence.proxy.async.shared::cta;\", \"~{{memory}}\"()".to_string(),
         DType::Void,
     )
 }
 
-/// The thread's bulk stores so far, committed as a group and complete.
+/// The thread's bulk stores so far, committed as a group, their reads of the
+/// shared tiles complete (`cp.async.bulk.wait_group.read 0`): a tile is free
+/// to rewrite. Its writes to the parameter are the kernel's, complete at its
+/// end.
 pub fn bulk_store_wait(last: &Arc<UOp>) -> Arc<UOp> {
     UOp::custom(
         smallvec![last.clone()],
-        "call void asm sideeffect \"cp.async.bulk.commit_group;\\0Acp.async.bulk.wait_group 0;\", \"~{{{{memory}}}}\"()"
+        "call void asm sideeffect \"cp.async.bulk.commit_group;\\0Acp.async.bulk.wait_group.read 0;\", \"~{{memory}}\"()"
             .to_string(),
         DType::Void,
     )

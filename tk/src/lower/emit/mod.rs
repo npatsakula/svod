@@ -11,8 +11,8 @@ use svod_codegen::llvm::Location;
 use svod_codegen::llvm::common::gpu::specific_ptr;
 use svod_codegen::llvm::nvptx::ops::warp_barrier;
 use svod_codegen::llvm::nvptx::smem::{
-    bulk_store_fence, bulk_store_wait, bulk_tensor_load, bulk_tensor_store, cp_async_commit, cp_async_wait,
-    mbarrier_arrive, mbarrier_arrive_expect, mbarrier_init, mbarrier_wait,
+    bulk_store_wait, bulk_tensor_load, bulk_tensor_store, cp_async_commit, cp_async_wait, mbarrier_arrive,
+    mbarrier_arrive_expect, mbarrier_init, mbarrier_wait, proxy_fence,
 };
 use svod_codegen::llvm::nvptx::wgmma;
 use svod_dtype::{AddrSpace, DType, DeviceSpec, ScalarDType};
@@ -988,6 +988,11 @@ impl<'a> Emit<'a> {
             Sync::CommitAsync | Sync::WaitAsync { .. } => return Ok(()),
             Sync::Fence if target.sync.commit_fence => amdgpu::sched_barrier(&self.last),
             Sync::Fence => return Ok(()),
+            // After the last of this thread's shared stores, in every thread;
+            // the block barrier the sync pass lands after it orders every
+            // fence before the one thread's bulk copy.
+            Sync::ProxyFence if target.sync.slot_barrier => proxy_fence(&self.last),
+            Sync::ProxyFence => return Ok(()),
             Sync::WaitProducts { pending } if self.low.core == Core::Group => wgmma::wait(pending),
             Sync::WaitProducts { .. } => return Ok(()),
             Sync::Prio { level } if target.sync.priority => amdgpu::setprio(level),

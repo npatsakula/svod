@@ -370,8 +370,9 @@ fn a_bulk_fill_compiles_to_ptx() {
     assert!(!ptx.contains("__local_depot"), "the map stays in the parameter space:\n{ptx}");
 }
 
-/// One lane stores a shared tile through a tensor map in bulk: the fence
-/// over what the generic proxy wrote there, the copy, and its group's wait.
+/// Every thread fences what it stored in shared memory for the async proxy,
+/// then one lane stores the tile through a tensor map in bulk and waits for
+/// its copies to have read it.
 #[test]
 fn a_bulk_store_compiles_to_ptx() {
     let l = lane();
@@ -384,24 +385,28 @@ fn a_bulk_store_compiles_to_ptx() {
         svod_ir::TensorMapSwizzle::None,
     );
     let map = UOp::tensor_map_param(2, map.unwrap());
-    let from = shared_at(&tile, UOp::native_const(0i32));
     let zero = UOp::native_const(0i32);
-    let fence = bulk_store_fence(&from);
-    let from = shared_at(&tile.after(smallvec![fence]), UOp::native_const(0i32));
+    let from = shared_at(&tile, zero.clone());
+    let fence = proxy_fence(&from);
+    let from = shared_at(&tile.after(smallvec![fence]), zero.clone());
     let store = bulk_tensor_store(&from, &map, [&zero, &zero], &global_at(1, DType::BFloat16, l));
     let sink = UOp::sink(vec![bulk_store_wait(&store)]);
 
     let rendered = render_nvptx_linearized(&sink, SM90, "nvptx_bulk_store");
     for needle in [
-        "fence.proxy.async.shared::cta;",
+        "call void asm sideeffect \"fence.proxy.async.shared::cta;\", \"~{memory}\"()",
         "call void asm sideeffect \"cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [$0, {$1, $2}], [$3];\", \
          \"l,r,r,r,~{memory}\"(i64 %",
-        "cp.async.bulk.commit_group;\\0Acp.async.bulk.wait_group 0;",
+        "cp.async.bulk.commit_group;\\0Acp.async.bulk.wait_group.read 0;",
     ] {
         assert!(rendered.code.contains(needle), "missing {needle}:\n{}", rendered.code);
     }
     let Some(ptx) = assert_ptx_compiles(&rendered.code, SM90) else { return };
-    for needle in ["cp.async.bulk.tensor.2d.global.shared::cta.bulk_group", "cp.async.bulk.wait_group 0"] {
+    for needle in [
+        "fence.proxy.async.shared::cta;",
+        "cp.async.bulk.tensor.2d.global.shared::cta.bulk_group",
+        "cp.async.bulk.wait_group.read 0",
+    ] {
         assert!(ptx.contains(needle), "missing {needle}:\n{ptx}");
     }
     assert!(!ptx.contains("__local_depot"), "the map stays in the parameter space:\n{ptx}");

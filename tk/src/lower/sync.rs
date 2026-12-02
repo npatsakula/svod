@@ -139,6 +139,11 @@ fn walk(prog: &Program, block: Block, mut state: State, scope: Scope, divergent:
                     AuthoredSync::CommitAsync | AuthoredSync::WaitAsync { .. } => {
                         unreachable!("async groups are the templates' and this pass's own")
                     }
+                    // A proxy fence orders a thread's own writes for the
+                    // async proxy and synchronizes no threads: nothing is
+                    // fenced, so the barrier a copy after it meets lands
+                    // between the two, in every thread.
+                    AuthoredSync::ProxyFence => {}
                 }
                 Stmt::Sync(sync)
             }

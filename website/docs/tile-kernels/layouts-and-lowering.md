@@ -16,7 +16,7 @@ attached, and `lower::render` returns the LLVM text the backend's compiler would
 | Step | Module | Effect |
 |---|---|---|
 | 1. Operand materialization | `lower` | A shared or global `mma` operand gets an explicit load into a fresh register tile; on the warpgroup core shared operands stay in place |
-| 2. Barriers | `lower::sync` | Shared-memory effects are fenced: barriers, and a commit and wait before an async copy's tile is used. A `Pipeline` is still one statement whose template fences its own ring, so the pass fences only where the ring meets the code around it |
+| 2. Barriers | `lower::sync` | Shared-memory effects are fenced: barriers, and a commit and wait before an async copy's tile is used. A `Pipeline` is still one statement whose template fences its own ring, so the pass fences only where the ring meets the code around it; the proxy fence of a bulk store ([`Kernel::flush`]), every thread's, precedes its barrier |
 | 3. Schedule expansion | `schedule::expand` | Every `Pipeline` becomes loops, branches and explicit `Sync` statements |
 | 4. Layout inference | `layouts::infer` | Every register tile gets a layout; conflicts get a `Relayout` |
 | 5. Shared orientation | `lower` | A shared allocation filled through registers is stored along the axis its readers' fragments run along, so a gather is 16-byte loads; `cp.async` tiles stay row-major |

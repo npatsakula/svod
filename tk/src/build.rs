@@ -1187,14 +1187,19 @@ impl<'k> Kernel<'k> {
         self.copy(dst.0, src.0, CopyMode::Sync);
     }
 
-    /// Shared → global: the whole tile in bulk, by one thread, on a target
-    /// that copies so, complete before the next statement. `dst` is a window
-    /// with no bounds over adjacent columns; what of the tile lies past the
-    /// parameter's rows is not written.
+    /// Shared → global: the whole tile one thread's bulk copies through the
+    /// parameter's tensor map, on a target that copies so. `dst` is a window
+    /// with no bounds at all; a tile across an edge is refused, and a box
+    /// crossing a logical edge inside the parameter overwrites neighbours.
+    /// Every thread fences what it wrote of the tile, then the block barrier
+    /// the sync pass sets orders every fence before the copies; the copies
+    /// are done reading the tile before the next statement, and written to
+    /// the parameter by the kernel's end.
     pub fn flush<T: Elem, P: SharedTier + Readable, A: Access>(&mut self, dst: Gmem<'k, T, A>, src: Tile<'k, P, T>)
     where
         Global<A>: Writable,
     {
+        self.push(Stmt::Sync(AuthoredSync::ProxyFence));
         self.copy(dst.0, src.0, CopyMode::Sync);
     }
 

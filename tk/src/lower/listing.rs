@@ -178,6 +178,7 @@ fn describe<'p, P: Phase>(prog: &'p Program<P>, stmt: &Stmt<P>, origin: &mut Has
             Sync::CommitAsync => "commit async".into(),
             Sync::WaitAsync { pending } => format!("wait async {pending}"),
             Sync::Fence => "fence".into(),
+            Sync::ProxyFence => "proxy fence".into(),
             Sync::WaitProducts { pending } => format!("wait products {pending}"),
             Sync::Prio { level } => format!("prio {level}"),
             Sync::SlotInit { .. } => "slot init".into(),

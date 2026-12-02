@@ -48,8 +48,9 @@ pub const B_MN: &str = ".bmn";
 /// The suffix of a chain left in flight: committed but not waited for, a
 /// later [`wait`] being the caller's.
 pub const ASYNC: &str = ".async";
-/// The suffix of a product whose shared operands only bulk copies wrote:
-/// the async proxy's own writes, read without a proxy fence.
+/// The suffix of a product whose shared operands the generic proxy did not
+/// write last: only bulk copies did, the async proxy's own writes, read
+/// without a proxy fence.
 pub const UNFENCED: &str = ".unfenced";
 
 /// The `metadata.name` of a product: its A operand's form, its B operand's

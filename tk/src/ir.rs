@@ -689,8 +689,9 @@ pub enum Scope {
     Warp,
 }
 
-/// The synchronization of a program not yet expanded: an author writes only
-/// a block barrier ([`crate::build::Kernel::barrier`]), and the sync pass
+/// The synchronization of a program not yet expanded: an author writes a
+/// block barrier ([`crate::build::Kernel::barrier`]) and the proxy fence a
+/// bulk store needs ([`crate::build::Kernel::flush`]), and the sync pass
 /// lands asynchronous copies ([`crate::lower::sync`]). Every other [`Sync`]
 /// is a schedule template's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -701,6 +702,8 @@ pub enum AuthoredSync {
     CommitAsync,
     /// [`Sync::WaitAsync`].
     WaitAsync { pending: u32 },
+    /// [`Sync::ProxyFence`].
+    ProxyFence,
 }
 
 impl From<AuthoredSync> for Sync {
@@ -709,6 +712,7 @@ impl From<AuthoredSync> for Sync {
             AuthoredSync::Barrier { scope } => Self::Barrier { scope },
             AuthoredSync::CommitAsync => Self::CommitAsync,
             AuthoredSync::WaitAsync { pending } => Self::WaitAsync { pending },
+            AuthoredSync::ProxyFence => Self::ProxyFence,
         }
     }
 }
@@ -749,6 +753,11 @@ pub enum Sync {
     /// scheduler would otherwise move either past them. Nothing to a target
     /// that keeps program order.
     Fence,
+    /// What the generic proxy wrote of the block's shared memory, ordered
+    /// before the async proxy's copies that read it (`fence.proxy.async`):
+    /// every thread that wrote fences, ahead of the block barrier an elected
+    /// copy follows. Nothing to a target without bulk copies.
+    ProxyFence,
     /// Block until at most `pending` of this thread's warpgroup product
     /// chains are in flight (`wgmma.wait_group`): the products of the block
     /// holding this statement issue asynchronously and this is their wait.

@@ -140,7 +140,9 @@ impl Emit<'_> {
     }
 
     /// Shared → global, the whole tile one thread's bulk copies, complete
-    /// before the next statement.
+    /// before the next statement. No fence among them: the statement before
+    /// the copy authors it for every thread ([`crate::build::Kernel::flush`]),
+    /// ahead of the barrier the sync pass lands.
     fn store_bulk(&mut self, dst: ValId, src: ValId) -> Result<()> {
         let frame = crate::lower::bulk::stored(self.prog, self.low.core, dst, src)
             .map_err(|why| UnsupportedSnafu { what: format!("a bulk store into a view where {why}") }.build())?;
@@ -150,11 +152,11 @@ impl Emit<'_> {
         let (first, _) = self.address(&d, &Coord::plain(c32(0), c32(0)));
         let written = self.access(&d.buf, &first, 1);
         self.hoist(written.clone());
-        let mut copies = vec![bulk_store_fence(&panels[0].0)];
+        let mut copies = vec![];
         for (shared, at) in &panels {
             copies.push(bulk_tensor_store(shared, &map, [&at[0], &at[1]], &written));
         }
-        copies.push(bulk_store_wait(copies.last().expect("the fence")));
+        copies.push(bulk_store_wait(copies.last().expect("a copy")));
         self.elected_all(copies)
     }
 
