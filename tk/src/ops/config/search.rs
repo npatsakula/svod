@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::hash::Hash;
+use std::num::NonZeroUsize;
 
 use svod_dtype::GpuArch;
 
@@ -409,28 +410,27 @@ impl Field for Core {
 }
 
 /// A ring `r<depth>`, `u` after it when unrolled; two crews `p<kslice>`; a
-/// ring filled in bulk `b<depth>`, as a ring.
+/// ring filled in bulk `b<depth>`, as a ring, `l` last where its slots are
+/// left ([`Schedule::leaves`]).
 impl Field for Schedule {
     fn put(&self, out: &mut Vec<String>) {
-        out.push(match self {
-            Schedule::Ring { depth, unroll } => format!("r{depth}{}", if *unroll { "u" } else { "" }),
-            Schedule::PingPong { kslice } => format!("p{kslice}"),
-            Schedule::Bulk { depth, unroll } => format!("b{depth}{}", if *unroll { "u" } else { "" }),
-        });
+        let (code, depth, unroll, leave) = match self {
+            Schedule::Ring { depth, unroll } => ("r", depth.get(), *unroll, false),
+            Schedule::PingPong { kslice } => ("p", kslice.get(), false, false),
+            Schedule::Bulk { depth, unroll, leave } => ("b", depth.get(), *unroll, *leave),
+        };
+        out.push(format!("{code}{depth}{}{}", if unroll { "u" } else { "" }, if leave { "l" } else { "" }));
     }
     fn take(fields: &mut Fields<'_>) -> Option<Self> {
         let field = fields.next()?;
         let (kind, rest) = field.split_at(field.len().min(1));
+        let (rest, leave) = rest.strip_suffix('l').map_or((rest, false), |rest| (rest, true));
+        let (rest, unroll) = rest.strip_suffix('u').map_or((rest, false), |rest| (rest, true));
+        let depth = || NonZeroUsize::new(rest.parse().ok()?);
         match kind {
-            "r" => {
-                let (depth, unroll) = rest.strip_suffix('u').map_or((rest, false), |depth| (depth, true));
-                Some(Schedule::Ring { depth: depth.parse().ok()?, unroll })
-            }
-            "p" => Some(Schedule::PingPong { kslice: rest.parse().ok()? }),
-            "b" => {
-                let (depth, unroll) = rest.strip_suffix('u').map_or((rest, false), |depth| (depth, true));
-                Some(Schedule::Bulk { depth: depth.parse().ok()?, unroll })
-            }
+            "r" if !leave => Some(Schedule::Ring { depth: depth()?, unroll }),
+            "p" if !(unroll || leave) => Some(Schedule::PingPong { kslice: depth()? }),
+            "b" => Some(Schedule::Bulk { depth: depth()?, unroll, leave }),
             _ => None,
         }
     }

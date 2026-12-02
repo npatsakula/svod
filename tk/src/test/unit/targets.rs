@@ -517,9 +517,10 @@ fn every_family_lowers_keeps_its_numbers_and_compiles(target: Target, facts: Fac
                 "the bulk fill",
             );
             // Filled in bulk alone, the ring is the async proxy's: no proxy
-            // fence before a product; and two warpgroups leave its slots
-            // rather than meet at a block barrier each trip.
-            let left = bulk && !bias && name.starts_with("group attention [128");
+            // fence before a product; and a ring asking to leave its slots
+            // has its two warpgroups leave them rather than meet at a block
+            // barrier each trip, where one not asking keeps the barrier.
+            let left = bulk && name.ends_with(" left");
             check(ir.contains("mbarrier.arrive.shared::cta.b64 state") == left, "the slots' leaving");
             check(ir.contains("fence.proxy.async") != (bulk && !bias), "the chain's proxy fence");
             // Bulk fills alone leave no copy group to commit or wait for,

@@ -153,9 +153,10 @@ fn a_bulk_ring_fills_on_its_slots_barriers(stages: usize) {
 }
 
 /// A two-warpgroup attention over `trips` key blocks, its ring filled in
-/// bulk, expanded for a target with slot barriers.
+/// bulk and leaving its slots, expanded for a target with slot barriers.
 fn left_ring(stages: usize, trips: usize, mask: AttnMask) -> Program<Expanded> {
-    let cfg = FaCfg { core: Core::Group, schedule: Schedule::bulk(stages, false), ..FaCfg::new(128, 32, stages) };
+    let cfg =
+        FaCfg { core: Core::Group, schedule: Schedule::bulk(stages, false).leaving(), ..FaCfg::new(128, 32, stages) };
     let (batch, scale) = (crate::kernels::Batch::Static(1), 0.125);
     let (t, tk) = (128, 32 * trips);
     let spec = AttnSpec { batch, t, tk, heads: 2, kv_heads: 1, d: 64, mask, cache: None, packed: false, scale };
@@ -252,14 +253,18 @@ fn pipeline_of(block: &mut Block) -> Option<&mut Pipeline> {
     })
 }
 
-/// Two warpgroups leave a slot only where products alone read it: the
-/// warp's wait for them covers every lane, where a lane's own read of the
-/// slot is not covered by its first lane's arrival, and keeps the block
-/// barrier.
-#[test_case(false => true; "products read the slots")]
-#[test_case(true => false; "a lane reads a slot")]
-fn a_slot_is_left_where_products_alone_read_it(lanes_read: bool) -> bool {
-    let cfg = FaCfg { core: Core::Group, schedule: Schedule::bulk(3, false), ..FaCfg::new(128, 32, 3) };
+/// Two warpgroups leave a slot only where the schedule asks and products
+/// alone read it: the warp's wait for them covers every lane, where a lane's
+/// own read of the slot is not covered by its first lane's arrival, and
+/// keeps the block barrier. A schedule not asking keeps it whatever reads
+/// the slots: the ring's trips meet at the block barrier, each thread's
+/// read of a slot done before its refill.
+#[test_case(true, false => true; "the schedule leaves, products read the slots")]
+#[test_case(true, true => false; "the schedule leaves, a lane reads a slot")]
+#[test_case(false, false => false; "the schedule keeps the block barrier")]
+fn a_slot_is_left_where_products_alone_read_it(leaving: bool, lanes_read: bool) -> bool {
+    let schedule = if leaving { Schedule::bulk(3, false).leaving() } else { Schedule::bulk(3, false) };
+    let cfg = FaCfg { core: Core::Group, schedule, ..FaCfg::new(128, 32, 3) };
     let (batch, scale) = (crate::kernels::Batch::Static(1), 0.125);
     let mask = AttnMask::default();
     let spec =
@@ -281,7 +286,10 @@ fn a_slot_is_left_where_products_alone_read_it(lanes_read: bool) -> bool {
     }
     let slots = SyncCaps { slot_barrier: true, ..SyncCaps::default() };
     let out = expand(prog, Fill::CpAsync, Core::Group, slots);
-    count(&out, |s| matches!(s, Stmt::Sync(Sync::SlotLeave { .. }))) > 0
+    let left = count(&out, |s| matches!(s, Stmt::Sync(Sync::SlotLeave { .. }))) > 0;
+    // The trip's block barrier goes exactly where the slots are left.
+    assert_eq!(syncs_of(&steady(&out).body).iter().any(|s| matches!(s, Sync::Barrier { .. })), !left);
+    left
 }
 
 proptest! {
@@ -574,9 +582,11 @@ fn a_fill_builds_only_the_rings_it_runs() {
     }
 }
 
-/// A rolled schedule rolls either ring, its fill as it was; two crews stay.
+/// A rolled schedule rolls either ring, its fill and its slots' leaving as
+/// they were; two crews stay.
 #[test_case(Schedule::ring(3, true) => Schedule::ring(3, false); "a ring")]
 #[test_case(Schedule::bulk(3, true) => Schedule::bulk(3, false); "a bulk-filled ring")]
+#[test_case(Schedule::bulk(3, true).leaving() => Schedule::bulk(3, false).leaving(); "a bulk-filled ring leaving its slots")]
 #[test_case(Schedule::ping_pong(2) => Schedule::ping_pong(2); "two crews")]
 fn a_rolled_schedule_rolls_either_ring(schedule: Schedule) -> Schedule {
     schedule.rolled()

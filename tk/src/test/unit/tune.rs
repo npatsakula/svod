@@ -59,6 +59,7 @@ mod fields {
         prop_oneof![
             (1usize.., any::<bool>()).prop_map(|(d, u)| Schedule::ring(d, u)),
             (1usize.., any::<bool>()).prop_map(|(d, u)| Schedule::bulk(d, u)),
+            (1usize.., any::<bool>()).prop_map(|(d, u)| Schedule::bulk(d, u).leaving()),
             (1usize..).prop_map(Schedule::ping_pong)
         ]
     }
@@ -177,6 +178,19 @@ fn a_config_code_keeps_its_stored_form() {
     let bulk = GemmCfg { schedule: crate::ir::Schedule::bulk(4, false), ..cfg };
     assert_eq!(bulk.code(), "w,128,256,64,2,4,b4,g8,~");
     assert_eq!(GemmCfg::of_code("w,128,256,64,2,4,r3u,g8,~"), Some(cfg));
+    // A bulk ring leaving its slots takes a trailing `l`, after `u`; no other
+    // schedule takes one, and an old bulk code reads as the block-barrier ring.
+    let leaving = GemmCfg { schedule: crate::ir::Schedule::bulk(4, true).leaving(), ..cfg };
+    assert_eq!(leaving.code(), "w,128,256,64,2,4,b4ul,g8,~");
+    assert_eq!(GemmCfg::of_code("w,128,256,64,2,4,b4ul,g8,~"), Some(leaving));
+    assert_eq!(
+        GemmCfg::of_code("w,128,256,64,2,4,b4l,g8,~").map(|c| c.schedule),
+        Some(crate::ir::Schedule::bulk(4, false).leaving())
+    );
+    assert_eq!(GemmCfg::of_code(&bulk.code()).map(|c| c.schedule.leaves()), Some(false));
+    for bad in ["w,128,256,64,2,4,r3l,g8,~", "w,128,256,64,2,4,r3ul,g8,~", "w,128,256,64,2,4,p16l,g8,~"] {
+        assert!(GemmCfg::of_code(bad).is_none(), "{bad}");
+    }
     let plain = format!("{cfg:?}");
     assert_eq!(format!("{staged:?}"), format!("{}, store: Staged }}", plain.strip_suffix(" }").expect("a struct")));
     let cfg = NearestCfg::new(64, 64, 2);

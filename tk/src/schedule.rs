@@ -117,6 +117,7 @@ impl Expander<'_> {
             let crew = self.prog.warps / schedule.crews();
             return self.ping_pong(extent, carried, produce, consume, crew);
         };
+        let leaving = schedule.leaves();
         let mut out = match self.fill {
             Fill::CpAsync if in_flight(self.fill, self.core, stages) && chains_only(&consume.body) => {
                 let fill = if in_bulk { self.bulk(stages, produce.slot, consume.step, &produce.body) } else { None };
@@ -124,7 +125,7 @@ impl Expander<'_> {
             }
             Fill::CpAsync if stages >= 2 => {
                 let fill = if in_bulk { self.bulk(stages, produce.slot, consume.step, &produce.body) } else { None };
-                let fill = fill.map(|fill| self.left(stages, fill, &produce, &consume));
+                let fill = fill.map(|fill| self.left(leaving, stages, fill, &produce, &consume));
                 self.cp_async(extent, stages, carried, produce, consume, fill)
             }
             Fill::CpAsync => self.single_stage(extent, carried, produce, consume),
@@ -218,21 +219,25 @@ impl Expander<'_> {
         head
     }
 
-    /// `fill` with its ring's slots left rather than fenced, where every
-    /// copy of `produce` is the bulk fill's and the ring is run by every
-    /// warp of a block of several warpgroups (one's blocks run shorter
-    /// leaving their slots, 18.5 µs against 20.5 traced, but fewer of them
-    /// at once and the kernel longer: 0.341 ms against 0.306 over 64×32
-    /// tiles of a causal 64×16×512×128, H200, 2026-11-20): a second barrier
-    /// a slot, behind the fills' in
-    /// their allocation, which every warp's first lane arrives at once the
-    /// warp has read the slot's step. Only products read the slots, so the
-    /// warp's wait for them covers every lane's read; a lane's own read
-    /// would not be, and keeps the block barrier. The fill of step `p` waits for the phase of step
-    /// `p - stages`, of parity `p / stages + 1`: the one before a slot's
-    /// first is complete from the start.
+    /// `fill` with its ring's slots left rather than fenced where the
+    /// schedule asks ([`Schedule::leaves`]), every copy of `produce` is the
+    /// bulk fill's and the ring is run by every warp of a block of several
+    /// warpgroups: a second barrier a slot, behind the fills' in their
+    /// allocation, which every warp's first lane arrives at once the warp
+    /// has read the slot's step. Only products read the slots, so the warp's
+    /// wait for them covers every lane's read; a lane's own read would not
+    /// be, and keeps the block barrier. The fill of step `p` waits for the
+    /// phase of step `p - stages`, of parity `p / stages + 1`: the one
+    /// before a slot's first is complete from the start.
+    ///
+    /// Measured on an H200 (2026-11-20), a causal 64×16×512×128 over 64×32
+    /// tiles: a block runs shorter leaving its slots (18.5 µs against 20.5
+    /// traced) but fewer run at once and the kernel is longer (0.341 ms
+    /// against 0.306), so the ring leaves only where the tuner times it
+    /// faster: a twin of the block-barrier ring.
     fn left(
         &mut self,
+        leaving: bool,
         stages: usize,
         mut fill: BulkFill,
         produce: &Stage<Expanded>,
@@ -258,7 +263,7 @@ impl Expander<'_> {
             Stmt::Let { op, .. } => !matches!(op, TileOp::Mma { .. }) && op.srcs().any(in_ring),
             _ => false,
         });
-        if fill.moved.len() < produce.body.0.len() || !apart || lanes_read {
+        if !leaving || fill.moved.len() < produce.body.0.len() || !apart || lanes_read {
             return fill;
         }
         let bars = fill.bar.bars;

@@ -689,7 +689,9 @@ pub(crate) fn group_families(target: &Target) -> Vec<Launch> {
 
 /// [`group_families`]' attentions over 128 keys, whole key blocks (a bulk
 /// fill takes no bounded window), two heads over one; the biased one's
-/// keys end at loaded lengths, so only its bias tile is filled in bulk.
+/// keys end at loaded lengths, so only its bias tile is filled in bulk. A
+/// bulk ring of two warpgroups comes in both protocols: its trips meeting
+/// at the block barrier, and its slots left ([`Schedule::leaving`]).
 fn group_attentions(target: &Target, device: &Device) -> Vec<Launch> {
     let (ring, bulk) = (Schedule::ring as fn(usize, bool) -> Schedule, Schedule::bulk as fn(usize, bool) -> Schedule);
     let plain = AttnMask::default();
@@ -699,7 +701,7 @@ fn group_attentions(target: &Target, device: &Device) -> Vec<Launch> {
         (128, 64, 64, 64, ring(3, false), causal, " causal"),
         (128, 64, 64, 64, bulk(3, false), causal, " bulk causal"),
         (128, 128, 64, 128, bulk(3, true), plain, " bulk"),
-        (128, 128, 32, 64, bulk(2, false), causal, " bulk causal"),
+        (128, 128, 32, 64, bulk(2, false).leaving(), causal, " bulk causal left"),
         (128, 64, 64, 64, bulk(3, false), biased, " bulk bias"),
     ];
     let launch = |(t, bq, bkv, d, schedule, mask, how): (usize, usize, usize, usize, Schedule, AttnMask, &str)| {

@@ -589,14 +589,18 @@ pub enum Schedule {
     /// it is the plain ring's. A copy no bulk copy moves
     /// ([`crate::lower::bulk::NotBulk`]) stays its threads' chunks beside
     /// the fills; a row bound fixed at recording leaves its copy bulk, the
-    /// rows past it the kernel's to drop.
-    Bulk { depth: NonZeroUsize, unroll: bool },
+    /// rows past it the kernel's to drop. `leave`: a block of several
+    /// warpgroups leaves each slot on a barrier of the slot's own instead
+    /// of meeting at a block barrier a trip ([`crate::schedule`]'s
+    /// `Expander::left`), where products alone read the slots.
+    Bulk { depth: NonZeroUsize, unroll: bool, leave: bool },
 }
 
 impl Schedule {
-    /// A ring of `stages` slots filled in bulk.
+    /// A ring of `stages` slots filled in bulk, its trips meeting at the
+    /// block barrier.
     pub const fn bulk(stages: usize, unroll: bool) -> Self {
-        Self::Bulk { depth: NonZeroUsize::new(stages).expect("a ring has a slot"), unroll }
+        Self::Bulk { depth: NonZeroUsize::new(stages).expect("a ring has a slot"), unroll, leave: false }
     }
 
     /// The ring's depth, whether its loop is unrolled and whether it fills
@@ -604,8 +608,25 @@ impl Schedule {
     pub fn as_ring(self) -> Option<(usize, bool, bool)> {
         match self {
             Self::Ring { depth, unroll } => Some((depth.get(), unroll, false)),
-            Self::Bulk { depth, unroll } => Some((depth.get(), unroll, true)),
+            Self::Bulk { depth, unroll, .. } => Some((depth.get(), unroll, true)),
             Self::PingPong { .. } => None,
+        }
+    }
+
+    /// Whether the ring's slots are left by each warp ([`Self::leaving`]).
+    pub fn leaves(self) -> bool {
+        matches!(self, Self::Bulk { leave: true, .. })
+    }
+
+    /// The ring with its slots left by each warp, where a block of several
+    /// warpgroups runs it and products alone read them; elsewhere it is the
+    /// ring. A twin the tuner times against the block-barrier ring; a ring
+    /// whose products are left in flight (`schedule::in_flight`) keeps its
+    /// barrier, so the GEMM offers none.
+    pub const fn leaving(self) -> Self {
+        match self {
+            Self::Bulk { depth, unroll, .. } => Self::Bulk { depth, unroll, leave: true },
+            ring => ring,
         }
     }
 
@@ -658,7 +679,7 @@ impl Schedule {
     pub fn rolled(self) -> Self {
         match self {
             Self::Ring { depth, .. } => Self::Ring { depth, unroll: false },
-            Self::Bulk { depth, .. } => Self::Bulk { depth, unroll: false },
+            Self::Bulk { depth, leave, .. } => Self::Bulk { depth, unroll: false, leave },
             Self::PingPong { kslice } => Self::PingPong { kslice },
         }
     }
