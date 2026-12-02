@@ -2,19 +2,21 @@
 //! projection biases.
 //!
 //! The checkpoint's `q_proj`/`k_proj`/`v_proj` read the same input, so they are
-//! stacked into one `[(H + 2·Hkv)·Dh, D]` weight at load and split after a
-//! single GEMM; the state dict keeps the published three-key layout. Heads are
-//! kept sequence-major, `[B, L, H, Dh]`: the layout the op layer's heads and
-//! attention ops produce and consume, so the head merge is a plain reshape.
+//! stacked into one `[(H + 2·Hkv)·Dh, D]` weight at load; the state dict keeps
+//! the published three-key layout. One dtype and one `eps` permitting, the
+//! single GEMM norms and rotates `q` and `k` as it stores them and attention
+//! reads the three in place; the graph does both after the GEMM otherwise.
+//! Heads are sequence-major, `[B, L, H, Dh]`, so the head merge is a plain reshape.
 
 use svod_ir::SInt;
 use svod_tensor::Tensor;
 use svod_tensor::nn::{Layer, Module, RmsNorm, StateDict, get_tensor, prefixed};
-use svod_tk::ops::{self, Attn, Qkv};
+use svod_tk::ops::{self, Attn, Rotary};
 
 use crate::init::fan_in_uniform;
 
 use super::error::Result;
+use super::model::gather_tokens;
 
 #[derive(Clone)]
 pub struct Qwen3Attention {
@@ -24,8 +26,17 @@ pub struct Qwen3Attention {
     /// `q_proj.weight` over `k_proj.weight` over `v_proj.weight`.
     pub qkv_weight: Tensor,
     pub o_proj_weight: Tensor,
-    pub q_norm: RmsNorm,
-    pub k_norm: RmsNorm,
+    /// Read by the crate alone: [`Self::head_norm`] is rebuilt from them in
+    /// `load_state_dict`, so a weight set past it would leave the fused GEMM
+    /// norming by the old one.
+    pub(crate) q_norm: RmsNorm,
+    pub(crate) k_norm: RmsNorm,
+    /// `q_norm`'s weight a query head over `k_norm`'s a key head, `[(H + Hkv)·Dh]`.
+    head_norm: Tensor,
+}
+
+fn head_norm(q: &RmsNorm, k: &RmsNorm, heads: usize, kv_heads: usize) -> svod_tensor::error::Result<Tensor> {
+    Ok(Tensor::cat(&[&q.weight.repeat(&[heads.into()])?, &k.weight.repeat(&[kv_heads.into()])?], 0)?.contiguous())
 }
 
 impl Qwen3Attention {
@@ -38,14 +49,17 @@ impl Qwen3Attention {
         dtype: svod_dtype::DType,
     ) -> Self {
         let qkv_rows = (num_heads + 2 * num_kv_heads) * head_dim;
+        let (q_norm, k_norm) =
+            (RmsNorm::with_dims(head_dim, eps, dtype.clone()), RmsNorm::with_dims(head_dim, eps, dtype.clone()));
         Self {
             num_heads,
             num_kv_heads,
             head_dim,
             qkv_weight: fan_in_uniform(&[qkv_rows, hidden_size], hidden_size, dtype.clone()),
             o_proj_weight: fan_in_uniform(&[hidden_size, num_heads * head_dim], num_heads * head_dim, dtype.clone()),
-            q_norm: RmsNorm::with_dims(head_dim, eps, dtype.clone()),
-            k_norm: RmsNorm::with_dims(head_dim, eps, dtype),
+            head_norm: head_norm(&q_norm, &k_norm, num_heads, num_kv_heads).expect("norm weights of one size"),
+            q_norm,
+            k_norm,
         }
     }
 
@@ -73,35 +87,55 @@ impl Qwen3Attention {
         rope: &(Tensor, Tensor),
         seg_start: Option<&Tensor>,
     ) -> Result<Tensor> {
-        let (b, l) = (x.dim(0)?, x.dim(1)?);
-        let qkv = ops::linear(x, &self.qkv_weight, ops::Linear::default())?;
-        let (q, k, v) = self.prologue(&qkv, rope)?;
-        let attn = ops::attention(&q, &k, &v, Attn { causal: true, seg_start, ..Attn::default() })?;
-        let attn = attn.try_reshape([b, l, SInt::Const(self.num_heads * self.head_dim)])?;
+        let attn = self.mix(x, rope, seg_start)?;
         Ok(ops::linear(&attn, &self.o_proj_weight, ops::Linear { residual, ..Default::default() })?)
     }
 
-    /// The fused GEMM output `[B, L, (H + 2·Hkv)·Dh]` → the three sequence-major
-    /// head tensors attention consumes: `q`/`k` normed over `Dh`, then rotated.
-    ///
-    /// `ops::heads` shares one `eps` and rejects norm weights or rope tables
-    /// off `qkv`'s dtype (which the graph accepts), so those take the split /
-    /// norm / rope graph here.
+    /// [`Self::forward_packed`] for the tokens at `at` `(B, S)` alone,
+    /// `(B, S, D)`: every token is attended to, but only those are projected.
+    pub(crate) fn forward_at(
+        &self,
+        x: &Tensor,
+        residual: &Tensor,
+        rope: &(Tensor, Tensor),
+        seg_start: Option<&Tensor>,
+        at: &Tensor,
+    ) -> Result<Tensor> {
+        let attn = gather_tokens(&self.mix(x, rope, seg_start)?, at)?;
+        let residual = gather_tokens(residual, at)?;
+        Ok(ops::linear(&attn, &self.o_proj_weight, ops::Linear { residual: Some(&residual), ..Default::default() })?)
+    }
+
+    /// The heads' mixed values before `o_proj`, `(B, L, H·Dh)`: the GEMM norms
+    /// and rotates as it stores where the norm weights, the rope tables and
+    /// the stream share a dtype and one `eps` (a tile that cannot carry the
+    /// norm rotates on the graph inside `ops::linear`); the graph does both
+    /// after the GEMM otherwise.
+    fn mix(&self, x: &Tensor, rope: &(Tensor, Tensor), seg_start: Option<&Tensor>) -> Result<Tensor> {
+        let (b, l) = (x.dim(0)?, x.dim(1)?);
+        let opts = Attn { causal: true, seg_start, ..Attn::default() };
+        let (q_norm, k_norm) = (&self.q_norm, &self.k_norm);
+        let carried = q_norm.eps == k_norm.eps
+            && [&q_norm.weight, &k_norm.weight, &rope.0, &rope.1].iter().all(|t| t.dtype() == x.dtype());
+        let attn = if carried {
+            let (heads, norm) = (self.num_heads + self.num_kv_heads, Some((&self.head_norm, q_norm.eps)));
+            let rope = Rotary { cos: &rope.0, sin: &rope.1, heads, head_dim: self.head_dim, norm };
+            let qkv = ops::linear(x, &self.qkv_weight, ops::Linear { rope: Some(rope), ..Default::default() })?;
+            ops::attention_packed(&qkv, self.num_heads, self.num_kv_heads, opts)?
+        } else {
+            let qkv = ops::linear(x, &self.qkv_weight, ops::Linear::default())?;
+            let (q, k, v) = self.prologue(&qkv, rope)?;
+            ops::attention(&q, &k, &v, opts)?
+        };
+        Ok(attn.try_reshape([b, l, SInt::Const(self.num_heads * self.head_dim)])?)
+    }
+
+    /// The plain GEMM output `[B, L, (H + 2·Hkv)·Dh]` → the three sequence-major
+    /// head tensors attention consumes: split, `q`/`k` normed over `Dh` on the
+    /// graph, then rotated — the graph takes the dtypes and the two `eps` as
+    /// they are.
     fn prologue(&self, qkv: &Tensor, (cos, sin): &(Tensor, Tensor)) -> Result<(Tensor, Tensor, Tensor)> {
         let (q_norm, k_norm) = (&self.q_norm, &self.k_norm);
-        let one_dtype = [&q_norm.weight, &k_norm.weight, cos, sin].iter().all(|t| t.dtype() == qkv.dtype());
-        if one_dtype && q_norm.eps == k_norm.eps {
-            let split = Qkv {
-                heads: self.num_heads,
-                kv_heads: self.num_kv_heads,
-                head_dim: self.head_dim,
-                q_norm: Some(&q_norm.weight),
-                k_norm: Some(&k_norm.weight),
-                eps: q_norm.eps,
-                rope: Some((cos, sin)),
-            };
-            return Ok(ops::heads(qkv, split)?);
-        }
         let (b, l) = (qkv.dim(0)?, qkv.dim(1)?);
         let parts = qkv.split(&self.qkv_rows(), -1)?;
         let heads = |p: &Tensor, h: usize| -> Result<Tensor> {
@@ -135,6 +169,8 @@ impl Module for Qwen3Attention {
         self.qkv_weight.realize()?;
         self.o_proj_weight = get_tensor(sd, &prefixed(prefix, "o_proj.weight"))?;
         self.q_norm.load_state_dict(sd, &prefixed(prefix, "q_norm"))?;
-        self.k_norm.load_state_dict(sd, &prefixed(prefix, "k_norm"))
+        self.k_norm.load_state_dict(sd, &prefixed(prefix, "k_norm"))?;
+        self.head_norm = head_norm(&self.q_norm, &self.k_norm, self.num_heads, self.num_kv_heads)?;
+        self.head_norm.realize()
     }
 }

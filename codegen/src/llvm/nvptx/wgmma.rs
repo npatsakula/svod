@@ -1,10 +1,10 @@
-//! Warpgroup matrix products for NVPTX (`wgmma.mma_async`, sm_90a): the one
-//! place that writes PTX by hand. LLVM 22 exposes the warpgroup fence, commit
-//! and wait as intrinsics but no `mma_async` form, so a product is an inline
-//! `asm` block holding a whole K chain between its fence and its wait: the
-//! accumulator registers are tied in and out of the one statement, so
-//! nothing the compiler schedules can touch them while the core still owns
-//! them (ptxas would otherwise serialize the chain and warn).
+//! Warpgroup matrix products for NVPTX (`wgmma.mma_async`, sm_90a): PTX
+//! written by hand, as the TMA copies of `smem` are. LLVM 22 exposes the
+//! warpgroup fence, commit and wait as intrinsics but no `mma_async` form,
+//! so a product is an inline `asm` block holding a whole K chain between its
+//! fence and its wait: the accumulator registers are tied in and out of the
+//! one statement, so nothing the compiler schedules can touch them while the
+//! core still owns them (ptxas would otherwise serialize the chain and warn).
 //!
 //! The core reads shared memory through the async proxy, so a chain opens
 //! with `fence.proxy.async` over what the generic proxy stored there.
@@ -18,10 +18,10 @@
 use std::sync::Arc;
 
 use smallvec::smallvec;
-use svod_dtype::{AddrSpace, DType, ScalarDType};
+use svod_dtype::{DType, ScalarDType};
 use svod_ir::{WmmaMetadata, prelude::*};
 
-use crate::llvm::common::gpu::{specific_ptr, wmma_operand_dtype};
+use crate::llvm::common::gpu::wmma_operand_dtype;
 use crate::llvm::common::{RenderContext, ldt};
 use crate::llvm::nvptx::wmma::{Wire, join_fragment, split_fragment};
 
@@ -48,13 +48,18 @@ pub const B_MN: &str = ".bmn";
 /// The suffix of a chain left in flight: committed but not waited for, a
 /// later [`wait`] being the caller's.
 pub const ASYNC: &str = ".async";
+/// The suffix of a product whose shared operands the generic proxy did not
+/// write last: only bulk copies did, the async proxy's own writes, read
+/// without a proxy fence.
+pub const UNFENCED: &str = ".unfenced";
 
 /// The `metadata.name` of a product: its A operand's form, its B operand's
-/// major axis, and whether the statement waits for its chain.
-pub fn name(from_registers: bool, b_mn: bool, waits: bool) -> String {
+/// major axis, whether the statement waits for its chain, and whether the
+/// generic proxy wrote what it reads from shared memory (`fenced`).
+pub fn name(from_registers: bool, b_mn: bool, waits: bool, fenced: bool) -> String {
     let (a, b, wait) =
         (if from_registers { RS } else { SS }, if b_mn { B_MN } else { "" }, if waits { "" } else { ASYNC });
-    format!("{a}{b}{wait}")
+    format!("{a}{b}{wait}{}", if fenced { "" } else { UNFENCED })
 }
 
 /// The swizzle a descriptor declares over its operand's shared rows: the
@@ -108,14 +113,8 @@ fn void_call(intrinsic: &str, args: &str, params: &str) -> Arc<UOp> {
     )
 }
 
-/// The 32-bit shared-window address of a shared pointer.
-pub fn shared_address(ptr: &Arc<UOp>) -> Arc<UOp> {
-    UOp::custom(
-        smallvec![specific_ptr(ptr, AddrSpace::Local)],
-        "ptrtoint ptr addrspace(3) {0} to i32".to_string(),
-        DType::Int32,
-    )
-}
+/// The 32-bit shared-window address a descriptor is built over.
+pub use crate::llvm::nvptx::ops::shared_address;
 
 /// The matrix descriptor of a shared operand at the 32-bit shared
 /// `address`: its 16-byte units in bits 0–13, the leading byte offset in
@@ -164,9 +163,13 @@ pub fn render(
     kernel: &mut Vec<String>,
 ) -> Option<()> {
     let (n, m, k) = metadata.dims;
-    let (form, waits) = match metadata.name.strip_suffix(ASYNC) {
+    let (form, fenced) = match metadata.name.strip_suffix(UNFENCED) {
         Some(form) => (form, false),
         None => (metadata.name.as_str(), true),
+    };
+    let (form, waits) = match form.strip_suffix(ASYNC) {
+        Some(form) => (form, false),
+        None => (form, true),
     };
     let (form, b_mn) = match form.strip_suffix(B_MN) {
         Some(form) => (form, true),
@@ -224,7 +227,8 @@ pub fn render(
     let d_list = (0..regs).map(|i| format!("${i}")).collect::<Vec<_>>().join(",");
     // The core reads shared memory through the async proxy: what the generic
     // proxy wrote there (a staged store, a landed `cp.async`) is fenced first.
-    let mut text = String::from("fence.proxy.async.shared::cta;\\0Awgmma.fence.sync.aligned;\\0A");
+    let mut text = String::from(if fenced { "fence.proxy.async.shared::cta;\\0A" } else { "" });
+    text.push_str("wgmma.fence.sync.aligned;\\0A");
     let mut operand = regs;
     for _ in 0..steps {
         let a_text = if from_registers {

@@ -15,7 +15,7 @@ KFD 直连而非基于 HIP 的*原因*，见 [概览](./overview.md)。
 
 KFD 的 ABI 是一个 C 头文件 `kfd_ioctl.h`，从内核原样 vendored 进
 `device/include/kfd_ioctl.h`（即上游 AMD 文件，连同其完整的 ABI
-版本历史）。Rust 绑定由 `bindgen` 在构建时从它生成：
+版本历史；每个 vendored 头文件的来源与许可证列在 `device/include/README.md` 中）。Rust 绑定由 `bindgen` 在构建时从它生成：
 
 - `device/build.rs` 在每一台 Unix 宿主上运行 `bindgen`（`bindgen` 是一个
   `cfg(unix)` 构建依赖），没有空桩分支。它是**封闭自洽的**：它不需要

@@ -26,6 +26,7 @@ fn kinds(prog: &Program, block: &Block) -> Vec<&'static str> {
             Stmt::Copy { dst, .. } if prog.value(*dst).tier() == Tier::Global => "out",
             Stmt::Copy { .. } => "load",
             Stmt::Sync(AuthoredSync::Barrier { .. }) => "barrier",
+            Stmt::Sync(AuthoredSync::ProxyFence) => "proxy fence",
             Stmt::Sync(AuthoredSync::CommitAsync) => "commit",
             Stmt::Sync(AuthoredSync::WaitAsync { .. }) => "wait",
             Stmt::Loop(_) => "loop",
@@ -188,6 +189,28 @@ fn an_async_copy_is_waited_for_before_a_read(copy: for<'k> fn(&mut Kernel<'k>) -
     });
     insert_barriers(&mut prog).unwrap();
     assert_eq!(top(&prog), want);
+}
+
+/// A bulk store's proxy fence is the author's ([`Kernel::flush`]) and every
+/// thread's; the pass sets the block barrier after it and before the copy,
+/// so the elected thread's copies follow every thread's fence.
+#[test]
+fn a_flush_fences_in_every_thread_before_its_barrier() {
+    let mut prog = Kernel::record("flushed", |k| {
+        let s = k.smem::<BF16>("s", 256);
+        let tile = k.smem_view::<BF16>(s, 0, Shape::new(16, 16));
+        let out = k.output::<BF16>("o", 256);
+        let o = out_view(k, out, 0);
+        let zeros = k.zeros::<BF16>(Shape::new(16, 16));
+        k.store(tile, zeros);
+        k.flush(o, tile);
+    });
+    assert_eq!(top(&prog), ["other", "store", "proxy fence", "out"], "the flush's fence is the author's");
+    insert_barriers(&mut prog).unwrap();
+    assert_eq!(top(&prog), ["other", "store", "proxy fence", "barrier", "out"]);
+    let mut again = prog.clone();
+    insert_barriers(&mut again).unwrap();
+    assert!(again == prog, "the pass fences nothing again");
 }
 
 /// Where a barrier meets a tile an async copy is filling: the pass's own

@@ -784,6 +784,18 @@ impl Swizzle {
     }
 }
 
+/// The width in elements of the column panels a shared row of `cols`
+/// elements of `bytes` each is stored as: under the warpgroup core a row
+/// longer than the widest swizzle span ([`Swizzle::B128`]) is kept as
+/// panels of that span, each a row-major region of its own, so a
+/// descriptor's canonical layout reaches every row; `None` keeps the row
+/// whole, a warp-core tile's one region. Decided here alone: the emitter's
+/// shared addresses, the descriptors and a bulk copy's boxes read it.
+pub fn panel_cols(core: Core, cols: usize, bytes: usize) -> Option<usize> {
+    let (row, span) = (cols * bytes, Swizzle::B128.span());
+    (core == Core::Group && row > span && row.is_multiple_of(span)).then_some(span / bytes)
+}
+
 /// Where a row-major shared tile of `cols` columns (whole 16-byte chunks)
 /// holds each element: the row's chunks exchanged against the row bits
 /// [`Swizzle::of_row`] names and each chunk's halves against row bit
@@ -1047,9 +1059,16 @@ fn store_shared(prog: &Program<Expanded>, layouts: &mut [Option<TileLayout>], ta
         _ => None,
     };
     let mut wants: Vec<Option<Axis>> = vec![None; prog.smem.len()];
-    let mut staged = vec![true; prog.smem.len()];
+    let (mut staged, mut bulked) = (vec![true; prog.smem.len()], vec![false; prog.smem.len()]);
     for (_, stmt) in prog.walk() {
         let Stmt::Copy { dst, src, mode, .. } = stmt else { continue };
+        // A tile a bulk copy moves either way is a row-major box, the
+        // tensor map's layout whatever its writers hold.
+        if matches!(mode, CopyMode::Bulk { .. }) {
+            for a in [alloc(*dst), alloc(*src)].into_iter().flatten() {
+                bulked[a] = true;
+            }
+        }
         if let (Some(a), Tier::Global) = (alloc(*dst), prog.value(*src).tier()) {
             staged[a] &= *mode == CopyMode::Staged;
         }
@@ -1069,7 +1088,7 @@ fn store_shared(prog: &Program<Expanded>, layouts: &mut [Option<TileLayout>], ta
         });
     }
     let along: Vec<Axis> = (0..prog.smem.len())
-        .map(|i| if staged[i] && wants[i] == Some(Axis::Row) { Axis::Row } else { Axis::Col })
+        .map(|i| if staged[i] && !bulked[i] && wants[i] == Some(Axis::Row) { Axis::Row } else { Axis::Col })
         .collect();
     for (_, stmt) in prog.walk() {
         let Stmt::Copy { dst, src, mode: CopyMode::Staged, scope } = stmt else { continue };

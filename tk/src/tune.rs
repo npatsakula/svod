@@ -41,16 +41,19 @@ use crate::ir::{Param, Program};
 use crate::launch;
 use crate::lower::Lowering;
 use crate::ops::config::LAUNCH;
+use crate::trace::Report;
 
 /// The store's line format, bumped when a line's meaning changes; a file of
 /// another format, or without the line, is dropped whole. A timed candidate
 /// is `idx:code ns`, an admitted one `idx:code`: its index into the list
 /// the line's digest names and the config's own code
 /// ([`Field`](crate::ops::config::Field)), so a line's candidates replay without
-/// that list ([`crate::rank`]). A GEMM's code ends in its raster and tail
-/// split (`w,128,256,64,2,4,r3u,g8,~`, [`crate::kernels::gemm::TileOrder`],
-/// [`crate::kernels::gemm::TailSplit`]); a nearest config codes its list as
-/// one field (`~` in registers, `q16` queued, `m` then its listing a score
+/// that list ([`crate::rank`]). A GEMM's code ends in its raster, its tail
+/// split and its store (`w,128,256,64,2,4,r3u,g8,~`: `t4` a tail split, a
+/// trailing `s` a staged store, `sb` one stored in bulk —
+/// [`crate::kernels::gemm::TileOrder`], [`crate::kernels::gemm::TailSplit`],
+/// [`crate::kernels::gemm::Store`]); a nearest config codes its list as one
+/// field (`~` in registers, `q16` queued, `m` then its listing a score
 /// matrix, [`crate::kernels::nearest::Way`]). The digest keys configs by
 /// their derived `Debug` and fingerprints the emitted kernels. A candidate
 /// of several programs is timed with a [`LAUNCH`] between each two
@@ -141,7 +144,8 @@ fn digest(value: &impl Hash) -> u64 {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TuneKey {
     pub op: &'static str,
-    /// Arch and SM count, e.g. `sm_86-28sm`.
+    /// Arch, SM count and the card's model where its driver names it, e.g.
+    /// `sm_86-28sm-rtx-3060` ([`device`]).
     pub device: String,
     pub dtype: ScalarDType,
     pub shape: Vec<usize>,
@@ -182,9 +186,11 @@ impl TuneKey {
     }
 }
 
-/// A target's name in the store: arch and SM count ([`TuneKey::device`]).
-pub(crate) fn device(target: &Target) -> String {
-    format!("{}-{}sm", target.arch.target_name(), target.sms.unwrap_or(0))
+/// A target's name in the store ([`TuneKey::device`]): arch and SM count,
+/// then the card's model where its driver names it ([`Target::model`]).
+pub fn device(target: &Target) -> String {
+    let model = target.model.iter().map(|model| format!("-{model}"));
+    format!("{}-{}sm{}", target.arch.target_name(), target.sms.unwrap_or(0), model.collect::<String>())
 }
 
 /// A digest of `spec`'s compiler identity (backend, toolchain, flags) for
@@ -614,7 +620,11 @@ impl TuneStore {
         self.file(&key.device)
     }
 
-    /// The file of a [`device`]'s entries.
+    /// The file of a [`device`]'s entries, one per device and crate version.
+    /// A CUDA card's file written before its model joined the device's name
+    /// stays beside its successor under the old name: the tuner never opens
+    /// it for the card, and a device named by its arch alone (a model of
+    /// `None`, what `tk_dump --arch` builds) opens that one, not the card's.
     pub(crate) fn file(&self, device: &str) -> Option<PathBuf> {
         let name: String = device.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
         self.root.as_ref().map(|root| root.join(format!("{name}-v{}.txt", env!("CARGO_PKG_VERSION"))))
@@ -1241,6 +1251,38 @@ pub fn profile(candidate: Candidate, opts: &ProfileOptions) -> Result<Vec<RunPro
     profiled.collect()
 }
 
+/// A candidate's programs each [traced](crate::trace) over `runs` launches
+/// on scratch buffers, under the timing lock: the program and lowering that
+/// ran, and its report.
+pub fn trace(candidate: Candidate, runs: usize) -> Result<Vec<(Candidate, Report)>, Error> {
+    let pool = ScratchPool::default();
+    let _device = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
+    let traced = candidate.into_iter().enumerate().map(|(program, (prog, lowering))| {
+        let name = prog.name.clone();
+        let lowered = crate::trace::traced(prog, &lowering);
+        let t =
+            lowered.map_err(|source| launch::Error::Lower { name, source: Box::new(source) }).context(LaunchSnafu)?;
+        let words = pool.buffers(&t.prog.params).pop().expect("the trace parameter");
+        let (mut plan, vars) = scratch_plan(t.prog.clone(), &t.lowering, &pool)?;
+        tracing::debug!(target: crate::ops::PLAN, program, resources = ?resources(&plan), "traced");
+        let vars: Vec<(&str, i64)> = vars.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+        let elems = t.prog.params.last().expect("the trace parameter").elems;
+        let (mut buffer, mut bytes, zeros) =
+            (words.buffer().expect("a realized buffer"), vec![0u8; 8 * elems], vec![0u8; 8 * elems]);
+        let mut sums = vec![(0.0, 0.0); elems];
+        for _ in 0..runs {
+            plan.execute_with_vars(&vars).context(RunSnafu { program })?;
+            let read = buffer.copyout(&mut bytes).and_then(|()| buffer.copyin(&zeros));
+            read.map_err(svod_runtime::Error::from).context(RunSnafu { program })?;
+            let words: Vec<i64> = bytes.chunks(8).map(|b| i64::from_le_bytes(b.try_into().expect("a word"))).collect();
+            crate::trace::tally(&mut sums, &words);
+        }
+        let report = Report::decode(&t.listing, t.prog.warps as usize, &sums).context(UnstampedSnafu { program })?;
+        Ok((vec![(t.prog, t.lowering)], report))
+    });
+    traced.collect()
+}
+
 /// Why a candidate's program did not build or run on scratch buffers.
 #[derive(Debug, Snafu)]
 pub enum Error {
@@ -1263,6 +1305,8 @@ pub enum Error {
         #[snafu(source(from(svod_runtime::Error, Box::new)))]
         source: Box<svod_runtime::Error>,
     },
+    #[snafu(display("program {program}: a traced launch stamped nothing: the stamps never ran"))]
+    Unstamped { program: usize },
 }
 
 /// Each prepared plan's best device time in ns, timed as [`measure`] times a

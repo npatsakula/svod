@@ -23,7 +23,7 @@ sidebar_label: 调试
 | `SVOD_OBJECT_CACHE` | 开 | `0` 关闭编译产物在磁盘上的缓存 |
 | `SVOD_OBJECT_CACHE_DIR` | `$XDG_CACHE_HOME/svod/objects`，否则为 `~/.cache/svod/objects` | 迁移缓存位置 |
 | `SVOD_OBJECT_CACHE_MAX_BYTES` | 1 GiB | 缓存容量预算 |
-| `CUDA_PATH` | 未设置 | 查找 `ptxas`（`$CUDA_PATH/bin`，在 `PATH` 与 `/opt/cuda/bin` 之后）与 CUPTI（`$CUDA_PATH/lib64`、`$CUDA_PATH/extras/CUPTI/lib64`）时最后搜索的地方 |
+| `CUDA_PATH` | 未设置 | 查找 `ptxas`（`$CUDA_PATH/bin`，在 `PATH` 与 `/opt/cuda/bin` 之后）与 CUPTI（`$CUDA_PATH/lib64`、`$CUDA_PATH/extras/CUPTI/lib64`）时最后搜索的地方；也用于选定 `cuda::sys` 一致性测试所绑定的工具包 `cuda.h`（`$CUDA_PATH/include`，先于 `/opt/cuda` 与 `/usr/local/cuda` 搜索） |
 | `SVOD_PROFILE_ITERS`、`SVOD_ORIGIN`、`SVOD_ORIGIN_DEPTH` | | profiler 旋钮，见[剖析](./profiling.md) |
 | `RUST_LOG` | 未设置 | `svod_device=info` 带上设备打开那一行；`svod_device=debug` 再加上 JIT 信息日志、图捕获与重放回退；`svod_runtime=debug` 记录每一次 NVPTX 编译（arch 与 IR 大小）以及不可用的 `ptxas` |
 

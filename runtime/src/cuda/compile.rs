@@ -5,11 +5,14 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use svod_codegen::llvm::nvptx::clang_flags;
+use sha2::{Digest, Sha256};
+use svod_codegen::llvm::nvptx::{PROBE_KERNEL, clang_flags, intrinsic_probe};
 use svod_dtype::CudaArch;
 use tracing::debug;
 
-use crate::clang::{ClangToolchain, dump_ir, path_clang_has_target, resolve_executable, run_piped, run_probe};
+use crate::clang::{
+    ClangToolchain, dump_ir, path_clang_has_target, probe_key, resolve_executable, run_piped, run_probe,
+};
 use crate::error::JitResultExt;
 use crate::object_cache::ObjectCache;
 
@@ -25,17 +28,80 @@ pub fn compile_ir_to_ptx(ir: &str, arch: CudaArch) -> crate::Result<Vec<u8>> {
     compile_ir_to_ptx_with(&toolchain, ir, arch)
 }
 
+/// Why a clang without the NVPTX target cannot compile for NVIDIA GPUs.
+const NVPTX_TARGET_REQUIRED: &str = "NVIDIA GPU support requires clang built with the NVPTX target. \
+     Reinstall clang from your distro or build with -DLLVM_TARGETS_TO_BUILD='X86;AArch64;NVPTX'.";
+
 pub(crate) fn compile_ir_to_ptx_with(toolchain: &ClangToolchain, ir: &str, arch: CudaArch) -> crate::Result<Vec<u8>> {
     if !toolchain.has_target("nvptx64") {
-        return Err(crate::Error::JitCompilation {
-            reason: "NVIDIA GPU support requires clang built with the NVPTX target. \
-                     Reinstall clang from your distro or build with \
-                     -DLLVM_TARGETS_TO_BUILD='X86;AArch64;NVPTX'."
-                .to_string(),
-        });
+        return Err(crate::Error::JitCompilation { reason: NVPTX_TARGET_REQUIRED.to_string() });
     }
     debug!(arch = %arch, ir.length = ir.len(), "compiling nvptx IR via clang");
     toolchain.compile_ir(&clang_flags(arch), ir, &format!("nvptx (march={})", svod_codegen::llvm::nvptx::march(arch)))
+}
+
+/// The clang a CUDA device is created with: the one on `PATH`, its NVPTX
+/// target checked here rather than at the first kernel, and probed for the
+/// NVVM intrinsics svod emits for `arch` ([`check_nvvm_intrinsics`]); as
+/// `amd_toolchain` for AMD. [`compile_ir_to_ptx`] stays ungated: the tests
+/// want clang's own diagnostic, and skip on this refusal's "NVPTX target".
+pub(crate) fn cuda_toolchain(
+    cache: Option<&ObjectCache>,
+    arch: CudaArch,
+    ptxas: Option<&Ptxas>,
+) -> crate::Result<ClangToolchain> {
+    let toolchain = ClangToolchain::discover(cache)?;
+    if !toolchain.has_target("nvptx64") {
+        return Err(crate::Error::JitCompilation { reason: NVPTX_TARGET_REQUIRED.to_string() });
+    }
+    check_nvvm_intrinsics(&toolchain, cache, arch, ptxas)?;
+    Ok(toolchain)
+}
+
+/// Compile [`intrinsic_probe`] for `arch` through the kernel flags once per
+/// (clang, arch) — persisted with the compiler probes — so a clang whose LLVM
+/// renamed an intrinsic or changed its arity is refused here, by name, instead
+/// of failing every kernel at the verifier or as an unresolved `.extern
+/// .func`. Assembled too when `ptxas` is there.
+fn check_nvvm_intrinsics(
+    toolchain: &ClangToolchain,
+    cache: Option<&ObjectCache>,
+    arch: CudaArch,
+    ptxas: Option<&Ptxas>,
+) -> crate::Result<()> {
+    let ir = intrinsic_probe(arch);
+    let flags = clang_flags(arch);
+    let compile = || {
+        let ptx = toolchain.compile_ir(&flags, &ir, "nvptx (NVVM intrinsic probe)")?;
+        validate_ptx(&ptx, arch, PROBE_KERNEL)?;
+        if let Some(ptxas) = ptxas {
+            ptxas.assemble(&ptx, arch)?;
+        }
+        Ok(ptx)
+    };
+    let probed = match cache {
+        Some(cache) => {
+            // No flag says `native`, so the key needs no host fingerprint;
+            // the probe's own digest makes a new intrinsic probe afresh.
+            let mut key = probe_key(toolchain.digest(), &flags, None).expect("no native flag");
+            key.extend(Sha256::digest(ir.as_bytes()));
+            cache.get_or_create_probe("clang-nvvm-ir", &key, compile)
+        }
+        None => compile(),
+    };
+    probed.map(|_| ()).map_err(|error| nvvm_probe_failure(toolchain.version(), arch, error))
+}
+
+/// The refusal of a clang that failed the probe for `arch`: the clang's own
+/// banner, the arch, and what the probe said.
+fn nvvm_probe_failure(version: &str, arch: CudaArch, error: crate::Error) -> crate::Error {
+    crate::Error::JitCompilation {
+        reason: format!(
+            "{} cannot compile the NVVM intrinsics svod emits for {arch}; their forms are verified \
+             against LLVM 22 and 23. Update svod, or point PATH at such a clang.\n{error}",
+            version.lines().next().unwrap_or(version).trim()
+        ),
+    }
 }
 
 /// Check PTX text before it reaches the driver JIT, on cached and fresh bytes

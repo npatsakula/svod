@@ -1,3 +1,7 @@
+use crate::clang::with_compile_deadline;
+use crate::devices::cuda::create_cuda_codegen;
+use crate::object_cache::ObjectCache;
+
 use super::*;
 
 const SM86: CudaArch = CudaArch { major: 8, minor: 6 };
@@ -120,4 +124,43 @@ attributes #0 = { alwaysinline nounwind "no-trapping-math"="true" }
 
     let err = compile_ir_to_ptx("this is not IR\n", SM86).expect_err("garbage must fail");
     assert!(format!("{err}").contains("nvptx"), "{err}");
+}
+
+/// A CUDA device is created only with a clang that has the NVPTX target and
+/// compiles the intrinsic probe for its arch: without the target the codegen
+/// is refused by name, a failure that would otherwise wait for the first
+/// kernel; with it the probe is compiled once per (clang, arch) and a second
+/// codegen is served from the probe cache.
+#[test]
+fn cuda_codegen_refuses_a_clang_without_nvptx() {
+    if !has_nvptx_target() {
+        let Err(error) = create_cuda_codegen(0, SM86) else { panic!("a clang without the NVPTX target is accepted") };
+        assert!(error.to_string().contains("NVPTX target"), "{error}");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let cache = ObjectCache::open(dir.path(), 1 << 20).unwrap();
+    let ptxas = Ptxas::discover(Some(&cache));
+    cuda_toolchain(Some(&cache), SM86, ptxas.as_ref()).expect("the host clang compiles the probe");
+    // Under a deadline already passed every compiler process is killed at
+    // once, so a probe compiled again would fail: the cache serves it.
+    with_compile_deadline(std::time::Instant::now(), || cuda_toolchain(Some(&cache), SM86, ptxas.as_ref()))
+        .expect("the second probe comes from the cache");
+}
+
+/// The probe's refusal names the clang it ran, the arch it probed and what
+/// the probe said: a `--version` banner of any shape, or one it cannot read.
+#[test_case::test_case("Ubuntu clang version 22.1.8 (++20260714014902+ca7933e47d3a-1~exp1)\nTarget: x86_64-pc-linux-gnu"; "ubuntu")]
+#[test_case::test_case("Apple clang version 17.0.0 (clang-1700.0.13.3)\nTarget: arm64-apple-darwin26.0"; "apple")]
+#[test_case::test_case("a vendor compiler, build 7"; "one line")]
+fn nvvm_probe_failure_names_the_clang(version: &str) {
+    let cause = crate::Error::JitCompilation {
+        reason: "clang nvptx (NVVM intrinsic probe) compilation failed:\nIntrinsic has incorrect argument type!"
+            .to_string(),
+    };
+    let text = nvvm_probe_failure(version, SM86, cause).to_string();
+    let found = version.lines().next().unwrap();
+    for needle in [found, "NVVM intrinsics", "sm_86", "incorrect argument type"] {
+        assert!(text.contains(needle), "the error names {needle:?}: {text}");
+    }
 }

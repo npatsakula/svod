@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! cargo run -p svod-tk --release --example tk_dump -- --arch sm_90a --sms 114 \
-//!     --op gemm --shape 4096x4096x4096 [--dtype bf16] [--cfg 0|tuned] [--store DIR] [--out DIR]
+//!     --op gemm --shape 4096x4096x4096 [--dtype bf16] [--cfg 0|tuned] [--store DIR] [--out DIR] [--trace]
 //! cargo run -p svod-tk --release --example tk_dump -- --card mi300x --op attention --shape 8x16x1024x128 --causal
 //! ```
 //!
@@ -39,6 +39,10 @@
 //! lines, else those the device tests and GEMM probes tuned (`gemm`,
 //! `ops::DEVICE_TEST`). `RUST_LOG=svod_tk::plan=debug` logs the planner's
 //! decisions.
+//!
+//! `--trace` emits the program as `tk_bench trace` stamps it (the cycle
+//! counter read in a sixteenth of the blocks), so `ptxas -v` and the SASS
+//! show what the stamps hold: run it beside the bare kernel's.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -80,7 +84,7 @@ fn main() -> Result<()> {
     let num = |name: &str| opt(name).map(str::parse::<usize>).transpose();
 
     let target = target(opt("--card"), opt("--arch"), num("--sms")?, num("--xcds")?)?;
-    let device = format!("{}-{}sm", target.arch.target_name(), target.sms.unwrap_or(0));
+    let device = svod_tk::tune::device(&target);
     let stored = opt("--store").and_then(|dir| probe::stored(Path::new(dir), &target));
     let measured = match stored {
         Some(m) => {
@@ -321,7 +325,13 @@ fn main() -> Result<()> {
         println!("{} programs (a split and its merge): the first is emitted", programs.len());
     }
     let (prog, lowering) = programs.into_iter().next().expect("a program");
-
+    // `--trace`: the program as `tk_bench trace` stamps it, its registers read beside the bare one's.
+    let (prog, lowering) = if flag("--trace") {
+        let t = svod_tk::trace::traced(prog, &lowering)?;
+        (t.prog, t.lowering)
+    } else {
+        (prog, lowering)
+    };
     let ir = svod_tk::lower::standalone(prog, &lowering)?.text(&target)?;
     write(&out, "kernel.ll", ir.as_bytes())?;
     let (asm, name) = match target.arch {

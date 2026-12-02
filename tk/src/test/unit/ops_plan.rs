@@ -16,7 +16,7 @@ use crate::build::BF16 as BF16T;
 use crate::ir::Schedule;
 use crate::kernels::attention::{FaCfg, Forms, WARP_ROWS, narrowest_warp_rows};
 use crate::kernels::conv::ConvCfg;
-use crate::kernels::gemm::{Epilogue, GemmCfg, GemmSpec, Scale, gemm};
+use crate::kernels::gemm::{Epilogue, GemmCfg, GemmSpec, Scale, Store, gemm};
 use crate::kernels::nearest::{Floors, Metric, NearestCfg};
 use crate::kernels::rows::NormCfg;
 use crate::ops::attention::{descend, split_ranked};
@@ -106,6 +106,64 @@ fn the_ranking_drops_what_a_lane_cannot_hold(target: Target, gated: bool) {
     }));
     let has = |tile: [usize; 3], warps: [u32; 2]| ranked.iter().any(|c| c.tile == tile && c.warps == warps);
     assert_eq!((has([256, 96, 32], [2, 1]), has([64, 64, 32], [2, 2])), (false, true));
+}
+
+/// A warpgroup pipeline whose ring holds its output tile is ranked with its
+/// staged twin right behind it, which stands for no tile and so is never
+/// the untuned pick; a ring too small for the tile, a tail split and the
+/// warp-level core carry none. A ring of products in flight carries its
+/// bulk-filled twin alike where the target fills in bulk, and every variant
+/// follows a config of its tile.
+#[test_case(crate::sweep::hopper(), true; "sm_90")]
+#[test_case(sm86(), false; "sm_86")]
+#[test_case(amd(AmdArch::Gfx942, 304), false; "gfx942")]
+fn a_staged_store_is_a_twin_of_its_warpgroup_pipeline(target: Target, staged: bool) {
+    let ranked = planner(target.clone()).gemm_ranked(1, 4096, 4096, 4096, &Epilogue::DEFAULT);
+    let twins: Vec<usize> = (0..ranked.len()).filter(|&i| ranked[i].store == Store::Staged).collect();
+    assert_eq!(!twins.is_empty(), staged, "{target:?}");
+    for i in twins {
+        let (twin, plain) = (ranked[i], ranked[i - 1]);
+        assert_eq!(GemmCfg { store: Store::Direct, ..twin }, plain, "behind its pipeline");
+        assert!(twin.core == Core::Group && twin.stages_output(2) && twin.tail.is_none(), "{twin:?}");
+        assert!(!twin.represents() && twin.tile() == plain.tile() && twin.fits(&target), "{twin:?}");
+    }
+    let plain = |c: &&GemmCfg| c.core == Core::Group && c.store == Store::Direct && c.tail.is_none();
+    for c in ranked.iter().filter(plain) {
+        let twin = GemmCfg { store: Store::Staged, ..*c };
+        assert_eq!(ranked.contains(&twin), c.stages_output(2), "{c:?}");
+    }
+    assert!(config::representatives(&ranked).iter().all(|c| c.store == Store::Direct));
+    let bulk = |c: &GemmCfg| matches!(c.schedule, Schedule::Bulk { .. });
+    for c in ranked.iter().filter(|c| c.core == Core::Group && c.tail.is_none() && !bulk(c)) {
+        let filled = target.sync.slot_barrier && crate::schedule::in_flight(target.fill, Core::Group, c.stages());
+        assert_eq!(c.twins(&ranked).iter().any(bulk), filled, "{c:?}");
+    }
+    variants_follow(&ranked);
+}
+
+/// Every config of a ranking that stands for no tile follows, on its own
+/// tile, one that does: a variant reaches the tuner only as a twin.
+fn variants_follow<C: Tiled + std::fmt::Debug>(ranked: &[C]) {
+    for (i, c) in ranked.iter().enumerate().filter(|(_, c)| !c.represents()) {
+        assert!(ranked[..i].iter().any(|b| b.represents() && b.tile() == c.tile()), "{c:?} alone");
+    }
+}
+
+/// A bulk twin holds its slots' barriers, a kilobyte beside its pipeline's
+/// ring: a pipeline whose ring fills the target's shared memory is ranked
+/// without it, as admission would refuse it (the twin lowers there all the
+/// same, so the lowering alone would offer it).
+#[test]
+fn a_bulk_twin_needs_its_barriers_in_shared_memory() {
+    let hopper = crate::sweep::hopper();
+    let plain = planner(hopper.clone()).gemm_ranked(1, 4096, 4096, 4096, &Epilogue::DEFAULT);
+    let Some(&base) = plain.iter().find(|c| c.core == Core::Group && c.represents()) else { panic!("{plain:?}") };
+    let tight = Target { smem_bytes: base.smem_bytes(false, 2), ..hopper };
+    let bulk = GemmCfg { schedule: Schedule::bulk(base.stages(), base.unroll()), ..base };
+    assert!(bulk.fits(&tight), "the twin lowers: only its barriers are past the room");
+    assert!(config::GemmProblem::feasible(&bulk, &tight, &(1, None)).is_err());
+    let ranked = planner(tight).gemm_ranked(1, 4096, 4096, 4096, &Epilogue::DEFAULT);
+    assert!(ranked.contains(&base) && !ranked.contains(&bulk), "{ranked:?}");
 }
 
 /// Under sm_86's shared memory and under a static 48 KB cap alike.
@@ -227,6 +285,7 @@ impl Planner {
             stores: 0.0,
             out: 0.0,
             ring: g.stages,
+            ahead: g.stages.saturating_sub(1),
             unroll: false,
             waits: 0.0,
             sections: [config::Spread::default(); 2],
@@ -2057,6 +2116,7 @@ fn a_wide_block_keeps_to_eight_row_warps() {
     let wide = ranked.iter().find(|c| c.bq == 256).expect("a block of 256 queries ranked");
     assert_eq!(wide.warp_rows, 2 * WARP_ROWS);
     assert!(wide.represents(), "{wide:?}");
+    variants_follow(&ranked);
 }
 
 /// On a target with the warpgroup core the attention lattice spans both
@@ -2086,14 +2146,38 @@ fn the_warpgroup_core_is_a_tile_of_its_own() {
     assert!(!group.is_empty(), "no warpgroup config ranked");
     assert!(group.iter().all(|c| c.warp_rows == WARP_ROWS), "{group:?}");
     assert!(ranked.iter().any(|c| c.core == Core::Warp && c.warp_rows == 2 * WARP_ROWS), "no two-row variant");
+    // A ring's bulk-filled twins are timed beside it and stand for no tile:
+    // the block-barrier ring and the one leaving its slots, both offered.
+    let bulk = |c: &FaCfg| matches!(c.schedule, Schedule::Bulk { .. });
+    let leaving = |c: &FaCfg| matches!(c.schedule, Schedule::Bulk { leave: true, .. });
     for c in &group {
-        assert!(c.represents() && c.tile() != FaCfg { core: Core::Warp, ..**c }.tile());
+        assert!(c.represents() != bulk(c) && c.tile() != FaCfg { core: Core::Warp, ..**c }.tile());
         assert!(c.twins(&ranked).iter().all(|t| t.core == Core::Group), "{c:?} twins a warp-level config");
+        assert!(c.twins(&ranked).iter().any(bulk), "{c:?} has no bulk-filled twin");
+        assert!(c.twins(&ranked).iter().any(|t| bulk(t) && !leaving(t)), "{c:?} has no block-barrier bulk twin");
+        assert!(c.twins(&ranked).iter().any(leaving), "{c:?} has no leaving twin");
+        assert_eq!(FaCfg::of_code(&c.code()).as_ref(), Some(*c), "{c:?}");
     }
     assert_eq!(
         representatives(&ranked).len(),
-        ranked.iter().filter(|c| c.warp_rows == narrowest_warp_rows(c.core, WARP_ROWS, c.bq)).count()
+        ranked.iter().filter(|c| c.warp_rows == narrowest_warp_rows(c.core, WARP_ROWS, c.bq) && !bulk(c)).count()
     );
+    variants_follow(&ranked);
+}
+
+/// A bulk-filled attention twin needs key blocks that tile the keys: a last
+/// block past them would bring in the next sequence's values.
+#[test_case(2048; "whole key blocks")]
+#[test_case(2000; "a last key block past the keys")]
+fn a_bulk_filled_attention_twin_tiles_the_keys(tk: usize) {
+    let ranked = planner(super::targets::hopper()).attention_ranked(32, 2048, tk, 128, false, false);
+    let bulk = |c: &&FaCfg| matches!(c.schedule, Schedule::Bulk { .. });
+    let rings: Vec<&FaCfg> = ranked.iter().filter(|c| c.core == Core::Group && !bulk(c)).collect();
+    assert!(!rings.is_empty(), "no warpgroup ring ranked");
+    for c in rings {
+        let twinned = c.twins(&ranked).iter().any(|t| matches!(t.schedule, Schedule::Bulk { .. }));
+        assert_eq!(twinned, tk.is_multiple_of(c.bkv), "{c:?}");
+    }
 }
 
 fn gfx1151_planner() -> Planner {

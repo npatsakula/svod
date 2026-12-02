@@ -520,6 +520,9 @@ pub enum CopyMode {
     /// where they are register-staged), so a register load in this mode
     /// moves bytes exactly as a fill would.
     Staged,
+    /// One thread's bulk copy of the whole tile, global → shared, completing
+    /// on `bar`, which the schedule template arrives at and waits for.
+    Bulk { bar: SlotBar },
 }
 
 /// A loop-carried register: `phi` holds `init` on entry, is assigned `next`
@@ -580,9 +583,53 @@ pub enum Schedule {
     /// operand held as k-slices `kslice` deep, the target atom's k, so a
     /// slice is one product's fragments ([`crate::schedule`]'s ping-pong).
     PingPong { kslice: NonZeroUsize },
+    /// A [`Schedule::Ring`] one thread fills a slot at a time, each fill
+    /// completing on the slot's own barrier ([`CopyMode::Bulk`]), where the
+    /// target has slot barriers and the ring runs once a block; elsewhere
+    /// it is the plain ring's. A copy no bulk copy moves
+    /// ([`crate::lower::bulk::NotBulk`]) stays its threads' chunks beside
+    /// the fills; a row bound fixed at recording leaves its copy bulk, the
+    /// rows past it the kernel's to drop. `leave`: a block of several
+    /// warpgroups leaves each slot on a barrier of the slot's own instead
+    /// of meeting at a block barrier a trip ([`crate::schedule`]'s
+    /// `Expander::left`), where products alone read the slots.
+    Bulk { depth: NonZeroUsize, unroll: bool, leave: bool },
 }
 
 impl Schedule {
+    /// A ring of `stages` slots filled in bulk, its trips meeting at the
+    /// block barrier.
+    pub const fn bulk(stages: usize, unroll: bool) -> Self {
+        Self::Bulk { depth: NonZeroUsize::new(stages).expect("a ring has a slot"), unroll, leave: false }
+    }
+
+    /// The ring's depth, whether its loop is unrolled and whether it fills
+    /// in bulk; `None` for two crews.
+    pub fn as_ring(self) -> Option<(usize, bool, bool)> {
+        match self {
+            Self::Ring { depth, unroll } => Some((depth.get(), unroll, false)),
+            Self::Bulk { depth, unroll, .. } => Some((depth.get(), unroll, true)),
+            Self::PingPong { .. } => None,
+        }
+    }
+
+    /// Whether the ring's slots are left by each warp ([`Self::leaving`]).
+    pub fn leaves(self) -> bool {
+        matches!(self, Self::Bulk { leave: true, .. })
+    }
+
+    /// The ring with its slots left by each warp, where a block of several
+    /// warpgroups runs it and products alone read them; elsewhere it is the
+    /// ring. A twin the tuner times against the block-barrier ring; a ring
+    /// whose products are left in flight (`schedule::in_flight`) keeps its
+    /// barrier, so the GEMM offers none.
+    pub const fn leaving(self) -> Self {
+        match self {
+            Self::Bulk { depth, unroll, .. } => Self::Bulk { depth, unroll, leave: true },
+            ring => ring,
+        }
+    }
+
     /// A ring of `stages` slots, which is at least one, over one crew.
     pub const fn ring(stages: usize, unroll: bool) -> Self {
         Self::Ring { depth: NonZeroUsize::new(stages).expect("a ring has a slot"), unroll }
@@ -595,14 +642,11 @@ impl Schedule {
     }
 
     pub fn stages(self) -> usize {
-        match self {
-            Self::Ring { depth, .. } => depth.get(),
-            Self::PingPong { .. } => 1,
-        }
+        self.as_ring().map_or(1, |(depth, ..)| depth)
     }
 
     pub fn unroll(self) -> bool {
-        matches!(self, Self::Ring { unroll: true, .. })
+        matches!(self.as_ring(), Some((_, true, _)))
     }
 
     pub fn crews(self) -> u32 {
@@ -612,16 +656,13 @@ impl Schedule {
     /// The trips one iteration of the steady loop runs: the ring's depth
     /// where the loop is copied once per slot, else one.
     pub fn per_iteration(self) -> usize {
-        match self {
-            Self::Ring { depth, unroll: true } => depth.get(),
-            _ => 1,
-        }
+        if self.unroll() { self.stages() } else { 1 }
     }
 
     pub fn kslice(self) -> Option<usize> {
         match self {
             Self::PingPong { kslice } => Some(kslice.get()),
-            Self::Ring { .. } => None,
+            Self::Ring { .. } | Self::Bulk { .. } => None,
         }
     }
 
@@ -629,16 +670,17 @@ impl Schedule {
     /// pipelines, erased; the crews stay.
     pub fn tile(self) -> Self {
         match self {
-            Self::Ring { .. } => Self::ring(1, false),
-            pong => pong,
+            Self::Ring { .. } | Self::Bulk { .. } => Self::ring(1, false),
+            pong @ Self::PingPong { .. } => pong,
         }
     }
 
-    /// The schedule with its ring rolled.
+    /// The schedule with its ring rolled, its fill as it was; two crews stay.
     pub fn rolled(self) -> Self {
         match self {
             Self::Ring { depth, .. } => Self::Ring { depth, unroll: false },
-            pong => pong,
+            Self::Bulk { depth, leave, .. } => Self::Bulk { depth, unroll: false, leave },
+            Self::PingPong { kslice } => Self::PingPong { kslice },
         }
     }
 }
@@ -671,8 +713,9 @@ pub enum Scope {
     Warp,
 }
 
-/// The synchronization of a program not yet expanded: an author writes only
-/// a block barrier ([`crate::build::Kernel::barrier`]), and the sync pass
+/// The synchronization of a program not yet expanded: an author writes a
+/// block barrier ([`crate::build::Kernel::barrier`]) and the proxy fence a
+/// bulk store needs ([`crate::build::Kernel::flush`]), and the sync pass
 /// lands asynchronous copies ([`crate::lower::sync`]). Every other [`Sync`]
 /// is a schedule template's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -683,6 +726,8 @@ pub enum AuthoredSync {
     CommitAsync,
     /// [`Sync::WaitAsync`].
     WaitAsync { pending: u32 },
+    /// [`Sync::ProxyFence`].
+    ProxyFence,
 }
 
 impl From<AuthoredSync> for Sync {
@@ -691,8 +736,17 @@ impl From<AuthoredSync> for Sync {
             AuthoredSync::Barrier { scope } => Self::Barrier { scope },
             AuthoredSync::CommitAsync => Self::CommitAsync,
             AuthoredSync::WaitAsync { pending } => Self::WaitAsync { pending },
+            AuthoredSync::ProxyFence => Self::ProxyFence,
         }
     }
+}
+
+/// A ring slot's completion barrier: element `slot` of `bars`, a shared
+/// allocation of one 64-bit barrier object a slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SlotBar {
+    pub bars: SmemId,
+    pub slot: ScalarId,
 }
 
 /// Synchronization the schedule templates and the sync pass emit
@@ -723,6 +777,11 @@ pub enum Sync {
     /// scheduler would otherwise move either past them. Nothing to a target
     /// that keeps program order.
     Fence,
+    /// What the generic proxy wrote of the block's shared memory, ordered
+    /// before the async proxy's copies that read it (`fence.proxy.async`):
+    /// every thread that wrote fences, ahead of the block barrier an elected
+    /// copy follows. Nothing to a target without bulk copies.
+    ProxyFence,
     /// Block until at most `pending` of this thread's warpgroup product
     /// chains are in flight (`wgmma.wait_group`): the products of the block
     /// holding this statement issue asynchronously and this is their wait.
@@ -732,6 +791,26 @@ pub enum Sync {
     /// crew's products so the SIMD's other wave, loading, yields its issue
     /// slots to them. Nothing where waves have no priority.
     Prio { level: u8 },
+    /// One thread of the block makes `bar` a barrier whose every phase one
+    /// arrival completes, with the bytes it expects; the block sees it past
+    /// its next block barrier. Nothing to a target without slot barriers,
+    /// as the five below.
+    SlotInit { bar: SlotBar },
+    /// One thread of the block arrives at `bar` expecting `bytes` of the
+    /// slot's fill: the phase completes once they have landed.
+    SlotArrive { bar: SlotBar, bytes: u32 },
+    /// Every thread waits for `bar`'s phase of parity `phase` (0 or 1: a
+    /// barrier's phases alternate from 0, one a fill of its slot).
+    SlotWait { bar: SlotBar, phase: ScalarId },
+    /// [`Sync::SlotInit`] of a barrier whose every phase the arrivals of
+    /// all the block's warps complete: one a consume of its slot.
+    SlotOpen { bar: SlotBar },
+    /// Every warp arrives at `bar`: it has read its slot's step.
+    SlotLeave { bar: SlotBar },
+    /// One thread of the block waits for `bar`'s phase of parity `phase`:
+    /// every warp has left the slot's step before the one it refills
+    /// for. The phase before the first is complete from the start.
+    SlotVacant { bar: SlotBar, phase: ScalarId },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -788,6 +867,7 @@ impl<P: Phase> Default for Block<P> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ParamKind {
     In,
+    /// Written whole and never read back ([`crate::build::Kernel::output`]).
     Out,
     /// Written, then read back by the lanes that wrote it ([`crate::build::Kernel::inout`]).
     InOut,
@@ -1060,6 +1140,12 @@ impl<P: Phase> Block<P> {
         let mut out = Vec::new();
         visit(self, 0, &mut out);
         out.into_iter()
+    }
+
+    /// Whether a statement waits for products left in flight: the register
+    /// statements around one share a stamp ([`crate::trace::shared`]).
+    pub fn waits_products(&self) -> bool {
+        self.0.iter().any(|s| matches!(s, Stmt::Sync(sync) if matches!(<P::Sync as Into<Sync>>::into(*sync), Sync::WaitProducts { .. })))
     }
 }
 

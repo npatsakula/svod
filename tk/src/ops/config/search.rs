@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::hash::Hash;
+use std::num::NonZeroUsize;
 
 use svod_dtype::GpuArch;
 
@@ -13,7 +14,7 @@ use crate::atoms::Target;
 use crate::ir::Schedule;
 use crate::kernels::attention::{FaCfg, Forms, WARP_ROWS, narrowest_warp_rows};
 use crate::kernels::conv::ConvCfg;
-use crate::kernels::gemm::{GemmCfg, TailSplit, TileOrder};
+use crate::kernels::gemm::{GemmCfg, Store, TailSplit, TileOrder};
 use crate::kernels::nearest::{LaneQueue, NearestCfg, Pow2, SelectCfg, Way};
 use crate::kernels::rows::NormCfg;
 use crate::tune::Compiled;
@@ -21,9 +22,9 @@ use crate::tune::Compiled;
 use super::cost::BAND;
 
 /// Targets with kernels: CUDA sm_80+ on `mma.sync` + `cp.async` + `ldmatrix`,
-/// sm_90 adding the `wgmma` warpgroup core (no TMA or mbarrier), and AMD
-/// matrix cores with register-staged fills: RDNA3/3.5/4 WMMA and CDNA3/4
-/// MFMA 16×16×16 on wave64. Metal has atoms but no kernels.
+/// sm_90 adding the `wgmma` warpgroup core and the TMA bulk copies on
+/// mbarriers, and AMD matrix cores with register-staged fills: RDNA3/3.5/4
+/// WMMA and CDNA3/4 MFMA 16×16×16 on wave64. Metal has atoms but no kernels.
 pub fn has_kernels(target: &Target) -> bool {
     match target.arch {
         GpuArch::Cuda(c) => c.major >= 8,
@@ -258,6 +259,9 @@ pub(crate) trait Tiled: Copy + Eq + Hash + Send + Field {
 
     /// The configs of `ranked` sharing this tile, each under this config's
     /// variant (a split count the tuner added): every pipeline of the tile.
+    /// A family's `ranked` lists a tile's variants — the kinds
+    /// [`represents`](Self::represents) refuses — right behind the pipeline
+    /// they twin, so they reach the tuner as twins and never alone.
     fn twins(&self, ranked: &[Self]) -> Vec<Self>;
 
     /// Whether the config may stand for its tile in the shortlist and the
@@ -405,23 +409,28 @@ impl Field for Core {
     }
 }
 
-/// A ring `r<depth>`, `u` after it when unrolled; two crews `p<kslice>`.
+/// A ring `r<depth>`, `u` after it when unrolled; two crews `p<kslice>`; a
+/// ring filled in bulk `b<depth>`, as a ring, `l` last where its slots are
+/// left ([`Schedule::leaves`]).
 impl Field for Schedule {
     fn put(&self, out: &mut Vec<String>) {
-        out.push(match self {
-            Schedule::Ring { depth, unroll } => format!("r{depth}{}", if *unroll { "u" } else { "" }),
-            Schedule::PingPong { kslice } => format!("p{kslice}"),
-        });
+        let (code, depth, unroll, leave) = match self {
+            Schedule::Ring { depth, unroll } => ("r", depth.get(), *unroll, false),
+            Schedule::PingPong { kslice } => ("p", kslice.get(), false, false),
+            Schedule::Bulk { depth, unroll, leave } => ("b", depth.get(), *unroll, *leave),
+        };
+        out.push(format!("{code}{depth}{}{}", if unroll { "u" } else { "" }, if leave { "l" } else { "" }));
     }
     fn take(fields: &mut Fields<'_>) -> Option<Self> {
         let field = fields.next()?;
         let (kind, rest) = field.split_at(field.len().min(1));
+        let (rest, leave) = rest.strip_suffix('l').map_or((rest, false), |rest| (rest, true));
+        let (rest, unroll) = rest.strip_suffix('u').map_or((rest, false), |rest| (rest, true));
+        let depth = || NonZeroUsize::new(rest.parse().ok()?);
         match kind {
-            "r" => {
-                let (depth, unroll) = rest.strip_suffix('u').map_or((rest, false), |depth| (depth, true));
-                Some(Schedule::Ring { depth: depth.parse().ok()?, unroll })
-            }
-            "p" => Some(Schedule::PingPong { kslice: rest.parse().ok()? }),
+            "r" if !leave => Some(Schedule::Ring { depth: depth()?, unroll }),
+            "p" if !(unroll || leave) => Some(Schedule::PingPong { kslice: depth()? }),
+            "b" => Some(Schedule::Bulk { depth: depth()?, unroll, leave }),
             _ => None,
         }
     }
@@ -447,6 +456,23 @@ impl Field for TailSplit {
     }
 }
 
+/// `s` where staged, `sb` where stored from the ring in bulk, nothing where
+/// direct: a code written before the field reads as direct.
+impl Field for Store {
+    fn put(&self, out: &mut Vec<String>) {
+        match self {
+            Store::Direct => {}
+            Store::Staged => out.push("s".into()),
+            Store::Bulk => out.push("sb".into()),
+        }
+    }
+    fn take(fields: &mut Fields<'_>) -> Option<Self> {
+        let coded = [("s", Store::Staged), ("sb", Store::Bulk)];
+        let store = coded.into_iter().find_map(|(code, store)| fields.next_if_eq(&code).map(|_| store));
+        Some(store.unwrap_or(Store::Direct))
+    }
+}
+
 /// A config's code: its fields in order, each a [`Field`]; the comment
 /// gives a code.
 macro_rules! coded {
@@ -466,8 +492,8 @@ coded!(SelectCfg { warps, queue, filter });
 coded!(LaneQueue { width, depth, passes });
 coded!(Forms { truncate_p, sum_after, skip_rescale, raw_max, bias_direct });
 coded!(
-    /// `w,128,256,64,2,4,r3u,g8,~` (`t4` for a tail split four ways)
-    GemmCfg { core, tile, warps, schedule, order, tail }
+    /// `w,128,256,64,2,4,r3u,g8,~` (`t4` a tail split, a trailing `s` a staged store, `sb` one stored in bulk)
+    GemmCfg { core, tile, warps, schedule, order, tail, store }
 );
 coded!(
     /// `w,64,64,32,2,2,r2,g8,~,4`
@@ -500,17 +526,19 @@ pub(crate) fn representatives<C: Tiled>(ranked: &[C]) -> Vec<C> {
 impl Tiled for GemmCfg {
     fn tile(&self) -> Self {
         let tile = [self.tile[0], self.tile[1], 0];
-        GemmCfg { tile, schedule: self.schedule.tile(), order: TileOrder::DEFAULT, tail: None, ..*self }
+        let (order, store) = (TileOrder::DEFAULT, Store::Direct);
+        GemmCfg { tile, schedule: self.schedule.tile(), order, tail: None, store, ..*self }
     }
 
     fn twins(&self, ranked: &[Self]) -> Vec<Self> {
         ranked.iter().filter(|c| c.tile() == self.tile()).copied().collect()
     }
 
-    /// A split stands for no tile: it runs only where the tuner timed it
-    /// against its unsplit pipeline, never as the untuned first pick.
+    /// Neither a split, a staged store nor a bulk fill stands for a tile:
+    /// each runs only where the tuner timed it against its plain pipeline,
+    /// never as the untuned first pick.
     fn represents(&self) -> bool {
-        self.tail.is_none()
+        self.tail.is_none() && self.store == Store::Direct && !matches!(self.schedule, Schedule::Bulk { .. })
     }
 }
 
@@ -551,10 +579,13 @@ impl Tiled for FaCfg {
             .collect()
     }
 
-    /// Two atom rows per warp are a variant of a tile that holds one; the
-    /// wide core offers one rows per warp a block.
+    /// Neither two atom rows per warp nor a bulk fill stands for a tile:
+    /// each is timed only as a twin of the tile's one-row `cp.async`
+    /// pipeline, never taken as the untuned first pick (the wide core runs
+    /// one row per warp a block, so there the rows are no variant).
     fn represents(&self) -> bool {
-        self.core == Core::Wide || self.warp_rows == narrowest_warp_rows(self.core, WARP_ROWS, self.bq)
+        let rows = self.core == Core::Wide || self.warp_rows == narrowest_warp_rows(self.core, WARP_ROWS, self.bq);
+        rows && !matches!(self.schedule, Schedule::Bulk { .. })
     }
 }
 

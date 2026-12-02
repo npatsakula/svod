@@ -99,11 +99,14 @@ cargo run -p svod-tk --release --example tk_dump -- --card h100-pcie --op gemm -
 cargo run -p svod-tk --release --example tk_dump -- --arch gfx942 --op attention --shape 8x16x1024x128 --causal --store DIR
 ```
 
-`--card` takes a name of `atoms::CARDS` (`rtx3060`, `h100-pcie`, `h100-sxm`, `rtx5070`,
+`--card` takes a name of `atoms::CARDS` (`rtx3060`, `h100-pcie`, `h100-sxm`, `h200-sxm`, `h200-nvl`, `rtx5070`,
 `rtx5090`, `mi300x`, `mi355x`, `rx9070xt`, `strix-halo`); `--arch` takes an architecture with
 `--sms`/`--xcds` or the first listed card's. `--store` is a tune store directory copied from the
-card, whose probe lines price the ranking; without it the guessed costs do. `--cfg N` emits the
-N-th ranked config, `--out DIR` names the output directory (`tk_dump`).
+card, whose probe lines price the ranking; without it the guessed costs do. A store copied from
+an NVIDIA card is read only under that card's `--card`: its file name carries the card's model,
+which `--arch` leaves out (an AMD card's carries none, so `--arch` reads it). `--cfg N` emits the
+N-th ranked config, `--out DIR` names the output directory (`tk_dump`), `--trace` the program as
+`tk_bench trace` stamps it, for `ptxas -v`'s registers beside the bare kernel's.
 
 `--op` takes `gemm` (`--shape MxNxK`), `attention` (`BxHxTxD`), `norm` (`RxD`), `conv`
 (`BxHxWxCINxCOUT`), `heads` (`BxTxHxKVxD`) or `nearest` (`NxMxD`, `--metric`, `--k K`), each through the op layer's own shape gate and

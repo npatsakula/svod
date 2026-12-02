@@ -467,7 +467,10 @@ impl<'k> Kernel<'k> {
         self.param(name, elems)
     }
 
-    /// A parameter of `elems` elements the kernel writes and never reads.
+    /// A parameter of `elems` elements the kernel writes whole and never
+    /// reads: the memory planner packs it into storage another kernel used
+    /// and cannot see inside a kernel, so an element left unwritten reads
+    /// back as whatever was there.
     pub fn output<T: Elem>(&mut self, name: impl Into<String>, elems: usize) -> ParamRef<'k, T, Out> {
         self.param(name, elems)
     }
@@ -1184,6 +1187,22 @@ impl<'k> Kernel<'k> {
     /// });
     /// ```
     pub fn store<T: Elem, P: Writable>(&mut self, dst: Tile<'k, P, T>, src: Regs<'k, T>) {
+        self.copy(dst.0, src.0, CopyMode::Sync);
+    }
+
+    /// Shared → global: the whole tile one thread's bulk copies through the
+    /// parameter's tensor map, on a target that copies so. `dst` is a window
+    /// with no bounds at all; a tile across an edge is refused, and a box
+    /// crossing a logical edge inside the parameter overwrites neighbours.
+    /// Every thread fences what it wrote of the tile, then the block barrier
+    /// the sync pass sets orders every fence before the copies; the copies
+    /// are done reading the tile before the next statement, and written to
+    /// the parameter by the kernel's end.
+    pub fn flush<T: Elem, P: SharedTier + Readable, A: Access>(&mut self, dst: Gmem<'k, T, A>, src: Tile<'k, P, T>)
+    where
+        Global<A>: Writable,
+    {
+        self.push(Stmt::Sync(AuthoredSync::ProxyFence));
         self.copy(dst.0, src.0, CopyMode::Sync);
     }
 

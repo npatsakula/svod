@@ -8,11 +8,11 @@
 use std::sync::Arc;
 
 use smallvec::smallvec;
-use svod_dtype::{DType, ScalarDType};
+use svod_dtype::{AddrSpace, DType, ScalarDType};
 use svod_ir::{BinaryOp, Op, UnaryOp, prelude::*};
 
 use crate::common::{shaped_dtype, value_width};
-use crate::llvm::common::gpu::{AXIS_LETTERS, parse_special_axis, render_define_local};
+use crate::llvm::common::gpu::{AXIS_LETTERS, parse_special_axis, render_define_local, specific_ptr};
 use crate::llvm::common::{LlvmTarget, RenderContext, ldt};
 use crate::llvm::cpu;
 use crate::llvm::nvptx::wmma;
@@ -216,6 +216,21 @@ fn render_barrier(kernel: &mut Vec<String>) -> Option<()> {
 
 // ── Warp-level builders (typed CUSTOM nodes) ──────────────────────────────
 
+/// The 32-bit shared-window address of a shared pointer: what an inline-asm
+/// `mbarrier` or TMA operand takes. One node a pointer, so every asm naming
+/// the same barrier or tile reads one `ptrtoint`: the emitter lists it where
+/// the pointer's inputs live, for a node nobody lists lands at its first
+/// user — inside the one election that issued it, which no sibling election
+/// (the next copy's, the next trip's) is dominated by, and the verifier
+/// refuses the module.
+pub fn shared_address(ptr: &Arc<UOp>) -> Arc<UOp> {
+    UOp::custom(
+        smallvec![specific_ptr(ptr, AddrSpace::Local)],
+        "ptrtoint ptr addrspace(3) {0} to i32".to_string(),
+        DType::Int32,
+    )
+}
+
 /// The lane-selection mode of a `shfl.sync.*.b32` warp shuffle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShflMode {
@@ -309,6 +324,46 @@ pub fn shfl_bfly(value: &Arc<UOp>, lane_mask: &Arc<UOp>) -> Arc<UOp> {
     shfl(ShflMode::Bfly, value, lane_mask)
 }
 
+/// `vote.any.sync` over the full warp: whether any lane's `lane` is set,
+/// alike for every lane.
+pub fn vote_any(lane: &Arc<UOp>) -> Arc<UOp> {
+    UOp::custom(
+        smallvec![lane.clone()],
+        "declare i1 @llvm.nvvm.vote.any.sync(i32, i1)\ncall i1 @llvm.nvvm.vote.any.sync(i32 -1, i1 {0})".to_string(),
+        DType::Bool,
+    )
+}
+
+/// `bar.warp.sync`: the warp's own barrier, ordering its lanes' shared
+/// accesses before `last` against those after it.
+pub fn warp_barrier(last: &Arc<UOp>) -> Arc<UOp> {
+    UOp::custom(
+        smallvec![last.clone()],
+        "declare void @llvm.nvvm.bar.warp.sync(i32)\ncall void @llvm.nvvm.bar.warp.sync(i32 -1)".to_string(),
+        DType::Void,
+    )
+}
+
+/// An f32 `2^x` as the hardware instruction alone (`ex2.approx.ftz.f32`).
+pub fn ex2_approx(x: &Arc<UOp>) -> Arc<UOp> {
+    UOp::custom(
+        smallvec![x.clone()],
+        "declare float @llvm.nvvm.ex2.approx.ftz.f(float)\ncall float @llvm.nvvm.ex2.approx.ftz.f(float {0})"
+            .to_string(),
+        DType::Float32,
+    )
+}
+
+/// An f32 `x / y` as the hardware's approximate quotient (`div.approx.f32`).
+pub fn div_approx(x: &Arc<UOp>, y: &Arc<UOp>) -> Arc<UOp> {
+    UOp::custom(
+        smallvec![x.clone(), y.clone()],
+        "declare float @llvm.nvvm.div.approx.f(float, float)\ncall float @llvm.nvvm.div.approx.f(float {0}, float {1})"
+            .to_string(),
+        DType::Float32,
+    )
+}
+
 /// `%globaltimer`: the nanosecond GPU clock, for in-kernel stamp probes.
 pub fn globaltimer() -> Arc<UOp> {
     UOp::custom(
@@ -317,6 +372,39 @@ pub fn globaltimer() -> Arc<UOp> {
          call i64 @llvm.nvvm.read.ptx.sreg.globaltimer()"
             .to_string(),
         DType::UInt64,
+    )
+}
+
+/// `%clock64`: the SM's cycle counter, which in-kernel stamps difference
+/// ([`globaltimer`] ticks too coarsely for a statement).
+pub fn clock64() -> Arc<UOp> {
+    UOp::custom(
+        smallvec![],
+        "declare i64 @llvm.nvvm.read.ptx.sreg.clock64()\n\
+         call i64 @llvm.nvvm.read.ptx.sreg.clock64()"
+            .to_string(),
+        DType::Int64,
+    )
+}
+
+/// `red.global.add.u64 [at], value`: `value` added to the word at the global
+/// `at`, atomically and returning nothing, so the thread does not wait for the
+/// memory. `at` is typed global, and its address reaches the operand through
+/// the one conversion a `"l"` operand needs (`cvta.to.global`), not a generic
+/// pointer assumed to lie in the global window. The `~{memory}`
+/// clobber is load-bearing: the asm writes the word at `$0`, memory LLVM
+/// can only learn of through the clobber — without it a load of that word
+/// may move above the reduction.
+pub fn red_add(at: &Arc<UOp>, value: &Arc<UOp>) -> Arc<UOp> {
+    let address = UOp::custom(
+        smallvec![specific_ptr(at, AddrSpace::Global)],
+        "ptrtoint ptr addrspace(1) {0} to i64".to_string(),
+        DType::Int64,
+    );
+    UOp::custom(
+        smallvec![address, value.clone()],
+        "call void asm sideeffect \"red.global.add.u64 [$0], $1;\", \"l,l,~{{memory}}\"(i64 {0}, i64 {1})".to_string(),
+        DType::Void,
     )
 }
 

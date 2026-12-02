@@ -33,7 +33,12 @@ sidebar_label: 限制与路线图
   更旧的驱动会让后端悄无声息地保持未注册。
   PTX ISA 由 `--cuda-feature` 锁定，且随算力递增——sm_88 及更早为 7.8，sm_89 与 sm_90 为 8.4
   （需要 CUDA 12.4 / R550），Blackwell 上依次为 8.6、8.7 和 8.8（最高到 CUDA 12.9）——因此一块
-  Blackwell 卡会把下限抬到它自己那版 ISA 的驱动，而更新的 clang 不会。
+  Blackwell 卡会把下限抬到它自己那版 ISA 的驱动，而更新的 clang 不会；因此 sm_89 与 sm_90
+  需要 CUDA 12.4 / R550 或更新的驱动（tensor map 在此下限之内通过 `cuTensorMapEncodeTiled`，
+  12.3，编码）。
+- `ptxas` 13.0 与 R580 驱动的 JIT 会错误编译 `cp.async` attention 环的迭代次数（一条被优化器折叠成
+  负数边界的 `max` 链，使 block 读到参数之外）；13.4 能正确汇编。在 Hopper 上请用 13.4 或更新的
+  toolkit 构建。
 - `clang` 必须带有 NVPTX target；没有 NVRTC 回退。
 
 ---

@@ -20,7 +20,7 @@ use crate::ir::{Axis, ParamKind, Program, Schedule};
 use crate::kernels::Batch;
 use crate::kernels::attention::{AttnMask, AttnSpec, Bias, CombineSpec, Forms, attention, combine};
 use crate::kernels::conv::ConvSpec;
-use crate::kernels::gemm::{Epilogue, GemmSpec, gemm};
+use crate::kernels::gemm::{Epilogue, GemmSpec, Store, gemm};
 use crate::kernels::nearest::{Floors, Metric, NearestSpec, nearest};
 use crate::kernels::rows::NormCfg;
 use crate::launch::{self, aliasing, graph_launch_all};
@@ -37,7 +37,7 @@ pub(super) use crate::sweep::{Launch, amd, families, group_families, hopper, lin
 /// Random parameters of `prog` rounded to their types; every i32 parameter
 /// (key counts, masks, segment starts, row maps) is 1, every i8 one an
 /// integer of the full range.
-fn inputs(name: &str, prog: &Program) -> Vec<Vec<f64>> {
+pub(super) fn inputs(name: &str, prog: &Program) -> Vec<Vec<f64>> {
     let mut seed = name.len() as u64;
     // Indices over the rows and past them, colliding, for a scatter to drop
     // and to sum; integers, whose sums are exact in either type, so no order
@@ -71,7 +71,7 @@ fn lowered_tile(prog: Program, lowering: &Lowering) -> Program<crate::ir::Laid> 
 
 /// `check` on every launch at once, failing with every launch whose check
 /// panics, so one failure does not hide another.
-fn each(launches: Vec<Launch>, check: impl Fn(&str, Program, Lowering) + Sync) {
+pub(super) fn each(launches: Vec<Launch>, check: impl Fn(&str, Program, Lowering) + Sync) {
     let failed: Vec<String> = crate::tune::in_parallel(launches, |(name, prog, lowering)| {
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&name, prog, lowering))).err()?;
         let why = panic.downcast_ref::<String>().map(String::as_str).or_else(|| panic.downcast_ref::<&str>().copied());
@@ -128,7 +128,7 @@ pub(super) fn run(mut command: Command, input: &[u8], what: &str) -> Result<Vec<
     }
 }
 
-fn ptxas() -> Option<std::path::PathBuf> {
+pub(super) fn ptxas() -> Option<std::path::PathBuf> {
     let on_path = std::env::var_os("PATH")
         .into_iter()
         .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
@@ -142,11 +142,11 @@ fn ptxas() -> Option<std::path::PathBuf> {
 const NO_AMDGPU: &[&str] = &["AMDGPU target", "too old"];
 
 /// What a failed PTX compile says where clang has no NVPTX backend.
-const NO_NVPTX: &[&str] = &["NVPTX target"];
+pub(super) const NO_NVPTX: &[&str] = &["NVPTX target"];
 
 /// What a toolchain call made, `None` (logged) where its error says one of
 /// `missing`: the toolchain cannot target the arch at all.
-fn built<T>(made: Result<T, impl std::fmt::Display>, missing: &[&str]) -> Result<Option<T>, String> {
+pub(super) fn built<T>(made: Result<T, impl std::fmt::Display>, missing: &[&str]) -> Result<Option<T>, String> {
     let e = match made {
         Ok(made) => return Ok(Some(made)),
         Err(e) => e.to_string(),
@@ -156,6 +156,166 @@ fn built<T>(made: Result<T, impl std::fmt::Display>, missing: &[&str]) -> Result
     }
     eprintln!("skipped: {e}");
     Ok(None)
+}
+
+/// Every read in a kernel's text is reached by where its value is defined:
+/// the dominance the LLVM verifier checks, read off the text's own blocks
+/// (their branches and `phi`s) where no clang is installed to refuse the
+/// module. An inline asm's `ptrtoint` operand is one node a pointer, and a
+/// ring's fills all read their slot's: listed at its first user, it sat
+/// inside that fill's `if (tid == 0)`, which dominates no sibling's (the
+/// next copy's, the next trip's). The failures, a read each.
+pub(super) fn unreached_reads(ir: &str) -> Vec<String> {
+    use std::collections::HashMap;
+    /// The SSA names in `text`: outside its string literals, and not the
+    /// labels a `br` names.
+    fn names(text: &str) -> Vec<&str> {
+        let (bytes, mut out, mut quoted, mut i) = (text.as_bytes(), vec![], false, 0);
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' if i == 0 || bytes[i - 1] != b'\\' => quoted = !quoted,
+                b'%' if !quoted && !text[..i].ends_with("label ") => {
+                    let end = (i + 1..bytes.len())
+                        .take_while(|&j| bytes[j].is_ascii_alphanumeric() || b"$._".contains(&bytes[j]))
+                        .last();
+                    if let Some(end) = end {
+                        out.push(&text[i..end + 1]);
+                        i = end + 1;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        out
+    }
+    /// The blocks a terminator branches to, by label (a loop's latch branch
+    /// carries its metadata after them).
+    fn targets(term: &str) -> Vec<&str> {
+        term.split("label %")
+            .skip(1)
+            .map(|t| t.split(|c: char| !(c.is_alphanumeric() || "_.$".contains(c))).next().unwrap())
+            .collect()
+    }
+    let lines: Vec<&str> = ir.lines().map(str::trim).collect();
+    let open = lines.iter().position(|l| l.starts_with("define ")).expect("a kernel's definition");
+    let params = names(lines[open]);
+    // The body's blocks in text order, the entry's first, each with its
+    // instructions; the entry's label is empty where the text names it nothing.
+    let (mut code, mut labels): (Vec<Vec<&str>>, Vec<&str>) = (vec![vec![]], vec![""]);
+    for line in &lines[open + 1..] {
+        if *line == "}" {
+            break;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        match line
+            .strip_suffix(':')
+            .filter(|l| !l.is_empty() && l.chars().all(|c| c.is_alphanumeric() || "_.$".contains(c)))
+        {
+            Some(label) => {
+                if !(code.last().unwrap().is_empty() && labels.last().unwrap().is_empty()) {
+                    code.push(vec![]);
+                    labels.push("");
+                }
+                *labels.last_mut().unwrap() = label;
+            }
+            None => code.last_mut().unwrap().push(line),
+        }
+    }
+    let at: HashMap<&str, usize> = labels.iter().enumerate().map(|(i, l)| (*l, i)).collect();
+    let next: Vec<Vec<usize>> =
+        code.iter().map(|b| b.last().map_or_else(Vec::new, |l| targets(l)).iter().map(|t| at[t]).collect()).collect();
+    // The dominators, the iterative intersection over the reachable blocks in
+    // reverse post-order (an unreachable block stays dominated by all).
+    let (n, words) = (code.len(), code.len().div_ceil(64));
+    let (mut order, mut seen, mut stack) = (Vec::with_capacity(n), vec![false; n], vec![(0usize, 0usize)]);
+    seen[0] = true;
+    while let Some((b, at_next)) = stack.pop() {
+        if at_next == next[b].len() {
+            order.push(b);
+            continue;
+        }
+        stack.push((b, at_next + 1));
+        if !seen[next[b][at_next]] {
+            seen[next[b][at_next]] = true;
+            stack.push((next[b][at_next], 0));
+        }
+    }
+    order.reverse();
+    let preds: Vec<Vec<usize>> =
+        (0..n).map(|b| (0..n).filter(|&p| seen[p] && next[p].contains(&b)).collect()).collect();
+    let mut dom = vec![vec![!0u64; words]; n];
+    dom[0] = vec![0; words];
+    dom[0][0] = 1;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &order[1..] {
+            let mut d = vec![!0u64; words];
+            for &p in &preds[b] {
+                for w in 0..words {
+                    d[w] &= dom[p][w];
+                }
+            }
+            d[b / 64] |= 1 << (b % 64);
+            if d != dom[b] {
+                dom[b] = d;
+                changed = true;
+            }
+        }
+    }
+    let dominates = |d: usize, b: usize| dom[b][d / 64] >> (d % 64) & 1 == 1;
+    /// A line's definition: the name it defines and its right-hand side.
+    fn defined(line: &str) -> Option<(&str, &str)> {
+        line.split_once(" = ").filter(|(l, _)| l.starts_with('%') && !l.contains(' '))
+    }
+    let defs: HashMap<&str, (usize, usize)> = code
+        .iter()
+        .enumerate()
+        .flat_map(|(b, block)| {
+            block.iter().enumerate().filter_map(move |(i, l)| defined(l).map(|(name, _)| (name, (b, i))))
+        })
+        .collect();
+    let mut failed = vec![];
+    for (b, block) in code.iter().enumerate() {
+        for (i, line) in block.iter().enumerate() {
+            let rhs = defined(line).map_or(*line, |(_, rhs)| rhs);
+            // A `phi` reads each incoming value at its predecessor's end.
+            let reads: Vec<(&str, Option<usize>)> = if rhs.starts_with("phi ") {
+                rhs.split('[')
+                    .skip(1)
+                    .filter_map(|pair| {
+                        let (value, pred) = pair.split_once(']')?.0.rsplit_once(", ")?;
+                        let pred = at[pred.trim().trim_start_matches('%')];
+                        Some((names(value), pred))
+                    })
+                    .flat_map(|(names, p)| names.into_iter().map(move |v| (v, Some(p))))
+                    .collect()
+            } else {
+                names(rhs).into_iter().map(|v| (v, None)).collect()
+            };
+            for (name, from) in reads {
+                let Some(&(d, j)) = defs.get(name) else {
+                    if !params.contains(&name) {
+                        failed.push(format!("{name} is read in {} but defined nowhere: {line}", labels[b]));
+                    }
+                    continue;
+                };
+                let reached = match from {
+                    Some(p) => d == p || dominates(d, p),
+                    None if d == b => j < i,
+                    None => dominates(d, b),
+                };
+                if !reached {
+                    failed.push(format!("{name} of {} is read in {}: {line}", labels[d], labels[b]));
+                }
+            }
+        }
+    }
+    failed
 }
 
 /// The AMDGPU assembly of `ir`, `None` where clang cannot target `arch`.
@@ -209,6 +369,202 @@ fn every_group_attention_assembles_for_hopper() {
     }
 }
 
+/// Every election shares one compare of the thread: a bulk store under a
+/// branch leaves it where a later store's election reads it too. Each
+/// store's proxy fence is every thread's, listed before the branch and the
+/// block barrier that precede the election.
+#[test]
+fn a_bulk_store_under_a_branch_shares_its_election_with_a_later_one() {
+    use crate::build::{Kernel, Sc};
+    use crate::ir::Shape;
+    use crate::layouts::WarpGrid;
+    let target = hopper();
+    let GpuArch::Cuda(arch) = target.arch else { unreachable!() };
+    let tile = Shape::new(64, 64);
+    let prog = Kernel::record("twice", |k| {
+        k.warps(WarpGrid { rows: 4, cols: 1 });
+        k.grid([Sc::from(2), Sc::from(1), Sc::from(1)]);
+        let y = k.output::<BF16>("y", 3 * tile.elems());
+        let scratch = k.smem::<BF16>("s", tile.elems());
+        let staged = k.smem_view(scratch, 0, tile);
+        let zeros = k.zeros::<BF16>(tile);
+        k.store(staged, zeros);
+        let first = k.block(0);
+        k.if_(
+            first.clone().lt(1),
+            |k| {
+                let out = k.view(y, 0, [tile.cols, 1], tile, [None, None]);
+                k.flush(out, staged);
+            },
+            |_| {},
+        );
+        let out = k.view(y, (first + 1) * tile.elems(), [tile.cols, 1], tile, [None, None]);
+        k.flush(out, staged);
+    });
+    let ir = render(prog, &Lowering { core: Core::Group, ..Lowering::new(&declared(target)) });
+    assert_eq!(
+        ir.matches("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [$0, {$1, $2}], [$3];").count(),
+        2,
+        "two stores"
+    );
+    assert_eq!(ir.matches("fence.proxy.async.shared::cta;").count(), 2, "a fence a flush, every thread's");
+    built(svod_runtime::cuda::compile_ir_to_ptx(&ir, arch), NO_NVPTX).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// The store's fence is every thread's and precedes the barrier, the copies
+/// and their wait the elected thread's alone, after it.
+#[test]
+fn a_bulk_store_fences_in_every_thread_before_its_barrier() {
+    use crate::build::{Kernel, Sc};
+    use crate::ir::Shape;
+    use crate::layouts::WarpGrid;
+    let target = hopper();
+    let tile = Shape::new(64, 64);
+    let prog = Kernel::record("flushed", |k| {
+        k.warps(WarpGrid { rows: 4, cols: 1 });
+        k.grid([Sc::from(2), Sc::from(1), Sc::from(1)]);
+        let y = k.output::<BF16>("y", tile.elems());
+        let scratch = k.smem::<BF16>("s", tile.elems());
+        let staged = k.smem_view(scratch, 0, tile);
+        let zeros = k.zeros::<BF16>(tile);
+        k.store(staged, zeros);
+        let out = k.view(y, 0, [tile.cols, 1], tile, [None, None]);
+        k.flush(out, staged);
+    });
+    let low = lowered(prog, &Lowering { core: Core::Group, ..Lowering::new(&declared(target.clone())) }).unwrap();
+    let lines: Vec<String> = crate::lower::listing::listing(&low.tile).lines().map(str::to_owned).collect();
+    let at = |what: &str| lines.iter().position(|l| l.trim() == what).unwrap_or_else(|| panic!("{what} in {lines:?}"));
+    let (write, fence, barrier, store) = (at("lds write s"), at("proxy fence"), at("barrier"), at("store y from s"));
+    assert!(write < fence && fence < barrier && barrier < store, "{lines:?}");
+    assert_eq!(lines.iter().filter(|l| l.trim() == "proxy fence").count(), 1, "{lines:?}");
+
+    let ir = low.text(&target).unwrap();
+    // The first line holding `needle`; the copies as the backend writes them,
+    // an intrinsic today or inline asm. The fence and the wait clobber memory
+    // (`~{memory}`): a doubled brace in the template would be no clobber.
+    let line = |needle: &str| ir.lines().position(|l| l.contains(needle)).unwrap_or_else(|| panic!("{needle} in {ir}"));
+    let copies = |l: &str| {
+        l.contains("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group")
+            || l.contains("call void @llvm.nvvm.cp.async.bulk.tensor.s2g.tile.2d(")
+    };
+    let fence = line(r#"call void asm sideeffect "fence.proxy.async.shared::cta;", "~{memory}"()"#);
+    // The barrier's call, not its declaration in the module's prefix.
+    let barrier = line("call void @llvm.nvvm.barrier0()");
+    let elect = barrier + ir.lines().skip(barrier).position(|l| l.contains("br i1")).expect("the election's branch");
+    let copy = ir.lines().position(copies).unwrap_or_else(|| panic!("the bulk store in {ir}"));
+    let wait = line(r#"cp.async.bulk.wait_group.read 0;", "~{memory}"()"#);
+    assert!(fence < barrier && barrier < elect && elect < copy && copy < wait, "{ir}");
+}
+
+/// A bulk ring's fills, its arrive and its waits read one `ptrtoint` of
+/// their slot's barrier and of each tile's panel, and every copy of the
+/// kernel one of its tensor maps: listed where the pointer's inputs live,
+/// so every election reading them is reached by it. Listed at its first
+/// user instead, each sat inside that fill's `if (tid == 0)`, which
+/// dominates no sibling election — the next tile's, the next copy's, the
+/// next trip's — and clang refused the module at sm_90a (`Instruction does
+/// not dominate all uses!`): no bulk kernel built. Read off the text here,
+/// where no clang is installed; the family sweep below compiles it where
+/// one is.
+#[test]
+fn the_bulk_copies_addresses_are_reached_by_every_election_reading_them() {
+    use crate::kernels::gemm::{GemmCfg, TileOrder};
+    let target = hopper();
+    let device = declared(target.clone());
+    // The bulk GEMM as the bench traces it — a two-panel B, four unrolled
+    // copies and a rolled remainder, a bulk store under a branch — and
+    // without the store.
+    let configs = [Store::Bulk, Store::Direct].map(|store| GemmCfg {
+        tile: [128, 256, 64],
+        warps: [8, 1],
+        core: Core::Group,
+        schedule: Schedule::bulk(4, true),
+        order: TileOrder::DEFAULT,
+        tail: None,
+        store,
+    });
+    for cfg in configs {
+        let spec = assumed(
+            GemmSpec {
+                m: 8192,
+                n: 4096,
+                k: 1024,
+                batch: Batch::Static(1),
+                epilogue: Epilogue::DEFAULT,
+                windows: Default::default(),
+            },
+            cfg,
+        );
+        let ir = render(gemm::<BF16>(&spec), &cfg.lowering(&device));
+        let loads = ir.matches("cp.async.bulk.tensor.2d.shared::cluster.global.tile").count();
+        assert_eq!(loads, 10, "four copies and the remainder's trip, two tiles each");
+        assert!(unreached_reads(&ir).is_empty(), "{:?}: {:?}", cfg.store, unreached_reads(&ir));
+        // One address a tensor map, listed once in the prologue, ahead of
+        // the first branch: not a copy's own, under its election.
+        let first_br = ir.lines().position(|l| l.trim_start().starts_with("br ")).expect("a branch");
+        let addresses: Vec<usize> =
+            ir.lines().enumerate().filter(|(_, l)| l.contains("ptrtoint ptr %data")).map(|(i, _)| i).collect();
+        assert_eq!(addresses.len(), ir.matches("\"nvvm.grid_constant\"").count(), "an address a map, once");
+        assert!(
+            addresses.iter().all(|&at| at < first_br),
+            "the maps' addresses {addresses:?} before the first branch {first_br}"
+        );
+    }
+}
+
+/// A product's proxy fence follows what the generic proxy wrote of its
+/// operands before it, not anything written anywhere: a ring filled in bulk
+/// leaves its products unfenced though the epilogue stores its tile into a
+/// slot afterwards; a ring filled by chunks fences every product.
+#[test]
+fn products_fence_only_what_the_generic_proxy_wrote_before_them() {
+    use crate::kernels::gemm::{GemmCfg, TileOrder};
+    let target = hopper();
+    let device = declared(target.clone());
+    let lowered = |schedule, store| {
+        let cfg = GemmCfg {
+            tile: [128, 128, 64],
+            warps: [8, 1],
+            core: Core::Group,
+            schedule,
+            order: TileOrder::DEFAULT,
+            tail: None,
+            store,
+        };
+        assert!(cfg.fits(&target), "{cfg:?}");
+        let spec = assumed(
+            GemmSpec {
+                m: 130,
+                n: 256,
+                k: 192,
+                batch: Batch::Static(1),
+                epilogue: Epilogue::DEFAULT,
+                windows: Default::default(),
+            },
+            cfg,
+        );
+        lowered_tile(gemm::<BF16>(&spec), &cfg.lowering(&device))
+    };
+    let products = |tile: &Program<crate::ir::Laid>| {
+        tile.walk().filter(|(_, s)| matches!(s, crate::ir::Stmt::Let { op: crate::ir::TileOp::Mma { .. }, .. })).count()
+    };
+    for (schedule, store, fenced) in [
+        (Schedule::ring(4, false), Store::Staged, true),
+        (Schedule::bulk(4, false), Store::Staged, false),
+        (Schedule::bulk(4, false), Store::Bulk, false),
+        (Schedule::ring(4, false), Store::Bulk, true),
+    ] {
+        let tile = lowered(schedule, store);
+        let products = products(&tile);
+        assert!(products > 0, "{schedule:?} {store:?}: no product");
+        assert_eq!(
+            crate::lower::sync::proxy_fences(&tile).len(),
+            if fenced { products } else { 0 },
+            "{schedule:?} {store:?}"
+        );
+    }
+}
+
 /// What a target's families show beyond their numbers.
 struct Facts {
     /// The axis a register-staged attention's value ring lies along (its key
@@ -217,9 +573,6 @@ struct Facts {
     /// fill scatters through registers, row-major where a `cp.async` fill
     /// copies chunks, which cannot scatter (`ldmatrix.trans` transposes).
     values: Axis,
-    /// The softmax's `exp2` is the hardware `v_exp_f32` alone, with no
-    /// denormal range reduction around it, rather than `llvm.exp2`.
-    raw_exp2: bool,
     /// A lane reads another lane's register on the vector unit (DPP within a
     /// row of 16, `permlanex16` across them) rather than through the LDS
     /// crossbar; `None` off AMD.
@@ -235,8 +588,8 @@ struct Facts {
     free_scores: Option<bool>,
 }
 
-const fn facts(values: Axis, raw_exp2: bool, dpp: Option<bool>, free_scores: Option<bool>) -> Facts {
-    Facts { values, raw_exp2, dpp, free_scores }
+const fn facts(values: Axis, dpp: Option<bool>, free_scores: Option<bool>) -> Facts {
+    Facts { values, dpp, free_scores }
 }
 
 /// Every family the op layer plans on `target` (and on Hopper every
@@ -268,12 +621,12 @@ const fn facts(values: Axis, raw_exp2: bool, dpp: Option<bool>, free_scores: Opt
 /// operands stay in shared memory and no operand tile is loaded into
 /// registers; a ring of three slots or more leaves the chain in flight, the
 /// wait the template's intrinsic rather than the chain's own.
-#[test_case(crate::atoms::sm86(), facts(Axis::Col, false, None, None); "sm_86")]
-#[test_case(hopper(), facts(Axis::Col, false, None, None); "sm_90")]
-#[test_case(amd(AmdArch::Gfx1201, 64), facts(Axis::Row, true, Some(true), Some(true)); "gfx1201")]
-#[test_case(amd(AmdArch::Gfx1151, 40), facts(Axis::Row, true, Some(true), Some(false)); "gfx1151")]
-#[test_case(amd(AmdArch::Gfx1100, 96), facts(Axis::Row, true, Some(true), Some(false)); "gfx1100")]
-#[test_case(amd(AmdArch::Gfx942, 304), facts(Axis::Row, true, Some(false), Some(true)); "gfx942")]
+#[test_case(crate::atoms::sm86(), facts(Axis::Col, None, None); "sm_86")]
+#[test_case(hopper(), facts(Axis::Col, None, None); "sm_90")]
+#[test_case(amd(AmdArch::Gfx1201, 64), facts(Axis::Row, Some(true), Some(true)); "gfx1201")]
+#[test_case(amd(AmdArch::Gfx1151, 40), facts(Axis::Row, Some(true), Some(false)); "gfx1151")]
+#[test_case(amd(AmdArch::Gfx1100, 96), facts(Axis::Row, Some(true), Some(false)); "gfx1100")]
+#[test_case(amd(AmdArch::Gfx942, 304), facts(Axis::Row, Some(false), Some(true)); "gfx942")]
 fn every_family_lowers_keeps_its_numbers_and_compiles(target: Target, facts: Facts) {
     assert!(config::has_kernels(&target));
     if let Some(free) = facts.free_scores {
@@ -341,6 +694,11 @@ fn every_family_lowers_keeps_its_numbers_and_compiles(target: Target, facts: Fac
         }
 
         let ir = low.text(&target).unwrap();
+        // Every read is reached by its definition, read off the text where
+        // no clang is installed to refuse the module ([`unreached_reads`]).
+        for unread in unreached_reads(&ir) {
+            check(false, &unread);
+        }
         let tr_loads = ir.matches("@llvm.amdgcn.global.load.tr.b128.").count();
         let transposing = match rings.1 {
             Some(Axis::Row) => target.tr_load,
@@ -349,8 +707,19 @@ fn every_family_lowers_keeps_its_numbers_and_compiles(target: Target, facts: Fac
         check(tr_loads == 0 || transposing, &format!("{tr_loads} transposing loads"));
         if attention {
             check((tr_loads > 0) == transposing, &format!("{tr_loads} transposing loads of the values"));
-            let (raw, exp2) = (ir.contains("@llvm.amdgcn.exp2.f32("), ir.contains("@llvm.exp2.f32("));
-            check((raw, exp2) == (facts.raw_exp2, !facts.raw_exp2), &format!("v_exp_f32 {raw}, llvm.exp2 {exp2}"));
+            // The softmax's `exp2` is the hardware instruction alone, with no
+            // denormal range reduction around it, rather than `llvm.exp2`.
+            let hardware = match target.arch {
+                GpuArch::Amd(_) => "@llvm.amdgcn.exp2.f32(",
+                _ => "@llvm.nvvm.ex2.approx.ftz.f(",
+            };
+            let (raw, exp2) = (ir.contains(hardware), ir.contains("@llvm.exp2.f32("));
+            check(raw && !exp2, &format!("the hardware exp2 {raw}, llvm.exp2 {exp2}"));
+        }
+        if name == "gemm swiglu" {
+            // SiLU's quotient is the hardware's approximate one where the target has it.
+            let (approx, ieee) = (ir.contains("@llvm.nvvm.div.approx.f("), ir.contains("fdiv "));
+            check((approx, ieee) == (target.approx_div, !target.approx_div), &format!("quotients: {approx} {ieee}"));
         }
         if let (Some(dpp), true) = (facts.dpp, name.ends_with("norm")) {
             let moves = (ir.contains("@llvm.amdgcn.update.dpp.i32("), ir.contains("@llvm.amdgcn.ds.bpermute("));
@@ -361,16 +730,88 @@ fn every_family_lowers_keeps_its_numbers_and_compiles(target: Target, facts: Fac
             check(cores.iter().any(|c| ir.contains(c)), "no 8-bit product");
             check(ir.contains("ldmatrix") == target.ldmatrix, "fragments not read by ldmatrix where it is");
         }
+        if name.starts_with("group attention") {
+            let (bulk, bias) = (name.contains(" bulk"), name.ends_with(" bias"));
+            check(ir.contains("wgmma.mma_async.sync.aligned.m64n"), "no warpgroup product");
+            check(
+                ir.contains("cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes") == bulk,
+                "the bulk fill",
+            );
+            // Filled in bulk alone, the ring is the async proxy's: no proxy
+            // fence before a product; and a ring asking to leave its slots
+            // has its two warpgroups leave them rather than meet at a block
+            // barrier each trip, where one not asking keeps the barrier.
+            let left = bulk && name.ends_with(" left");
+            check(ir.contains("mbarrier.arrive.shared::cta.b64 state") == left, "the slots' leaving");
+            check(ir.contains("fence.proxy.async") != (bulk && !bias), "the chain's proxy fence");
+            // Bulk fills alone leave no copy group to commit or wait for,
+            // the block barrier staying where the slots are not left.
+            let alone = bulk && !bias;
+            check(ir.contains("@llvm.nvvm.cp.async.commit.group") != alone, "a copy group beside bulk fills alone");
+            check(ir.contains("@llvm.nvvm.cp.async.wait.group") != alone, "a copy wait beside bulk fills alone");
+            let listing = crate::lower::listing::listing(tile);
+            let steady = |s: &str| listing.lines().any(|l| l.trim_start().starts_with(s) && l.ends_with("[steady]"));
+            check(steady("barrier") != left, "the trip's block barrier");
+            check(steady("slot vacant") == left && steady("slot leave") == left, "the refill's wait");
+        }
         if name.starts_with("group gemm") {
             let reg_operand = |s: &crate::ir::Stmt<crate::ir::Laid>| matches!(s, crate::ir::Stmt::Copy { dst, .. } if tile.value(*dst).place == crate::ir::Place::Reg && tile.value(*dst).dtype == ScalarDType::BFloat16);
-            check(!tile.walk().any(|(_, s)| reg_operand(s)), "an operand was loaded into registers");
+            // The operands stay in shared memory: the one 16-bit load is a
+            // staged output tile's, back from the ring.
+            let loads = tile.walk().filter(|(_, s)| reg_operand(s)).count();
+            let flushed = name.ends_with("flushed");
+            check(loads == usize::from(name.ends_with("staged") || flushed), "an operand was loaded into registers");
             check(ir.contains("wgmma.mma_async.sync.aligned.m64n"), "no warpgroup product");
             check(!ir.contains("@llvm.nvvm.mma.") && !ir.contains("ldmatrix"), "a warp-level product");
-            check(ir.contains("wgmma.fence") && ir.contains("fence.proxy.async"), "an unfenced chain");
+            // A product fences only what the generic proxy wrote of its
+            // operands before it: a ring filled in bulk is the async proxy's,
+            // whoever stores a tile into a slot afterwards; a ring filled by
+            // chunks fences every product.
+            let chunk_fills = !name.contains(" bulk");
+            let chain = "asm sideeffect \"fence.proxy.async.shared::cta;\\0Awgmma.fence";
+            check(ir.contains(chain) == chunk_fills, "the chain's proxy fence");
+            check(ir.contains("asm sideeffect \"wgmma.fence") == !chunk_fills, "an unfenced chain");
+            check(ir.contains("wgmma.fence"), "no warpgroup fence");
             let in_flight =
                 prog.walk().any(|(_, s)| matches!(s, crate::ir::Stmt::Pipeline(p) if p.schedule.stages() >= 3));
             check(ir.contains("@llvm.nvvm.wgmma.wait_group") == in_flight, "the template's wait");
             check(ir.contains("wgmma.wait_group.sync.aligned 0;") == !in_flight, "the chain's own wait");
+            // A ring filled in bulk moves both operands by tensor map, on
+            // its slots' barriers, and no thread copies a chunk.
+            let bulk = name.contains(" bulk");
+            check(
+                ir.contains("cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes") == bulk,
+                "the bulk copies",
+            );
+            check(ir.contains("mbarrier.try_wait.parity") == bulk, "the slot barriers");
+            check(ir.contains("@llvm.nvvm.cp.async.cg.shared.global") != bulk, "the threads' chunks");
+            // A tile stored in bulk leaves by the output's tensor map, the
+            // thread waiting for its copies.
+            let maps = 2 * usize::from(bulk) + usize::from(flushed);
+            check(ir.matches("\"nvvm.grid_constant\"").count() == maps, "a tensor map an operand, and the output");
+            check(ir.contains("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group") == flushed, "the bulk store");
+            check(ir.contains("cp.async.bulk.wait_group.read 0;") == flushed, "the bulk store's wait, for its reads");
+            check(!ir.contains("cp.async.bulk.wait_group 0;"), "a full wait for the writes, not the reads alone");
+            // Both clobber memory: a doubled brace in the template is no clobber.
+            let clobbered = [
+                r#"asm sideeffect "fence.proxy.async.shared::cta;", "~{memory}"()"#,
+                r#"cp.async.bulk.wait_group.read 0;", "~{memory}"()"#,
+            ];
+            check(clobbered.iter().all(|n| ir.contains(n)) == flushed, "the store's fence and wait clobber memory");
+            check(!ir.contains("~{{memory}}"), "no doubled brace in a clobber");
+            if flushed {
+                // The tile stored into its slot, the branch choosing the bulk
+                // store, every thread's fence, the pass's barrier, the copy.
+                let listing = crate::lower::listing::listing(tile);
+                let lines: Vec<&str> = listing.lines().map(str::trim_start).collect();
+                let at = lines.iter().position(|l| l.starts_with("store c from ")).expect("the bulk store");
+                check(
+                    lines[at - 4].starts_with("lds write ")
+                        && lines[at - 3].starts_with("if/else")
+                        && [lines[at - 2], lines[at - 1]] == ["proxy fence [epilogue]", "barrier [epilogue]"],
+                    &format!("the store's fence and barrier: {:?}", &lines[at.saturating_sub(6)..=at]),
+                );
+            }
         }
 
         match target.arch {
@@ -610,7 +1051,10 @@ fn launched(
 /// Each family on the GPU against the interpreter: within two 16-bit ulps
 /// of the output scale (accumulation order differs), NaN where it is NaN.
 fn check_on_device(target: &Target) {
-    for (name, prog, lowering) in families(target) {
+    // The warpgroup families fill their rings by `cp.async`.
+    let group = !target.group_mma.is_empty() && target.fill == Fill::CpAsync;
+    let group = if group { group_families(target) } else { vec![] };
+    for (name, prog, lowering) in families(target).into_iter().chain(group) {
         let params = inputs(&name, &prog);
         let vars: Vec<(&str, i64)> = prog.vars.iter().map(|v| (v.name.as_str(), v.max)).collect();
         let want = interp::run(&prog, params.clone(), &vars).unwrap();
@@ -1283,4 +1727,43 @@ fn the_probabilities_reach_pv_through_the_lanes_on_a_no_feed_target(mask: AttnMa
     let spec = assumed(probe_spec(2, 4, 100, 100, 64, mask), cfg);
     let declared = shared_bytes(&linear(attention::<F16>(&spec), &cfg.lowering(&device)));
     assert_eq!(declared, cfg.smem_bytes(64, false), "its rings alone, at the target's whole 64 KB");
+}
+
+/// A ring filled in bulk reads an operand that is a view into a larger
+/// buffer, whose address is no multiple of the 16 bytes a tensor map's
+/// buffer starts on, over trips enough to refill every slot three times:
+/// each slot's barrier is waited for on both parities. Its tiles, all
+/// within the output, leave in bulk too where stored so.
+#[test_case(Store::Direct; "stored direct")]
+#[test_case(Store::Bulk; "stored in bulk")]
+fn a_bulk_fill_reads_an_offset_view_on_the_device(store: Store) {
+    let Some(planner) = super::device_planner() else { return };
+    if !planner.device.target.sync.slot_barrier {
+        return;
+    }
+    let (m, k) = (256, 1024);
+    let cfg = crate::kernels::gemm::GemmCfg {
+        tile: [128, 128, 64],
+        warps: [8, 1],
+        core: Core::Group,
+        schedule: Schedule::bulk(4, true),
+        order: Default::default(),
+        tail: None,
+        store,
+    };
+    let prog = gemm::<BF16>(&assumed(gemm_spec(m, m, k), cfg));
+    let mut seed = 5;
+    let a = super::rounded(ScalarDType::BFloat16, m * k + 3, &mut seed, |x| x);
+    let want = interp::run(&prog, vec![a[3..].to_vec(), a[3..].to_vec(), vec![0.0; m * m]], &[]).unwrap().remove(2);
+    let whole = Tensor::from_slice(a.iter().map(|&x| x as f32).collect::<Vec<_>>()).cast(DType::BFloat16);
+    whole.prepare().unwrap().execute().unwrap();
+    let t = whole.try_shrink([(3, m * k + 3)]).unwrap();
+    let out = Tensor::empty(&[m * m], DType::BFloat16);
+    let out = crate::launch::graph_launch(prog, &cfg.lowering(&planner.device), &[&t, &t, &out]).unwrap();
+    out.prepare().unwrap().execute().unwrap();
+    let mut bytes = vec![0u8; m * m * 2];
+    out.buffer().unwrap().copyout(&mut bytes).unwrap();
+    for (i, (g, w)) in super::decode(ScalarDType::BFloat16, &bytes).iter().zip(&want).enumerate() {
+        assert!((g - w).abs() <= 2e-2 * w.abs().max(1.0), "[{i}] = {g} vs {w}");
+    }
 }

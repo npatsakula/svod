@@ -16,7 +16,7 @@ KFD-direct rather than HIP-based, see the [Overview](./overview.md).
 
 KFD's ABI is a C header, `kfd_ioctl.h`, vendored verbatim from the kernel into
 `device/include/kfd_ioctl.h` (the upstream AMD file, complete with its ABI
-version history). Rust bindings are generated from it at build time by
+version history; every vendored header's source and license is listed in `device/include/README.md`). Rust bindings are generated from it at build time by
 `bindgen`:
 
 - `device/build.rs` runs `bindgen` on every Unix host (`bindgen` is a

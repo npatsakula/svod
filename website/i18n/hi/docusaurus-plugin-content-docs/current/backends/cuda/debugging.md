@@ -23,7 +23,7 @@ knobs की सूची देता है और बताता है क�
 | `SVOD_OBJECT_CACHE` | on | `0` compiled objects की on-disk cache को disable करता है |
 | `SVOD_OBJECT_CACHE_DIR` | `$XDG_CACHE_HOME/svod/objects`, अन्यथा `~/.cache/svod/objects` | cache को स्थानांतरित करता है |
 | `SVOD_OBJECT_CACHE_MAX_BYTES` | 1 GiB | cache का budget |
-| `CUDA_PATH` | unset | `ptxas` (`$CUDA_PATH/bin`, `PATH` और `/opt/cuda/bin` के बाद) और CUPTI (`$CUDA_PATH/lib64`, `$CUDA_PATH/extras/CUPTI/lib64`) के लिए आख़िरी में खोजी जाने वाली जगह |
+| `CUDA_PATH` | unset | `ptxas` (`$CUDA_PATH/bin`, `PATH` और `/opt/cuda/bin` के बाद) और CUPTI (`$CUDA_PATH/lib64`, `$CUDA_PATH/extras/CUPTI/lib64`) के लिए आख़िरी में खोजी जाने वाली जगह; `cuda::sys` parity test जिस toolkit के `cuda.h` से बँधता है वह भी यही चुनती है (`$CUDA_PATH/include`, `/opt/cuda` और `/usr/local/cuda` से पहले खोजा जाता है) |
 | `SVOD_PROFILE_ITERS`, `SVOD_ORIGIN`, `SVOD_ORIGIN_DEPTH` | | Profiler knobs, देखें [Profiling](./profiling.md) |
 | `RUST_LOG` | unset | `svod_device=info` device open line देता है; `svod_device=debug` उसमें JIT info log, graph capture और replay fallbacks जोड़ देता है; `svod_runtime=debug` हर NVPTX compile (arch और IR size) और एक अनुपयोगी `ptxas` log करता है |
 

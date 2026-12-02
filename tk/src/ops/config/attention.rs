@@ -262,6 +262,7 @@ impl AttentionProblem {
             stores: parts,
             out: 0.0,
             ring: stages,
+            ahead: stages.saturating_sub(1),
             unroll: cfg.unroll(),
             waits: 0.0,
             sections: [combine, Spread::default()],
@@ -316,7 +317,14 @@ impl AttentionProblem {
     /// where that can pay ([`Self::two_rows_pay`]), in their twins' order: a
     /// variant of a tile (its rows per warp are not part of it), so the
     /// shortlist holds the one-row representatives and the twins stage times
-    /// the variant beside them for the contender tiles.
+    /// the variant beside them for the contender tiles. A warpgroup ring
+    /// carries its bulk-filled twins ([`Schedule::Bulk`]) alike, where the
+    /// target fills in bulk and its key blocks tile the keys, as the kernel
+    /// insists ([`crate::kernels::attention`]): a last block past them would
+    /// bring in the next sequence's values, whose zero weights still carry a
+    /// non-finite one into the output. The twins are the ring meeting at
+    /// the block barrier and the one leaving its slots
+    /// ([`Schedule::leaving`]), timed against each other.
     pub(crate) fn ranked(&self, planner: &Planner) -> Vec<FaCfg> {
         let feasible = planner.feasible(self);
         let priced = |f: &Feasible<FaCfg>| planner.price_of(self, f).map(|(cost, regs)| (cost, regs, f.cfg));
@@ -328,7 +336,24 @@ impl AttentionProblem {
             .filter(|&(c, wide)| self.two_rows_pay(planner, &c, &wide))
             .map(|(_, wide)| wide)
             .collect::<Vec<_>>();
-        [one, two].concat()
+        let target = &planner.device.target;
+        // Both ring protocols of a block of several warpgroups: the trips
+        // meeting at the block barrier, and each warp leaving its slot on a
+        // barrier of the slot's own ([`Schedule::leaving`]); the tuner times
+        // them against each other.
+        let bulk = |c: &FaCfg| {
+            let tiled = self.tk.is_multiple_of(c.bkv);
+            let (depth, unroll, _) =
+                c.schedule.as_ring().filter(|_| c.core == Core::Group && c.key_warps == 1 && tiled)?;
+            let ring = Schedule::bulk(depth, unroll);
+            let fits = |twin: FaCfg| {
+                (target.sync.slot_barrier && twin.smem_bytes(self.d, self.bias) <= target.smem_bytes).then_some(twin)
+            };
+            let twins = [FaCfg { schedule: ring, ..*c }, FaCfg { schedule: ring.leaving(), ..*c }];
+            Some(twins.into_iter().filter_map(fits))
+        };
+        let bulk: Vec<FaCfg> = one.iter().filter_map(bulk).flatten().collect();
+        [one, bulk, two].concat()
     }
 
     /// Whether `wide`, `one` at two atom rows per warp, can pay: the

@@ -32,8 +32,12 @@ path लेते हैं ([Codegen](./codegen.md)); `lg2.approx.f32` renderer
 - Driver कम से कम CUDA 12.0 / R525 होना चाहिए: CUDA graph के entry points अपने 12.0
   versioned नामों से bind हैं, और पुराना driver बैकएंड को चुपचाप unregistered छोड़ देता है। PTX ISA का pin (`--cuda-feature`) compute capability का
   अनुसरण करता है — sm_88 तक 7.8, sm_89 और sm_90 पर 8.4 (CUDA 12.4 / R550), फिर Blackwell भर में 8.6,
-  8.7 और 8.8 (CUDA 12.9 तक) — यानी कोई Blackwell part floor को अपनी ही ISA वाले driver तक उठा
-  देता है, पर नया clang उसे नहीं बढ़ाता।
+  8.7 और 8.8 (CUDA 12.9 तक) — यानी sm_89 और sm_90 को CUDA 12.4 / R550 या नया driver चाहिए
+  (tensor map इसी floor के नीचे `cuTensorMapEncodeTiled`, 12.3, से encode होती है), कोई Blackwell
+  part floor को अपनी ही ISA वाले driver तक उठा देता है, पर नया clang उसे नहीं बढ़ाता।
+- `ptxas` 13.0 और R580 driver का JIT `cp.async` attention ring के trip count को गलत compile करते हैं
+  (एक `max` chain जिसे optimizer negative bound में fold कर देता है, और block अपने parameters से
+  आगे पढ़ता है); 13.4 इसे सही assemble करता है। Hopper पर 13.4 या नए toolkit से build करें।
 - `clang` में NVPTX target होना चाहिए; कोई NVRTC fallback नहीं है।
 
 ---

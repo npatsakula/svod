@@ -1,13 +1,15 @@
-use svod_dtype::{AddrSpace, CudaArch, DType};
-use svod_ir::{BarrierFence, UOp};
+use svod_dtype::{AddrSpace, CudaArch, DType, ScalarDType};
+use svod_ir::{BarrierFence, TensorMapSwizzle, UOp};
 
 use super::*;
 use crate::Renderer;
 use crate::llvm::LlvmTextRenderer;
+use crate::llvm::nvptx::smem::{bulk_tensor_load, mbarrier_arrive_expect, mbarrier_init, mbarrier_wait};
 
 pub(crate) const SM75: CudaArch = CudaArch { major: 7, minor: 5 };
 pub(crate) const SM86: CudaArch = CudaArch { major: 8, minor: 6 };
 pub(crate) const SM89: CudaArch = CudaArch { major: 8, minor: 9 };
+pub(crate) const SM90: CudaArch = CudaArch { major: 9, minor: 0 };
 
 /// Run the scheduler's post-optimization with the CUDA profile for `arch`
 /// (renderer ops left at `all()` so the renderer's own lowering is exercised),
@@ -91,7 +93,7 @@ pub(crate) fn assert_ptx_compiles(ir: &str, arch: CudaArch) -> Option<String> {
         let serial = PTX_FILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("svod-nvptx-{}-{serial}-{arch}.ptx", std::process::id()));
         std::fs::write(&path, &ptx).expect("write PTX");
-        let arch_flag = format!("-arch={arch}");
+        let arch_flag = format!("-arch={}", crate::llvm::nvptx::march(arch));
         let output = Command::new(ptxas).args([&arch_flag, "-o", "/dev/null"]).arg(&path).output().expect("run ptxas");
         let _ = std::fs::remove_file(&path);
         assert!(output.status.success(), "ptxas rejected the PTX:\n{}\n{ptx}", String::from_utf8_lossy(&output.stderr));
@@ -126,6 +128,76 @@ fn nvptx_emits_kernel_abi_datalayout_and_launch_bound() {
     if let Some(ptx) = assert_ptx_compiles(&result.code, SM86) {
         assert!(ptx.contains(".visible .entry nvptx_smoke("), "{ptx}");
         assert!(ptx.contains(".maxntid 1"), "{ptx}");
+    }
+}
+
+/// `out[lane] = box[lane]`, the box loaded through a tensor-map PARAM in
+/// slot 1 over the f32 storage in slot 0, which the load keeps as a source:
+/// the slot barrier its copy completes on is initialized, arrived at with
+/// the box's bytes and waited on by parity, each through its builder.
+fn tma_kernel() -> Arc<UOp> {
+    let map = svod_ir::TensorMap::new(0, ScalarDType::Float32, [64, 32], [16, 8], TensorMapSwizzle::None).unwrap();
+    let tile = UOp::buffer(0, 128, DType::Float32, AddrSpace::Local, None);
+    let barrier = UOp::buffer(1, 1, DType::Int64, AddrSpace::Local, None);
+    let first =
+        |buffer: &Arc<UOp>| UOp::index().buffer(buffer.clone()).indices(vec![UOp::native_const(0i32)]).call().unwrap();
+    let barrier = barrier.after(smallvec::smallvec![mbarrier_init(&first(&barrier), 1)]);
+    let barrier = barrier.after(smallvec::smallvec![mbarrier_arrive_expect(&first(&barrier), 16 * 8 * 4)]);
+    let at = [UOp::native_const(16i32), UOp::native_const(8i32)];
+    let load = bulk_tensor_load(
+        &first(&tile),
+        &first(&barrier),
+        &UOp::tensor_map_param(1, map),
+        [&at[0], &at[1]],
+        &UOp::param(0, 64 * 32, DType::Float32, None),
+    );
+    let lane = UOp::special(UOp::native_const(128i32), "lidx0".to_string());
+    let wait = mbarrier_wait(&first(&barrier), &UOp::native_const(0i32));
+    let loaded = tile.after(smallvec::smallvec![load]).after(smallvec::smallvec![wait]);
+    let value = UOp::load().index(UOp::index().buffer(loaded).indices(vec![lane.clone()]).call().unwrap()).call();
+    UOp::sink(vec![indexed(2, DType::Float32, lane).store(value)])
+}
+
+/// A tensor-map PARAM is a `byval` `[128 x i8]` that `nvvm.grid_constant`
+/// keeps in the parameter space: its PTX is a 64-aligned 128-byte `.param`
+/// whose own address feeds the TMA copy — the asm's `l` operand, converted
+/// with `cvta.param.u64` — never a copy in a local depot (whose generic
+/// address TMA faults on).
+#[test]
+fn nvptx_tensor_map_param_stays_in_the_param_space() {
+    let hopper = CudaArch::from_compute_capability(9, 0);
+    let rendered = render_nvptx_linearized(&tma_kernel(), hopper, "tma_load");
+    let signature = "define ptx_kernel void @tma_load(ptr noalias align 32 %data0, \
+        ptr byval([128 x i8]) align 64 \"nvvm.grid_constant\" %data1, ptr noalias align 32 %data2)";
+    assert!(rendered.code.contains(signature), "{}", rendered.code);
+    assert_eq!(rendered.buffer_args.iter().map(|arg| arg.index).collect::<Vec<_>>(), [0, 2]);
+    assert!(rendered.var_names.is_empty());
+    assert!(
+        matches!(&rendered.abi[1].kind, svod_device::device::AbiParamKind::TensorMap(map) if map.buffer == 0),
+        "{:?}",
+        rendered.abi
+    );
+    if let Some(ptx) = assert_ptx_compiles(&rendered.code, hopper) {
+        assert!(ptx.contains(".param .align 64 .b8 tma_load_param_1[128]"), "{ptx}");
+        assert!(ptx.contains("cvta.param.u64"), "{ptx}");
+        assert!(ptx.contains("cp.async.bulk.tensor.2d.shared::cluster.global.tile"), "{ptx}");
+        assert!(!ptx.contains("__local_depot"), "{ptx}");
+    }
+}
+
+/// Only NVPTX passes a tensor map: the CPU and AMD targets refuse one.
+#[test]
+fn llvm_targets_without_tma_reject_a_tensor_map_param() {
+    let map = svod_ir::TensorMap::new(0, ScalarDType::Float32, [64, 32], [16, 8], TensorMapSwizzle::None).unwrap();
+    let read = UOp::custom(
+        smallvec::smallvec![UOp::tensor_map_param(1, map), UOp::param(0, 64 * 32, DType::Float32, None)],
+        "; {0} {1}".to_string(),
+        DType::Void,
+    );
+    let linear = UOp::linear(svod_schedule::linearize_with_cfg(UOp::sink(vec![read])).into());
+    for renderer in [LlvmTextRenderer::new(), LlvmTextRenderer::amd(svod_dtype::AmdArch::Gfx1100)] {
+        let error = renderer.render(&linear, Some("k")).unwrap_err();
+        assert!(matches!(error, crate::Error::UnsupportedTensorMapParam { slot: 1, .. }), "{error:?}");
     }
 }
 
@@ -423,6 +495,39 @@ fn nvptx_shfl_bfly_and_globaltimer_hoist_their_declares() {
             assert!(ptx.contains(needle), "missing {needle}:\n{ptx}");
         }
     }
+}
+
+/// Two stamps are two reads of the cycle counter (a tag keeps them apart),
+/// their difference added to memory without a value read back.
+#[test]
+fn nvptx_clock64_reads_the_cycle_counter_once_a_stamp_and_a_reduction_adds_it() {
+    let l = UOp::special(UOp::native_const(32i32), "lidx0".to_string());
+    let stamp = |tag| clock64().rtag(Some(smallvec::smallvec![tag]));
+    let elapsed = stamp(2).try_sub(&stamp(1)).unwrap();
+    let out = red_add(&indexed(1, DType::Int64, l), &elapsed);
+    let rendered = render_nvptx_linearized(&UOp::sink(vec![out]), SM86, "nvptx_clock");
+    assert_eq!(rendered.code.matches("call i64 @llvm.nvvm.read.ptx.sreg.clock64()").count(), 2, "{}", rendered.code);
+    assert_eq!(rendered.code.matches("declare i64 @llvm.nvvm.read.ptx.sreg.clock64()").count(), 1, "{}", rendered.code);
+    // The reduction's operand is the parameter's own global address.
+    let red = "call void asm sideeffect \"red.global.add.u64 [$0], $1;\", \"l,l,~{memory}\"(i64 %";
+    assert!(rendered.code.contains(red) && rendered.code.contains("ptrtoint ptr addrspace(1) %"), "{}", rendered.code);
+    if let Some(ptx) = assert_ptx_compiles(&rendered.code, SM86) {
+        for needle in ["%clock64", "red.global.add.u64"] {
+            assert!(ptx.contains(needle), "missing {needle}:\n{ptx}");
+        }
+        // A typed global pointer reaches the `"l"` operand through the one conversion
+        // it needs, a global-space address into a generic one.
+        assert_eq!(ptx.matches("cvta.to.global").count(), 1, "the global address's one conversion:\n{ptx}");
+    }
+}
+
+/// The reduction takes a global address: a shared one is refused.
+#[test]
+#[should_panic(expected = "must resolve to a Global buffer")]
+fn nvptx_red_add_takes_a_global_address() {
+    let shared = UOp::buffer(0, 4, DType::Int64, AddrSpace::Local, None);
+    let at = UOp::index().buffer(shared).indices(vec![UOp::native_const(0i32)]).call().unwrap();
+    red_add(&at, &UOp::native_const(1i64));
 }
 
 /// Register-resident scratch stays a generic `alloca` (PTX `.local`), unlike

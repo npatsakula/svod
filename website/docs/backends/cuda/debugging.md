@@ -24,7 +24,7 @@ error.
 | `SVOD_OBJECT_CACHE` | on | `0` disables the on-disk cache of compiled objects |
 | `SVOD_OBJECT_CACHE_DIR` | `$XDG_CACHE_HOME/svod/objects`, else `~/.cache/svod/objects` | Relocates the cache |
 | `SVOD_OBJECT_CACHE_MAX_BYTES` | 1 GiB | Cache budget |
-| `CUDA_PATH` | unset | Last place searched for `ptxas` (`$CUDA_PATH/bin`, after `PATH` and `/opt/cuda/bin`) and CUPTI (`$CUDA_PATH/lib64`, `$CUDA_PATH/extras/CUPTI/lib64`) |
+| `CUDA_PATH` | unset | Last place searched for `ptxas` (`$CUDA_PATH/bin`, after `PATH` and `/opt/cuda/bin`) and CUPTI (`$CUDA_PATH/lib64`, `$CUDA_PATH/extras/CUPTI/lib64`); also selects the toolkit's `cuda.h` the `cuda::sys` parity test binds (`$CUDA_PATH/include`, searched before `/opt/cuda` and `/usr/local/cuda`) |
 | `SVOD_PROFILE_ITERS`, `SVOD_ORIGIN`, `SVOD_ORIGIN_DEPTH` | | Profiler knobs, see [Profiling](./profiling.md) |
 | `RUST_LOG` | unset | `svod_device=info` carries the device open line; `svod_device=debug` adds the JIT info log, graph capture and replay fallbacks; `svod_runtime=debug` logs each NVPTX compile (arch and IR size) and an unusable `ptxas` |
 

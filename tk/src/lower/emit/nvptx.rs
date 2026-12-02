@@ -1,12 +1,12 @@
-//! NVPTX instruction bodies: `ldmatrix` gathers, `ld.global.cg` loads, the
-//! warpgroup products over shared descriptors and a warp's own barrier.
+//! NVPTX instruction bodies: `ldmatrix` gathers, `ld.global.cg` loads and
+//! the warpgroup products over shared descriptors.
 
 use svod_codegen::llvm::nvptx::smem::{ld_global_cg_16, ldmatrix};
 use svod_ir::WmmaMetadata;
 
 use crate::layout::Dim::Lane;
 use crate::layout::Layout;
-use crate::layouts::Swizzle;
+use crate::layouts::{Swizzle, panel_cols};
 use snafu::OptionExt;
 
 use super::*;
@@ -100,10 +100,11 @@ impl Emit<'_> {
     /// is the lowering's own (the hardware applies it to the absolute
     /// address, so the ring's slots start on 1024-byte boundaries) over the
     /// operand's rows, or over its column panels where a row is longer than
-    /// the widest span ([`Self::panel_cols`]). The chain is fenced and
+    /// the widest span ([`crate::layouts::panel_cols`]). The chain is fenced and
     /// committed inside the one statement (`codegen::llvm::nvptx::wgmma`) and
     /// waited for there too, unless the block holds the
-    /// [`Sync::WaitProducts`] that waits for it later.
+    /// [`Sync::WaitProducts`] that waits for it later; its fence is written
+    /// where the generic proxy wrote an operand last ([`Self::fenced`]).
     pub(super) fn group_mma(&mut self, dst: ValId, op: &TileOp<Laid>) -> Result<()> {
         let TileOp::Mma { acc, a, b, a_t, b_t, .. } = *op else { unreachable!("a product") };
         let (va, vb, vd) = (self.value(a).clone(), self.value(b).clone(), self.value(dst).clone());
@@ -132,7 +133,7 @@ impl Emit<'_> {
                 UnsupportedSnafu { what: "a column-major shared operand" }
             );
             let (rows, e) = (view.shape.rows, view.dtype.bytes());
-            let pc = this.panel_cols(view.shape.cols, e).unwrap_or(view.shape.cols);
+            let pc = panel_cols(this.low.core, view.shape.cols, e).unwrap_or(view.shape.cols);
             let swizzle = Swizzle::spans(pc, e)
                 .then(|| match Swizzle::of_row(pc, e) {
                     Swizzle::B32 => wgmma::Swizzle::B32,
@@ -184,7 +185,7 @@ impl Emit<'_> {
             gather(describe(self, a, rows, true)?)
         };
         let meta = WmmaMetadata {
-            name: wgmma::name(from_registers, !b_t, !self.async_products),
+            name: wgmma::name(from_registers, !b_t, !self.async_products, self.fenced.contains(&dst)),
             dims: (n_atom, wgmma::M, k),
             dtype_in: DType::Scalar(va.dtype),
             dtype_out: DType::Scalar(vd.dtype),
@@ -204,13 +205,4 @@ impl Emit<'_> {
         }
         Ok(())
     }
-}
-
-/// A warp's own barrier over its shared accesses (`bar.warp.sync`), after `last`.
-pub(super) fn warp_barrier(last: &Arc<UOp>) -> Arc<UOp> {
-    UOp::custom(
-        smallvec![last.clone()],
-        "declare void @llvm.nvvm.bar.warp.sync(i32)\ncall void @llvm.nvvm.bar.warp.sync(i32 -1)".to_string(),
-        DType::Void,
-    )
 }

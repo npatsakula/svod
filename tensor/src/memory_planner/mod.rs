@@ -29,7 +29,7 @@
 mod tlsf;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use snafu::ResultExt;
 use svod_device::Buffer;
@@ -196,7 +196,13 @@ pub enum PlannerExclusionReason {
     Output,
     AliasedStorage,
     NonSinkOperation,
+    /// A graph STORE under a gate writes part of its buffer: not packed. A
+    /// lowered kernel's stores are not seen, so a kernel output is packed
+    /// whole or not at all — writing it whole is the kernel's.
     GatedStore,
+    /// A kernel's output no other item reads: kept as its run's storage for
+    /// a tensor realized later.
+    SiblingOutput,
 }
 
 /// Unique allocation count and logical bytes excluded for one reason.
@@ -242,23 +248,20 @@ pub struct MemoryPlannerMetrics {
 // LIVENESS ANALYSIS
 // ============================================================================
 
-/// Analyze buffer liveness across the schedule.
-///
-/// Tracks first and last appearance of each buffer, skipping:
-/// - Already allocated buffers (inputs)
-/// - Output buffers
-/// - Transfer operations
-///
 /// Buffer ids excluded from reuse, grouped by the reason that first applies.
 #[derive(Default)]
 struct ExcludedBufferIds {
     aliased: HashSet<u64>,
     non_sink: HashSet<u64>,
-    /// Written by a gated STORE: only part of the buffer is written, so arena
-    /// mode must not pack a later tenant over the untouched bytes. Tinygrad's
-    /// TLSF planner (`engine/memory.py:17,70`) has no equivalent because it
-    /// never packs a new tenant over a live one.
+    /// Written by a gated STORE: only part of the buffer is written. A
+    /// conservative exclusion, not a guarantee: whether the buffer is a fresh
+    /// allocation or a reused one, the untouched bytes are undefined, and a
+    /// lowered PROGRAM's guarded stores (under an IF, or in bulk) are not
+    /// seen here. Tinygrad's TLSF planner (`tinygrad/schedule/memory.py:12-33` at
+    /// the pin) has no equivalent.
     gated_store: HashSet<u64>,
+    /// In one PROGRAM alone: an output of a multi-output kernel nothing here reads.
+    lone: HashSet<u64>,
 }
 
 fn collect_excluded_buffer_ids(schedule: &Schedule) -> ExcludedBufferIds {
@@ -300,10 +303,18 @@ fn collect_excluded_buffer_ids(schedule: &Schedule) -> ExcludedBufferIds {
 
     let non_sink = schedule
         .iter()
-        .filter(|item| !matches!(item.ast.op(), Op::Sink(..)))
+        // A PROGRAM is a kernel as a SINK is: it reads and writes its buffers in its level.
+        .filter(|item| !matches!(item.ast.op(), Op::Sink(..) | Op::Program(..)))
         .flat_map(|item| item.buffers.iter().map(|b| b.id().0))
         .collect();
-    ExcludedBufferIds { aliased: aliased_ids.collect(), non_sink, gated_store }
+    let mut items_of: HashMap<u64, usize> = HashMap::new();
+    for item in schedule {
+        let ids: HashSet<u64> = item.buffers.iter().map(|b| b.id().0).collect();
+        ids.into_iter().for_each(|id| *items_of.entry(id).or_default() += 1);
+    }
+    let programs = schedule.iter().filter(|item| matches!(item.ast.op(), Op::Program(..)));
+    let lone = programs.flat_map(|item| &item.buffers).map(|b| b.id().0).filter(|id| items_of[id] == 1).collect();
+    ExcludedBufferIds { aliased: aliased_ids.collect(), non_sink, gated_store, lone }
 }
 
 /// The buffer an INDEX addresses, looking through the casts and arithmetic a
@@ -335,6 +346,8 @@ fn exclusion_reason(
         Some(PlannerExclusionReason::NonSinkOperation)
     } else if excluded.gated_store.contains(&id) {
         Some(PlannerExclusionReason::GatedStore)
+    } else if excluded.lone.contains(&id) {
+        Some(PlannerExclusionReason::SiblingOutput)
     } else {
         None
     }
@@ -464,7 +477,7 @@ fn analyze_liveness(
             .unwrap_or(0)
     });
 
-    debug!(num_optimizable = liveness.len(), "liveness analysis complete");
+    debug!(num_optimizable = liveness.len(), excluded = ?metrics.exclusions, "liveness analysis complete");
 
     PlannerInput { liveness, occurrences, metrics }
 }
@@ -581,6 +594,15 @@ fn process_events(
 /// no copy/compute lane split or injected dependency is needed.
 type LaneKey = (DeviceSpec, svod_device::BufferSpec);
 
+/// Whether fresh arena storage is filled with `0xff` before use: NaN in every
+/// float, `-1` in every integer, so a kernel that leaves part of an output
+/// unwritten reads it back rather than a zero page. Tests of this crate have
+/// it; another crate's test run asks with `SVOD_POISON_ARENA=1`.
+fn poisoned() -> bool {
+    static POISONED: OnceLock<bool> = OnceLock::new();
+    *POISONED.get_or_init(|| cfg!(test) || std::env::var_os("SVOD_POISON_ARENA").is_some_and(|v| v != "0"))
+}
+
 /// Tinygrad-style arena planner: replaces every plannable buffer with a
 /// `Buffer::view` into a per-device arena allocated by [`tlsf::TlsfAllocator`].
 ///
@@ -666,7 +688,13 @@ fn memory_plan_arena(
         }
         let arena_size = round_up(peak, MIN_BLOCK_SIZE);
         let prototype = lane_proto.get(lane).expect("every populated lane must have a prototype");
-        let arena = Buffer::new(prototype.allocator_arc(), svod_dtype::DType::UInt8, vec![arena_size], lane.1);
+        let mut arena = Buffer::new(prototype.allocator_arc(), svod_dtype::DType::UInt8, vec![arena_size], lane.1);
+        // Best-effort: a lane's device may be absent on a test host, and the fill is a test's aid, not the plan's.
+        if poisoned()
+            && let Err(e) = arena.copyin(&vec![0xff; arena_size])
+        {
+            tracing::debug!(?e, "arena left as allocated: not poisoned");
+        }
         arenas.insert(lane.clone(), arena);
     }
 

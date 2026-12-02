@@ -104,12 +104,14 @@ cargo run -p svod-tk --release --example tk_dump -- --card h100-pcie --op gemm -
 cargo run -p svod-tk --release --example tk_dump -- --arch gfx942 --op attention --shape 8x16x1024x128 --causal --store DIR
 ```
 
-`--card` принимает имя из `atoms::CARDS` (`rtx3060`, `h100-pcie`, `h100-sxm`, `rtx5070`,
+`--card` принимает имя из `atoms::CARDS` (`rtx3060`, `h100-pcie`, `h100-sxm`, `h200-sxm`, `h200-nvl`, `rtx5070`,
 `rtx5090`, `mi300x`, `mi355x`, `rx9070xt`, `strix-halo`); `--arch` принимает архитектуру с
 `--sms`/`--xcds` или с параметрами первой карты из списка. `--store` — каталог хранилища
 тюнинга, скопированный с карты, строки проб которого задают цены ранжирования; без него это
-делают угаданные стоимости. `--cfg N` выпускает N-ю ранжированную конфигурацию, `--out DIR`
-задаёт выходной каталог (`tk_dump`).
+делают угаданные стоимости. Хранилище, скопированное с карты NVIDIA, читается только под её
+`--card`: имя его файла несёт модель карты, которую `--arch` опускает (у карты AMD её нет, так что
+`--arch` его читает). `--cfg N` выпускает N-ю ранжированную конфигурацию, `--out DIR`
+задаёт выходной каталог (`tk_dump`), `--trace` — программу в том виде, в каком её снабжает метками `tk_bench trace`, для регистров по `ptxas -v` рядом с ядром без меток.
 
 `--op` принимает `gemm` (`--shape MxNxK`), `attention` (`BxHxTxD`), `norm` (`RxD`), `conv`
 (`BxHxWxCINxCOUT`), `heads` (`BxTxHxKVxD`) или `nearest` (`NxMxD`, `--metric`, `--k K`), каждый через собственные проверку формы и тюнинг

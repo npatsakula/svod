@@ -49,9 +49,8 @@ fn large_s80_md_config_shape() {
 
     // Layers 9, 12, 16, 17 skip attention.
     let skip = [9, 12, 16, 17];
-    for i in 0..c.encoder_num_layers {
-        let expected = !skip.contains(&i);
-        assert_eq!(c.encoder_use_attention[i], expected, "use_attention[{i}] mismatch");
+    for (i, &use_attention) in c.encoder_use_attention.iter().enumerate() {
+        assert_eq!(use_attention, !skip.contains(&i), "use_attention[{i}] mismatch");
     }
 
     // remaining_heads sizes per layer.

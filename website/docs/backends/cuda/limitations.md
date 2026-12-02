@@ -35,8 +35,13 @@ available to the renderer but not used by ordinary graphs.
   backend silently unregistered. The PTX ISA pin (`--cuda-feature`)
   follows the compute capability — 7.8 up to sm_88, 8.4 on sm_89 and sm_90
   (CUDA 12.4 / R550), then 8.6, 8.7 and 8.8 across Blackwell (up to CUDA 12.9)
-  — so a Blackwell part raises the floor to the driver of its own ISA, but a
-  newer clang does not.
+  — so sm_89 and sm_90 need CUDA 12.4 / R550 or newer (a tensor map is
+  encoded through `cuTensorMapEncodeTiled`, 12.3, under that floor), a
+  Blackwell part the driver of its own ISA, but a newer clang changes nothing.
+- `ptxas` 13.0 and the R580 driver's JIT miscompile the `cp.async` attention
+  ring's trip count (a `max` chain the optimizer folds into a negative bound,
+  so a block reads past its parameters); 13.4 assembles it correctly. On
+  Hopper, build with a toolkit of 13.4 or newer.
 - `clang` must carry the NVPTX target; there is no NVRTC fallback.
 
 ---

@@ -301,7 +301,9 @@ fn affine<'k>(k: &mut Kernel<'k>, x: Regs<'k, F32>, mul: f64, add: f64) -> Regs<
     k.binary(x, a, BinaryOp::Add)
 }
 
-/// `x / (1 + 2^(-x·log2 e))`.
+/// `x / (1 + 2^(-x·log2 e))`, the quotient the target's approximate one where
+/// it has one ([`crate::atoms::Target::approx_div`]): its denominator lies in
+/// `[1, 2]`, and the store rounds to 16 bits. The only `/` a kernel writes today.
 fn silu<'k>(k: &mut Kernel<'k>, x: Regs<'k, F32>) -> Regs<'k, F32> {
     let e = affine(k, x, -LOG2_E, 0.0);
     let e = k.unary(e, UnaryOp::Exp2);
