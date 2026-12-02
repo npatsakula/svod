@@ -48,7 +48,7 @@ static WORKER_ENTRY_IMAGE: std::sync::Mutex<Option<(u64, u64)>> = std::sync::Mut
 /// here and never reaches `main`; otherwise it only records that it ran.
 #[cfg(unix)]
 #[used]
-#[cfg_attr(target_os = "macos", link_section = "__DATA,__mod_init_func")]
+#[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
 #[cfg_attr(not(target_os = "macos"), unsafe(link_section = ".init_array.65535"))]
 static WORKER_ENTRY: extern "C" fn() = worker_entry;
 
@@ -93,7 +93,9 @@ fn record_image() {
     let Ok(image) = std::env::current_exe().and_then(|path| path.metadata()) else {
         return;
     };
-    let _ = WORKER_ENTRY_IMAGE.lock().map(|loaded| *loaded = Some((image.dev(), image.ino())));
+    if let Ok(mut loaded) = WORKER_ENTRY_IMAGE.lock() {
+        *loaded = Some((image.dev(), image.ino()));
+    }
 }
 
 /// Can this process start itself as a worker?
@@ -133,7 +135,7 @@ fn hook_in_main_executable() -> bool {
         dli_sname: *mut std::ffi::c_char,
         dli_saddr: *mut std::ffi::c_void,
     }
-    extern "C" {
+    unsafe extern "C" {
         /// dyld's header of an image; image 0 is the main executable.
         fn _dyld_get_image_header(image_index: u32) -> *mut std::ffi::c_void;
         fn dladdr(address: *const std::ffi::c_void, info: *mut DlInfo) -> std::ffi::c_int;
@@ -208,7 +210,7 @@ fn self_executable() -> Result<PathBuf> {
 /// Refuse a program file that is no longer the one this process was loaded
 /// from: started, it would be another build, without this build's worker.
 #[cfg(all(unix, not(target_os = "linux")))]
-fn check_image(path: &Path) -> Result<()> {
+fn check_image(path: &std::path::Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let Some((dev, ino)) = *WORKER_ENTRY_IMAGE.lock().expect("BEAM image lock poisoned") else {
         return Err(BeamWorker::WorkerUnavailable {
