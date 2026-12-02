@@ -149,10 +149,12 @@ impl Expander<'_> {
     /// copies into the slot consumed one iteration ago, and commit them as one
     /// group (an empty one past the end, so the group count stays uniform).
     /// Under a `bulk` fill a consume waits on its slot's barrier, and where
-    /// every copy is the bulk fill's the block barrier goes: each warp
-    /// leaves the slot it read and the fill of a slot waits for every
-    /// warp to have left it ([`Self::left`]), so the block's warpgroups
-    /// run their trips apart, one's products over the other's softmax.
+    /// every copy is the bulk fill's and the slots are left the block
+    /// barrier goes: each warp leaves the slot it read and the fill of a
+    /// slot waits for every warp to have left it ([`Self::left`]), so the
+    /// block's warpgroups run their trips apart, one's products over the
+    /// other's softmax. Where they are not, the barrier stays: it holds
+    /// every thread's read of a slot done before its refill.
     fn cp_async(
         &mut self,
         extent: ScalarId,
@@ -177,7 +179,7 @@ impl Expander<'_> {
         let (mut consume_body, mut head, mut chunks, mut leave) = (vec![], vec![], true, None);
         if let Some(BulkFill { bar, phase, bytes, moved, inits, left }) = bulk {
             consume_body.push(Stmt::Sync(Sync::SlotWait { bar: SlotBar { slot: consume.slot, ..bar }, phase }));
-            chunks = left.is_none();
+            chunks = moved.len() < produce.body.0.len();
             for at in moved {
                 let Stmt::Copy { mode, .. } = &mut produce.body.0[at] else { unreachable!("a bulk fill is a copy") };
                 *mode = CopyMode::Bulk { bar };
@@ -191,7 +193,12 @@ impl Expander<'_> {
             head.push(self.barrier());
         }
         if chunks {
-            consume_body.extend([Stmt::Sync(Sync::WaitAsync { pending: stages as u32 - 2 }), self.barrier()]);
+            consume_body.push(Stmt::Sync(Sync::WaitAsync { pending: stages as u32 - 2 }));
+        }
+        // Where the slots are not left on their own barriers, the block
+        // barrier holds every thread's read of a slot done before its refill.
+        if leave.is_none() {
+            consume_body.push(self.barrier());
         }
         consume_body.extend(consume.body.0);
         consume_body.extend(leave);

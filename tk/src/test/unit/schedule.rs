@@ -184,6 +184,38 @@ fn a_ring_of_mixed_fills_keeps_its_block_barrier() {
     assert!(!has(|s| matches!(s, Sync::SlotLeave { .. } | Sync::SlotVacant { .. })), "{syncs:?}");
 }
 
+/// A ring filled in bulk alone that leaves no slot — one warpgroup's —
+/// keeps the block barrier, which holds every thread's read of a slot done
+/// before its refill, and commits and waits for no copy group: there is none.
+#[test]
+fn a_bulk_ring_of_one_warpgroup_commits_no_copy_group() {
+    let cfg = FaCfg { core: Core::Group, schedule: Schedule::bulk(3, false), ..FaCfg::new(64, 32, 3) };
+    let spec = AttnSpec {
+        batch: crate::kernels::Batch::Static(1),
+        t: 64,
+        tk: 96,
+        heads: 2,
+        kv_heads: 1,
+        d: 64,
+        mask: AttnMask::default(),
+        cache: None,
+        packed: false,
+        scale: 0.125,
+    };
+    let slots = SyncCaps { slot_barrier: true, ..SyncCaps::default() };
+    let prog = expand(attention::<BF16>(&assumed(spec, cfg)), Fill::CpAsync, Core::Group, slots);
+    let l = steady(&prog);
+    let syncs = syncs_of(&l.body);
+    assert!(syncs.iter().any(|s| matches!(s, Sync::Barrier { .. })), "{syncs:?}");
+    assert!(
+        !syncs.iter().any(|s| matches!(s, Sync::CommitAsync | Sync::WaitAsync { .. } | Sync::SlotLeave { .. })),
+        "{syncs:?}"
+    );
+    let modes: Vec<CopyMode> =
+        l.body.walk().filter_map(|(_, s)| if let Stmt::Copy { mode, .. } = s { Some(*mode) } else { None }).collect();
+    assert!(modes.len() >= 2 && modes.iter().all(|m| matches!(m, CopyMode::Bulk { .. })), "{modes:?}");
+}
+
 /// A ring filled in bulk inside a loop stays its threads' chunks: its slot
 /// barriers are initialized once, and initializing one again while a
 /// lagging warp still arrives at it is undefined.

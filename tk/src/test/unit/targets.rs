@@ -521,6 +521,11 @@ fn every_family_lowers_keeps_its_numbers_and_compiles(target: Target, facts: Fac
             let left = bulk && !bias && name.starts_with("group attention [128");
             check(ir.contains("mbarrier.arrive.shared::cta.b64 state") == left, "the slots' leaving");
             check(ir.contains("fence.proxy.async") != (bulk && !bias), "the chain's proxy fence");
+            // Bulk fills alone leave no copy group to commit or wait for,
+            // the block barrier staying where the slots are not left.
+            let alone = bulk && !bias;
+            check(ir.contains("@llvm.nvvm.cp.async.commit.group") != alone, "a copy group beside bulk fills alone");
+            check(ir.contains("@llvm.nvvm.cp.async.wait.group") != alone, "a copy wait beside bulk fills alone");
             let listing = crate::lower::listing::listing(tile);
             let steady = |s: &str| listing.lines().any(|l| l.trim_start().starts_with(s) && l.ends_with("[steady]"));
             check(steady("barrier") != left, "the trip's block barrier");
