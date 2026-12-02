@@ -652,20 +652,27 @@ mod started {
 
     pub(super) fn worker_listener() -> std::io::Result<WorkerListener> {
         use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
         static SEQUENCE: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
             "svod-beam-{}-{}.sock",
             std::process::id(),
             SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
-        // A socket address holds 108 bytes including its terminator.
-        if path.as_os_str().as_bytes().len() >= 108 {
+        // The address holds `sun_path` bytes, the terminator counted on macOS.
+        let address = std::mem::size_of::<libc::sockaddr_un>() - std::mem::offset_of!(libc::sockaddr_un, sun_path);
+        if path.as_os_str().as_bytes().len() >= address {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!("{} is too long for a socket address", path.display()),
             ));
         }
+        // The name is this process's, so a file under it is one a worker that
+        // died with its parent left behind, before this pid came round again.
+        let _ = std::fs::remove_file(&path);
         let listener = std::os::unix::net::UnixListener::bind(&path)?;
+        // Whoever connects first is taken for the worker: only this user may.
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
         Ok(WorkerListener { listener, path })
     }
 
