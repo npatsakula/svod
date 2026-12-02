@@ -40,6 +40,8 @@ pub const WORKER_SOCKET_ENV: &str = "SVOD_BEAM_WORKER_SOCKET";
 /// another program.
 static WORKER_ENTRY_ARMED: AtomicBool = AtomicBool::new(false);
 
+const UNARMED: &str = "this program's worker constructor is not in its executable";
+
 #[cfg(all(unix, not(target_os = "linux")))]
 static WORKER_ENTRY_IMAGE: std::sync::Mutex<Option<(u64, u64)>> = std::sync::Mutex::new(None);
 
@@ -607,12 +609,18 @@ fn compile_in_process(
     }
 }
 
-fn warn_in_process() {
+/// Said once per process, with the first reason when there was one: a search
+/// per kernel would repeat it.
+fn warn_in_process(reason: Option<&BeamWorker>) {
     static WARNED: std::sync::Once = std::sync::Once::new();
     WARNED.call_once(|| {
+        let why = match reason {
+            Some(reason) => format!("it could not start itself as a worker: {reason}"),
+            None => "it cannot start itself as a worker".to_owned(),
+        };
         tracing::warn!(
-            "BEAM compiles its candidates in this process: it cannot start itself as a worker, \
-             so a candidate has no hard timeout and its crash would end this process"
+            "BEAM compiles its candidates in this process, for {why}: \
+             a candidate has no hard timeout and its crash would end this process"
         );
     });
 }
@@ -860,12 +868,24 @@ mod started {
             })
         }
 
-        fn replace(&mut self, slot: usize) -> Result<()> {
+        /// Swap the worker in `slot` for a new one. One that cannot be started
+        /// — the program file replaced on disk, a fork refused, a handshake
+        /// lost — costs the slot: the pool runs on with a worker fewer, and
+        /// what the last one cannot carry is compiled on the calling thread.
+        /// That failure is handed back for the warning said there.
+        fn replace(&mut self, slot: usize) -> Option<BeamWorker> {
             let mut old = self.workers.swap_remove(slot);
             old.terminate();
-            let spawned = spawn_worker(&self.exe, &self.init, self.accept_timeout);
-            self.workers.push(spawned?);
-            Ok(())
+            match spawn_worker(&self.exe, &self.init, self.accept_timeout) {
+                Ok(spawned) => {
+                    self.workers.push(spawned);
+                    None
+                }
+                Err(error) => {
+                    tracing::warn!("the BEAM worker in slot {slot} is gone and could not be replaced: {error}");
+                    Some(error)
+                }
+            }
         }
 
         /// The process of the worker in `slot`, for a test that kills one.
@@ -874,10 +894,21 @@ mod started {
             self.workers.get(slot).map(|worker| worker.child.id())
         }
 
+        /// No worker can be started any more, as after the program file went
+        /// from disk; for a test.
+        #[cfg(test)]
+        pub(super) fn lose_executable(&mut self) {
+            self.exe = PathBuf::from("/no/such/program");
+        }
+
+        /// Every candidate answered by a worker, or dropped with its worker;
+        /// what remains once no worker is left is compiled on the calling
+        /// thread, as a process that cannot start workers compiles.
         pub(super) fn run(&mut self, candidates: &[Vec<Opt>], mut completed: impl FnMut(WorkerResponse)) -> Result<()> {
             let mut next = 0usize;
             let mut finished = 0usize;
-            while finished < candidates.len() {
+            let mut unreplaced = None;
+            while finished < candidates.len() && !self.workers.is_empty() {
                 let mut slot = 0usize;
                 while slot < self.workers.len() {
                     if self.workers[slot].busy.is_none() && next < candidates.len() {
@@ -900,7 +931,7 @@ mod started {
                             if std::env::var_os("BEAM_DEBUG").is_some() {
                                 eprintln!("[BEAM drop] worker_io: {error}");
                             }
-                            self.replace(slot)?;
+                            unreplaced = self.replace(slot);
                             continue;
                         }
                         self.workers[slot].busy = Some(BusyTask { index: next, started: Instant::now() });
@@ -929,7 +960,7 @@ mod started {
                             progress = true;
                             completed(*response);
                             if self.workers[slot].tasks >= self.max_tasks_per_child {
-                                self.replace(slot)?;
+                                unreplaced = self.replace(slot);
                                 continue;
                             }
                         }
@@ -939,7 +970,7 @@ mod started {
                                 finished += 1;
                             }
                             progress = true;
-                            self.replace(slot)?;
+                            unreplaced = self.replace(slot);
                             if let Some(error) = error
                                 && std::env::var_os("BEAM_DEBUG").is_some()
                             {
@@ -954,7 +985,7 @@ mod started {
                             if std::env::var_os("BEAM_DEBUG").is_some() {
                                 eprintln!("[BEAM drop] worker_timeout candidate={}", task.index);
                             }
-                            self.replace(slot)?;
+                            unreplaced = self.replace(slot);
                             continue;
                         }
                         SlotOutcome::Idle => {}
@@ -963,6 +994,15 @@ mod started {
                 }
                 if !progress {
                     std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            if next < candidates.len() {
+                warn_in_process(unreplaced.as_ref());
+                let (base_ast, codegen) = worker_setup(&self.init)?;
+                while next < candidates.len() {
+                    let job = WorkerJob { index: next, opts: candidates[next].clone() };
+                    completed(compile_in_process(&self.init, &base_ast, &codegen, &job, self.timeout));
+                    next += 1;
                 }
             }
             Ok(())
@@ -1024,17 +1064,36 @@ pub struct WorkerPool {
 
 impl WorkerPool {
     /// A pool of `count` workers, or of none when this process cannot start
-    /// itself as one: then every candidate is compiled on the calling thread,
-    /// without a worker's hard timeout and isolation.
+    /// itself as one — its constructor is not in the main executable, the
+    /// program file was replaced on disk, a worker was refused or never
+    /// answered its handshake: then every candidate is compiled on the calling
+    /// thread, without a worker's hard timeout and isolation, and the first
+    /// reason is warned once.
     pub fn new(count: usize, init: WorkerInit) -> Result<Self> {
         let timeout = Duration::from_secs(init.beam.compile_timeout_secs);
         // Only a program whose worker constructor ran is started again: any
         // other would run its own `main` in the child's place.
         #[cfg(unix)]
-        if worker_entry_armed() {
-            return Self::started(count, init, timeout);
+        let started = if worker_entry_armed() {
+            Self::started(count, init.clone(), timeout)
+        } else {
+            Err(BeamWorker::WorkerUnavailable { reason: UNARMED.into() })
+        };
+        #[cfg(not(unix))]
+        let started: Result<Self> = Err(BeamWorker::WorkerUnavailable { reason: UNARMED.into() });
+        Self::or_in_process(started, init, timeout)
+    }
+
+    /// The started pool, or the calling thread when none could be started,
+    /// with the reason warned once.
+    fn or_in_process(started: Result<Self>, init: WorkerInit, timeout: Duration) -> Result<Self> {
+        match started {
+            Ok(pool) => Ok(pool),
+            Err(error) => {
+                warn_in_process(Some(&error));
+                Self::in_process(init, timeout)
+            }
         }
-        Self::in_process(init, timeout)
     }
 
     /// `count` started copies of this program, each serving one slot.
@@ -1047,8 +1106,7 @@ impl WorkerPool {
     /// Every candidate compiled on the calling thread: for a process that
     /// cannot start itself as a worker.
     pub(crate) fn in_process(init: WorkerInit, timeout: Duration) -> Result<Self> {
-        // Said once per process: a search per kernel would repeat it.
-        warn_in_process();
+        warn_in_process(None);
         let (base_ast, codegen) = worker_setup(&init)?;
         Ok(Self { backend: Backend::InProcess { base_ast, codegen: Box::new(codegen), timeout }, init })
     }

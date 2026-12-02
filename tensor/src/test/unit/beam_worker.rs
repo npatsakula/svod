@@ -232,8 +232,53 @@ fn a_worker_that_died_while_idle_is_replaced() {
 fn a_worker_that_cannot_reproduce_the_compiler_is_unavailable() {
     let Some(mut init) = cpu_worker_init() else { return };
     init.compiler_key = "no-such-compiler".into();
-    let Err(error) = WorkerPool::new(1, init) else { panic!("no backend has this identity") };
+    let Err(error) = WorkerPool::started(1, init, Duration::from_secs(30)) else {
+        panic!("no backend has this identity")
+    };
     assert!(error.to_string().contains("initialization failed"), "{error}");
+}
+
+/// A pool that could start no worker compiles on the calling thread: the
+/// search is not ended by a program file gone from disk or a handshake lost.
+#[cfg(unix)]
+#[test]
+fn a_pool_that_starts_no_worker_compiles_in_process() {
+    let Some(init) = cpu_worker_init() else { return };
+    let refused = Err(BeamWorker::WorkerUnavailable { reason: "the program file is gone".into() });
+    let mut pool = WorkerPool::or_in_process(refused, init, Duration::from_secs(30)).expect("the calling thread");
+    assert!(matches!(pool.backend, Backend::InProcess { .. }), "not the calling thread");
+    let wave: Vec<Vec<svod_schedule::optimizer::Opt>> = vec![vec![], vec![]];
+    let mut answered = Vec::new();
+    pool.run(&wave, |response| answered.push(response.index)).expect("run the wave");
+    assert_eq!(answered, vec![0, 1]);
+}
+
+/// A worker that cannot be replaced costs its slot, and a wave the last
+/// worker cannot carry is finished on the calling thread.
+#[cfg(unix)]
+#[test]
+fn a_wave_survives_workers_that_cannot_be_replaced() {
+    if !worker_entry_armed() {
+        eprintln!("skipped: this program cannot start itself as a worker");
+        return;
+    }
+    let Some(init) = cpu_worker_init() else { return };
+    let mut pool = WorkerPool::started(2, init, Duration::from_secs(30)).expect("start this program as workers");
+    let Backend::Started(pool) = &mut pool.backend else { panic!("started workers") };
+    pool.lose_executable();
+    for slot in 0..2 {
+        let pid = pool.pid(slot).expect("a worker in the slot");
+        // SAFETY: a signal to a worker this test started, idle and childless.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    let wave: Vec<Vec<svod_schedule::optimizer::Opt>> = vec![vec![], vec![], vec![], vec![]];
+    let mut answered = Vec::new();
+    pool.run(&wave, |response| answered.push(response.index)).expect("the wave without a worker");
+    answered.sort_unstable();
+    assert_eq!(answered, (0..wave.len()).collect::<Vec<_>>());
 }
 
 /// The in-process backend answers the same wave, on the calling thread.
