@@ -740,10 +740,15 @@ mod started {
                             })
                     });
                 // From here a job is bounded by the parent's own watchdog, and a
-                // read blocks until the worker answers or exits.
-                stream
-                    .set_read_timeout(None)
-                    .map_err(|source| BeamWorker::Frame { source, what: "unbound the BEAM worker socket" })?;
+                // read blocks until the worker answers or exits. A worker that
+                // refused has exited already, and macOS refuses a timeout change
+                // on a socket whose peer is gone; that stream is dropped below,
+                // so it keeps the bound, and the worker's reason survives.
+                if ready.as_ref().is_ok_and(|ready| ready.error.is_none()) {
+                    stream
+                        .set_read_timeout(None)
+                        .map_err(|source| BeamWorker::Frame { source, what: "unbound the BEAM worker socket" })?;
+                }
                 ready.map(|ready| (stream, ready))
             });
         let (stream, ready) = match handshake {
