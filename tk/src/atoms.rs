@@ -249,9 +249,11 @@ pub struct Target {
     /// zero, which no kernel tells apart): AMD's `v_exp_f32`, NVIDIA's
     /// `ex2.approx.ftz.f32`.
     pub hardware_exp2: bool,
-    /// An f32 quotient is the hardware's approximate one, within 2 ulp
-    /// before the store rounds it: NVIDIA's `div.approx.f32`, a reciprocal
-    /// and a product in place of the IEEE division's dozen instructions.
+    /// The target's policy for every f32 quotient a kernel writes — not a
+    /// site's choice: NVIDIA's `div.approx.f32`, a reciprocal and a product
+    /// within 2 ulp, in place of the IEEE division's dozen instructions; AMD's
+    /// IEEE division. A quotient that must round right is not written as `/`
+    /// on a target with this.
     pub approx_div: bool,
 }
 

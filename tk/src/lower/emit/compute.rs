@@ -305,8 +305,8 @@ impl Emit<'_> {
         }
     }
 
-    /// `x / y` of floats: an f32 one the hardware's approximate quotient
-    /// where the target has [`crate::atoms::Target::approx_div`].
+    /// Every f32 `x / y` a kernel writes: the hardware's approximate quotient
+    /// where the target's policy is [`crate::atoms::Target::approx_div`].
     fn quotient(&self, x: &Arc<UOp>, y: &Arc<UOp>) -> Arc<UOp> {
         let target = &self.low.device.target;
         match target.arch {
