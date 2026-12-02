@@ -58,6 +58,7 @@ extern "C" fn worker_entry() {
     #[cfg(not(target_os = "linux"))]
     record_image();
     let Some(socket) = worker_socket() else { return };
+    worker_signals();
     let served = match std::os::unix::net::UnixStream::connect(&socket) {
         Ok(stream) => worker_main_on(stream),
         Err(source) => Err(BeamWorker::Frame { source, what: "connect to the BEAM parent's socket" }),
@@ -82,6 +83,20 @@ fn worker_socket() -> Option<PathBuf> {
     // SAFETY: `getenv` returns a pointer into the environment.
     let bytes = unsafe { std::ffi::CStr::from_ptr(value) }.to_bytes();
     (!bytes.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+}
+
+/// The dispositions `std::rt::init` gives a program that reaches `main`, which
+/// a worker never does. `Command` resets SIGPIPE to its default in a child it
+/// starts, so a source written to a compiler that exited early would end the
+/// worker instead of failing its candidate; a SIGCHLD the host ignores is
+/// inherited through `exec`, and every wait for a compiler would fail.
+#[cfg(unix)]
+fn worker_signals() {
+    // SAFETY: `signal` changes this process's dispositions and nothing else.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+    }
 }
 
 /// Linux starts the running image through `/proc/self/exe`, which a replaced

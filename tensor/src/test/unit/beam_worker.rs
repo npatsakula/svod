@@ -1,6 +1,8 @@
 #[cfg(unix)]
 use super::started::{BusyTask, SlotOutcome, accept_worker, poll_slot, worker_listener};
 use super::*;
+#[cfg(unix)]
+use std::process::{Command, Stdio};
 
 #[cfg(unix)]
 fn response(index: usize) -> WorkerResponse {
@@ -56,6 +58,48 @@ fn a_closed_worker_fails_the_slot_regardless_of_the_deadline() {
 #[test]
 fn the_worker_constructor_runs_in_this_program() {
     assert!(worker_entry_armed(), "the BEAM worker constructor was not run");
+}
+
+/// A worker runs with the dispositions the runtime would have given it at
+/// `main`, in a fresh process as a started one is: a compiler that exits
+/// before reading its source fails that write instead of ending the worker
+/// (SIGPIPE), and a compiler is waited for though the host ignored SIGCHLD.
+#[cfg(unix)]
+#[test]
+fn a_worker_keeps_the_runtimes_signal_dispositions() {
+    use std::io::Write;
+    const CHILD: &str = "SVOD_TEST_SIGNAL_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        // What `Command` leaves a child, and a host ignoring SIGCHLD leaves it.
+        // SAFETY: `signal` changes this process's dispositions.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+        }
+        worker_signals();
+        let mut compiler = Command::new("sh")
+            .args(["-c", "exit 1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn a compiler that exits at once");
+        std::thread::sleep(Duration::from_millis(50));
+        let written = compiler.stdin.take().expect("stdin piped").write_all(&vec![b' '; 256 * 1024]);
+        assert!(
+            written.as_ref().is_err_and(|error| error.kind() == std::io::ErrorKind::BrokenPipe),
+            "the write to the exited compiler: {written:?}"
+        );
+        compiler.wait().expect("reap the exited compiler");
+        let waited = Command::new("sh").args(["-c", "exit 0"]).output().expect("wait for a compiler");
+        assert!(waited.status.success());
+        return;
+    }
+    let status = Command::new(std::env::current_exe().expect("this test binary"))
+        .args(["--exact", "beam_worker::tests::a_worker_keeps_the_runtimes_signal_dispositions"])
+        .env(CHILD, "1")
+        .status()
+        .expect("start the child");
+    assert!(status.success(), "ended by SIGPIPE or ECHILD: {status}");
 }
 
 #[cfg(not(unix))]
