@@ -724,7 +724,7 @@ pub fn validate_abi_descriptors(
 }
 
 impl CompiledSpec {
-    /// Reconstruct a compiled candidate produced by the clean BEAM helper.
+    /// Reconstruct a compiled candidate produced by the clean BEAM worker.
     /// The parent validates every independently checkable SOURCE/BINARY field;
     /// the linear digest remains the worker's opaque identity so the parent
     /// does not rebuild the candidate LINEAR graph. `launch_placeholder` is

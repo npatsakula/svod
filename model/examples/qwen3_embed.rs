@@ -11,8 +11,9 @@
 //! against it. `--reference` is a safetensors file of `[N, D]` f32 rows in the
 //! same order (keys `embeddings_*`), scored at every batch size.
 //!
-//! Outside a svod checkout BEAM needs its helper: copy `svod-beam-worker`
-//! from the same build and set `SVOD_BEAM_WORKER` to its absolute path.
+//! BEAM starts copies of this program as its workers, wherever it runs; one
+//! that cannot start itself — the library loaded into another runtime —
+//! compiles its candidates in process, without a worker's hard timeout.
 //!
 //! The tokenizer is the caller's concern, so it lives here: Qwen2's byte-level
 //! BPE on `tiktoken-rs` from the published `tokenizer.json`.
@@ -174,7 +175,7 @@ fn main() -> Result<(), Error> {
 }
 
 /// Pin `--device` before anything opens a runtime: exported for the worker
-/// threads and the BEAM helper, and set on this thread.
+/// threads and the BEAM workers, and set on this thread.
 fn select_device(spec: Option<&str>) -> Result<DeviceSpec, Error> {
     let Some(spec) = spec else { return Ok(default_device()) };
     let device = DeviceSpec::parse(spec)?;
