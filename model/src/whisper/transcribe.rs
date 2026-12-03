@@ -8,7 +8,7 @@
 use std::time::Instant;
 
 use snafu::Snafu;
-use svod_arch::pipelines::audio::{RunOptions, Segment, Transcriber, Transcript, WindowAdvance};
+use svod_arch::pipelines::audio::{Decode, RunOptions, Segment, Transcriber, Transcript, Transcripts, WindowAdvance};
 use svod_dtype::DType;
 use svod_runtime::{RunProfile, StageProfile};
 use svod_tensor::PrepareConfig;
@@ -108,11 +108,15 @@ impl RecognizedWindow {
         Self { result, cross_k, cross_v, audio_samples, segments, consumed_sec }
     }
 
-    fn transcript(&self, words: Vec<Word>) -> Transcript {
-        Transcript {
-            text: self.result.text.clone(),
-            words,
-            segments: self.segments.clone(),
+    /// This window's decode: its transcript on window time, and what the decode
+    /// says of itself (the language it resolved, how far it reached).
+    fn decode(&self, words: Vec<Word>) -> Decode {
+        Decode {
+            transcripts: Transcripts::primary_only(Transcript::new(
+                self.result.text.clone(),
+                words,
+                self.segments.clone(),
+            )),
             language: self.result.language.clone(),
             consumed_sec: Some(self.consumed_sec),
         }
@@ -419,18 +423,18 @@ impl Transcriber for WhisperRecognizer {
         &mut self,
         windows: &[&[f32]],
         opts: RunOptions,
-    ) -> Result<(Vec<Transcript>, Option<RunProfile>)> {
-        let mut transcripts = Vec::with_capacity(windows.len());
+    ) -> Result<(Vec<Decode>, Option<RunProfile>)> {
+        let mut decodes = Vec::with_capacity(windows.len());
         let mut run = opts.profile.then(RunProfile::default);
         // Recognized windows own device-resident cross K/V snapshots. Consume
         // them one encoder batch at a time instead of retaining one pair for
         // every window in a long recording.
         for batch in windows.chunks(self.max_batch) {
             let (recognized, batch_profile, copies) = self.recognize_windows(batch, opts.profile)?;
-            transcripts.extend(recognized.iter().map(|window| window.transcript(Vec::new())));
+            decodes.extend(recognized.iter().map(|window| window.decode(Vec::new())));
             fold_profile(&mut run, batch_profile, &copies);
         }
-        Ok((transcripts, run))
+        Ok((decodes, run))
     }
 }
 
@@ -481,10 +485,10 @@ impl WhisperAlignedTranscriber {
         copies: &mut CopyProfile,
         profile: &mut Option<RunProfile>,
         last_speech_timestamp: &mut f32,
-    ) -> Result<Vec<Transcript>> {
+    ) -> Result<Vec<Decode>> {
         let task = self.recognizer.options.task;
         let tokenizer = &self.recognizer.tokenizer;
-        let mut transcripts = Vec::with_capacity(recognized.len());
+        let mut decodes = Vec::with_capacity(recognized.len());
         for chunk in recognized.chunks(self.recognizer.plan.alignment_batch) {
             let inputs: Vec<_> = chunk
                 .iter()
@@ -505,9 +509,9 @@ impl WhisperAlignedTranscriber {
                 profile.push(alignment.graph.stage("alignment_graph"));
                 profile.push(StageProfile::host("alignment_cpu_dtw", alignment.cpu_dtw_wall));
             }
-            transcripts.extend(chunk.iter().zip(words).map(|(window, words)| window.transcript(words)));
+            decodes.extend(chunk.iter().zip(words).map(|(window, words)| window.decode(words)));
         }
-        Ok(transcripts)
+        Ok(decodes)
     }
 }
 
@@ -528,8 +532,8 @@ impl Transcriber for WhisperAlignedTranscriber {
         &mut self,
         windows: &[&[f32]],
         opts: RunOptions,
-    ) -> Result<(Vec<Transcript>, Option<RunProfile>)> {
-        let mut transcripts = Vec::with_capacity(windows.len());
+    ) -> Result<(Vec<Decode>, Option<RunProfile>)> {
+        let mut decodes = Vec::with_capacity(windows.len());
         let mut run = opts.profile.then(RunProfile::default);
         // `add_word_timestamps` carries the last spoken timestamp from window
         // to window for its pause clamp; a new recording starts from zero.
@@ -537,17 +541,17 @@ impl Transcriber for WhisperAlignedTranscriber {
         for batch in windows.chunks(self.recognizer.max_batch) {
             let (recognized, mut batch_profile, mut copies) = self.recognizer.recognize_windows(batch, opts.profile)?;
             if opts.words {
-                transcripts.extend(self.align_recognized(
+                decodes.extend(self.align_recognized(
                     &recognized,
                     &mut copies,
                     &mut batch_profile,
                     &mut last_speech_timestamp,
                 )?);
             } else {
-                transcripts.extend(recognized.iter().map(|window| window.transcript(Vec::new())));
+                decodes.extend(recognized.iter().map(|window| window.decode(Vec::new())));
             }
             fold_profile(&mut run, batch_profile, &copies);
         }
-        Ok((transcripts, run))
+        Ok((decodes, run))
     }
 }

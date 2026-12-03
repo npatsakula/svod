@@ -5,7 +5,7 @@
 use svod_macros::jit_wrapper;
 use svod_tensor::{PrepareConfig, Tensor};
 
-use crate::jit::{InputSpec, JitError, Result};
+use crate::jit::{InputSpec, JitError, JitPlan, Result};
 
 fn tensor_err(e: svod_tensor::error::Error) -> JitError {
     JitError::Tensor { source: Box::new(e) }
@@ -551,4 +551,31 @@ fn test_concurrent_multi_model_prepare_and_execute() {
             });
         }
     });
+}
+
+/// What a pipeline writes once for every model: feed the plan's inputs by name
+/// and run it, over `impl JitPlan` — the trait the macro gives every wrapper,
+/// whatever crate expands it.
+fn feed_and_run(plan: &mut impl JitPlan, x: &[f32], y: &[f32]) {
+    plan.input_host_write::<f32>("x").unwrap().copy_from(x).unwrap();
+    plan.input_host_write::<f32>("y").unwrap().copy_from(y).unwrap();
+    plan.execute().unwrap();
+}
+
+#[test]
+fn every_wrapper_is_a_jit_plan_over_its_inputs_by_name() {
+    assert_eq!(AddJit::INPUTS, ["x", "y"]);
+
+    let mut jit = AddJit::new(AddModel);
+    jit.prepare(InputSpec::f32(&[3]), InputSpec::f32(&[3])).unwrap();
+    feed_and_run(&mut jit, &[1.0, 2.0, 3.0], &[10.0, 20.0, 30.0]);
+    assert_eq!(read(jit.output().unwrap(), 3), vec![11.0, 22.0, 33.0]);
+
+    // The buffer behind a name is the one the accessor hands out.
+    assert_eq!(jit.input_mut("x").unwrap().id(), jit.x_mut().unwrap().id());
+    // A name the wrapper does not declare is refused, by name.
+    let err = jit.input_host_write::<f32>("z").unwrap_err();
+    assert!(matches!(err, JitError::InputBufferNotFound { name: "z" }), "{err:?}");
+    let err = jit.input_mut("z").unwrap_err();
+    assert!(matches!(err, JitError::InputBufferNotFound { name: "z" }), "{err:?}");
 }

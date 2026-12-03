@@ -1,7 +1,7 @@
-//! Shared encoder-only JIT for [`GigaAm`]. Output is cast to fp32 so
-//! the head-side path (CTC log-probs computed by `CtcHeadJit`, RN-T frames
-//! consumed by the predictor/joint step JITs) sees a uniform dtype regardless
-//! of whether the encoder ran in fp16, bf16, or fp32.
+//! The encoder alone as one JIT plan: mel → frames `[B, T, d_model]` in f32,
+//! whatever dtype the encoder computed in. The frame-major layout is what the
+//! RNN-T path's projections read; the CTC path fuses its heads into the plan
+//! instead (`GigaAmCtcJit`).
 
 use svod_macros::jit_wrapper;
 
@@ -15,12 +15,8 @@ jit_wrapper! {
         outputs { frames },
 
         build(mel, lengths) {
-            let out = model.encoder.forward_batch(mel, lengths)?;
-            // Permute [B, d_model, T_sub] → [B, T_sub, d_model] on-device: the
-            // RN-T decoder consumes frame-major rows, and doing it here turns
-            // the host-side strided transpose over the slow mapping into one
-            // contiguous copyout.
-            Ok::<_, super::error::Error>(out.cast(svod_dtype::DType::Float32).try_permute(&[0, 2, 1])?)
+            let out: super::Result<_> = Ok(model.encode(mel, lengths)?.try_transpose(1, 2)?);
+            out
         }
     }
 }

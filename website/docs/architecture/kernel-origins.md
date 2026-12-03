@@ -51,7 +51,7 @@ An origin is a path of frames, root first. Each frame is one of:
 | `Module` | `encoder.layers.3.ffn1` | model code, one segment per module (`OriginScope::module`) |
 | `Label` | `vad`, `GigaAmCtcJit`, `initializer` | pipeline stages, every `jit_wrapper!` build, the ONNX importer |
 | `Onnx` | `/encoder/Conv` or `#12:MatMul` | the ONNX importer, one per node: the node name, or `#index:op_type` when it has none |
-| `Call` | `@ linear model/src/gigaam/encoder.rs:43` | every public `Tensor` op, through `origin_call!` at its entry |
+| `Call` | `@ linear model/src/gigaam/ctc/head.rs:52` | every public `Tensor` op, through `origin_call!` at its entry |
 
 Named frames join with `.`; a `Call` frame follows after a space. It is the flat file:line
 layer under the module path: an op opens it only when the current frame is not already a
@@ -118,29 +118,39 @@ still share one compiled program. Inputs it copies in inherit their producer's o
 ## Reading the output
 
 With capture on, `--profile` prints the usual per-kernel table and then two rollups. The
-sample is the GigaAM v3 encoder, f16, one 60 s window on gfx1151, cut at depth 3:
+sample is GigaAM v4's CTC plan (the encoder and both heads, f16), one 32-lane batch of a
+95-minute clip on an RTX 3060 — the fourth batch, so on a warm card — cut at depth 4:
 
 ```
-519 dispatches (519 GPU-stamped), total 444.237 ms
+405 dispatches (405 GPU-stamped), total 180.982 ms
   total ms  count    mean µs      %  name
-   103.183     16     6448.9   23.2  r_128_3_32_4_2_2_2_4_4_192_2n1
-   100.305     16     6269.1   22.6  r_128_3_32_4_2_2_2_4_4_192_2
-    80.530     32     2516.6   18.1  r_128_12_32_4_2_2_2_4_4_48_2
-    …
-origin rollup (depth 3, exclusive; rows sum to the total):
+   151.615    154      984.5   83.8  gemm
+     5.958      1     5957.6    3.3  r_80_73_32_2_4_192_4
+     4.671     19      245.8    2.6  flash_attention
+     3.013     38       79.3    1.7  rms_norm
+     …
+origin rollup (depth 4, exclusive; rows sum to the total):
   total ms  count    mean µs      %  origin path
-    27.833     32      869.8    6.3  ctc_head.GigaAmCtcJit.layers.3
-    27.678     32      864.9    6.2  ctc_head.GigaAmCtcJit.layers.9
-    27.620     32      863.1    6.2  ctc_head.GigaAmCtcJit.layers.0
+    12.415     20      620.8    6.9  ctc_head.GigaAmCtcJit.stacks.2.layers.2
+    12.412     20      620.6    6.9  ctc_head.GigaAmCtcJit.stacks.2.layers.1
     …
-    23.334      2    11666.8    5.3  ctc_head.GigaAmCtcJit.subsampling
-     0.661      4      165.2    0.1  ctc_head.GigaAmCtcJit.head
-     0.131      1      131.0    0.0  ctc_head.GigaAmCtcJit
-origin rollup (depth 3, inclusive; parents contain children, rows overlap):
+     6.121      4     1530.4    3.4  ctc_head.GigaAmCtcJit.heads.e2e
+     5.508     13      423.7    3.0  ctc_head.GigaAmCtcJit.stacks.1.layers.0
+    …
+     3.803     27      140.8    2.1  ctc_head.GigaAmCtcJit.frontend.conv2
+     2.106      5      421.1    1.2  ctc_head.GigaAmCtcJit.frontend.convnext
+    …
+     1.307     16       81.7    0.7  <unattributed>
+    …
+     0.051      1       51.2    0.0  ctc_head.GigaAmCtcJit.out_norm
+origin rollup (depth 4, inclusive; parents contain children, rows overlap):
   total ms  count    mean µs      %  origin path
-   444.237    519      855.9  100.0  ctc_head
-   444.237    519      855.9  100.0  ctc_head.GigaAmCtcJit
-    27.833     32      869.8    6.3  ctc_head.GigaAmCtcJit.layers.3
+   179.675    389      461.9   99.3  ctc_head
+   179.675    389      461.9   99.3  ctc_head.GigaAmCtcJit
+    62.305    147      423.8   34.4  ctc_head.GigaAmCtcJit.stacks.1
+    51.030     84      607.5   28.2  ctc_head.GigaAmCtcJit.stacks.2
+    50.118     84      596.6   27.7  ctc_head.GigaAmCtcJit.stacks.0
+    12.415     20      620.8    6.9  ctc_head.GigaAmCtcJit.stacks.2.layers.2
     …
 ```
 
@@ -148,20 +158,26 @@ How to read it:
 
 - **Exclusive** charges each dispatch once, to its *primary* origin: the scope that produced
   the value the kernel stores (or, when that value carries none, the nearest attributed node
-  below the root). Rows partition the total, so the sixteen `layers.N` rows plus
-  `subsampling`, `head` and the residual `GigaAmCtcJit` row add up to 519 dispatches and
-  444 ms. Sixteen layers at 32 dispatches each is the whole encoder; the per-layer spread
-  (25.3 to 27.8 ms) is real and is what you would look at first. With fewer than twelve
-  exclusive rows, each row also lists its top three kernels as `· name` lines.
+  below the root). Rows partition the total: the nineteen `stacks.N.layers.M` rows (eight at
+  20 dispatches, with the convolution module; eleven at 13, without), the frontend's six, each
+  stack's `proj`, `out_norm`, both heads, the wrapper's own row and `<unattributed>` add up to
+  405 dispatches and 181 ms. The layers are even here — 12.1 to 12.4 ms and 5.5 to 5.6 ms — and
+  a layer off from its twins is the first thing to look at. With fewer than twelve exclusive
+  rows, each row also lists its top three kernels as `· name` lines.
+- **`<unattributed>`** holds what no scope built. Here it is the encoder's shared tensors: the
+  validity masks and rotary rows are built under `OriginScope::suspend()` so that every layer
+  reads one tensor, and what is built suspended carries no origin.
 - **Inclusive** charges a dispatch to every ancestor of every origin fused into it. A parent
-  row contains its children, so `ctc_head` is 100 % and rows overlap. Use it to see how much
-  of a block's time hides in kernels that fused across module boundaries.
-- **Depth** is the number of path segments kept. Depth 3 gives per-layer rows here; depth 4
-  splits a layer into `ffn1`, `mhsa`, `conv`, `ffn2`, `final_norm`; the leaf keeps the full
-  path. `Call` frames never form rollup keys — they are detail on the kernel rows and in the
-  JSON.
+  row contains its children, so `ctc_head` is 99.3 % — the rest is the unattributed row — and
+  rows overlap. Use it to see how much of a block's time hides in kernels that fused across
+  module boundaries.
+- **Depth** is the number of path segments kept. Depth 4 gives per-layer rows here
+  (`ctc_head` · `GigaAmCtcJit` · `stacks.N` · `layers.M`); depth 3 stops at the stacks, depth 5
+  splits a layer into `feed_forward1`, `self_attn`, `conv_module`, `feed_forward2`, `norm`; the
+  leaf keeps the full path. `Call` frames never form rollup keys — they are detail on the
+  kernel rows and in the JSON.
 - A kernel that fuses two modules is charged exclusively to the one whose value it stores
-  (the residual add lands on the layer, not on `ffn2`) and inclusively to both.
+  (the residual add lands on the layer, not on `feed_forward2`) and inclusively to both.
 
 Any `RunProfile` carries both rollups: `render_report()` (the layout above, used by
 `gigaam_infer`) and `render_table()` (Whisper's `--profile`, a different kernel table) append
@@ -175,18 +191,18 @@ the same origin section, cut at the depth the profile was produced with; `render
 
 ```json
 {
-  "origin_depth": 3,
+  "origin_depth": 4,
   "stages": [{
-    "name": "ctc_head", "wall_ms": 463.8, "gpu_ms": 444.2, "dispatches": 519, "meta": {},
+    "name": "ctc_head", "wall_ms": 210.1, "gpu_ms": 181.0, "dispatches": 405, "meta": {},
     "kernels": [{
-      "name": "r_128_3_32_4_2_2_2_4_4_192_2", "count": 1, "total_ms": 6.3, "mean_us": 6269.1,
-      "origin": "ctc_head.GigaAmCtcJit.layers.3 @ add model/src/gigaam/encoder.rs:596",
-      "origin_id": 41, "origins": ["…"], "origin_ids": [41, 39]
+      "name": "r_80_73_32_2_4_192_4", "count": 1, "total_ms": 5.958, "mean_us": 5957.6,
+      "origin": "ctc_head.GigaAmCtcJit.heads.e2e @ linear model/src/gigaam/ctc/head.rs:52",
+      "origin_id": 1104, "origins": ["…"], "origin_ids": [1090, 1096, 1097, 1099, 1104]
     }],
-    "origins_exclusive": [{ "path": "ctc_head.GigaAmCtcJit.layers.3", "count": 32, "total_ms": 27.8, "mean_us": 869.8, "percent": 6.3, "kernels": [] }],
+    "origins_exclusive": [{ "path": "ctc_head.GigaAmCtcJit.stacks.2.layers.2", "count": 20, "total_ms": 12.415, "mean_us": 620.8, "percent": 6.9, "kernels": [] }],
     "origins_inclusive": []
   }],
-  "origins": [{ "id": 41, "parent": 40, "frame": { "Module": { "name": "layers.3" } } }]
+  "origins": [{ "id": 56, "parent": null, "frame": { "Module": { "name": "ctc_head" } } }]
 }
 ```
 

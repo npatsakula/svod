@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
 
-use svod_arch::pipelines::audio::{Asr, FixedLengthSplitter, RunOptions};
+use svod_arch::pipelines::audio::{Asr, FixedLengthSplitter, RunOptions, Transcribed};
 use svod_model::whisper::{
     CHUNK_LENGTH, DecodeOptions, DecodeStrategy, SAMPLE_RATE, Whisper, WhisperAlignedTranscriber, WhisperPlan,
     WhisperSize, WhisperTask, WhisperTokenizer,
@@ -223,7 +223,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if args.timestamps {
         for chunk in &result.chunks {
-            for word in chunk.words.as_deref().unwrap_or_default() {
+            for word in chunk.words() {
                 println!(
                     "  [{:>6.2}s - {:>6.2}s] {}",
                     chunk.start_sec + word.start,
@@ -234,13 +234,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     } else {
         for chunk in &result.chunks {
-            if !chunk.text.is_empty() {
-                println!("  [{:>6.1}s] {}", chunk.start_sec, chunk.text);
+            if !chunk.text().is_empty() {
+                println!("  [{:>6.1}s] {}", chunk.start_sec, chunk.text());
             }
         }
     }
 
-    println!("\n--- Transcript ---\n{}", result.text);
+    println!("\n--- Transcript ---\n{}", result.text());
     let min = durations.iter().copied().min().unwrap_or(Duration::ZERO);
     let max = durations.iter().copied().max().unwrap_or(Duration::ZERO);
     let avg = durations.iter().sum::<Duration>() / durations.len() as u32;

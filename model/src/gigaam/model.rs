@@ -1,166 +1,208 @@
-//! Unified GigaAM model: shared Conformer encoder + variant head (CTC | RN-T).
+//! GigaAM: the Zapformer encoder under two heads of one kind, `e2e` and `raw`,
+//! and the language conditioning a Multilingual checkpoint adds.
 //!
-//! `GigaAm` collapses the previously parallel `GigaAm` (CTC) and
-//! `GigaAmRnnt` (RN-T) types into one config-driven struct. The
-//! `config.transducer.is_some()` discriminator picks the head at load time:
-//! `None` ⇒ `Head::Ctc(CTCHead)`, `Some(_)` ⇒ `Head::Rnnt { head, runtime }`
-//! where `RnntRuntime` carries the RN-T-only inference metadata (vocabulary,
-//! max symbols per step, SentencePiece flag).
-//!
-//! The decoder layer in `svod_arch` is not unified by this struct — CTC and
-//! RN-T still use their respective `CtcDecoder` / `JointStep` shapes — but the
-//! model construction, weight loading, and encoder JIT all flow through one
-//! type.
+//! [`GigaAm::load`] is where every loader ends: the checkpoint's keys are placed
+//! in the model's layout and checked against a fresh model of the config, the
+//! encoder's floats cast to one compute dtype (the heads and the language
+//! conditioning stay f32, as upstream keeps them), and the SentencePiece
+//! vocabularies read.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use svod_dtype::DType;
-
-use crate::audio::{MelConfig, MelScale, MelSpectrogram, PadMode};
-use crate::state::{self, StateDict};
+use svod_tensor::Tensor;
 use svod_tensor::nn::Module;
 
-use crate::gigaam::ctc::CTCHead;
-use crate::gigaam::encoder::Encoder;
-use crate::gigaam::error::Error;
-
-use crate::gigaam::rnnt::RnntHead;
-use crate::gigaam::{GigaAmConfig, Result, StreamingConfig, remap};
+use crate::audio::{MelConfig, MelScale, MelSpectrogram, PadMode};
+use crate::hub::HubRepo;
 use crate::sentencepiece;
+use crate::state::{self, StateDict, scoped};
 
-fn prepare_scaled_weights(sd: &mut StateDict, dtype: &DType) -> Result<()> {
-    let scales: Vec<_> = sd
-        .keys()
-        .filter_map(|key| {
-            if let Some(prefix) = key.strip_suffix(".weight_scale") {
-                Some((key.clone(), format!("{prefix}.weight"), format!("{prefix}.act_scale")))
-            } else {
-                key.strip_suffix("_weight_scale")
-                    .map(|prefix| (key.clone(), format!("{prefix}_proj"), format!("{prefix}_act_scale")))
-            }
-        })
-        .collect();
-    let mut promoted = Vec::new();
-    for (scale_key, weight_key, act_scale_key) in scales {
-        let scale = sd.get(&scale_key).expect("scale key came from the state dict").clone();
-        let weight = sd
-            .get(&weight_key)
-            .ok_or_else(|| Error::CheckpointConfig {
-                message: format!("quantization scale {scale_key} has no matching weight {weight_key}"),
-            })?
-            .clone();
-        let weight_dtype = weight.dtype();
-        let encoder_weight = weight_key.starts_with("encoder.")
-            || weight_key.starts_with("model.encoder.")
-            || weight_key.starts_with("layers.")
-            || weight_key.starts_with("subsampling.");
-        sd.remove(&act_scale_key);
-        let quantized = if weight_dtype == DType::FP8E4M3 || (weight_dtype.is_signed() && !encoder_weight) {
-            weight.clone()
-        } else if weight_dtype == DType::UInt8 {
-            // Compatibility with the repository's original raw-bit FP8 export.
-            weight.bitcast(DType::FP8E4M3)?
-        } else if weight_dtype.is_signed() {
-            continue;
-        } else {
-            return Err(Error::CheckpointConfig {
-                message: format!("quantized weight {weight_key} has unsupported dtype {weight_dtype:?}"),
-            });
-        };
-        let target_dtype = if encoder_weight { dtype.clone() } else { DType::Float32 };
-        let dims = weight.dims().map_err(|_| Error::CheckpointConfig {
-            message: format!("quantized weight {weight_key} has symbolic output dimension"),
-        })?;
-        let mut scale_shape = vec![1isize; dims.len()];
-        scale_shape[0] = dims[0] as isize;
-        let dequantized =
-            quantized.cast(target_dtype.clone()).try_mul(&scale.cast(target_dtype).try_reshape(scale_shape)?)?;
-        sd.remove(&scale_key);
-        promoted.push((weight_key, dequantized.contiguous()));
-    }
-    svod_tensor::Tensor::realize_batch(promoted.iter().map(|(_, tensor)| tensor))?;
-    for (weight_key, tensor) in promoted {
-        sd.insert(weight_key, tensor);
-    }
-    Ok(())
-}
+use super::Result;
+use super::config::{GigaAmConfig, HeadName, HeadsConfig, TransducerConfig};
+use super::ctc::CTCHead;
+use super::error::Error;
+use super::language::Language;
+use super::remap::remap_checkpoint;
+use super::rnnt::RnntHead;
+use super::zapformer::Zapformer;
 
-/// WER+RTF-tuned soft chunk target (seconds) for the GigaAM RN-T pipeline.
+/// WER+RTF-tuned soft chunk target (seconds) for the GigaAM RN-T pipeline, tuned
+/// on the v3 Conformer over the Russian benchmark and carried to v4 unreasured.
 /// Short chunks cut the RN-T decoder's autoregressive skip-deletions (the
-/// largest long-form WER win on the Russian benchmark) and keep the encoder's
-/// `max_t_mel` in the 1024-frame power-of-two bucket. Tuned for both FireRed and
-/// Silero front-ends — it is encoder/decoder-driven, so it is VAD-independent.
+/// largest long-form WER win there) and keep the encoder's `max_t_mel` in the
+/// 1024-frame power-of-two bucket. Tuned for both FireRed and Silero front-ends
+/// — it is encoder/decoder-driven, so it is VAD-independent.
 pub const TUNED_TARGET_SECS: f32 = 5.7;
 
-/// Unified GigaAM model. The `head` enum carries either a CTC projection or
-/// an RN-T predictor+joint pair; pattern-match (or use [`Head::as_ctc`] /
-/// [`Head::as_rnnt`]) to drive the head-specific inference path.
-#[derive(Clone)]
+/// The heads' SentencePiece models; `None` for a head whose vocabulary is the config's own.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Tokenizers<'a> {
+    pub e2e: Option<&'a Path>,
+    pub raw: Option<&'a Path>,
+}
+
+impl<'a> Tokenizers<'a> {
+    pub fn new(e2e: Option<&'a Path>, raw: Option<&'a Path>) -> Self {
+        Self { e2e, raw }
+    }
+
+    pub fn get(&self, head: HeadName) -> Option<&'a Path> {
+        match head {
+            HeadName::E2e => self.e2e,
+            HeadName::Raw => self.raw,
+        }
+    }
+}
+
+/// GigaAM: one encoder under two heads of one kind.
+#[derive(Clone, Module)]
 pub struct GigaAm {
+    #[module(skip)]
     pub config: GigaAmConfig,
-    pub encoder: Encoder,
-    pub head: Head,
+    pub(crate) encoder: Zapformer,
+    pub heads: Heads,
+    /// The language conditioning under its current tag; `None` for a single-language checkpoint.
+    pub language: Option<Language>,
 }
 
-/// Head variant. `Ctc` holds the small Conv1d projection consumed by
-/// `svod_arch::ctc` decoders. `Rnnt` holds the predictor+joint pair plus
-/// the runtime metadata (vocab, max-symbols-per-step, SP flag) used by the
-/// arch's `JointStep`-driven decoder.
-#[derive(Clone)]
-pub enum Head {
-    Ctc(CTCHead),
-    Rnnt { head: RnntHead, runtime: RnntRuntime },
+/// Where a GigaAM checkpoint is read from. Built once per load, so the
+/// variants' size disparity is irrelevant.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug)]
+pub enum Checkpoint<'a> {
+    /// A HuggingFace Hub repository at a branch or revision (`"rnnt"`, `"ctc"`):
+    /// its `config.json`, its weights file and the SentencePiece models the
+    /// config names.
+    Hub { repo: &'a str, revision: &'a str },
+    /// A directory holding the same files.
+    Dir(&'a Path),
+    /// A state dict in the model's own layout — a checkpoint's keys placed by
+    /// the remap, or one this model wrote — under its config, with the
+    /// SentencePiece models read over the vocabularies where there are any.
+    StateDict { dict: &'a StateDict, config: GigaAmConfig, tokenizers: Tokenizers<'a> },
 }
 
-/// RN-T-only runtime metadata. Lives inside [`Head::Rnnt`] so the CTC path
-/// stays free of fields it would never use.
-#[derive(Clone)]
-pub struct RnntRuntime {
-    /// Token strings indexed by predictor class. Length is `num_classes - 1`
-    /// (the last class is the blank, not a vocabulary entry).
-    pub vocabulary: Vec<String>,
-    /// Max non-blank emissions per encoder frame in the greedy search.
-    pub max_symbols_per_step: usize,
-    /// `true` if `vocabulary` is SentencePiece pieces (post-process `▁` → space
-    /// on the output transcript).
-    pub sentencepiece: bool,
+/// What a loader may choose: the name of the weights file a Hub revision or a
+/// directory holds, and the dtype the encoder computes in — f16, bf16 or f32;
+/// the heads and the language conditioning stay f32, as upstream keeps them.
+#[derive(Clone, Debug, bon::Builder)]
+pub struct LoadOpts {
+    #[builder(default = LoadOpts::WEIGHTS.to_string())]
+    pub weights: String,
+    #[builder(default = DType::Float16)]
+    pub encoder_dtype: DType,
 }
 
-impl Head {
-    pub fn as_ctc(&self) -> Option<&CTCHead> {
-        if let Head::Ctc(h) = self { Some(h) } else { None }
+impl LoadOpts {
+    /// The weights file every published checkpoint holds.
+    pub const WEIGHTS: &'static str = "model.safetensors";
+}
+
+impl Default for LoadOpts {
+    fn default() -> Self {
+        Self::builder().build()
+    }
+}
+
+/// A checkpoint's two heads, always of one kind. One per model, so the RNN-T
+/// variant's predictor state is held inline rather than boxed.
+#[derive(Clone, Module)]
+#[allow(clippy::large_enum_variant)]
+pub enum Heads {
+    Ctc { e2e: CTCHead, raw: CTCHead },
+    Rnnt { e2e: RnntHead, raw: RnntHead },
+}
+
+impl Heads {
+    /// Both CTC heads, or `None` for an RNN-T model.
+    pub fn as_ctc(&self) -> Option<(&CTCHead, &CTCHead)> {
+        match self {
+            Self::Ctc { e2e, raw } => Some((e2e, raw)),
+            Self::Rnnt { .. } => None,
+        }
     }
 
-    pub fn as_rnnt(&self) -> Option<(&RnntHead, &RnntRuntime)> {
-        if let Head::Rnnt { head, runtime } = self { Some((head, runtime)) } else { None }
+    /// Both RNN-T heads, or `None` for a CTC model.
+    pub fn as_rnnt(&self) -> Option<(&RnntHead, &RnntHead)> {
+        match self {
+            Self::Ctc { .. } => None,
+            Self::Rnnt { e2e, raw } => Some((e2e, raw)),
+        }
     }
 
-    /// Try-accessor for the CTC variant, returning a typed `DecoderConfig`
-    /// error when the head is RN-T. Used by the head-side JIT wrappers so
-    /// "wrong head type" surfaces as a normal `Error` instead of a panic.
-    pub(crate) fn expect_ctc(&self, ctx: &str) -> Result<&CTCHead> {
-        self.as_ctc().ok_or_else(|| Error::DecoderConfig {
-            message: format!("{ctx} requires a CTC head; this model has an RN-T head"),
+    /// Both CTC heads over the encoder's frames `[B, T, E]`: their
+    /// log-probabilities, each under its own scope, `heads.e2e` or `heads.raw`.
+    pub(crate) fn forward_ctc(&self, frames: &Tensor) -> Result<(Tensor, Tensor)> {
+        let (e2e, raw) = self.expect_ctc("the CTC heads")?;
+        Ok((
+            scoped("heads", || scoped("e2e", || e2e.forward(frames)))?,
+            scoped("heads", || scoped("raw", || raw.forward(frames)))?,
+        ))
+    }
+
+    pub(crate) fn expect_ctc(&self, ctx: &str) -> Result<(&CTCHead, &CTCHead)> {
+        self.as_ctc()
+            .ok_or_else(|| Error::DecoderConfig { message: format!("{ctx} needs CTC heads: this model's are RNN-T") })
+    }
+
+    /// One RNN-T head by name.
+    pub(crate) fn rnnt(&self, head: HeadName) -> Result<&RnntHead> {
+        let (e2e, raw) =
+            self.as_rnnt().ok_or_else(|| Error::DecoderConfig { message: "an RNN-T head of a CTC model".into() })?;
+        Ok(match head {
+            HeadName::E2e => e2e,
+            HeadName::Raw => raw,
         })
     }
 
-    /// Try-accessor for the RN-T variant. Mirrors [`Head::expect_ctc`].
-    pub(crate) fn expect_rnnt(&self, ctx: &str) -> Result<(&RnntHead, &RnntRuntime)> {
-        self.as_rnnt().ok_or_else(|| Error::DecoderConfig {
-            message: format!("{ctx} requires an RN-T head; this model has a CTC head"),
+    fn with_random_weights(config: &GigaAmConfig) -> Result<Self> {
+        Ok(match &config.heads {
+            HeadsConfig::Ctc { e2e, raw } => Self::Ctc {
+                e2e: CTCHead::empty(config.d_model, e2e.total_vocab()),
+                raw: CTCHead::empty(config.d_model, raw.total_vocab()),
+            },
+            HeadsConfig::Rnnt { e2e, raw } => {
+                Self::Rnnt { e2e: rnnt_head(config.d_model, e2e)?, raw: rnnt_head(config.d_model, raw)? }
+            }
+        })
+    }
+
+    fn from_state_dict(sd: &StateDict, config: &GigaAmConfig) -> Result<Self> {
+        let prefix = |head: HeadName| format!("heads.{head}");
+        // Every tensor is the model's shape before anything loads: `check_state` saw to it.
+        let ctc = |head: HeadName, decoder: &svod_arch::ctc::CtcDecoder| -> Result<CTCHead> {
+            let mut loaded = CTCHead::empty(config.d_model, decoder.total_vocab());
+            loaded.load_state_dict(sd, &prefix(head))?;
+            Ok(loaded)
+        };
+        let rnnt = |head: HeadName, transducer: &TransducerConfig| -> Result<RnntHead> {
+            let mut loaded = rnnt_head(config.d_model, transducer)?;
+            loaded.load_state_dict(sd, &prefix(head))?;
+            // The loaded blank row: what the predictor starts every utterance from.
+            loaded.predictor.prepare_for_inference()?;
+            Ok(loaded)
+        };
+        Ok(match &config.heads {
+            HeadsConfig::Ctc { e2e, raw } => Self::Ctc { e2e: ctc(HeadName::E2e, e2e)?, raw: ctc(HeadName::Raw, raw)? },
+            HeadsConfig::Rnnt { e2e, raw } => {
+                Self::Rnnt { e2e: rnnt(HeadName::E2e, e2e)?, raw: rnnt(HeadName::Raw, raw)? }
+            }
         })
     }
 }
 
 impl GigaAm {
-    /// Run the encoder as the streaming variant `streaming` describes (no
-    /// parameters change). A checkpoint fine-tuned for it loads that way by
-    /// itself; the offline weights stream too, at reduced accuracy.
-    pub fn enable_streaming(&mut self, streaming: StreamingConfig) -> Result<()> {
-        let streaming = streaming.validate(&self.config.subsampling_mode)?;
-        self.config.streaming = Some(streaming);
-        self.encoder.streaming = Some(streaming);
-        Ok(())
+    /// Use `tag` for the language conditioning: `"auto"`, a language code, or
+    /// codes a speaker may share (`"ru-en"`).
+    pub fn with_language(mut self, tag: impl Into<String>) -> Result<Self> {
+        let (language, config) = self
+            .language
+            .as_mut()
+            .zip(self.config.language.as_ref())
+            .ok_or_else(|| Error::DecoderConfig { message: "this model has no language conditioning".into() })?;
+        language.set_tag(config, &tag.into())?;
+        Ok(self)
     }
 
     /// The log-mel front end this model's checkpoint was trained on.
@@ -185,207 +227,216 @@ impl GigaAm {
     /// for greedy fill-to-max. RN-T benefits from the target-split (autoregressive
     /// skip-deletion); CTC (non-autoregressive) does not, so it returns `None`.
     pub fn recommended_chunk_secs(&self) -> Option<f32> {
-        self.head.as_rnnt().is_some().then_some(TUNED_TARGET_SECS)
+        self.heads.as_rnnt().is_some().then_some(TUNED_TARGET_SECS)
     }
 
-    /// Load from a HuggingFace Hub repository (`main` revision).
+    /// The encoder's frames `[B, d_model, T]` in f32, the language conditioning applied.
+    pub fn encode(&self, mel: &Tensor, lengths: &Tensor) -> Result<Tensor> {
+        let embedding = self.language.as_ref().map(Language::vector);
+        let encoded = self.encoder.forward_batch(mel, lengths, embedding)?.cast(DType::Float32);
+        match (self.language.as_ref(), embedding) {
+            (Some(Language { fusion: Some(fusion), .. }), Some(embedding)) => fusion.forward(&encoded, embedding),
+            _ => Ok(encoded),
+        }
+    }
+
+    /// From the Hub's `main` revision, the encoder in f16.
     pub fn from_hub(model_id: &str) -> Result<Self> {
-        Self::from_hub_with_revision(model_id, "main")
+        Self::load(Checkpoint::Hub { repo: model_id, revision: "main" }, LoadOpts::default())
     }
 
-    /// Load from a HuggingFace Hub repository at a specific branch/revision.
-    /// Auto-detects head type from `config.transducer.is_some()`; fetches
-    /// `tokenizer.model` only when the config asks for RN-T.
+    /// From a Hub branch or revision (`"rnnt"`, `"ctc"`), the encoder in f16.
     pub fn from_hub_with_revision(model_id: &str, revision: &str) -> Result<Self> {
-        Self::from_hub_with_revision_and_weights_and_encoder_dtype(
-            model_id,
-            revision,
-            "model.safetensors",
-            DType::Float16,
-        )
+        Self::load(Checkpoint::Hub { repo: model_id, revision }, LoadOpts::default())
     }
 
-    /// Load a named Hub checkpoint with an explicit encoder compute dtype.
-    pub fn from_hub_with_revision_and_weights_and_encoder_dtype(
-        model_id: &str,
-        revision: &str,
-        weights: &str,
-        encoder_dtype: DType,
-    ) -> Result<Self> {
-        let repo = crate::hub::HubRepo::open(model_id, revision)?;
-        let config_path = repo.get("config.json")?;
-        let weights_path = repo.get(weights)?;
-        let config = GigaAmConfig::from_json(&config_path)?;
-        // SentencePiece-RN-T variants (e.g. `v3_e2e_rnnt`) ship the tokenizer
-        // as `tokenizer.model`. CTC variants don't have one; skip the fetch.
-        let tokenizer_path = if config.transducer.is_some() { repo.get("tokenizer.model").ok() } else { None };
-        Self::from_safetensors_with_encoder_dtype(&weights_path, tokenizer_path.as_deref(), config, encoder_dtype)
+    /// From a state dict in the model's own layout, the encoder in f16: the
+    /// one loader that reads no file.
+    pub fn from_state_dict(sd: &StateDict, config: GigaAmConfig, tokenizers: &Tokenizers<'_>) -> Result<Self> {
+        Self::load(Checkpoint::StateDict { dict: sd, config, tokenizers: *tokenizers }, LoadOpts::default())
     }
 
-    /// Load from a directory containing `config.json` + `model.safetensors`
-    /// (and optionally `tokenizer.model` for RN-T configs).
-    pub fn from_dir(dir: &Path) -> Result<Self> {
-        Self::from_dir_with_weights_and_encoder_dtype(dir, "model.safetensors", DType::Float16)
+    /// Where every loader ends. A checkpoint's keys are placed in the model's
+    /// layout and the state checked against a fresh model of the config — key
+    /// for key, shape for shape, f32 outside the encoder — before anything
+    /// loads; the encoder's floats are all converted to `encoder_dtype`, so no
+    /// f32 bias promotes reduced-precision activations before attention, and
+    /// realized once, so no call re-casts them; the SentencePiece vocabularies
+    /// are read over the config's.
+    pub fn load(checkpoint: Checkpoint<'_>, opts: LoadOpts) -> Result<Self> {
+        match checkpoint {
+            Checkpoint::Hub { repo, revision } => {
+                let repo = HubRepo::open(repo, revision)?;
+                let config = GigaAmConfig::from_json(&repo.get("config.json")?)?;
+                let weights = repo.get(&opts.weights)?;
+                let tokenizer = |head| -> Result<Option<PathBuf>> {
+                    Ok(match config.heads.transducer(head).and_then(|t| t.tokenizer.as_deref()) {
+                        Some(name) => Some(repo.get(name)?),
+                        None => None,
+                    })
+                };
+                let (e2e, raw) = (tokenizer(HeadName::E2e)?, tokenizer(HeadName::Raw)?);
+                Self::from_file(&weights, &Tokenizers::new(e2e.as_deref(), raw.as_deref()), config, opts)
+            }
+            Checkpoint::Dir(dir) => {
+                let config = GigaAmConfig::from_json(&dir.join("config.json"))?;
+                let (e2e, raw) =
+                    (tokenizer_path(dir, &config, HeadName::E2e), tokenizer_path(dir, &config, HeadName::Raw));
+                Self::from_file(
+                    &dir.join(&opts.weights),
+                    &Tokenizers::new(e2e.as_deref(), raw.as_deref()),
+                    config,
+                    opts,
+                )
+            }
+            Checkpoint::StateDict { dict, config, tokenizers } => {
+                Self::assemble(dict, config, &tokenizers, opts.encoder_dtype)
+            }
+        }
     }
 
-    /// Load a named local checkpoint with an explicit encoder compute dtype.
-    pub fn from_dir_with_weights_and_encoder_dtype(dir: &Path, weights: &str, encoder_dtype: DType) -> Result<Self> {
-        let config_path = dir.join("config.json");
-        let weights_path = dir.join(weights);
-        let config = GigaAmConfig::from_json(&config_path)?;
-        let tokenizer_path = dir.join("tokenizer.model");
-        let tokenizer_path =
-            if config.transducer.is_some() && tokenizer_path.exists() { Some(tokenizer_path) } else { None };
-        Self::from_safetensors_with_encoder_dtype(&weights_path, tokenizer_path.as_deref(), config, encoder_dtype)
+    /// A weights file beside the config it was trained with.
+    fn from_file(weights: &Path, tokenizers: &Tokenizers<'_>, config: GigaAmConfig, opts: LoadOpts) -> Result<Self> {
+        Self::assemble(&state::load_safetensors(weights)?, config, tokenizers, opts.encoder_dtype)
     }
 
-    /// Load weights + (optional) SentencePiece tokenizer and assemble the
-    /// model. `tokenizer` is ignored for CTC configs.
-    pub fn from_safetensors(weights: &Path, tokenizer: Option<&Path>, config: GigaAmConfig) -> Result<Self> {
-        Self::from_safetensors_with_encoder_dtype(weights, tokenizer, config, DType::Float16)
-    }
-
-    /// Load a safetensors checkpoint with an explicit encoder compute dtype.
-    pub fn from_safetensors_with_encoder_dtype(
-        weights: &Path,
-        tokenizer: Option<&Path>,
-        config: GigaAmConfig,
-        encoder_dtype: DType,
-    ) -> Result<Self> {
-        let sd = state::load_safetensors(weights)?;
-        let vocab_override = tokenizer
-            .map(sentencepiece::load_vocab)
-            .transpose()
-            .map_err(|e| Error::DecoderConfig { message: e.to_string() })?;
-        Self::from_state_dict_with_encoder_dtype(&sd, config, vocab_override, encoder_dtype)
-    }
-
-    /// Build from a pre-loaded state dict. `vocab_override` (RN-T only) wins
-    /// over `config.transducer.vocabulary` if `Some`.
-    ///
-    /// Auto-detects PyTorch key format (`encoder.` / `model.encoder.` /
-    /// `head.decoder.` / `head.joint.` prefixes) and remaps to svod layout
-    /// before loading.
-    pub fn from_state_dict(sd: &StateDict, config: GigaAmConfig, vocab_override: Option<Vec<String>>) -> Result<Self> {
-        Self::from_state_dict_with_encoder_dtype(sd, config, vocab_override, DType::Float16)
-    }
-
-    /// Build from a state dict while converting all floating encoder parameters
-    /// to one compute dtype. A coherent conversion prevents FP32 affine biases
-    /// from promoting reduced-precision activations before attention.
-    pub fn from_state_dict_with_encoder_dtype(
+    /// The state dict is the model's, the vocabularies read, the parts built.
+    fn assemble(
         sd: &StateDict,
-        config: GigaAmConfig,
-        vocab_override: Option<Vec<String>>,
+        mut config: GigaAmConfig,
+        tokenizers: &Tokenizers<'_>,
         encoder_dtype: DType,
     ) -> Result<Self> {
         if encoder_dtype != DType::Float16 && encoder_dtype != DType::BFloat16 && encoder_dtype != DType::Float32 {
             return Err(Error::EncoderDtype { dtype: encoder_dtype });
         }
-        let is_pytorch = sd.keys().any(|k| {
-            k.starts_with("encoder.")
-                || k.starts_with("model.encoder.")
-                || k.starts_with("head.decoder.")
-                || k.starts_with("head.joint.")
+        let sd = place_keys(sd, &config)?;
+        // Before anything loads: the state is the model's, key for key and shape for shape.
+        check_state(&Self::with_random_weights(config.clone())?.state_dict(""), &sd)?;
+        let sd = cast_encoder(sd, encoder_dtype)?;
+        let encoder = Zapformer::from_state_dict(&sd, &config)?;
+        let heads = Heads::from_state_dict(&sd, &config)?;
+        read_vocabularies(&mut config, tokenizers)?;
+        let language = match &config.language {
+            Some(language) => Some(Language::from_state_dict(&sd, language, config.d_model)?),
+            None => None,
+        };
+        Ok(Self { config, encoder, heads, language })
+    }
+
+    /// A model with the config's shape and random weights under the default
+    /// language tag: what a state dict is loaded into.
+    pub fn with_random_weights(config: GigaAmConfig) -> Result<Self> {
+        let encoder = Zapformer::with_random_weights(&config)?;
+        let heads = Heads::with_random_weights(&config)?;
+        let language = config
+            .language
+            .as_ref()
+            .map(|language| Language::with_random_weights(language, config.d_model))
+            .transpose()?;
+        Ok(Self { config, encoder, heads, language })
+    }
+}
+
+/// An RNN-T head of a config's shape, its blank embedding row zeroed: what the
+/// predictor starts an utterance from.
+fn rnnt_head(enc_hidden: usize, transducer: &TransducerConfig) -> Result<RnntHead> {
+    let mut head = RnntHead::empty(
+        enc_hidden,
+        transducer.pred_hidden,
+        transducer.pred_rnn_layers,
+        transducer.joint_hidden,
+        transducer.num_classes,
+    );
+    head.predictor.prepare_for_inference()?;
+    Ok(head)
+}
+
+/// `sd` against `template`, a fresh model's state: every key of the model's
+/// there once, with its shape; and in f32 outside the encoder, which alone
+/// takes the encoder dtype.
+fn check_state(template: &StateDict, sd: &StateDict) -> Result<()> {
+    let mismatch = |message: String| Error::CheckpointConfig { message };
+    if let Some(key) = sd.keys().find(|key| !template.contains_key(*key)) {
+        return Err(mismatch(format!("the state dict keeps {key:?}, which this model does not")));
+    }
+    for (key, want) in template {
+        let Some(tensor) = sd.get(key) else { return Err(mismatch(format!("the state dict keeps no {key:?}"))) };
+        let (got, want) = (tensor.dims()?, want.dims()?);
+        if got != want {
+            return Err(mismatch(format!("{key} is {got:?} in the state dict and {want:?} in the model")));
+        }
+        if !key.starts_with("encoder.") && tensor.dtype() != DType::Float32 {
+            return Err(mismatch(format!(
+                "{key} is {:?} in the state dict; outside the encoder computes f32",
+                tensor.dtype()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A state dict in the model's own layout: a checkpoint's keys are placed, one
+/// already in the layout stays.
+fn place_keys(sd: &StateDict, config: &GigaAmConfig) -> Result<StateDict> {
+    if sd.keys().any(|key| key.starts_with("model.")) {
+        return remap_checkpoint(sd.clone(), config);
+    }
+    if let Some(key) = sd.keys().find(|key| {
+        key.starts_with("head.") || key.starts_with("encoder.layers") || key.starts_with("encoder.pre_encode")
+    }) {
+        return Err(Error::CheckpointConfig {
+            message: format!("checkpoint key {key:?} is a GigaAM v1–v3 one: only v4 checkpoints are supported"),
         });
-        let mut sd_owned = sd.clone();
-        prepare_scaled_weights(&mut sd_owned, &encoder_dtype)?;
-        if is_pytorch {
-            sd_owned = remap::remap_pytorch(sd_owned, &config)?;
-        }
-        let mut casts = Vec::new();
-        for (key, tensor) in &mut sd_owned {
-            if (key.starts_with("subsampling.") || key.starts_with("layers."))
-                && tensor.dtype().is_float()
-                && tensor.dtype() != encoder_dtype
-                // Both scale spellings stay at checkpoint precision: `<x>.weight_scale`
-                // (FFN) and `<x>_weight_scale` (MHSA/conv), matching `prepare_scaled_weights`.
-                && !key.ends_with("weight_scale")
-            {
-                *tensor = tensor.cast(encoder_dtype.clone()).contiguous();
-                casts.push(tensor.clone());
-            }
-        }
-        // Realized once: a lazy cast is re-run by every encoder call that reads the weight.
-        svod_tensor::Tensor::realize_batch(&casts)?;
-        let sd = &sd_owned;
-
-        let encoder = Encoder::from_state_dict(sd, &config)?;
-
-        let head = match &config.transducer {
-            None => {
-                let mut h = CTCHead::empty(&config);
-                h.load_state_dict(sd, "head")?;
-                let weight_shape = h.weight.dims().ok();
-                let bias_shape = h.bias.dims().ok();
-                let expected_weight = vec![config.vocab_size, config.d_model, 1];
-                let expected_bias = vec![config.vocab_size];
-                if weight_shape.as_ref() != Some(&expected_weight) || bias_shape.as_ref() != Some(&expected_bias) {
-                    return Err(Error::CheckpointConfig {
-                        message: format!(
-                            "CTC head shapes weight={weight_shape:?}, bias={bias_shape:?} do not match config num_classes={} and d_model={} (expected weight={expected_weight:?}, bias={expected_bias:?})",
-                            config.vocab_size, config.d_model
-                        ),
-                    });
-                }
-                Head::Ctc(h)
-            }
-            Some(tr) => {
-                let vocabulary = vocab_override.unwrap_or_else(|| tr.vocabulary.clone());
-                if vocabulary.len() + 1 != tr.num_classes {
-                    return Err(Error::DecoderConfig {
-                        message: format!(
-                            "RN-T vocabulary length + 1 ({}) != num_classes ({}); \
-                             convention is one blank token at the end",
-                            vocabulary.len() + 1,
-                            tr.num_classes
-                        ),
-                    });
-                }
-                let mut h = RnntHead::empty(
-                    config.d_model,
-                    tr.pred_hidden,
-                    tr.pred_rnn_layers,
-                    tr.joint_hidden,
-                    tr.num_classes,
-                );
-                h.load_state_dict(sd, "head")?;
-                h.predictor.prepare_for_inference()?;
-                Head::Rnnt {
-                    head: h,
-                    runtime: RnntRuntime {
-                        vocabulary,
-                        max_symbols_per_step: tr.max_symbols_per_step,
-                        sentencepiece: tr.sentencepiece,
-                    },
-                }
-            }
-        };
-
-        Ok(Self { config, encoder, head })
     }
+    Ok(sd.clone())
+}
 
-    /// Build a model with zero-initialized weights from `config` alone.
-    /// Head variant follows `config.transducer.is_some()`.
-    pub fn with_random_weights(config: GigaAmConfig) -> Self {
-        let encoder = Encoder::with_random_weights(&config);
-        let head = match &config.transducer {
-            None => Head::Ctc(CTCHead::empty(&config)),
-            Some(tr) => Head::Rnnt {
-                head: RnntHead::empty(
-                    config.d_model,
-                    tr.pred_hidden,
-                    tr.pred_rnn_layers,
-                    tr.joint_hidden,
-                    tr.num_classes,
+/// The encoder's floats in `dtype`, realized once: a lazy cast would be re-run
+/// by every call reading the weight.
+fn cast_encoder(sd: StateDict, dtype: DType) -> Result<StateDict> {
+    let mut casts = Vec::new();
+    let sd = sd
+        .into_iter()
+        .map(|(key, tensor)| {
+            let tensor = if key.starts_with("encoder.") && tensor.dtype().is_float() && tensor.dtype() != dtype {
+                let cast = tensor.cast(dtype.clone()).contiguous();
+                casts.push(cast.clone());
+                cast
+            } else {
+                tensor
+            };
+            (key, tensor)
+        })
+        .collect();
+    Tensor::realize_batch(&casts)?;
+    Ok(sd)
+}
+
+/// Where a head's SentencePiece model is under `dir`: `None` for a char-wise head.
+fn tokenizer_path(dir: &Path, config: &GigaAmConfig, head: HeadName) -> Option<PathBuf> {
+    let path = dir.join(config.heads.transducer(head)?.tokenizer.as_deref()?);
+    path.exists().then_some(path)
+}
+
+/// The vocabularies the RNN-T decoders spell classes with: the SentencePiece
+/// models' pieces, where there are any, else the config's own.
+fn read_vocabularies(config: &mut GigaAmConfig, tokenizers: &Tokenizers<'_>) -> Result<()> {
+    let Some((e2e, raw)) = config.heads.rnnt_mut() else { return Ok(()) };
+    for (head, transducer) in HeadName::ALL.into_iter().zip([e2e, raw]) {
+        if let Some(path) = tokenizers.get(head) {
+            transducer.vocabulary = sentencepiece::load_vocab(path)
+                .map_err(|e| Error::DecoderConfig { message: format!("{}: {e}", path.display()) })?;
+        }
+        if transducer.vocabulary.len() + 1 != transducer.num_classes {
+            return Err(Error::DecoderConfig {
+                message: format!(
+                    "heads.{head}: vocabulary length + 1 ({}) != num_classes ({}); the blank is the class after the vocabulary",
+                    transducer.vocabulary.len() + 1,
+                    transducer.num_classes
                 ),
-                runtime: RnntRuntime {
-                    vocabulary: tr.vocabulary.clone(),
-                    max_symbols_per_step: tr.max_symbols_per_step,
-                    sentencepiece: tr.sentencepiece,
-                },
-            },
-        };
-        Self { config, encoder, head }
+            });
+        }
     }
+    Ok(())
 }

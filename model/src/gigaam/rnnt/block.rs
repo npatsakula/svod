@@ -35,7 +35,7 @@ use svod_tensor::Tensor;
 
 use crate::gigaam::Result;
 
-use crate::gigaam::model::GigaAm;
+use super::head::RnntHead;
 use crate::state::scoped;
 
 /// Decode steps per block execute. Amortizes the per-block readback; bounds
@@ -46,6 +46,14 @@ pub(crate) const BLOCK_STEPS: usize = 16;
 /// defaults to. Any `W >= 1` decodes identically, so this is tuned, not
 /// load-bearing.
 pub const DECODE_WINDOW: usize = 4;
+
+/// One RNN-T head under its greedy search: what the block plan is built from.
+#[derive(Clone)]
+pub(crate) struct RnntBlock {
+    pub head: RnntHead,
+    /// The most tokens one encoder frame may emit before the search moves on.
+    pub max_symbols: usize,
+}
 
 /// `RnntBlockJit`'s build tuple: the four read-back tapes/flag followed by the
 /// five carried-state values, in the order its `outputs { .. }` and
@@ -59,7 +67,7 @@ pub(crate) type BlockOutputs = (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, 
 /// carried state recycles without a device→device copy.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn forward_block<const W: usize>(
-    model: &GigaAm,
+    block: &RnntBlock,
     enc_proj: &Tensor,
     time: &Tensor,
     prev: &Tensor,
@@ -69,8 +77,8 @@ pub(crate) fn forward_block<const W: usize>(
     c: &Tensor,
 ) -> Result<BlockOutputs> {
     const { assert!(W >= 1, "WIND window W must be >= 1") };
-    let (head, runtime) = model.head.expect_rnnt("RnntBlockJit")?;
-    let max_symbols = runtime.max_symbols_per_step.max(1);
+    let head = &block.head;
+    let max_symbols = block.max_symbols.max(1);
     let blank = head.predictor.blank_id as i64;
     let (l, p) = (head.pred_rnn_layers as isize, head.pred_hidden as isize);
     let (b, j) = (enc_proj.dim_const(0)? as isize, enc_proj.dim_const(2)? as isize);

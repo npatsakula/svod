@@ -1040,6 +1040,48 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
         quote! { #buf: plan.buffers()[self.#idx].id(), }
     });
 
+    // The pipeline-facing surface, as a trait every wrapper shares whatever
+    // crate expands it: the inputs by name, and the run. Array inputs are
+    // indexed rather than named, and stay off it.
+    let named = jit.inputs.iter().filter(|slot| slot.count.is_none());
+    let (input_names, input_accessors, input_host_writes): (Vec<_>, Vec<_>, Vec<_>) =
+        named.fold((Vec::new(), Vec::new(), Vec::new()), |(mut n, mut a, mut w), slot| {
+            n.push(slot.name.to_string());
+            a.push(format_ident!("{}_mut", slot.name));
+            w.push(format_ident!("{}_host_write", slot.name));
+            (n, a, w)
+        });
+    let plan_impl = quote! {
+        impl #impl_generics #jit_path::JitPlan for #name #ty_generics #where_clause {
+            const INPUTS: &'static [&'static str] = &[#(#input_names),*];
+
+            fn input_mut(&mut self, name: &'static str) -> #jit_path::Result<&mut #rt::Buffer> {
+                match name {
+                    #(#input_names => #name::#input_accessors(self),)*
+                    _ => Err(#jit_path::JitError::InputBufferNotFound { name }),
+                }
+            }
+
+            fn input_host_write<T: #rt::HasDType + Copy>(
+                &mut self,
+                name: &'static str,
+            ) -> #jit_path::Result<#rt::HostWrite<'_, T>> {
+                match name {
+                    #(#input_names => #name::#input_host_writes::<T>(self),)*
+                    _ => Err(#jit_path::JitError::InputBufferNotFound { name }),
+                }
+            }
+
+            fn execute(&mut self) -> #jit_path::Result<()> {
+                #name::execute(self)
+            }
+
+            fn execute_profiled(&mut self) -> #jit_path::Result<Vec<#rt::KernelProfile>> {
+                #name::execute_profiled(self)
+            }
+        }
+    };
+
     let expanded = quote! {
         pub struct #name #impl_generics #where_clause {
             /// `Arc` so `replicate` can return `Self` without an `M: Clone`
@@ -1207,6 +1249,8 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
 
             #(#wrapper_api)*
         }
+
+        #plan_impl
     };
 
     Ok(expanded)

@@ -23,7 +23,8 @@ plans.
 
 | Name | Domain | Module | Upstream | HuggingFace |
 |---|---|---|---|---|
-| GigaAM v3 (CTC + RN-T) | Speech | `gigaam` | [salute-developers/GigaAM](https://github.com/salute-developers/GigaAM) | [`vpermilp/GigaAM-v3`](https://huggingface.co/vpermilp/GigaAM-v3) |
+| GigaAM v4 (Zapformer; CTC or RN-T, `e2e` + `raw` heads) | Speech | `gigaam` | [salute-developers/GigaAM](https://github.com/salute-developers/GigaAM) | [`ai-sage/GigaAM-v4`](https://huggingface.co/ai-sage/GigaAM-v4) (`rnnt`, `ctc`) |
+| GigaAM Multilingual v2 (RN-T, 21 languages) | Speech | `gigaam` | [salute-developers/GigaAM](https://github.com/salute-developers/GigaAM) | [`ai-sage/GigaAM-Multilingual-v2`](https://huggingface.co/ai-sage/GigaAM-Multilingual-v2) |
 | FireRedVAD (batch + streaming) | Voice activity | `firered_vad` | [FireRedTeam/FireRedVAD](https://github.com/FireRedTeam/FireRedVAD) | [`vpermilp/firered_vad`](https://huggingface.co/vpermilp/firered_vad) |
 | Silero VAD 16k | Voice activity | `silero_vad` | [snakers4/silero-vad](https://github.com/snakers4/silero-vad) | [`vpermilp/silero-vad`](https://huggingface.co/vpermilp/silero-vad) |
 | GTCRN (offline / streaming) | Speech enhancement | `gtcrn` | [Xiaobin-Rong/gtcrn](https://github.com/Xiaobin-Rong/gtcrn) | [`vpermilp/gtcrn`](https://huggingface.co/vpermilp/gtcrn) |
@@ -43,7 +44,7 @@ plans.
 ## Examples
 
 ```bash
-cargo run -p svod-model --release --example gigaam_infer -- audio.wav [--rnnt] [--timestamps] [--profile]
+cargo run -p svod-model --release --example gigaam_infer -- audio.wav [--revision rnnt|ctc] [--language ru] [--timestamps] [--profile]
 SVOD_ORIGIN=1 cargo run -p svod-model --release --example gigaam_infer -- audio.wav --profile --origin-depth 3 --profile-json profile.json  # per-layer profile
 cargo run -p svod-model --release --example vad_bench -- audio.wav            # Silero vs FireRedVAD timing
 cargo run -p svod-model --release --example vad_stream -- audio.wav           # streaming VAD events (simulated mic)

@@ -2,31 +2,40 @@
 //! [`super::block::forward_block`] unrolled to a single graph-captured plan. The
 //! five carried states are `state { .. }` slots, so they recycle in place inside
 //! `execute()`; per block the host only reads back three small tapes + one flag.
+//!
+//! One backend per head. The encoder's frames reach it on the device: the
+//! encoder plan's output buffer is copied into the projection plan, and the
+//! projected rows into the lanes the decode reads.
 
 use snafu::ResultExt;
 use svod_arch::rnnt::{BatchBlockStep, BlockTapes};
 
-use crate::jit::{BuildSnafu, InputSpec, JitError};
+use crate::jit::{BuildSnafu, InputSpec};
 
-use super::block::{BLOCK_STEPS, DECODE_WINDOW};
+use super::block::{BLOCK_STEPS, DECODE_WINDOW, RnntBlock};
+use super::head::RnntHead;
 use super::jit::{RnntBlockJit, RnntEncProjJit};
 use super::joint::CLASS_ALIGN;
-use crate::gigaam::model::{GigaAm, Head};
 
 /// `W` is the WIND decode window (`super::block::forward_block`): a pure
 /// performance knob, so the default is the tuned production value and tests
 /// instantiate the other windows to pin that they decode identically.
 pub struct RnntBlockBackend<const W: usize = DECODE_WINDOW> {
     jit: RnntBlockJit<W>,
-    /// Per-wave encoder projection `[B, T, E] -> [B, T, J]` — one MFMA matmul
+    /// Per-batch encoder projection `[B, T, E] -> [B, T, J]`: one GEMM
     /// replaces the per-step row projection inside the block.
     proj: RnntEncProjJit,
+    /// Decode lanes: the width of a wave one block runs over.
     lanes: usize,
+    /// Encoder batch: the lanes one projection covers.
+    batch: usize,
     max_t: usize,
+    /// Only a test staging frames from the host reads it: the device path
+    /// copies whole buffers without knowing their width.
+    #[cfg(test)]
     enc_hidden: usize,
+    joint_hidden: usize,
     blank_id: usize,
-    pred_layers: usize,
-    pred_hidden: usize,
 
     // Host-side tape staging (read once per block).
     tokens: Vec<i32>,
@@ -53,34 +62,36 @@ pub struct BlockStats {
 }
 
 impl<const W: usize> RnntBlockBackend<W> {
-    /// `max_t` is the encoder-frame capacity (`max_t_sub`); the `enc` input is
-    /// `[lanes, max_t, d_model]` and stays device-local across the wave.
-    pub fn from_model(mut model: GigaAm, lanes: usize, max_t: usize) -> crate::jit::Result<Self> {
+    /// The backend of one head over `lanes` decode lanes and encoder batches of
+    /// `batch` frames `[batch, max_t, d_model]`, `max_t` the encoder-frame capacity.
+    pub fn from_head(
+        mut head: RnntHead,
+        max_symbols: usize,
+        lanes: usize,
+        batch: usize,
+        max_t: usize,
+    ) -> crate::jit::Result<Self> {
         // The block plan is the only consumer of the padded logits width; the
-        // caller's model keeps the checkpoint shapes.
-        if let Head::Rnnt { head, .. } = &mut model.head {
-            head.joint.pad_classes(CLASS_ALIGN).boxed().context(BuildSnafu)?;
-        }
-        let (head, _) = model.head.expect_rnnt("RnntBlockBackend").boxed().context(BuildSnafu)?;
-        let (layers, p) = (head.pred_rnn_layers, head.pred_hidden);
-        let joint_hidden = head.joint_hidden;
-        let enc_hidden = model.config.d_model;
-        let blank_id = head.predictor.blank_id;
+        // caller's head keeps the checkpoint shapes.
+        head.joint.pad_classes(CLASS_ALIGN).boxed().context(BuildSnafu)?;
+        let (pred_layers, pred_hidden) = (head.pred_rnn_layers, head.pred_hidden);
+        let (joint_hidden, blank_id) = (head.joint_hidden, head.predictor.blank_id);
+        let enc_hidden = head.joint.enc_w.dim_const(1).boxed().context(BuildSnafu)?;
 
         let config = svod_tensor::PrepareConfig::device_local();
-        let mut proj = RnntEncProjJit::new(model.clone());
-        proj.prepare_with_config(InputSpec::f32(&[lanes, max_t, enc_hidden]).device_local(), &config)?;
+        let mut proj = RnntEncProjJit::new(head.clone());
+        proj.prepare_with_config(InputSpec::f32(&[batch, max_t, enc_hidden]).device_local(), &config)?;
 
         // Inputs first, then the `state { .. }` slots (always device-local).
-        let mut jit = RnntBlockJit::new(model);
+        let mut jit = RnntBlockJit::new(RnntBlock { head, max_symbols });
         jit.prepare_with_config(
             InputSpec::f32(&[lanes, max_t, joint_hidden]).device_local(),
             InputSpec::i32(&[lanes, 1]),
             InputSpec::i64(&[lanes, 1]),
             InputSpec::i64(&[lanes, 1]),
             InputSpec::i32(&[lanes, 1]),
-            InputSpec::f32(&[layers, lanes, p]),
-            InputSpec::f32(&[layers, lanes, p]),
+            InputSpec::f32(&[pred_layers, lanes, pred_hidden]),
+            InputSpec::f32(&[pred_layers, lanes, pred_hidden]),
             &config,
         )?;
 
@@ -88,11 +99,12 @@ impl<const W: usize> RnntBlockBackend<W> {
             jit,
             proj,
             lanes,
+            batch,
             max_t,
+            #[cfg(test)]
             enc_hidden,
+            joint_hidden,
             blank_id,
-            pred_layers: layers,
-            pred_hidden: p,
             tokens: vec![0; lanes * BLOCK_STEPS],
             emit: vec![0; lanes * BLOCK_STEPS],
             frames_tape: vec![0; lanes * BLOCK_STEPS],
@@ -107,62 +119,19 @@ impl<const W: usize> RnntBlockBackend<W> {
         Ok(self.jit.prepared_kernels()?.iter().map(|k| k.kernel.entry_point.clone()).collect())
     }
 
-    /// Stage the wave's encoder rows + valid frame counts. `frames[i]` is the
-    /// tight `[valid[i], enc_hidden]` block; unused rows stay stale (clamped
-    /// gather + emit mask keep them inert).
-    pub fn bind_batch(&mut self, frames: &[Vec<f32>], valid: &[usize]) -> crate::jit::Result<()> {
-        let row = self.max_t * self.enc_hidden;
-        let mut staged = vec![0f32; self.lanes * row];
-        for (i, f) in frames.iter().enumerate() {
-            staged[i * row..i * row + f.len()].copy_from_slice(f);
-        }
-        self.proj.enc_mut()?.copyin(bytemuck::cast_slice(&staged))?;
+    /// The encoder's frames `[batch, max_t, d_model]` on the device, into the
+    /// decode lanes from `lane`: projected for the joint, as device copies.
+    pub fn bind_frames(&mut self, lane: usize, frames: &svod_device::Buffer) -> crate::jit::Result<()> {
+        self.proj.enc_mut()?.copy_from(frames)?;
         self.proj.execute()?;
-        // Projected rows -> block input, device->device (drains the proj exec).
-        let proj_out = self.proj.output()?;
-        let bytes = proj_out.size();
-        self.jit.enc_mut()?.copy_region_from(0, proj_out, 0, bytes)?;
-
-        self.set_valid(valid)
+        // Projected rows -> the block's lanes, device->device (drains the projection).
+        let row = self.max_t * self.joint_hidden * std::mem::size_of::<f32>();
+        Ok(self.jit.enc_mut()?.copy_region_from(lane * row, self.proj.output()?, 0, self.batch * row)?)
     }
 
-    /// The sizes of every device buffer the backend's plans own, in bytes.
-    pub fn device_buffers(&self) -> crate::jit::Result<Vec<usize>> {
-        let mut sizes: Vec<usize> = self.jit.buffers()?.iter().map(|b| b.size()).collect();
-        sizes.extend(self.proj.buffers()?.iter().map(|b| b.size()));
-        Ok(sizes)
-    }
-
-    /// The lanes' encoder rows already projected for the joint, on the
-    /// device: `[lanes, max_t, joint_hidden]` f32.
-    pub fn bind_projected(&mut self, projected: &svod_device::Buffer) -> crate::jit::Result<()> {
-        self.jit.enc_mut()?.copy_region_from(0, projected, 0, projected.size())?;
-        Ok(())
-    }
-
-    /// Start a chunk of a stream on every lane: the frame cursors and
-    /// same-frame symbol counts return to zero over `valid[i]` frames, the
-    /// lanes `fresh` names start a new stream (predictor state zeroed, the
-    /// blank as the last label) and the others continue theirs.
-    pub fn begin_chunk(&mut self, valid: &[usize], fresh: &[bool]) -> crate::jit::Result<()> {
-        let lanes = self.lanes;
-        self.jit.time_mut()?.copyin(bytemuck::cast_slice(&vec![0i64; lanes]))?;
-        self.jit.symbols_mut()?.copyin(bytemuck::cast_slice(&vec![0i32; lanes]))?;
-        self.set_valid(valid)?;
-        let blank = [self.blank_id as i64];
-        let state = vec![0u8; self.pred_hidden * 4];
-        for lane in fresh.iter().enumerate().filter(|(_, fresh)| **fresh).map(|(lane, _)| lane) {
-            self.jit.prev_mut()?.copyin_at(lane * 8, bytemuck::cast_slice(&blank))?;
-            for layer in 0..self.pred_layers {
-                let offset = (layer * lanes + lane) * state.len();
-                self.jit.h_mut()?.copyin_at(offset, &state)?;
-                self.jit.c_mut()?.copyin_at(offset, &state)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn set_valid(&mut self, valid: &[usize]) -> crate::jit::Result<()> {
+    /// How many frames each lane of the next decode holds; 0 for a lane
+    /// without one, which that lane's decode then skips.
+    pub fn set_valid(&mut self, valid: &[usize]) -> crate::jit::Result<()> {
         let mut lanes = self.jit.valid_host_write::<i32>()?;
         let slice = lanes.as_mut_slice();
         slice.fill(0);
@@ -171,11 +140,28 @@ impl<const W: usize> RnntBlockBackend<W> {
         }
         Ok(())
     }
+
+    /// Encoder rows from the host, each `[enc_hidden]` wide and at most `max_t`
+    /// long, as one batch of lanes from lane 0: uploaded, then as [`Self::bind_frames`].
+    #[cfg(test)]
+    pub(crate) fn bind_rows(&mut self, rows: &[Vec<f32>]) -> crate::jit::Result<()> {
+        let row = self.max_t * self.enc_hidden;
+        let mut staged = vec![0f32; self.batch * row];
+        for (lane, frames) in rows.iter().enumerate() {
+            staged[lane * row..lane * row + frames.len()].copy_from_slice(frames);
+        }
+        self.proj.enc_mut()?.copyin(bytemuck::cast_slice(&staged))?;
+        self.proj.execute()?;
+        let projected = self.batch * self.max_t * self.joint_hidden * std::mem::size_of::<f32>();
+        Ok(self.jit.enc_mut()?.copy_region_from(0, self.proj.output()?, 0, projected)?)
+    }
 }
 
 impl<const W: usize> BatchBlockStep for RnntBlockBackend<W> {
-    type Error = JitError;
+    type Error = crate::jit::JitError;
 
+    // The trait's batch is a wave's lanes; `self.batch` is the encoder's.
+    #[allow(clippy::misnamed_getters)]
     fn batch(&self) -> usize {
         self.lanes
     }

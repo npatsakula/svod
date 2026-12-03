@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use clap::Parser;
 
-use svod_arch::pipelines::audio::{Asr, FixedLengthSplitter, RunOptions};
+use svod_arch::pipelines::audio::{Asr, FixedLengthSplitter, RunOptions, Transcribed};
 use svod_model::whisper::{
     CHUNK_LENGTH, DecodeOptions, DecodeStrategy, SAMPLE_RATE, Whisper, WhisperAlignedTranscriber, WhisperPlan,
     WhisperSize, WhisperTask, WhisperTokenizer,
@@ -92,7 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let waveform = load_wav(&entry.wav)?;
         audio_seconds += waveform.len() as f64 / SAMPLE_RATE as f64;
         let result = asr.transcribe(&waveform, RunOptions::default())?;
-        println!("{index}\t{}", result.text.trim());
+        println!("{index}\t{}", result.text().trim());
     }
     let elapsed = started.elapsed().as_secs_f64();
     eprintln!(

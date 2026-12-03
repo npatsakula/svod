@@ -1,262 +1,466 @@
-//! GigaAM JSON config parsing.
+//! GigaAM's `config.json`: the log-mel front end, the encoder, the two heads
+//! with their decoders, the language conditioning, and the bounds the loaders
+//! and the pipeline size by.
 //!
-//! `GigaAmConfig::from_json` reads `config.json` and produces a fully-resolved
-//! [`GigaAmConfig`]. Parsing is via `serde_json` with mirror `Raw*` structs
-//! that match the on-disk shape (`cfg.model.cfg.{preprocessor,encoder,head,
-//! decoding}`); a thin `From`-style projection then validates cross-field
-//! invariants and dispatches the `decoding._target_` union substring-style.
-//!
-//! Substring dispatch (rather than `#[serde(tag = "_target_")]`) is intentional:
-//! the `_target_` paths drift across upstream NeMo versions, so exact-rename
-//! enum variants would break each release. The leaf decoder types
-//! (`GreedyDecoder`, `BeamDecoder`) are themselves `Deserialize`, so the
-//! within-variant fields still ride serde.
+//! Parsing mirrors what upstream's hydra instantiate does with the same file:
+//! every encoder list may be a comma-separated string, a JSON list, or one
+//! number standing for every stack, and an absent field takes the
+//! constructor's default. Targets are dispatched on the leaf of `_target_`,
+//! whose package path drifts between releases.
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::path::Path;
 
 use serde::Deserialize;
+use serde::de::Error as _;
+use serde_json::Value;
 use snafu::ResultExt;
 use svod_arch::ctc::{CtcDecoder, GreedyDecoder};
 
 use super::error::{ConfigIoSnafu, ConfigSnafu, Error, Result};
 
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SubsamplingMode {
-    Conv1d,
-    Conv2d,
+/// The activation after the frontend's convolutions and before the
+/// feed-forwards' output projections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activation {
+    Silu,
+    /// SwishR at those places and SwishL in the ConvNeXt block: upstream's default.
+    Swish,
 }
 
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ConvNormType {
-    LayerNorm,
-    BatchNorm,
-}
-
-#[derive(Clone)]
+/// The model's shape and decoders, as `config.json` describes them.
+#[derive(Clone, Debug)]
 pub struct GigaAmConfig {
-    pub max_batch_size: usize,
-    pub n_mels: usize,
-    pub d_model: usize,
-    pub n_heads: usize,
-    pub n_layers: usize,
-    pub d_ff: usize,
-    pub conv_kernel: usize,
-    pub subsampling_factor: usize,
-    pub subsampling_mode: SubsamplingMode,
-    pub subs_kernel_size: usize,
-    pub conv_norm_type: ConvNormType,
-    pub vocab_size: usize,
     pub sample_rate: usize,
+    pub n_mels: usize,
     pub n_fft: usize,
     pub hop_length: usize,
     pub win_length: usize,
     pub mel_center: bool,
+    /// Mel frames per encoder frame.
+    pub subsampling_factor: usize,
+    /// The encoder's frame width, what every head reads.
+    pub d_model: usize,
+    pub encoder: ZapformerConfig,
+    pub heads: HeadsConfig,
+    pub language: Option<LanguageConfig>,
+    /// The most mel frames an utterance may have.
     pub max_mel_frames: usize,
+    /// The most encoder frames an utterance may have: the rotary tables' length.
     pub max_encoder_frames: usize,
-    /// CTC decoder built from the `decoding` section of the config, or an
-    /// empty-vocabulary greedy decoder for synthetic configs that don't
-    /// declare one.
-    pub decoder: CtcDecoder,
-    /// Transducer-specific config, populated when `decoding._target_` ends
-    /// in `RNNTGreedyDecoding` (or the head config has predictor/joint
-    /// blocks). `None` for CTC checkpoints.
-    pub transducer: Option<TransducerConfig>,
-    /// The cache-aware streaming variant of the encoder, from the top-level
-    /// `streaming` block a streaming fine-tune's `config.json` carries.
-    /// `None` is the offline encoder.
-    pub streaming: Option<StreamingConfig>,
+    pub max_batch_size: usize,
 }
 
-/// The streaming encoder: the same parameters, with causal subsampling and
-/// convolutions and block attention over chunks of `chunk_size` encoder
-/// frames (40 ms each). A query sees its own chunk and the
-/// `left_context_chunks` before it; `right_context_chunks == 1` lets it see
-/// the next chunk too, at a chunk of extra latency.
+#[derive(Clone, Debug)]
+pub struct ZapformerConfig {
+    /// The frame width into the first stack, out of the frontend and of the encoder.
+    pub embed_dim: usize,
+    pub frontend: FrontendConfig,
+    pub stacks: Vec<StackConfig>,
+    pub activation: Activation,
+    /// How many frame positions the rotary tables hold.
+    pub max_seq_len: usize,
+}
+
+impl ZapformerConfig {
+    /// Layers over every stack.
+    pub fn layers(&self) -> usize {
+        self.stacks.iter().map(|stack| stack.layers).sum()
+    }
+
+    /// The elements of the largest attention's scores over `frames` encoder
+    /// frames: `heads × frames²` at that stack's own rate.
+    pub fn scores_len(&self, frames: usize) -> usize {
+        self.stacks.iter().map(|stack| stack.heads * frames.div_ceil(stack.downsample).pow(2)).max().unwrap_or(0)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StreamingConfig {
-    pub chunk_size: usize,
-    /// `None` is every earlier chunk; a stream's cache then spans
-    /// `max_encoder_frames`, past which the oldest fall away.
-    pub left_context_chunks: Option<usize>,
-    /// 0 or 1.
-    pub right_context_chunks: usize,
+pub struct FrontendConfig {
+    /// The three convolutions' output channels.
+    pub channels: [usize; 3],
+    /// The first convolution and the ConvNeXt block see no later frame.
+    pub causal: bool,
 }
 
-impl StreamingConfig {
-    /// The keys and values a lane keeps per layer: whole chunks, since the
-    /// cache is a ring of chunk-sized slots.
-    pub fn cache_frames(&self, max_encoder_frames: usize) -> usize {
-        self.left_context_chunks.unwrap_or(max_encoder_frames.div_ceil(self.chunk_size)) * self.chunk_size
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StackConfig {
+    /// How many encoder frames one of the stack's frames merges.
+    pub downsample: usize,
+    pub dim: usize,
+    pub layers: usize,
+    pub heads: usize,
+    /// Each head's query, key and value width.
+    pub head_dim: usize,
+    /// The feed-forwards' hidden width, in units of `dim`.
+    pub ffn_multiple: usize,
+    /// The convolution module's kernel; 0 leaves the module and FFN2 out.
+    pub conv_kernel: usize,
+}
+
+/// One of a checkpoint's two heads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum HeadName {
+    /// The formatted transcript.
+    E2e,
+    /// The normalised one.
+    Raw,
+}
+
+impl HeadName {
+    pub const ALL: [Self; 2] = [Self::E2e, Self::Raw];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::E2e => "e2e",
+            Self::Raw => "raw",
+        }
     }
 
-    /// Encoder frames a step runs its layers over: the chunk, plus the
-    /// look-ahead chunk when there is one.
-    pub fn step_frames(&self) -> usize {
-        self.chunk_size * (1 + self.right_context_chunks)
-    }
-
-    /// The settings an encoder can run: a chunk of at least one frame, at
-    /// least a chunk behind, at most a chunk ahead, and conv1d subsampling,
-    /// the only kind with a causal form.
-    pub(crate) fn validate(self, subsampling: &SubsamplingMode) -> Result<Self> {
-        let sound = self.chunk_size > 0 && self.left_context_chunks != Some(0) && self.right_context_chunks <= 1;
-        if !sound {
-            return Err(Error::Streaming {
-                message: format!(
-                    "chunk_size {} must be positive, left_context_chunks {:?} at least one and right_context_chunks {} 0 or 1",
-                    self.chunk_size, self.left_context_chunks, self.right_context_chunks
-                ),
-            });
-        }
-        if !matches!(subsampling, SubsamplingMode::Conv1d) {
-            return Err(Error::Streaming { message: "streaming needs conv1d subsampling".into() });
-        }
-        Ok(self)
+    pub const fn index(self) -> usize {
+        self as usize
     }
 }
 
-/// RNN-T-specific config extracted from the JSON `head.decoder` /
-/// `head.joint` / `decoding` blocks. See `submodules/GigaAM/gigaam/decoder.py`
-/// for the reference shape.
+impl fmt::Display for HeadName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The two heads, always of one kind.
+#[derive(Clone, Debug)]
+pub enum HeadsConfig {
+    Ctc { e2e: CtcDecoder, raw: CtcDecoder },
+    Rnnt { e2e: TransducerConfig, raw: TransducerConfig },
+}
+
+impl HeadsConfig {
+    pub fn ctc(&self) -> Option<(&CtcDecoder, &CtcDecoder)> {
+        match self {
+            Self::Ctc { e2e, raw } => Some((e2e, raw)),
+            Self::Rnnt { .. } => None,
+        }
+    }
+
+    pub fn rnnt(&self) -> Option<(&TransducerConfig, &TransducerConfig)> {
+        match self {
+            Self::Ctc { .. } => None,
+            Self::Rnnt { e2e, raw } => Some((e2e, raw)),
+        }
+    }
+
+    /// Both RNN-T heads to change in place, or `None` for a CTC model.
+    pub(crate) fn rnnt_mut(&mut self) -> Option<(&mut TransducerConfig, &mut TransducerConfig)> {
+        match self {
+            Self::Ctc { .. } => None,
+            Self::Rnnt { e2e, raw } => Some((e2e, raw)),
+        }
+    }
+
+    pub fn decoder(&self, head: HeadName) -> Option<&CtcDecoder> {
+        let (e2e, raw) = self.ctc()?;
+        Some(match head {
+            HeadName::E2e => e2e,
+            HeadName::Raw => raw,
+        })
+    }
+
+    pub fn transducer(&self, head: HeadName) -> Option<&TransducerConfig> {
+        let (e2e, raw) = self.rnnt()?;
+        Some(match head {
+            HeadName::E2e => e2e,
+            HeadName::Raw => raw,
+        })
+    }
+}
+
+/// An RNN-T head with its greedy decoder.
 #[derive(Clone, Debug)]
 pub struct TransducerConfig {
     pub pred_hidden: usize,
     pub pred_rnn_layers: usize,
     pub joint_hidden: usize,
-    /// `vocabulary.len() + 1` — includes the blank token at the end.
+    /// `vocabulary.len() + 1`: the blank is the last class.
     pub num_classes: usize,
     pub max_symbols_per_step: usize,
+    /// Token strings by class; empty until a SentencePiece vocabulary is read over it.
     pub vocabulary: Vec<String>,
-    /// True when the vocabulary entries are SentencePiece pieces (apply
-    /// `▁ → space` post-processing on the decoded string).
-    pub sentencepiece: bool,
+    /// The SentencePiece model the vocabulary is read from, by file name;
+    /// `None` when the vocabulary is the config's own.
+    pub tokenizer: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LanguageConfig {
+    /// The codes a tag may name, each at its own slot of the embedding.
+    pub languages: Vec<String>,
+    /// The tag a model without one uses.
+    pub default_tag: String,
+    pub num_slots: usize,
+    pub embedding_dim: usize,
+    /// The layers, counted over every stack, whose output a language vector scales and shifts.
+    pub film_layers: Vec<usize>,
+    /// The late fusion's hidden width: an MLP over the encoder's output and the language vector.
+    pub fusion_hidden: Option<usize>,
 }
 
 impl GigaAmConfig {
     pub fn from_json(path: &Path) -> Result<Self> {
         let data = std::fs::read_to_string(path).context(ConfigIoSnafu)?;
-        let root: serde_json::Value = serde_json::from_str(&data).context(ConfigSnafu)?;
-        let leaf = root.pointer("/cfg/model/cfg").ok_or_else(|| Error::DecoderConfig {
-            message: "config.json missing required path /cfg/model/cfg".into(),
-        })?;
-        let raw: RawModelCfg = serde_json::from_value(leaf.clone()).context(ConfigSnafu)?;
-        let streaming = match root.get("streaming") {
-            Some(block) => serde_json::from_value::<RawStreaming>(block.clone()).context(ConfigSnafu)?.into_config()?,
-            None => None,
-        };
-        Self::from_raw(raw, streaming)
+        let root: Value = serde_json::from_str(&data).context(ConfigSnafu)?;
+        let cfg = root
+            .get("cfg")
+            .ok_or_else(|| invalid("config.json has no `cfg` object: only GigaAM v4 checkpoints are supported"))?;
+        Self::from_raw(serde_json::from_value(cfg.clone()).context(ConfigSnafu)?)
     }
 
-    fn from_raw(raw: RawModelCfg, streaming: Option<StreamingConfig>) -> Result<Self> {
-        validate_preprocessor(&raw.preprocessor)?;
-        validate_encoder(&raw.encoder)?;
-        let streaming = streaming.map(|s| s.validate(&raw.encoder.subsampling)).transpose()?;
+    fn from_raw(raw: RawCfg) -> Result<Self> {
+        let pre = &raw.preprocessor;
+        if let Some(scale) = pre.mel_scale.as_deref()
+            && !scale.eq_ignore_ascii_case("htk")
+        {
+            return Err(invalid(format!("unsupported mel_scale {scale:?}: the front end is HTK")));
+        }
+        if pre.mel_norm.is_some() {
+            return Err(invalid("unsupported mel_norm: the front end normalizes no mel filterbank"));
+        }
+        if pre.n_fft != pre.win_length {
+            return Err(invalid(format!(
+                "unsupported n_fft ({}) != win_length ({}): the front end needs equal lengths",
+                pre.n_fft, pre.win_length
+            )));
+        }
+        if !raw.heads.contains_key("e2e") || !raw.heads.contains_key("raw") {
+            return Err(invalid("config.json needs the heads `e2e` and `raw`: an ssl checkpoint has none"));
+        }
 
-        // `max_mel_frames` is the pre-subsampling sequence-length bound. Configs that
-        // only specify `pos_emb_max_len` (the post-subsampling encoder bound) need it
-        // multiplied by `subsampling_factor` so audio approaching the encoder cap
-        // isn't rejected at the JIT input stage.
-        let max_encoder_frames = raw.encoder.pos_emb_max_len;
-        let max_mel_frames = raw
-            .encoder
-            .max_mel_frames
-            .or(raw.encoder.max_seq_len)
-            .unwrap_or(max_encoder_frames * raw.encoder.subsampling_factor);
-        let subs_kernel = match &raw.encoder.subsampling {
-            SubsamplingMode::Conv1d => raw.encoder.subs_kernel_size,
-            SubsamplingMode::Conv2d => 3,
+        let enc = raw.encoder;
+        if enc.target.rsplit('.').next() != Some("ZapformerEncoder") {
+            return Err(invalid(format!("unsupported encoder {:?}: Svod implements the Zapformer", enc.target)));
+        }
+        let activation = match enc.activation.as_deref().map(str::to_ascii_lowercase).as_deref() {
+            None | Some("swish") => Activation::Swish,
+            Some("silu") => Activation::Silu,
+            Some(other) => return Err(invalid(format!("unsupported activation {other:?}"))),
         };
-        let max_sub_frames = subsampled_len(subs_kernel, max_mel_frames);
-        if max_sub_frames > max_encoder_frames {
-            return Err(Error::DecoderConfig {
-                message: format!(
-                    "max_mel_frames ({max_mel_frames}) subsamples to {max_sub_frames} encoder frames, exceeding pos_emb_max_len ({max_encoder_frames})"
-                ),
+        // A chunked encoder's full-context mode is no mode: a dual-mode checkpoint
+        // defaults to full context, any other to `chunk_size` when `causal`.
+        let first_chunk = |value: &Value| value.as_i64().or_else(|| value.as_array()?.first()?.as_i64()).unwrap_or(-1);
+        if !enc.dual_mode && enc.causal && first_chunk(&enc.chunk_size) > 0 {
+            return Err(invalid("a chunked, streaming-only encoder: streaming is not supported yet"));
+        }
+        let downsamples = enc.downsampling_factor.0;
+        if downsamples.is_empty() || downsamples.contains(&0) {
+            return Err(invalid("downsampling_factor needs a positive factor per stack"));
+        }
+        let count = downsamples.len();
+        let at = |list: List, what: &str| list.at(count, what);
+        let dims = at(enc.encoder_dim, "encoder_dim")?;
+        let layer_counts = at(enc.num_encoder_layers, "num_encoder_layers")?;
+        let head_counts = at(enc.num_heads, "num_heads")?;
+        let value_dims = at(enc.value_head_dim, "value_head_dim")?;
+        let query_dims = match enc.query_head_dim {
+            Some(list) => at(list, "query_head_dim")?,
+            None => dims.iter().zip(&head_counts).map(|(dim, heads)| dim / heads).collect(),
+        };
+        let multiples = at(enc.feedforward_multiple, "feedforward_multiple")?;
+        let kernels = at(enc.conv_params, "conv_params")?;
+        let mut stacks = Vec::with_capacity(count);
+        for i in 0..count {
+            if query_dims[i] != value_dims[i] {
+                return Err(invalid(format!(
+                    "stack {i}: query_head_dim {} != value_head_dim {}; attention needs equal widths",
+                    query_dims[i], value_dims[i]
+                )));
+            }
+            stacks.push(StackConfig {
+                downsample: downsamples[i],
+                dim: dims[i],
+                layers: layer_counts[i],
+                heads: head_counts[i],
+                head_dim: value_dims[i],
+                ffn_multiple: multiples[i],
+                conv_kernel: kernels[i],
             });
         }
-        // CTC configs put `num_classes` directly on `head`; RNN-T configs nest
-        // it under `head.decoder.num_classes` / `head.joint.num_classes`.
-        let vocab_size = raw
-            .head
-            .num_classes
-            .or_else(|| raw.head.decoder.as_ref().and_then(|d| d.num_classes))
-            .or_else(|| raw.head.joint.as_ref().and_then(|j| j.num_classes))
-            .ok_or_else(|| Error::DecoderConfig {
-                message: "missing num_classes (head.num_classes or head.{decoder,joint}.num_classes)".into(),
-            })?;
-        let decoder = raw_to_decoder(raw.decoding.as_ref(), vocab_size)?;
-        let transducer = raw_to_transducer(&raw.head, raw.decoding.as_ref(), vocab_size)?;
+        let embed_dim = enc.embed_dim.unwrap_or(dims[0]);
+        if enc.in_channels != pre.features {
+            return Err(invalid(format!(
+                "encoder in_channels ({}) != preprocessor features ({})",
+                enc.in_channels, pre.features
+            )));
+        }
+        let channels: [usize; 3] = enc
+            .frontend_channels
+            .at(3, "frontend_channels")?
+            .try_into()
+            .map_err(|_| invalid("frontend_channels needs three"))?;
+        let encoder = ZapformerConfig {
+            embed_dim,
+            frontend: FrontendConfig { channels, causal: enc.causal_frontend },
+            stacks,
+            activation,
+            max_seq_len: enc.max_seq_len,
+        };
+
+        let decoding =
+            |name: &str| raw.decodings.get(name).ok_or_else(|| invalid(format!("config has no `decodings.{name}`")));
+        let e2e = parse_head(HeadName::E2e, &raw.heads["e2e"], decoding("e2e")?, embed_dim)?;
+        let raw_head = parse_head(HeadName::Raw, &raw.heads["raw"], decoding("raw")?, embed_dim)?;
+        let heads = match (e2e, raw_head) {
+            (Head::Ctc(e2e), Head::Ctc(raw)) => HeadsConfig::Ctc { e2e, raw },
+            (Head::Rnnt(e2e), Head::Rnnt(raw)) => HeadsConfig::Rnnt { e2e: *e2e, raw: *raw },
+            _ => return Err(invalid("the heads `e2e` and `raw` are not of one kind")),
+        };
+
+        let layers = encoder.layers();
+        let language = raw
+            .language_conditioning
+            .map(|conditioning| {
+                let film = match &conditioning.film {
+                    Some(film) if film.enabled => match film.placement.as_deref() {
+                        Some("custom") => {
+                            film.layers.clone().ok_or_else(|| invalid("film placement \"custom\" needs `layers`"))?
+                        }
+                        Some("all") => (0..layers).collect(),
+                        _ => (film.every_n.saturating_sub(1)..layers).step_by(film.every_n.max(1)).collect(),
+                    },
+                    _ => Vec::new(),
+                };
+                if film.iter().any(|&layer| layer >= layers) {
+                    return Err(invalid(format!("film layers {film:?} run past the encoder's {layers} layers")));
+                }
+                if conditioning.num_slots <= conditioning.languages.len() {
+                    return Err(invalid(format!(
+                        "num_slots ({}) leaves no slot beside the {} languages",
+                        conditioning.num_slots,
+                        conditioning.languages.len()
+                    )));
+                }
+                Ok(LanguageConfig {
+                    default_tag: conditioning.default_tag.unwrap_or_else(|| "auto".into()),
+                    languages: conditioning.languages,
+                    num_slots: conditioning.num_slots,
+                    embedding_dim: conditioning.embedding_dim,
+                    film_layers: film,
+                    fusion_hidden: conditioning.late_fusion.filter(|fusion| fusion.enabled).map(|fusion| fusion.hidden),
+                })
+            })
+            .transpose()?;
+
+        let max_encoder_frames = enc.max_seq_len * downsamples.iter().copied().min().unwrap_or(1);
         Ok(Self {
-            max_batch_size: raw.encoder.max_batch_size,
-            n_mels: raw.preprocessor.features,
-            d_model: raw.encoder.d_model,
-            n_heads: raw.encoder.n_heads,
-            n_layers: raw.encoder.n_layers,
-            d_ff: raw.encoder.d_model * raw.encoder.ff_expansion_factor,
-            conv_kernel: raw.encoder.conv_kernel_size,
-            subsampling_factor: raw.encoder.subsampling_factor,
-            subsampling_mode: raw.encoder.subsampling,
-            subs_kernel_size: raw.encoder.subs_kernel_size,
-            conv_norm_type: raw.encoder.conv_norm_type,
-            vocab_size,
-            sample_rate: raw.preprocessor.sample_rate,
-            n_fft: raw.preprocessor.n_fft,
-            hop_length: raw.preprocessor.hop_length,
-            win_length: raw.preprocessor.win_length,
-            mel_center: raw.preprocessor.center,
-            max_mel_frames,
+            sample_rate: pre.sample_rate,
+            n_mels: pre.features,
+            n_fft: pre.n_fft,
+            hop_length: pre.hop_length,
+            win_length: pre.win_length,
+            mel_center: pre.center,
+            subsampling_factor: 4,
+            d_model: embed_dim,
+            encoder,
+            heads,
+            language,
+            max_mel_frames: max_encoder_frames * 4,
             max_encoder_frames,
-            decoder,
-            transducer,
-            streaming,
+            max_batch_size: 32,
         })
     }
 }
 
+fn invalid(message: impl Into<String>) -> Error {
+    Error::DecoderConfig { message: message.into() }
+}
+
+/// One head with its decoder, as `heads.<name>` and `decodings.<name>` describe them.
+enum Head {
+    Ctc(CtcDecoder),
+    Rnnt(Box<TransducerConfig>),
+}
+
+fn parse_head(name: HeadName, head: &Value, decoding: &Value, embed_dim: usize) -> Result<Head> {
+    let target = head["_target_"].as_str().unwrap_or_default();
+    let options: Decoding = serde_json::from_value(decoding.clone()).context(ConfigSnafu)?;
+    if target.contains("RNNTHead") {
+        let head: RnntHead = serde_json::from_value(head.clone()).context(ConfigSnafu)?;
+        let joint = head.joint;
+        if !options.target.contains("RNNT") {
+            return Err(invalid(format!("decodings.{name} is {:?} for an RNN-T head", options.target)));
+        }
+        if head.decoder.num_classes.is_some_and(|classes| classes != joint.num_classes) {
+            return Err(invalid(format!("heads.{name}: decoder.num_classes != joint.num_classes")));
+        }
+        if joint.pred_hidden.is_some_and(|hidden| hidden != head.decoder.pred_hidden) {
+            return Err(invalid(format!("heads.{name}: joint.pred_hidden != decoder.pred_hidden")));
+        }
+        if joint.enc_hidden != embed_dim {
+            return Err(invalid(format!(
+                "heads.{name}.joint.enc_hidden ({}) != the encoder width ({embed_dim})",
+                joint.enc_hidden
+            )));
+        }
+        let vocabulary = options.vocabulary.unwrap_or_default();
+        if !vocabulary.is_empty() && vocabulary.len() + 1 != joint.num_classes {
+            return Err(invalid(format!(
+                "decodings.{name}: vocabulary length + 1 ({}) != num_classes ({}); the blank is the class after the vocabulary",
+                vocabulary.len() + 1,
+                joint.num_classes
+            )));
+        }
+        return Ok(Head::Rnnt(Box::new(TransducerConfig {
+            pred_hidden: head.decoder.pred_hidden,
+            pred_rnn_layers: head.decoder.pred_rnn_layers,
+            joint_hidden: joint.joint_hidden,
+            num_classes: joint.num_classes,
+            max_symbols_per_step: options.max_symbols_per_step.unwrap_or(10),
+            vocabulary,
+            tokenizer: options.model_path.filter(|path| !path.is_empty()),
+        })));
+    }
+    if target.contains("CTCHead") {
+        let head: CtcHead = serde_json::from_value(head.clone()).context(ConfigSnafu)?;
+        if head.feat_in != embed_dim {
+            return Err(invalid(format!("heads.{name}.feat_in ({}) != the encoder width ({embed_dim})", head.feat_in)));
+        }
+        return Ok(Head::Ctc(ctc_decoder(name, &options, decoding, head.num_classes)?));
+    }
+    Err(invalid(format!("unsupported heads.{name} target {target:?}")))
+}
+
+/// The CTC decoder `decodings.<name>` describes: greedy over the block's
+/// vocabulary, or a beam decoder over the same, whose options are the block.
+fn ctc_decoder(name: HeadName, options: &Decoding, decoding: &Value, classes: usize) -> Result<CtcDecoder> {
+    let target = options.target.as_str();
+    let decoder = if target.contains("CTCGreedyDecoding") {
+        CtcDecoder::Greedy(GreedyDecoder::new(options.vocabulary.clone().unwrap_or_default()))
+    } else if target.contains("CTCBeamDecoding") {
+        CtcDecoder::Beam(Box::new(serde_json::from_value(decoding.clone()).context(ConfigSnafu)?))
+    } else {
+        return Err(invalid(format!("decodings.{name} is {target:?} for a CTC head")));
+    };
+    if decoder.total_vocab() != classes {
+        return Err(invalid(format!(
+            "decodings.{name}: vocabulary length + 1 ({}) != num_classes ({classes}); the blank is the class after the vocabulary",
+            decoder.total_vocab()
+        )));
+    }
+    Ok(decoder)
+}
+
 // ─── Serde mirror structs (private) ───────────────────────────────────────
-//
-// On-disk shape is `cfg.model.cfg.{preprocessor,encoder,head,decoding}`; the
-// outer wrappers are navigated via `serde_json::Value::pointer` in `from_json`
-// rather than mirrored here so this file stays focused on the leaf shape.
 
 #[derive(Deserialize)]
-struct RawModelCfg {
+struct RawCfg {
     preprocessor: RawPreprocessor,
     encoder: RawEncoder,
-    head: RawHead,
     #[serde(default)]
-    decoding: Option<serde_json::Value>,
-}
-
-/// The top-level `streaming` block: the fine-tune's settings, `enabled`
-/// false or a missing block being the offline model. `left_context_chunks`
-/// of -1 is unbounded.
-#[derive(Deserialize)]
-struct RawStreaming {
-    #[serde(default = "default_true")]
-    enabled: bool,
-    #[serde(default = "default_chunk_size")]
-    chunk_size: usize,
-    #[serde(default = "default_left_context")]
-    left_context_chunks: i64,
+    heads: BTreeMap<String, Value>,
     #[serde(default)]
-    right_context_chunks: usize,
-}
-
-impl RawStreaming {
-    fn into_config(self) -> Result<Option<StreamingConfig>> {
-        if !self.enabled {
-            return Ok(None);
-        }
-        let left_context_chunks = usize::try_from(self.left_context_chunks).ok();
-        Ok(Some(StreamingConfig {
-            chunk_size: self.chunk_size,
-            left_context_chunks,
-            right_context_chunks: self.right_context_chunks,
-        }))
-    }
+    decodings: BTreeMap<String, Value>,
+    #[serde(default)]
+    language_conditioning: Option<RawLanguage>,
 }
 
 #[derive(Deserialize)]
@@ -274,44 +478,95 @@ struct RawPreprocessor {
     mel_norm: Option<String>,
 }
 
+/// Upstream's `ZapformerEncoder` arguments. Fields the full-context forward
+/// does not read (`window_size`, `chunk_window`, `dropout`, ...) are not mirrored.
 #[derive(Deserialize)]
 struct RawEncoder {
-    d_model: usize,
-    ff_expansion_factor: usize,
-    n_heads: usize,
-    n_layers: usize,
-    conv_kernel_size: usize,
-    subsampling_factor: usize,
-    #[serde(default = "default_self_attention_model")]
-    self_attention_model: String,
-    #[serde(default = "default_subs_kernel_size")]
-    subs_kernel_size: usize,
-    #[serde(default = "default_subsampling_mode")]
-    subsampling: SubsamplingMode,
-    #[serde(default = "default_conv_norm_type")]
-    conv_norm_type: ConvNormType,
-    #[serde(default = "default_pos_emb_max_len")]
-    pos_emb_max_len: usize,
+    #[serde(rename = "_target_")]
+    target: String,
+    #[serde(default = "default_in_channels")]
+    in_channels: usize,
     #[serde(default)]
-    max_mel_frames: Option<usize>,
+    embed_dim: Option<usize>,
+    #[serde(default = "default_frontend_channels")]
+    frontend_channels: List,
     #[serde(default)]
-    max_seq_len: Option<usize>,
-    #[serde(default = "default_max_batch_size")]
-    max_batch_size: usize,
+    causal_frontend: bool,
+    #[serde(default)]
+    causal: bool,
+    #[serde(default)]
+    dual_mode: bool,
+    #[serde(default = "default_chunk_size")]
+    chunk_size: Value,
+    #[serde(default = "default_encoder_dim")]
+    encoder_dim: List,
+    #[serde(default = "default_num_encoder_layers")]
+    num_encoder_layers: List,
+    #[serde(default = "default_num_heads")]
+    num_heads: List,
+    #[serde(default)]
+    query_head_dim: Option<List>,
+    #[serde(default = "default_value_head_dim")]
+    value_head_dim: List,
+    #[serde(default = "default_feedforward_multiple")]
+    feedforward_multiple: List,
+    #[serde(default = "default_conv_params")]
+    conv_params: List,
+    #[serde(default = "default_downsampling_factor")]
+    downsampling_factor: List,
+    #[serde(default)]
+    activation: Option<String>,
+    #[serde(default = "default_max_seq_len")]
+    max_seq_len: usize,
 }
 
 #[derive(Deserialize)]
-struct RawHead {
+struct RawLanguage {
+    languages: Vec<String>,
     #[serde(default)]
-    num_classes: Option<usize>,
+    default_tag: Option<String>,
+    embedding_dim: usize,
+    num_slots: usize,
     #[serde(default)]
-    decoder: Option<RawHeadDecoder>,
+    film: Option<RawFilm>,
     #[serde(default)]
-    joint: Option<RawHeadJoint>,
+    late_fusion: Option<RawFusion>,
 }
 
 #[derive(Deserialize)]
-struct RawHeadDecoder {
+struct RawFilm {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default = "default_every_n")]
+    every_n: usize,
+    #[serde(default)]
+    placement: Option<String>,
+    #[serde(default)]
+    layers: Option<Vec<usize>>,
+}
+
+#[derive(Deserialize)]
+struct RawFusion {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default = "default_fusion_hidden")]
+    hidden: usize,
+}
+
+#[derive(Deserialize)]
+struct CtcHead {
+    feat_in: usize,
+    num_classes: usize,
+}
+
+#[derive(Deserialize)]
+struct RnntHead {
+    decoder: RnntDecoder,
+    joint: RnntJoint,
+}
+
+#[derive(Deserialize)]
+struct RnntDecoder {
     pred_hidden: usize,
     pred_rnn_layers: usize,
     #[serde(default)]
@@ -319,95 +574,108 @@ struct RawHeadDecoder {
 }
 
 #[derive(Deserialize)]
-struct RawHeadJoint {
+struct RnntJoint {
+    enc_hidden: usize,
     joint_hidden: usize,
+    num_classes: usize,
     #[serde(default)]
-    num_classes: Option<usize>,
+    pred_hidden: Option<usize>,
+}
+
+/// A head's `decodings.<name>`: the fields every decoding may carry, its target deciding which.
+#[derive(Deserialize)]
+struct Decoding {
+    #[serde(rename = "_target_")]
+    target: String,
+    #[serde(default)]
+    max_symbols_per_step: Option<usize>,
+    #[serde(default)]
+    vocabulary: Option<Vec<String>>,
+    #[serde(default)]
+    model_path: Option<String>,
+}
+
+/// A constructor's list argument: `"1,2,1"`, `[1, 2, 1]`, or one number for every stack.
+struct List(Vec<usize>);
+
+impl List {
+    /// The list over `count` stacks: one number stands for every stack, else there are exactly `count`.
+    fn at(self, count: usize, what: &str) -> Result<Vec<usize>> {
+        match self.0.as_slice() {
+            [one] => Ok(vec![*one; count]),
+            values if values.len() == count => Ok(values.to_vec()),
+            values => Err(invalid(format!("{what} lists {} values for {count} stacks", values.len()))),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for List {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let whole = |value: &Value| {
+            value
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| D::Error::custom("a non-negative integer"))
+        };
+        Ok(List(match Value::deserialize(deserializer)? {
+            Value::Number(number) => vec![whole(&Value::Number(number))?],
+            Value::String(text) => text
+                .split(',')
+                .map(|part| part.trim().parse::<usize>().map_err(D::Error::custom))
+                .collect::<std::result::Result<_, _>>()?,
+            Value::Array(values) => values.iter().map(whole).collect::<std::result::Result<_, _>>()?,
+            _ => return Err(D::Error::custom("a number, a comma-separated string or a list of them")),
+        }))
+    }
 }
 
 fn default_true() -> bool {
     true
 }
-fn default_chunk_size() -> usize {
-    8
+fn default_in_channels() -> usize {
+    64
 }
-fn default_left_context() -> i64 {
-    -1
+fn default_frontend_channels() -> List {
+    List(vec![8, 32, 128])
 }
-fn default_subs_kernel_size() -> usize {
-    3
+fn default_encoder_dim() -> List {
+    List(vec![320, 512, 768, 512])
 }
-fn default_subsampling_mode() -> SubsamplingMode {
-    SubsamplingMode::Conv2d
+fn default_num_encoder_layers() -> List {
+    List(vec![6, 8, 14, 8])
 }
-fn default_conv_norm_type() -> ConvNormType {
-    ConvNormType::BatchNorm
+fn default_num_heads() -> List {
+    List(vec![4; 4])
 }
-fn default_pos_emb_max_len() -> usize {
-    5000
+fn default_value_head_dim() -> List {
+    List(vec![96; 4])
 }
-fn default_self_attention_model() -> String {
-    "rotary".into()
+fn default_feedforward_multiple() -> List {
+    List(vec![4, 4, 3, 4])
 }
-fn default_max_batch_size() -> usize {
-    32
+fn default_conv_params() -> List {
+    List(vec![31, 31, 15, 31])
 }
-
-fn validate_preprocessor(pre: &RawPreprocessor) -> Result<()> {
-    if let Some(scale) = pre.mel_scale.as_deref()
-        && scale != "htk"
-    {
-        return Err(Error::DecoderConfig {
-            message: format!(
-                "unsupported mel_scale {scale:?}; Svod GigaAM currently matches torchaudio's HTK mel frontend"
-            ),
-        });
-    }
-    if let Some(norm) = pre.mel_norm.as_deref() {
-        return Err(Error::DecoderConfig {
-            message: format!(
-                "unsupported mel_norm {norm:?}; Svod GigaAM currently supports only null/no mel normalization"
-            ),
-        });
-    }
-    if pre.n_fft != pre.win_length {
-        return Err(Error::DecoderConfig {
-            message: format!(
-                "unsupported mel frontend n_fft ({}) != win_length ({}); current GigaAM parity path requires equal FFT/window lengths",
-                pre.n_fft, pre.win_length
-            ),
-        });
-    }
-    Ok(())
+fn default_downsampling_factor() -> List {
+    List(vec![1, 2, 4, 2])
+}
+fn default_chunk_size() -> Value {
+    Value::from(-1)
+}
+fn default_max_seq_len() -> usize {
+    10000
+}
+fn default_every_n() -> usize {
+    4
+}
+fn default_fusion_hidden() -> usize {
+    2048
 }
 
-fn validate_encoder(encoder: &RawEncoder) -> Result<()> {
-    if encoder.self_attention_model != "rotary" {
-        return Err(Error::DecoderConfig {
-            message: format!(
-                "unsupported self_attention_model {:?}; Svod GigaAM currently implements rotary attention only",
-                encoder.self_attention_model
-            ),
-        });
-    }
-    if encoder.subsampling_factor != 4 {
-        return Err(Error::DecoderConfig {
-            message: format!(
-                "unsupported subsampling_factor {}; Svod GigaAM currently implements exactly two stride-2 subsampling layers",
-                encoder.subsampling_factor
-            ),
-        });
-    }
-    Ok(())
-}
-
-/// Encoder frames produced by the two stride-2 subsampling convolutions
-/// (kernel `kernel_size`, `(kernel_size - 1) / 2` padding, applied twice).
-/// The single definition behind `StridingSubsampling::output_length`,
-/// `GigaAmConfig` validation and the transcriber's chunk bookkeeping.
+/// Encoder frames `mel_frames` mel frames become under the frontend's two
+/// stride-2 convolutions of kernel `kernel_size`: `(len + 1) / 2` each.
 ///
-/// No frames give none; a degenerate `mel_frames < kernel_size - 2 * pad`
-/// (a sub-frame window) clamps to one, not wraps.
+/// No frames give none; a sub-frame window clamps to one, not wraps.
 pub(crate) fn subsampled_len(kernel_size: usize, mel_frames: usize) -> usize {
     let pad = (kernel_size - 1) / 2;
     let mut len = mel_frames;
@@ -418,86 +686,4 @@ pub(crate) fn subsampled_len(kernel_size: usize, mel_frames: usize) -> usize {
         len = len.saturating_add(2 * pad).saturating_sub(kernel_size) / 2 + 1;
     }
     len
-}
-
-// ─── Decoder + transducer dispatch ────────────────────────────────────────
-
-fn raw_to_decoder(decoding: Option<&serde_json::Value>, vocab_size: usize) -> Result<CtcDecoder> {
-    let Some(decoding) = decoding else {
-        return Ok(CtcDecoder::Greedy(GreedyDecoder::new(Vec::new())));
-    };
-    if decoding.is_null() {
-        return Ok(CtcDecoder::Greedy(GreedyDecoder::new(Vec::new())));
-    }
-    let target = decoding["_target_"].as_str().unwrap_or("");
-    let decoder: CtcDecoder = if target.contains("CTCGreedyDecoding") {
-        let g: GreedyDecoder = serde_json::from_value(decoding.clone()).context(ConfigSnafu)?;
-        CtcDecoder::Greedy(g)
-    } else if target.contains("CTCBeamDecoding") {
-        let b: svod_arch::ctc::BeamDecoder = serde_json::from_value(decoding.clone()).context(ConfigSnafu)?;
-        CtcDecoder::Beam(Box::new(b))
-    } else {
-        // Unknown / missing target. If there's a vocabulary array, default to
-        // greedy; otherwise empty.
-        let vocab: Vec<String> = decoding["vocabulary"]
-            .as_array()
-            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-            .unwrap_or_default();
-        CtcDecoder::Greedy(GreedyDecoder::new(vocab))
-    };
-    if !decoder.vocabulary().is_empty() && decoder.total_vocab() != vocab_size {
-        return Err(Error::DecoderConfig {
-            message: format!(
-                "decoder vocabulary length + 1 ({}) != head.num_classes ({}); \
-                 CTC convention is one blank token appended after the vocabulary",
-                decoder.total_vocab(),
-                vocab_size
-            ),
-        });
-    }
-    Ok(decoder)
-}
-
-fn raw_to_transducer(
-    head: &RawHead,
-    decoding: Option<&serde_json::Value>,
-    vocab_size: usize,
-) -> Result<Option<TransducerConfig>> {
-    let target = decoding.and_then(|d| d["_target_"].as_str()).unwrap_or("");
-    let has_decoder = head.decoder.is_some();
-    let has_joint = head.joint.is_some();
-    if !(target.contains("RNNT") || (has_decoder && has_joint)) {
-        return Ok(None);
-    }
-    let dec = head
-        .decoder
-        .as_ref()
-        .ok_or_else(|| Error::DecoderConfig { message: "RNN-T config: missing head.decoder block".into() })?;
-    let joint = head
-        .joint
-        .as_ref()
-        .ok_or_else(|| Error::DecoderConfig { message: "RNN-T config: missing head.joint block".into() })?;
-    let max_symbols_per_step = decoding.and_then(|d| d["max_symbols_per_step"].as_u64()).unwrap_or(10) as usize;
-    // Vocabulary preference: `decoding.vocabulary` (CTC convention reused for
-    // RNN-T configs). For SentencePiece RNN-T checkpoints (e.g. v3_e2e_rnnt)
-    // this is `null` in the JSON config; the actual pieces ship as
-    // `tokenizer.model` and are loaded via `from_safetensors_with_tokenizer`.
-    // Empty here is fine — `from_state_dict` will splice in the override.
-    let vocabulary: Vec<String> = decoding
-        .and_then(|d| d["vocabulary"].as_array())
-        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-        .unwrap_or_default();
-    // SentencePiece iff `decoding.model_path` is a non-empty string, else
-    // char-wise.
-    let sentencepiece =
-        decoding.and_then(|d| d.get("model_path")).and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false);
-    Ok(Some(TransducerConfig {
-        pred_hidden: dec.pred_hidden,
-        pred_rnn_layers: dec.pred_rnn_layers,
-        joint_hidden: joint.joint_hidden,
-        num_classes: vocab_size,
-        max_symbols_per_step,
-        vocabulary,
-        sentencepiece,
-    }))
 }
