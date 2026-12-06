@@ -245,6 +245,11 @@ fn a_vector_uint32_shift_count_is_not_the_exception(op: BinaryOp) {
 fn spec_hcq_accepts_exact_getaddr_and_rejects_non_storage_source() {
     let address = UOp::new(Op::GetAddr(ops::GetAddr { src: global_param(0), device: DeviceSpec::Cpu }), DType::UInt64);
     assert!(type_verify(&UOp::sink(vec![address]), &spec_hcq()).is_ok());
+    let ascend = UOp::new(
+        Op::GetAddr(ops::GetAddr { src: global_param(0), device: DeviceSpec::Ascend { device_id: 0 } }),
+        DType::UInt64,
+    );
+    assert!(type_verify(&UOp::sink(vec![ascend]), &spec_hcq()).is_ok());
     let invalid =
         UOp::new(Op::GetAddr(ops::GetAddr { src: UOp::native_const(1u32), device: DeviceSpec::Cpu }), DType::UInt64);
     assert!(type_verify(&UOp::sink(vec![invalid]), &spec_hcq()).is_err());

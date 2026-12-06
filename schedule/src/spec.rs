@@ -472,6 +472,7 @@ fn is_device(device: &DeviceSpec) -> bool {
         DeviceSpec::Cpu
         | DeviceSpec::Cuda { .. }
         | DeviceSpec::Amd { .. }
+        | DeviceSpec::Ascend { .. }
         | DeviceSpec::Metal { .. }
         | DeviceSpec::WebGpu
         | DeviceSpec::Disk { .. } => true,

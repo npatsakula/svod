@@ -11,7 +11,7 @@
 //!   4. [`platform_default`]: `METAL:0` on macOS, `CPU` elsewhere.
 //!
 //! Note: parsing is intentionally restricted to `NAME[:N]` forms ("CPU",
-//! "AMD", "METAL", "CUDA" and their aliases). Devices that need richer specs
+//! "AMD", "ASCEND", "METAL", "CUDA" and their aliases). Devices that need richer specs
 //! (DISK paths) go through `svod_device::DeviceSpecExt`.
 
 use std::cell::RefCell;
@@ -94,9 +94,10 @@ where
 /// Minimal `DeviceSpec` parser for the `SVOD_DEVICE` env var. We intentionally
 /// do NOT pull `svod_device::DeviceSpecExt` here — that crate depends on
 /// `svod-dtype`, not the other way around. Supports `CPU`, `AMD[:N]` / `HIP`,
-/// `METAL[:N]` and `CUDA[:N]` / `GPU` (`NV` stays reserved for a userspace
-/// driver, as in `svod_device`'s parser); the GPU arch is a property of the
-/// opened device, never of the spec.
+/// `ASCEND[:N]`, `METAL[:N]` and `CUDA[:N]` / `GPU` (`NV` stays reserved for a
+/// userspace driver, as in `svod_device`'s parser); the GPU arch is a property
+/// of the opened device, never of the spec. There is deliberately no generic
+/// `NPU` alias for Ascend.
 fn parse_simple(s: &str) -> Option<DeviceSpec> {
     let upper = s.to_uppercase();
     let parts: Vec<&str> = upper.split(':').collect();
@@ -104,6 +105,7 @@ fn parse_simple(s: &str) -> Option<DeviceSpec> {
     match parts[0] {
         "CPU" => Some(DeviceSpec::Cpu),
         "AMD" | "HIP" => Some(DeviceSpec::Amd { device_id: device_id()? }),
+        "ASCEND" => Some(DeviceSpec::Ascend { device_id: device_id()? }),
         "METAL" => Some(DeviceSpec::Metal { device_id: device_id()? }),
         "CUDA" | "GPU" => Some(DeviceSpec::Cuda { device_id: device_id()? }),
         _ => None,

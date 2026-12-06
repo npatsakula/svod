@@ -108,6 +108,16 @@ fn compute_tuplize_interns_equal_heads_onto_one_rank() {
     assert_eq!(rank(&index), rank(&long), "Index and Int64 share a dtype key");
 }
 
+#[test]
+fn tinygrad_renderer_name_distinguishes_ascend() {
+    assert_eq!(tinygrad_renderer_device(RendererDevice::Ascend910B), "ASCEND");
+    assert_ne!(tinygrad_renderer_device(RendererDevice::Ascend910B), tinygrad_renderer_device(RendererDevice::Cpu));
+    assert_ne!(
+        tinygrad_renderer_device(RendererDevice::Ascend910B),
+        tinygrad_renderer_device(RendererDevice::CudaSm80)
+    );
+}
+
 fn wmma_metadata() -> WmmaMetadata {
     WmmaMetadata {
         name: "svod_name".to_string(),

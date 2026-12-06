@@ -628,6 +628,7 @@ fn tinygrad_renderer_device(device: svod_ir::RendererDevice) -> &'static str {
         svod_ir::RendererDevice::CudaSm75 | svod_ir::RendererDevice::CudaSm80 | svod_ir::RendererDevice::CudaSm89 => {
             "CUDA"
         }
+        svod_ir::RendererDevice::Ascend910B => "ASCEND",
         svod_ir::RendererDevice::Metal => "METAL",
         svod_ir::RendererDevice::AmdRdna3
         | svod_ir::RendererDevice::AmdRdna4

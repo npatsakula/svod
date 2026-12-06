@@ -261,6 +261,15 @@ fn metal_groups_global_axes_into_the_three_grid_dimensions() {
     assert_eq!(extents.iter().product::<usize>(), 8 * 16 * 32 * 64);
     assert_eq!(global_special_extents(&Renderer::metal(), &[2, 3], &[]), vec![2, 3]);
 }
+/// CANN exposes one `numBlocks` axis, so every global range contracts into a
+/// single software-decomposed block index instead of CUDA/Metal grid axes.
+#[test]
+fn ascend_groups_global_axes_into_one_block_dimension() {
+    let extents = global_special_extents(&Renderer::ascend_910b(), &[8, 16, 32, 8], &[]);
+    assert_eq!(extents, vec![8 * 16 * 32 * 8]);
+    assert_eq!(global_special_extents(&Renderer::ascend_910b(), &[2, 3], &[]), vec![6]);
+}
+
 /// The boundary rows a randomised `n` reaches only rarely: `n <= 1` has no nontrivial factor, a prime reports 1,
 /// and a composite reports its smallest factor.
 #[test_case(1, 1; "one has no nontrivial factor")]

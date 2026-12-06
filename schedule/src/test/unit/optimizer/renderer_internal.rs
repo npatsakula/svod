@@ -25,6 +25,7 @@ fn mutate(edit: fn(&mut Renderer)) -> Renderer {
 #[test_case(Renderer::cuda_sm75(), RendererDevice::CudaSm75, (true, true, false), 32, 49152, Some([1024, 1024, 64]); "cuda sm75")]
 #[test_case(Renderer::cuda(), RendererDevice::CudaSm80, (true, true, false), 32, 49152, Some([1024, 1024, 64]); "cuda")]
 #[test_case(Renderer::cuda_sm89(false), RendererDevice::CudaSm89, (true, true, false), 32, 49152, Some([1024, 1024, 64]); "cuda sm89")]
+#[test_case(Renderer::ascend_910b(), RendererDevice::Ascend910B, (false, false, false), 1, 0, None; "ascend 910b")]
 #[test_case(Renderer::metal(), RendererDevice::Metal, (true, true, false), 32, 32768, None; "metal")]
 #[test_case(Renderer::amd_rdna3(), RendererDevice::AmdRdna3, (true, true, false), 32, 65536, None; "rdna3")]
 #[test_case(Renderer::amd_cdna3(), RendererDevice::AmdCdna3, (true, true, false), 64, 65536, None; "cdna3")]
@@ -60,6 +61,63 @@ fn cpu_renderers_are_distinct_targets() {
     assert_eq!(reference.global_max, Some(vec![0x8fff_ffff; 3]));
     assert_eq!(reference.local_max, Some(0x8fff_ffff));
     assert_ne!(runtime.cache_fingerprint(), reference.cache_fingerprint());
+}
+
+/// Ascend starts with the public CANN block-level SPMD contract only: scalar
+/// f32/integer arithmetic and one launch axis. Every omitted capability must
+/// stay disabled until codegen and hardware tests establish it.
+#[test]
+fn ascend_profile_is_conservative_and_one_dimensional() {
+    let renderer = Renderer::for_ascend_arch(AscendArch::Ascend910B);
+    assert_eq!(renderer.device, RendererDevice::Ascend910B);
+    assert_eq!(renderer.device.canonical(), "ASCEND_910B");
+    assert_eq!(renderer.device.to_string(), "ASCEND_910B");
+    assert_eq!(renderer.target.as_deref(), Some("Ascend910B"));
+    assert_eq!(renderer.global_max, Some(vec![65_535]));
+    assert_eq!(renderer.global_prod_max, None);
+    assert_eq!(renderer.local_max, None);
+    assert_eq!(renderer.upcast_max, 1);
+    assert_eq!(renderer.buffer_max, None);
+    assert_eq!(renderer.access_bytes(), 1);
+    assert!(!renderer.supports_float4);
+    assert!(renderer.tensor_cores.is_empty());
+    assert!(!renderer.supports_matrix_dtype(ScalarDType::Float16));
+    assert_eq!(renderer.tc_tile_policy(), TcTilePolicy::FixedStep);
+
+    for dtype in [
+        ScalarDType::Bool,
+        ScalarDType::Int8,
+        ScalarDType::UInt8,
+        ScalarDType::Int16,
+        ScalarDType::UInt16,
+        ScalarDType::Int32,
+        ScalarDType::UInt32,
+        ScalarDType::Float32,
+    ] {
+        assert!(renderer.supports_storage_dtype(dtype), "{dtype:?} storage");
+        assert!(renderer.supports_conversion_dtype(dtype), "{dtype:?} conversion");
+        assert!(renderer.supports_alu_dtype(dtype), "{dtype:?} ALU");
+    }
+    for dtype in [
+        ScalarDType::Int64,
+        ScalarDType::UInt64,
+        ScalarDType::Float16,
+        ScalarDType::BFloat16,
+        ScalarDType::Float64,
+        ScalarDType::FP8E4M3,
+        ScalarDType::FP8E4M3FNUZ,
+        ScalarDType::FP8E5M2,
+        ScalarDType::FP8E5M2FNUZ,
+    ] {
+        assert!(!renderer.supports_storage_dtype(dtype), "{dtype:?} storage");
+        assert!(!renderer.supports_conversion_dtype(dtype), "{dtype:?} conversion");
+        assert!(!renderer.supports_alu_dtype(dtype), "{dtype:?} ALU");
+        assert!(!renderer.supports_matrix_dtype(dtype), "{dtype:?} matrix");
+    }
+
+    assert_ne!(renderer.cache_fingerprint(), Renderer::cpu().cache_fingerprint());
+    assert_ne!(renderer.cache_fingerprint(), Renderer::cuda().cache_fingerprint());
+    assert_eq!(Renderer::for_ascend_arch(AscendArch::Ascend910B).cache_fingerprint(), renderer.cache_fingerprint());
 }
 
 /// Every gfx family maps to its optimizer profile, with the exact `mcpu` target.

@@ -5,6 +5,7 @@
 //! `SVOD_DEVICE` if set, otherwise Metal on macOS and the CPU elsewhere.
 
 pub mod amd_arch;
+pub mod ascend_arch;
 pub mod cast;
 pub mod cuda_arch;
 pub mod default_device;
@@ -17,6 +18,7 @@ pub mod test;
 use std::path::PathBuf;
 
 pub use amd_arch::AmdArch;
+pub use ascend_arch::AscendArch;
 pub use cuda_arch::CudaArch;
 pub use metal_family::MetalFamily;
 
@@ -29,6 +31,8 @@ pub use metal_family::MetalFamily;
 pub enum GpuArch {
     /// AMD GCN/CDNA/RDNA architecture.
     Amd(AmdArch),
+    /// Ascend NPU architecture.
+    Ascend(AscendArch),
     /// Apple GPU family behind a Metal device.
     Metal(MetalFamily),
     /// NVIDIA compute capability behind a CUDA device.
@@ -40,7 +44,15 @@ impl GpuArch {
     pub fn amd(self) -> Option<AmdArch> {
         match self {
             GpuArch::Amd(arch) => Some(arch),
-            GpuArch::Metal(_) | GpuArch::Cuda(_) => None,
+            GpuArch::Ascend(_) | GpuArch::Metal(_) | GpuArch::Cuda(_) => None,
+        }
+    }
+
+    /// The Ascend arch when this is an Ascend target, else `None`.
+    pub fn ascend(self) -> Option<AscendArch> {
+        match self {
+            GpuArch::Ascend(arch) => Some(arch),
+            GpuArch::Amd(_) | GpuArch::Metal(_) | GpuArch::Cuda(_) => None,
         }
     }
 
@@ -48,7 +60,7 @@ impl GpuArch {
     pub fn metal(self) -> Option<MetalFamily> {
         match self {
             GpuArch::Metal(family) => Some(family),
-            GpuArch::Amd(_) | GpuArch::Cuda(_) => None,
+            GpuArch::Amd(_) | GpuArch::Ascend(_) | GpuArch::Cuda(_) => None,
         }
     }
 
@@ -56,15 +68,16 @@ impl GpuArch {
     pub fn cuda(self) -> Option<CudaArch> {
         match self {
             GpuArch::Cuda(arch) => Some(arch),
-            GpuArch::Amd(_) | GpuArch::Metal(_) => None,
+            GpuArch::Amd(_) | GpuArch::Ascend(_) | GpuArch::Metal(_) => None,
         }
     }
 
-    /// The exact target within its backend family (`gfx1151`, `Apple9`,
-    /// `sm_86`), as the optimizer profile records it.
+    /// The exact target within its backend family (`gfx1151`, `Ascend910B`,
+    /// `Apple9`, `sm_86`), as the optimizer profile records it.
     pub fn target_name(self) -> String {
         match self {
             GpuArch::Amd(arch) => arch.to_string(),
+            GpuArch::Ascend(arch) => arch.to_string(),
             GpuArch::Metal(family) => family.to_string(),
             GpuArch::Cuda(arch) => arch.to_string(),
         }
@@ -90,6 +103,9 @@ pub enum DeviceSpec {
     /// "two specs for the same physical device" trap that arises when arch
     /// metadata is baked into the spec.
     Amd { device_id: usize },
+    /// Ascend NPU with specific device ID. The 910B architecture is a property
+    /// of the opened device, not part of this selector.
+    Ascend { device_id: usize },
     /// Metal GPU device (Apple Silicon) with specific device ID
     Metal { device_id: usize },
     /// WebGPU device (browser or native WebGPU)
@@ -116,6 +132,7 @@ impl DeviceSpec {
             DeviceSpec::Cpu => "CPU".to_string(),
             DeviceSpec::Cuda { device_id } => format!("CUDA:{device_id}"),
             DeviceSpec::Amd { device_id } => format!("AMD:{device_id}"),
+            DeviceSpec::Ascend { device_id } => format!("ASCEND:{device_id}"),
             DeviceSpec::Metal { device_id } => format!("Metal:{device_id}"),
             DeviceSpec::WebGpu => "WebGPU".to_string(),
             DeviceSpec::Disk { path } => format!("DISK:{}", path.display()),
@@ -130,10 +147,10 @@ impl DeviceSpec {
     /// - Metal: 31 buffers (Apple Silicon hardware limit)
     /// - WebGPU: 8 buffers (WebGPU specification limit)
     /// - CUDA/AMD: 128 (kernarg segment budget)
-    /// - CPU/Disk: None
+    /// - CPU/Disk/Ascend: None (Ascend's CANN argument limit is not yet verified)
     pub fn max_buffers(&self) -> Option<usize> {
         match self {
-            DeviceSpec::Cpu | DeviceSpec::Disk { .. } => None,
+            DeviceSpec::Cpu | DeviceSpec::Disk { .. } | DeviceSpec::Ascend { .. } => None,
             DeviceSpec::Cuda { .. } => Some(128),
             DeviceSpec::Amd { .. } => Some(128),
             DeviceSpec::Metal { .. } => Some(31),
@@ -160,6 +177,7 @@ impl DeviceSpec {
             DeviceSpec::Cpu => "CPU",
             DeviceSpec::Cuda { .. } => "CUDA",
             DeviceSpec::Amd { .. } => "AMD",
+            DeviceSpec::Ascend { .. } => "ASCEND",
             DeviceSpec::Metal { .. } => "METAL",
             DeviceSpec::WebGpu => "WEBGPU",
             DeviceSpec::Disk { .. } => "DISK",
@@ -857,3 +875,7 @@ impl HasDType for bool {
 #[cfg(test)]
 #[path = "test/unit/math_dtype.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "test/unit/device_spec.rs"]
+mod device_spec_tests;

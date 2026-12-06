@@ -5,7 +5,7 @@
 //! and provides tensor core configurations for hardware-accelerated matrix multiplication.
 
 use smallvec::SmallVec;
-use svod_dtype::{AmdArch, CudaArch, DType, MetalFamily, ScalarDType};
+use svod_dtype::{AmdArch, AscendArch, CudaArch, DType, MetalFamily, ScalarDType};
 use svod_ir::{RendererDevice, RendererOps, TypedPatternMatcher};
 
 /// Tensor core optimization operation.
@@ -207,20 +207,22 @@ impl std::fmt::Debug for Renderer {
 }
 
 impl Renderer {
-    /// Lanes a block's threads are issued in: 64 on AMD CDNA, 32 everywhere
-    /// else (CUDA warps, Metal SIMD-groups, RDNA wave32). A block whose size
-    /// is not a multiple leaves its last wave partly idle.
+    /// Lanes a block's threads are issued in: 64 on AMD CDNA, 32 on the SIMT
+    /// GPU targets (CUDA warps, Metal SIMD-groups, RDNA wave32), and one on
+    /// Ascend's block-level SPMD launch.
     pub fn wave_size(&self) -> usize {
         match self.device {
             RendererDevice::AmdCdna3 | RendererDevice::AmdCdna4 => 64,
+            RendererDevice::Ascend910B => 1,
             _ => 32,
         }
     }
 
     /// Bytes one vector global access may move on this target: 16 on the LLVM GPU
     /// targets, whose `<8 x half>` load is one `global_load_dwordx4` /
-    /// `ld.global.v4.b32`; 8 for a 16-bit type elsewhere, where the source
-    /// languages stop at four lanes. Read by the late memory coalescing.
+    /// `ld.global.v4.b32`; 8 for a 16-bit type on the C/Metal-style targets,
+    /// where the source languages stop at four lanes. Ascend's initial profile
+    /// is scalar-only and reports 1. Read by the late memory coalescing.
     pub fn access_bytes(&self) -> usize {
         match self.device {
             RendererDevice::AmdRdna3
@@ -230,6 +232,7 @@ impl Renderer {
             | RendererDevice::CudaSm75
             | RendererDevice::CudaSm80
             | RendererDevice::CudaSm89 => 16,
+            RendererDevice::Ascend910B => 1,
             RendererDevice::Cpu | RendererDevice::Metal | RendererDevice::IntelXe | RendererDevice::WebGpu => 8,
         }
     }
@@ -253,6 +256,7 @@ impl Renderer {
                 TcTilePolicy::LaneBudget { accum_max: 128 }
             }
             RendererDevice::AmdRdna4 => TcTilePolicy::LaneBudget { accum_max: RDNA4_LANE_ACCUM_MAX },
+            RendererDevice::Ascend910B => TcTilePolicy::FixedStep,
             _ => TcTilePolicy::FixedStep,
         }
     }
@@ -288,6 +292,11 @@ impl Renderer {
     }
 
     fn webgpu_dtypes() -> std::collections::HashSet<ScalarDType> {
+        use ScalarDType::*;
+        Self::dtype_set(&[Bool, Int8, UInt8, Int16, UInt16, Int32, UInt32, Float32])
+    }
+
+    fn ascend_dtypes() -> std::collections::HashSet<ScalarDType> {
         use ScalarDType::*;
         Self::dtype_set(&[Bool, Int8, UInt8, Int16, UInt16, Int32, UInt32, Float32])
     }
@@ -451,6 +460,45 @@ impl Renderer {
         }
     }
 
+    /// Create a scalar-only Ascend 910B renderer with a one-dimensional SPMD
+    /// launch. CANN exposes `numBlocks`, `block_idx` and `block_num`; there are
+    /// no CUDA/Metal-style local thread axes in this profile.
+    pub fn ascend_910b() -> Self {
+        Self {
+            device: RendererDevice::Ascend910B,
+            target: None,
+            has_local: false,
+            has_shared: false,
+            has_threads: false,
+            shared_max: 0,
+            // Older CANN documentation limits logical `numBlocks` to
+            // 1..=65535; use that conservative cross-version ceiling rather
+            // than the width of the C API field.
+            global_max: Some(vec![65_535]),
+            global_prod_max: None,
+            local_max: None,
+            upcast_max: 1,
+            buffer_max: None,
+            tensor_cores: vec![],
+            supports_float4: false,
+            extra_matcher: None,
+            decomposition_matcher: None,
+            renderer_ops: None,
+            supported_dtypes: Self::ascend_dtypes(),
+            decomposition_profile: "none",
+            extra_profile: "none",
+        }
+    }
+
+    /// Select the optimizer profile for an opened Ascend SoC.
+    pub fn for_ascend_arch(arch: AscendArch) -> Self {
+        let mut renderer = match arch {
+            AscendArch::Ascend910B => Self::ascend_910b(),
+        };
+        renderer.target = Some(arch.to_string());
+        renderer
+    }
+
     /// The Metal profile for a concrete GPU family: `simdgroup_matrix` tensor
     /// cores exist from Apple7 (M1) on, so Intel-Mac GPUs (`Mac2`) and older
     /// Apple GPUs run without them.
@@ -602,6 +650,7 @@ impl Renderer {
         match self.device {
             RendererDevice::CudaSm75 | RendererDevice::CudaSm80 | RendererDevice::CudaSm89 => Some([1024, 1024, 64]),
             RendererDevice::WebGpu => Some([256, 256, 64]),
+            RendererDevice::Ascend910B => None,
             _ => None,
         }
     }
@@ -704,6 +753,7 @@ impl Renderer {
                 RendererDevice::CudaSm75 | RendererDevice::CudaSm80 | RendererDevice::CudaSm89 => {
                     "nvptx-decomposition-v1"
                 }
+                RendererDevice::Ascend910B => "ascend-decomposition-v1",
                 _ => "backend-decomposition-v1",
             }
         } else {
@@ -717,6 +767,7 @@ impl Renderer {
                 | RendererDevice::AmdCdna3
                 | RendererDevice::AmdCdna4 => "llvm-amd-fp8-extra-v1",
                 RendererDevice::CudaSm75 | RendererDevice::CudaSm80 | RendererDevice::CudaSm89 => "llvm-nvptx-extra-v1",
+                RendererDevice::Ascend910B => "ascend-extra-v1",
                 _ => "backend-extra-v1",
             }
         } else {
