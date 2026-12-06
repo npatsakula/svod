@@ -158,6 +158,42 @@ fn long_arithmetic_word_split_matches_native_at_boundaries(a: u64, b: u64) {
         assert_long_arithmetic(a, b, from);
     }
 }
+/// Every wide comparison consumes both words, including the inclusive and
+/// reversed forms used by the gated-load span check. The probes distinguish a
+/// full comparison from one that truncates `2^32 + k` onto `k`.
+#[test_case(ScalarDType::Int64)]
+#[test_case(ScalarDType::UInt64)]
+fn long_comparisons_match_native_at_word_boundaries(from: ScalarDType) {
+    let values = [0, 3, u32::MAX as u64, 1 << 32, (1 << 32) + 3, i64::MAX as u64, (i64::MAX as u64) + 1, u64::MAX];
+    for a in values {
+        for b in values {
+            let (a, b) = (long_const(from, a), long_const(from, b));
+            let (a_value, b_value) = match (a.op(), b.op()) {
+                (Op::Const(a), Op::Const(b)) => (a.0, b.0),
+                _ => unreachable!(),
+            };
+            for op in [BinaryOp::Lt, BinaryOp::Le, BinaryOp::Eq, BinaryOp::Ne, BinaryOp::Gt, BinaryOp::Ge] {
+                let comparison = UOp::new(Op::Binary(op, a.clone(), b.clone()), DType::Bool);
+                let decomposed = graph_rewrite_bottom_up(&pm_long_decomp(), comparison, &mut ());
+                assert_eq!(decomposed.dtype(), DType::Bool);
+                assert!(
+                    !decomposed
+                        .toposort()
+                        .iter()
+                        .any(|node| { matches!(node.dtype().base(), ScalarDType::Int64 | ScalarDType::UInt64) }),
+                    "a wide node survived {from:?} {op:?}:\n{}",
+                    decomposed.tree()
+                );
+                assert_eq!(
+                    fold(&decomposed, &mut HashMap::new()),
+                    eval_binary_op_typed(op, a_value, b_value, ScalarDType::Bool).expect("native comparison"),
+                    "{from:?} {op:?}"
+                );
+            }
+        }
+    }
+}
+
 fn long_bin(from: ScalarDType, op: BinaryOp, a: u64, b: u64) -> Arc<UOp> {
     UOp::new(Op::Binary(op, long_const(from, a), long_const(from, b)), DType::Scalar(from))
 }

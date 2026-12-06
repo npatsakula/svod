@@ -540,6 +540,32 @@ fn a_full_range_64_bit_index_reads_only_its_step(span: Span, dtype: DType, form:
     }
 }
 
+/// Ascend can render wide index arithmetic but not wide storage. Its dtype
+/// emulation must not split the raw-index span gate into ill-typed Bool words.
+#[test_case(DType::Int64)]
+#[test_case(DType::UInt64)]
+fn ascend_wide_index_span_gate_survives_dtype_decomposition(dtype: DType) {
+    let (range, outer) = (reduce_range(END, 0), UOp::range_const(4, 1));
+    let idx = loaded_index(dtype.clone());
+    let compared = Span::Split.compared(&range, &outer, &dtype);
+    let body =
+        UOp::try_where(idx.try_cmpeq(&compared).expect("cmpeq"), range.cast(DType::Float32), zero()).expect("gate");
+    let folded = reduce_load_collapse(&body, &[range]).expect("wide index span collapse");
+    let renderer = crate::optimizer::Renderer::ascend_910b();
+    assert!(!renderer.supports_storage_dtype(svod_dtype::ScalarDType::Int64));
+    assert!(!renderer.supports_storage_dtype(svod_dtype::ScalarDType::UInt64));
+    let decomposed = crate::optimizer::apply_dtype_decomps(UOp::sink(vec![folded]), renderer);
+    assert!(
+        !decomposed.toposort().iter().any(|node| {
+            matches!(node.dtype().base(), svod_dtype::ScalarDType::Int64 | svod_dtype::ScalarDType::UInt64)
+        }),
+        "a wide node survived Ascend storage emulation:\n{}",
+        decomposed.tree()
+    );
+    crate::spec::type_verify(&decomposed, &crate::spec::spec_tensor())
+        .unwrap_or_else(|error| panic!("{error}:\n{}", decomposed.tree()));
+}
+
 /// A range that may be empty has no last step: read off `r := end - 1`, the span
 /// of `i32(r) + w` at `end = 0` wraps below `i32::MIN` onto everything. Wherever
 /// the body folds, an empty range reads nothing and wraps nowhere.

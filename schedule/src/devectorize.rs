@@ -880,21 +880,39 @@ fn decompose_long_node(x: &Arc<UOp>) -> Option<Arc<UOp>> {
     }
 
     // Comparisons consume both words but produce one bool.
-    if let Op::Binary(op @ (Lt | Eq | Ne), a, b) = x.op()
+    if let Op::Binary(op @ (Lt | Le | Eq | Ne | Gt | Ge), a, b) = x.op()
         && long_word_dtype(a.dtype().base()).is_some()
     {
         let from = a.dtype().base();
-        let (a0, a1) = (long_part(a, 0, from), long_part(a, 1, from));
-        let (b0, b1) = (long_part(b, 0, from), long_part(b, 1, from));
+        // Word-width bitcasts keep the generated comparisons from being split again.
+        let word = DType::Scalar(long_word_dtype(from)?);
+        let a = (long_part(a, 0, from).bitcast(word.clone()), long_part(a, 1, from).bitcast(word.clone()));
+        let b = (long_part(b, 0, from).bitcast(word.clone()), long_part(b, 1, from).bitcast(word));
+        let less = |a: &(Arc<UOp>, Arc<UOp>), b: &(Arc<UOp>, Arc<UOp>)| {
+            let high_lt = long_bin(Lt, a.1.clone(), b.1.clone(), DType::Bool);
+            let high_eq = long_bin(Eq, a.1.clone(), b.1.clone(), DType::Bool);
+            let low_lt =
+                long_bin(Lt, a.0.clone().bitcast(DType::UInt32), b.0.clone().bitcast(DType::UInt32), DType::Bool);
+            long_bin(Or, high_lt, long_bin(And, high_eq, low_lt, DType::Bool), DType::Bool)
+        };
+        let not = |value| UOp::new(Op::Unary(svod_ir::UnaryOp::Not, value), DType::Bool);
         return Some(match op {
-            Eq => long_bin(And, long_bin(Eq, a0, b0, DType::Bool), long_bin(Eq, a1, b1, DType::Bool), DType::Bool),
-            Ne => long_bin(Or, long_bin(Ne, a0, b0, DType::Bool), long_bin(Ne, a1, b1, DType::Bool), DType::Bool),
-            Lt => {
-                let high_lt = long_bin(Lt, a1.clone(), b1.clone(), DType::Bool);
-                let high_eq = long_bin(Eq, a1, b1, DType::Bool);
-                let low_lt = long_bin(Lt, a0.bitcast(DType::UInt32), b0.bitcast(DType::UInt32), DType::Bool);
-                long_bin(Or, high_lt, long_bin(And, high_eq, low_lt, DType::Bool), DType::Bool)
-            }
+            Eq => long_bin(
+                And,
+                long_bin(Eq, a.0.clone(), b.0.clone(), DType::Bool),
+                long_bin(Eq, a.1.clone(), b.1.clone(), DType::Bool),
+                DType::Bool,
+            ),
+            Ne => long_bin(
+                Or,
+                long_bin(Ne, a.0.clone(), b.0.clone(), DType::Bool),
+                long_bin(Ne, a.1.clone(), b.1.clone(), DType::Bool),
+                DType::Bool,
+            ),
+            Lt => less(&a, &b),
+            Le => not(less(&b, &a)),
+            Gt => less(&b, &a),
+            Ge => not(less(&a, &b)),
             _ => unreachable!(),
         });
     }
@@ -1187,7 +1205,7 @@ pub fn pm_long_decomp() -> crate::TypedPatternMatcher {
         x @ Cast { src, dtype } => { let _ = (src, dtype); decompose_long_node(x) },
         x @ BitCast { src, dtype } => { let _ = (src, dtype); decompose_long_node(x) },
         for op in unary [Neg] { x @ op(_) => decompose_long_node(x), }
-        for op in binary [Add, Sub, Mul, CDiv, CMod, Max, Lt, Eq, Ne, And, Or, Xor, Shl, Shr] {
+        for op in binary [Add, Sub, Mul, CDiv, CMod, Max, Lt, Le, Eq, Ne, Gt, Ge, And, Or, Xor, Shl, Shr] {
             x @ op(_, _) => decompose_long_node(x),
         }
         x @ Where(_, _, _) => decompose_long_node(x),
