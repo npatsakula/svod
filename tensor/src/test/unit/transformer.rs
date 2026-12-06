@@ -15,14 +15,14 @@ crate::codegen_tests! {
         let x = Tensor::from_ndarray(&array![[1.0f32, 2.0, 3.0, 4.0]]);
         let result = x.rms_norm(-1, 1e-5).unwrap();
         result.realize_with(&config).unwrap();
-        let view = result.array_view::<f32>().unwrap();
-        assert_eq!(view.shape(), &[1, 4]);
+        let view = result.as_vec::<f32>().unwrap();
+        assert_eq!(result.dims().unwrap(), [1, 4]);
 
         // Manual: mean([1,4,9,16]) = 7.5, rsqrt(7.5 + 1e-5) ≈ 0.36514837
         let rms_inv = 1.0 / (7.5f32 + 1e-5).sqrt();
         for i in 0..4 {
             let expected = (i + 1) as f32 * rms_inv;
-            assert!((view[[0, i]] - expected).abs() < 1e-4, "rms_norm[{i}]: got {}, expected {}", view[[0, i]], expected);
+            assert!((view[i] - expected).abs() < 1e-4, "rms_norm[{i}]: got {}, expected {}", view[i], expected);
         }
     }
 
@@ -31,17 +31,17 @@ crate::codegen_tests! {
         let x = Tensor::from_ndarray(&array![[1.0f32, 2.0, 3.0], [4.0, 5.0, 6.0]]);
         let result = x.rms_norm(-1, 1e-5).unwrap();
         result.realize_with(&config).unwrap();
-        let view = result.array_view::<f32>().unwrap();
-        assert_eq!(view.shape(), &[2, 3]);
+        let view = result.as_vec::<f32>().unwrap();
+        assert_eq!(result.dims().unwrap(), [2, 3]);
 
         // Row 0: mean([1,4,9]) = 14/3, rsqrt(14/3 + 1e-5) ≈ 0.4629
         let rms0 = 1.0 / (14.0f32 / 3.0 + 1e-5).sqrt();
-        assert!((view[[0, 0]] - 1.0 * rms0).abs() < 1e-4);
-        assert!((view[[0, 1]] - 2.0 * rms0).abs() < 1e-4);
+        assert!((view[0] - 1.0 * rms0).abs() < 1e-4);
+        assert!((view[1] - 2.0 * rms0).abs() < 1e-4);
 
         // Row 1: mean([16,25,36]) = 77/3, rsqrt(77/3 + 1e-5)
         let rms1 = 1.0 / (77.0f32 / 3.0 + 1e-5).sqrt();
-        assert!((view[[1, 0]] - 4.0 * rms1).abs() < 1e-4);
+        assert!((view[3] - 4.0 * rms1).abs() < 1e-4);
     }
 
     // =========================================================================
@@ -56,14 +56,14 @@ crate::codegen_tests! {
         let indices = Tensor::from_slice([2i32, 0]);
         let result = weight.embedding(&indices).unwrap();
         result.realize_with(&config).unwrap();
-        let view = result.array_view::<f32>().unwrap();
-        assert_eq!(view.shape(), &[2, 4]);
+        let view = result.as_vec::<f32>().unwrap();
+        assert_eq!(result.dims().unwrap(), [2, 4]);
         // Row 0 = weight[2] = [8, 9, 10, 11]
-        assert_eq!(view[[0, 0]], 8.0);
-        assert_eq!(view[[0, 3]], 11.0);
+        assert_eq!(view[0], 8.0);
+        assert_eq!(view[3], 11.0);
         // Row 1 = weight[0] = [0, 1, 2, 3]
-        assert_eq!(view[[1, 0]], 0.0);
-        assert_eq!(view[[1, 3]], 3.0);
+        assert_eq!(view[4], 0.0);
+        assert_eq!(view[7], 3.0);
     }
 
     fn test_embedding_2d_indices(config) {
@@ -73,16 +73,16 @@ crate::codegen_tests! {
         let indices = Tensor::from_ndarray(&array![[0i32, 1, 2], [3, 2, 1]]);
         let result = weight.embedding(&indices).unwrap();
         result.realize_with(&config).unwrap();
-        let view = result.array_view::<f32>().unwrap();
-        assert_eq!(view.shape(), &[2, 3, 2]);
+        let view = result.as_vec::<f32>().unwrap();
+        assert_eq!(result.dims().unwrap(), [2, 3, 2]);
         // [0,0] = weight[0] = [0, 1]
-        assert_eq!(view[[0, 0, 0]], 0.0);
-        assert_eq!(view[[0, 0, 1]], 1.0);
+        assert_eq!(view[0], 0.0);
+        assert_eq!(view[1], 1.0);
         // [0,2] = weight[2] = [4, 5]
-        assert_eq!(view[[0, 2, 0]], 4.0);
+        assert_eq!(view[4], 4.0);
         // [1,0] = weight[3] = [6, 7]
-        assert_eq!(view[[1, 0, 0]], 6.0);
-        assert_eq!(view[[1, 0, 1]], 7.0);
+        assert_eq!(view[6], 6.0);
+        assert_eq!(view[7], 7.0);
     }
 
     fn test_embedding_i64_indices(config) {
@@ -91,9 +91,8 @@ crate::codegen_tests! {
         let indices = Tensor::from_ndarray(&array![[3i64, 0], [1, 3]]);
         let result = weight.embedding(&indices).unwrap();
         result.realize_with(&config).unwrap();
-        let view = result.array_view::<f32>().unwrap();
-        assert_eq!(view.shape(), &[2, 2, 2]);
-        let rows: Vec<f32> = view.view().unwrap().iter().copied().collect();
+        assert_eq!(result.dims().unwrap(), [2, 2, 2]);
+        let rows = result.as_vec::<f32>().unwrap();
         assert_eq!(rows, [6.0, 7.0, 0.0, 1.0, 2.0, 3.0, 6.0, 7.0]);
     }
 
@@ -109,8 +108,7 @@ crate::codegen_tests! {
 
         let result = q.scaled_dot_product_attention().key(&k).value(&v).call().unwrap();
         result.realize_with(&config).unwrap();
-        let view = result.array_view::<f32>().unwrap();
-        assert_eq!(view.shape(), &[1, 1, 2, 2]);
+        assert_eq!(result.dims().unwrap(), [1, 1, 2, 2]);
         // With identity-like Q=K, attention should weight both rows
     }
 
@@ -122,11 +120,11 @@ crate::codegen_tests! {
 
         let result = q.scaled_dot_product_attention().key(&k).value(&v).is_causal(true).call().unwrap();
         result.realize_with(&config).unwrap();
-        let view = result.array_view::<f32>().unwrap();
-        assert_eq!(view.shape(), &[1, 1, 3, 2]);
+        let view = result.as_vec::<f32>().unwrap();
+        assert_eq!(result.dims().unwrap(), [1, 1, 3, 2]);
         // Position 0 can only attend to position 0 -> output[0] = V[0] = [1, 0]
-        assert!((view[[0, 0, 0, 0]] - 1.0).abs() < 1e-4);
-        assert!((view[[0, 0, 0, 1]] - 0.0).abs() < 1e-4);
+        assert!((view[0] - 1.0).abs() < 1e-4);
+        assert!((view[1] - 0.0).abs() < 1e-4);
     }
 
     fn test_sdpa_softcap(config) {
@@ -161,10 +159,10 @@ crate::codegen_tests! {
             .call()
             .unwrap();
         result.realize_with(&config).unwrap();
-        let view = result.array_view::<f32>().unwrap();
-        assert_eq!(view[[0, 0, 0, 0]], 1.0, "query 0 must see only V[0]");
+        let view = result.as_vec::<f32>().unwrap();
+        assert_eq!(view[0], 1.0, "query 0 must see only V[0]");
         // Query 1 attends to both keys equally: (1 + 100) / 2.
-        assert!((view[[0, 0, 1, 0]] - 50.5).abs() < 1e-3);
+        assert!((view[1] - 50.5).abs() < 1e-3);
     }
 
     fn test_sdpa_float16_scores_stay_in_float32(config) {
@@ -203,10 +201,10 @@ crate::codegen_tests! {
             .call()
             .unwrap();
         result.realize_with(&config).unwrap();
-        let view = result.array_view::<f32>().unwrap();
-        assert_eq!(view.shape(), &[1, 1, 1, 2]);
-        assert!((view[[0, 0, 0, 0]] - 1.0).abs() < 1e-4);
-        assert!((view[[0, 0, 0, 1]] - 10.0).abs() < 1e-4);
+        let view = result.as_vec::<f32>().unwrap();
+        assert_eq!(result.dims().unwrap(), [1, 1, 1, 2]);
+        assert!((view[0] - 1.0).abs() < 1e-4);
+        assert!((view[1] - 10.0).abs() < 1e-4);
     }
 
     fn test_sdpa_bool_mask_all_masked_row_finite(config) {
@@ -293,13 +291,13 @@ crate::codegen_tests! {
             .call()
             .unwrap();
         result.realize_with(&config).unwrap();
-        let view = result.array_view::<f32>().unwrap();
-        assert_eq!(view.shape(), &[1, 1, 4, 1]);
+        let view = result.as_vec::<f32>().unwrap();
+        assert_eq!(result.dims().unwrap(), [1, 1, 4, 1]);
         // Self-only attention: output[q] = v[q].
-        assert!((view[[0, 0, 0, 0]] - 0.0).abs() < 1e-4, "q0 leaked far key: {}", view[[0, 0, 0, 0]]);
-        assert!((view[[0, 0, 1, 0]] - 10.0).abs() < 1e-4);
-        assert!((view[[0, 0, 2, 0]] - 20.0).abs() < 1e-4);
-        assert!((view[[0, 0, 3, 0]] - 30.0).abs() < 1e-4);
+        assert!((view[0] - 0.0).abs() < 1e-4, "q0 leaked far key: {}", view[0]);
+        assert!((view[1] - 10.0).abs() < 1e-4);
+        assert!((view[2] - 20.0).abs() < 1e-4);
+        assert!((view[3] - 30.0).abs() < 1e-4);
     }
 
     fn test_sdpa_window_band_attends_neighbors(config) {
@@ -319,13 +317,13 @@ crate::codegen_tests! {
             .call()
             .unwrap();
         result.realize_with(&config).unwrap();
-        let view = result.array_view::<f32>().unwrap();
+        let view = result.as_vec::<f32>().unwrap();
         // q0: keys {0,1} → (0+10)/2 = 5
-        assert!((view[[0, 0, 0, 0]] - 5.0).abs() < 1e-4, "q0: {}", view[[0, 0, 0, 0]]);
+        assert!((view[0] - 5.0).abs() < 1e-4, "q0: {}", view[0]);
         // q1: keys {0,1,2} → (0+10+20)/3 = 10
-        assert!((view[[0, 0, 1, 0]] - 10.0).abs() < 1e-4, "q1: {}", view[[0, 0, 1, 0]]);
+        assert!((view[1] - 10.0).abs() < 1e-4, "q1: {}", view[1]);
         // q3: keys {2,3} → (20+30)/2 = 25
-        assert!((view[[0, 0, 3, 0]] - 25.0).abs() < 1e-4, "q3: {}", view[[0, 0, 3, 0]]);
+        assert!((view[3] - 25.0).abs() < 1e-4, "q3: {}", view[3]);
     }
 
     fn test_sdpa_window_intersects_bool_mask(config) {
@@ -350,11 +348,11 @@ crate::codegen_tests! {
             .call()
             .unwrap();
         result.realize_with(&config).unwrap();
-        let view = result.array_view::<f32>().unwrap();
+        let view = result.as_vec::<f32>().unwrap();
         // q0: window {0,1} ∩ mask-keep {0} = {0} → v[0] = 0.
-        assert!((view[[0, 0, 0, 0]] - 0.0).abs() < 1e-4, "q0 intersect: {}", view[[0, 0, 0, 0]]);
+        assert!((view[0] - 0.0).abs() < 1e-4, "q0 intersect: {}", view[0]);
         // q1: window {1,2} ∩ mask-keep {0,1} = {1} → v[1] = 10.
-        assert!((view[[0, 0, 1, 0]] - 10.0).abs() < 1e-4, "q1 intersect: {}", view[[0, 0, 1, 0]]);
+        assert!((view[1] - 10.0).abs() < 1e-4, "q1 intersect: {}", view[1]);
     }
 
     // =========================================================================
@@ -370,8 +368,8 @@ crate::codegen_tests! {
 
         let result = x.apply_rotary_emb(&cos, &sin, false).unwrap();
         result.realize_with(&config).unwrap();
-        let view = result.array_view::<f32>().unwrap();
-        assert_eq!(view.shape(), &[1, 1, 4]);
+        let view = result.as_vec::<f32>().unwrap();
+        assert_eq!(result.dims().unwrap(), [1, 1, 4]);
         // With cos=[1,0], sin=[0,0]:
         // real = x1*cos - x2*sin = [1*1 - 3*0, 2*0 - 4*0] = [1, 0]
         // imag = x1*sin + x2*cos = [1*0 + 3*1, 2*0 + 4*0] = [3, 0]
@@ -380,10 +378,10 @@ crate::codegen_tests! {
         // real = [1*1 - 3*0, 2*0 - 4*0] = [1, 0]
         // imag = [1*0 + 3*1, 2*0 + 4*0] = [3, 0]
         // cat = [1, 0, 3, 0]
-        assert!((view[[0, 0, 0]] - 1.0).abs() < 1e-5);
-        assert!((view[[0, 0, 1]] - 0.0).abs() < 1e-5);
-        assert!((view[[0, 0, 2]] - 3.0).abs() < 1e-5);
-        assert!((view[[0, 0, 3]] - 0.0).abs() < 1e-5);
+        assert!((view[0] - 1.0).abs() < 1e-5);
+        assert!((view[1] - 0.0).abs() < 1e-5);
+        assert!((view[2] - 3.0).abs() < 1e-5);
+        assert!((view[3] - 0.0).abs() < 1e-5);
     }
 
     fn test_rotary_emb_interleaved(config) {
@@ -395,16 +393,16 @@ crate::codegen_tests! {
 
         let result = x.apply_rotary_emb(&cos, &sin, true).unwrap();
         result.realize_with(&config).unwrap();
-        let view = result.array_view::<f32>().unwrap();
-        assert_eq!(view.shape(), &[1, 1, 4]);
+        let view = result.as_vec::<f32>().unwrap();
+        assert_eq!(result.dims().unwrap(), [1, 1, 4]);
         // Interleaved: x1 = [1, 3] (even), x2 = [2, 4] (odd)
         // real = x1*cos - x2*sin = [1, 3]
         // imag = x1*sin + x2*cos = [2, 4]
         // stack on last dim -> [[1,2], [3,4]] -> flatten -> [1, 2, 3, 4]
-        assert!((view[[0, 0, 0]] - 1.0).abs() < 1e-5);
-        assert!((view[[0, 0, 1]] - 2.0).abs() < 1e-5);
-        assert!((view[[0, 0, 2]] - 3.0).abs() < 1e-5);
-        assert!((view[[0, 0, 3]] - 4.0).abs() < 1e-5);
+        assert!((view[0] - 1.0).abs() < 1e-5);
+        assert!((view[1] - 2.0).abs() < 1e-5);
+        assert!((view[2] - 3.0).abs() < 1e-5);
+        assert!((view[3] - 4.0).abs() < 1e-5);
     }
 
     fn test_rotary_emb_rotation(config) {
@@ -415,15 +413,15 @@ crate::codegen_tests! {
 
         let result = x.apply_rotary_emb(&cos, &sin, false).unwrap();
         result.realize_with(&config).unwrap();
-        let view = result.array_view::<f32>().unwrap();
+        let view = result.as_vec::<f32>().unwrap();
         // x1 = [1, 0], x2 = [0, 1]
         // real = x1*cos - x2*sin = [0-0, 0-1] = [0, -1]
         // imag = x1*sin + x2*cos = [1+0, 0+0] = [1, 0]
         // cat = [0, -1, 1, 0]
-        assert!((view[[0, 0, 0]] - 0.0).abs() < 1e-5);
-        assert!((view[[0, 0, 1]] - (-1.0)).abs() < 1e-5);
-        assert!((view[[0, 0, 2]] - 1.0).abs() < 1e-5);
-        assert!((view[[0, 0, 3]] - 0.0).abs() < 1e-5);
+        assert!((view[0] - 0.0).abs() < 1e-5);
+        assert!((view[1] - (-1.0)).abs() < 1e-5);
+        assert!((view[2] - 1.0).abs() < 1e-5);
+        assert!((view[3] - 0.0).abs() < 1e-5);
     }
 }
 

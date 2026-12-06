@@ -134,13 +134,7 @@ crate::codegen_tests! {
         let sorted = sorted;
         sorted.realize_with(&config).unwrap();
         assert_eq!(get_shape(&sorted), vec![2, 3]);
-        let view = sorted.array_view::<f32>().unwrap();
-        assert_eq!(view[[0, 0]], 1.0);
-        assert_eq!(view[[0, 1]], 2.0);
-        assert_eq!(view[[0, 2]], 3.0);
-        assert_eq!(view[[1, 0]], 4.0);
-        assert_eq!(view[[1, 1]], 5.0);
-        assert_eq!(view[[1, 2]], 6.0);
+        assert_eq!(sorted.as_vec::<f32>().unwrap(), [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
     }
 
     #[proptest_config(ProptestConfig::with_cases(20))]
