@@ -189,6 +189,22 @@ pub enum Error {
     #[snafu(display("no CUDA GPU available: {reason}"))]
     NoCudaGpu { reason: String },
 
+    /// No supported Ascend NPU, or the selected device index is out of range.
+    #[snafu(display("no Ascend NPU available: {reason}"))]
+    NoAscendDevice { reason: String },
+
+    /// CANN runtime API call failure.
+    #[snafu(display("Ascend CANN {call} failed with aclError {code}"))]
+    AscendRuntime { call: &'static str, code: i32 },
+
+    /// Ascend device allocation failure.
+    #[snafu(display("Ascend allocation of {size} bytes failed: {reason}"))]
+    AscendAllocFailed { size: usize, reason: String },
+
+    /// A custom Ascend kernel image or entry point is invalid.
+    #[snafu(display("Ascend kernel {kernel:?} could not be loaded: {reason}"))]
+    AscendProgram { kernel: String, reason: String },
+
     /// CUDA driver API call failure, described by the driver itself.
     #[snafu(display("CUDA {call} failed: {name} ({code}): {message}"))]
     CudaDriver { call: &'static str, code: i32, name: String, message: String },
@@ -286,6 +302,6 @@ impl Error {
     /// as is — releasing the pool for a poisoned context would only quarantine
     /// every block it held.
     pub fn is_out_of_memory(&self) -> bool {
-        matches!(self, Error::AmdAllocFailed { .. } | Error::CudaAllocFailed { .. })
+        matches!(self, Error::AmdAllocFailed { .. } | Error::CudaAllocFailed { .. } | Error::AscendAllocFailed { .. })
     }
 }

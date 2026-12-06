@@ -614,6 +614,30 @@ pub fn validate_abi_descriptors(
     expected_buf_count: usize,
     expected_var_names: &[String],
 ) -> Result<()> {
+    validate_abi_descriptors_impl(abi, expected_buf_count, expected_var_names, false)
+}
+
+/// Validate an ABI for a target whose final scalar PARAMs retain native widths.
+pub fn validate_abi_descriptors_for_device(
+    abi: &[AbiParamDescriptor],
+    expected_buf_count: usize,
+    expected_var_names: &[String],
+    device: &DeviceSpec,
+) -> Result<()> {
+    validate_abi_descriptors_impl(
+        abi,
+        expected_buf_count,
+        expected_var_names,
+        matches!(device, DeviceSpec::Ascend { .. }),
+    )
+}
+
+fn validate_abi_descriptors_impl(
+    abi: &[AbiParamDescriptor],
+    expected_buf_count: usize,
+    expected_var_names: &[String],
+    native_scalars: bool,
+) -> Result<()> {
     let mut previous_slot = None;
     let mut buf_count = 0usize;
     let mut var_names = Vec::new();
@@ -668,7 +692,23 @@ pub fn validate_abi_descriptors(
                 buf_count += 1;
             }
             AbiParamKind::Scalar => {
-                if descriptor.dtype != DType::Int32 {
+                let native = matches!(
+                    descriptor.dtype,
+                    DType::Scalar(
+                        ScalarDType::Bool
+                            | ScalarDType::Int8
+                            | ScalarDType::UInt8
+                            | ScalarDType::Int16
+                            | ScalarDType::UInt16
+                            | ScalarDType::Int32
+                            | ScalarDType::UInt32
+                            | ScalarDType::Int64
+                            | ScalarDType::UInt64
+                            | ScalarDType::Index
+                            | ScalarDType::Float32
+                    )
+                );
+                if descriptor.dtype != DType::Int32 && !(native_scalars && native) {
                     return Err(Error::ProgramAbiMismatch {
                         reason: format!(
                             "scalar PARAM slot {} has non-canonical final ABI dtype {:?}",
@@ -748,7 +788,7 @@ impl CompiledSpec {
             .filter(|arg| arg.is_scalar())
             .map(|arg| arg.name.clone().unwrap_or_default())
             .collect::<Vec<_>>();
-        validate_abi_descriptors(&abi, buf_count, &var_names)?;
+        validate_abi_descriptors_for_device(&abi, buf_count, &var_names, target)?;
         let spec = Self {
             name,
             src: Some(source),
@@ -790,13 +830,34 @@ impl CompiledSpec {
 
     /// Create a new CompiledSpec for AOT backends (bytecode-based).
     pub fn from_bytes(name: String, bytes: Vec<u8>, ast: Arc<UOp>, abi: Vec<AbiParamDescriptor>) -> Result<Self> {
+        Self::from_bytes_impl(name, bytes, ast, abi, false)
+    }
+
+    /// Create an AOT specification, preserving Ascend's native scalar widths.
+    pub fn from_bytes_for_device(
+        name: String,
+        bytes: Vec<u8>,
+        ast: Arc<UOp>,
+        abi: Vec<AbiParamDescriptor>,
+        device: &DeviceSpec,
+    ) -> Result<Self> {
+        Self::from_bytes_impl(name, bytes, ast, abi, matches!(device, DeviceSpec::Ascend { .. }))
+    }
+
+    fn from_bytes_impl(
+        name: String,
+        bytes: Vec<u8>,
+        ast: Arc<UOp>,
+        abi: Vec<AbiParamDescriptor>,
+        native_scalars: bool,
+    ) -> Result<Self> {
         let buf_count = abi.iter().filter(|arg| arg.is_storage()).count();
         let var_names = abi
             .iter()
             .filter(|arg| arg.is_scalar())
             .map(|arg| arg.name.clone().unwrap_or_default())
             .collect::<Vec<_>>();
-        validate_abi_descriptors(&abi, buf_count, &var_names)?;
+        validate_abi_descriptors_impl(&abi, buf_count, &var_names, native_scalars)?;
         Ok(Self {
             name,
             src: None,
@@ -1468,7 +1529,7 @@ impl ProgramSpec {
             .collect::<Result<Vec<_>>>()?;
         let vars = abi.iter().filter(|param| param.is_scalar()).cloned().collect::<Vec<_>>();
         let var_names = vars.iter().map(|param| param.name.clone().unwrap_or_default()).collect::<Vec<_>>();
-        validate_abi_descriptors(&abi, globals.len(), &var_names)?;
+        validate_abi_descriptors_for_device(&abi, globals.len(), &var_names, &info.target)?;
         let expected = svod_ir::ProgramInfo::from_sink(sink, info.target.clone());
         if info.vars.len() != expected.vars.len()
             || !info
@@ -1682,7 +1743,7 @@ impl ProgramSpec {
         spec.global_size = info.global_size.clone();
         spec.local_size = info.local_size.clone();
 
-        validate_abi_descriptors(&spec.abi, spec.buf_count, &spec.var_names)?;
+        validate_abi_descriptors_for_device(&spec.abi, spec.buf_count, &spec.var_names, &spec.device)?;
 
         Ok(spec)
     }

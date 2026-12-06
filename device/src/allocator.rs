@@ -125,6 +125,13 @@ pub enum RawBuffer {
         memory: crate::cuda::CudaMemory,
         device: std::sync::Arc<crate::cuda::CudaDevice>,
     },
+    /// Ascend device storage. It is never host-accessible: copies use CANN's
+    /// pinned staging buffer on the device's sole in-order stream.
+    Ascend {
+        device_ptr: u64,
+        size: usize,
+        device: std::sync::Arc<crate::ascend::AscendDevice>,
+    },
 }
 
 // SAFETY: RawBuffer access is synchronized by the scheduler at a higher level.
@@ -205,6 +212,11 @@ impl std::fmt::Debug for RawBuffer {
                 .field("size", size)
                 .field("memory", memory)
                 .finish_non_exhaustive(),
+            RawBuffer::Ascend { device_ptr, size, .. } => f
+                .debug_struct("Ascend")
+                .field("device_ptr", &format_args!("{device_ptr:#x}"))
+                .field("size", size)
+                .finish_non_exhaustive(),
         }
     }
 }
@@ -219,6 +231,7 @@ impl RawBuffer {
             RawBuffer::AmdDevice { size, .. } => *size,
             RawBuffer::Metal { size, .. } => *size,
             RawBuffer::Cuda { size, .. } => *size,
+            RawBuffer::Ascend { size, .. } => *size,
         }
     }
 
@@ -230,6 +243,7 @@ impl RawBuffer {
             RawBuffer::AmdDevice { host_ptr, .. } => host_ptr.is_some(),
             RawBuffer::Metal { .. } => true,
             RawBuffer::Cuda { host_ptr, .. } => host_ptr.is_some(),
+            RawBuffer::Ascend { .. } => false,
         }
     }
 }
@@ -253,6 +267,7 @@ pub struct BufferSpec {
     /// CPU allocator: always honored (host memory is always accessible).
     /// AMD allocator: adds a host BAR mmap (`host_ptr: Some`).
     /// Metal allocator: always honored (shared storage mode).
+    /// Ascend allocator: storage remains device-only; host access uses staged copies.
     pub cpu_access: bool,
     /// Host (GTT/userptr) memory rather than device VRAM.
     pub host: bool,
@@ -710,6 +725,10 @@ impl BufferPool {
                 device.zero(*device_ptr, (*size).max(1))?;
                 Ok(true)
             }
+            RawBuffer::Ascend { device_ptr, size, device } => {
+                device.zero(*device_ptr, (*size).max(1))?;
+                Ok(true)
+            }
         }
     }
 
@@ -723,6 +742,7 @@ impl BufferPool {
         let fenced = match &buffer {
             RawBuffer::AmdDevice { gpu_addr, device, .. } => device.core().wait_storage(*gpu_addr),
             RawBuffer::Cuda { device_ptr, device, .. } => device.wait_storage(*device_ptr),
+            RawBuffer::Ascend { device, .. } => device.synchronize(),
             _ => Ok(()),
         };
         let ready = match fenced {

@@ -1,3 +1,4 @@
+use crate::buffer::NativeDevice;
 use crate::{Buffer, BufferSpec, CpuAllocator};
 use std::sync::Arc;
 use svod_dtype::DType;
@@ -10,6 +11,16 @@ fn test_lazy_allocation() {
     assert!(!buffer.is_allocated());
     buffer.ensure_allocated().unwrap();
     assert!(buffer.is_allocated());
+}
+
+#[test]
+fn ascend_native_device_is_not_host_or_a_cpu_buffer_match() {
+    let spec = svod_dtype::DeviceSpec::Ascend { device_id: 0 };
+    let native = NativeDevice::resolve(&spec);
+    assert!(matches!(native, NativeDevice::Ascend { device_id: 0, .. }));
+
+    let buffer = Buffer::new(Arc::new(CpuAllocator), DType::Float32, vec![1], BufferSpec::default());
+    assert!(!buffer.matches_native(&native).unwrap());
 }
 
 #[test]

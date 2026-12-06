@@ -50,6 +50,7 @@ impl DeviceSpecExt for DeviceSpec {
             "METAL" => Ok(DeviceSpec::Metal { device_id: device_id()? }),
             "WEBGPU" => Ok(DeviceSpec::WebGpu),
             "AMD" | "HIP" => Ok(DeviceSpec::Amd { device_id: device_id()? }),
+            "ASCEND" => Ok(DeviceSpec::Ascend { device_id: device_id()? }),
             _ => InvalidDeviceSnafu { device: s }.fail(),
         }
     }
@@ -102,6 +103,7 @@ impl DeviceRegistry {
             DeviceSpec::Cuda { device_id } => Box::new(crate::cuda::CudaAllocator::new(*device_id)?),
             DeviceSpec::Amd { device_id, .. } => Box::new(crate::amd::AmdAllocator::new(*device_id)?),
             DeviceSpec::Metal { device_id } => Box::new(crate::metal::MetalAllocator::new(*device_id)?),
+            DeviceSpec::Ascend { device_id } => Box::new(crate::ascend::AscendAllocator::new(*device_id)?),
             DeviceSpec::WebGpu => {
                 return DeviceUnavailableSnafu { reason: "WebGPU allocator is not yet implemented" }.fail();
             }
@@ -156,6 +158,11 @@ pub fn resolve_cuda_arch(device_id: usize) -> Result<svod_dtype::CudaArch> {
 /// (cached) device; the Metal counterpart of [`resolve_amd_arch_from_topology`].
 pub fn resolve_metal_family(device_id: usize) -> Result<svod_dtype::MetalFamily> {
     Ok(crate::metal::MetalDevice::open(device_id)?.family())
+}
+
+/// The exact SoC architecture of Ascend device `device_id`, read from CANN.
+pub fn resolve_ascend_arch(device_id: usize) -> Result<svod_dtype::AscendArch> {
+    Ok(crate::ascend::AscendDevice::open(device_id)?.arch())
 }
 
 /// The bytes of memory CUDA device `device_id` holds in all, read from the

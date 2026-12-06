@@ -1,4 +1,5 @@
 mod amd;
+mod ascend;
 mod buffer;
 mod cuda;
 mod device;

@@ -1,6 +1,6 @@
 //! Device abstraction layer for tensor operations.
 //!
-//! This module provides a clean abstraction over different compute devices (CPU, AMD, CUDA, Metal, DISK)
+//! This module provides a clean abstraction over different compute devices (CPU, AMD, CUDA, Ascend, Metal, DISK)
 //! with support for:
 //! - Lazy buffer allocation
 //! - Buffer views with zero-copy slicing
@@ -31,6 +31,7 @@
 
 pub mod allocator;
 pub mod amd;
+pub mod ascend;
 pub mod buffer;
 pub mod cuda;
 pub mod device;

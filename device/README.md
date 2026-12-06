@@ -4,7 +4,8 @@ The device layer of the Svod ML compiler: buffers with lazy allocation and
 zero-copy views, per-device allocators, the `Device` / `Program` / `Graph`
 traits the runtime implements, and the hardware bindings for every backend.
 All backends are compiled on every host and opened at run time: AMD through KFD
-ioctls (Linux), NVIDIA through a runtime-loaded `libcuda.so.1`, and Apple GPUs
+ioctls (Linux), NVIDIA through a runtime-loaded `libcuda.so.1`, Ascend through
+runtime-loaded CANN (`libacl_rt.so`, then `libascendcl.so`), and Apple GPUs
 through runtime-loaded Metal frameworks. Opening a device whose hardware is
 absent returns an error instead of failing the build.
 
@@ -38,6 +39,7 @@ let vram = Buffer::allocate(amd, DType::Float32, vec![1024], BufferSpec { cpu_ac
 | `CPU` | `CpuAllocator` | 64-byte aligned host memory |
 | `AMD:N` | `AmdAllocator` | KFD: VRAM or GTT, optional host BAR mapping |
 | `CUDA:N` | `CudaAllocator` | device memory; managed or pinned host memory when host-visible |
+| `ASCEND:N` | `AscendAllocator` | device memory; explicit copies through pinned staging |
 | `METAL:N` | `MetalAllocator` | `MTLBuffer` in shared storage mode |
 | `DISK:path` | `DiskAllocator` | read-only mmap, cannot run kernels |
 

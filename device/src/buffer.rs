@@ -153,12 +153,16 @@ pub struct Buffer {
 pub enum NativeDevice {
     Host(svod_dtype::DeviceSpec),
     Amd { device_id: usize, core: OnceLock<Arc<crate::amd::AmdDeviceCore>> },
+    Ascend { device_id: usize, device: OnceLock<Arc<crate::ascend::AscendDevice>> },
 }
 
 impl NativeDevice {
     pub fn resolve(spec: &svod_dtype::DeviceSpec) -> Self {
         match spec {
             svod_dtype::DeviceSpec::Amd { device_id } => Self::Amd { device_id: *device_id, core: OnceLock::new() },
+            svod_dtype::DeviceSpec::Ascend { device_id } => {
+                Self::Ascend { device_id: *device_id, device: OnceLock::new() }
+            }
             host => Self::Host(host.clone()),
         }
     }
@@ -193,6 +197,20 @@ impl Buffer {
     pub fn matches_native(&self, expected: &NativeDevice) -> Result<bool> {
         match expected {
             NativeDevice::Host(spec) => Ok(self.device_spec() == *spec),
+            NativeDevice::Ascend { device_id, device } => {
+                self.data.ensure_allocated()?;
+                let RawBuffer::Ascend { device: owner, .. } = self.data.raw() else {
+                    return Ok(false);
+                };
+                let expected = match device.get() {
+                    Some(device) => device,
+                    None => {
+                        let opened = crate::ascend::AscendDevice::open(*device_id)?;
+                        device.get_or_init(|| opened)
+                    }
+                };
+                Ok(Arc::ptr_eq(owner, expected))
+            }
             NativeDevice::Amd { device_id, core } => {
                 self.data.ensure_allocated()?;
                 let RawBuffer::AmdDevice { device, .. } = self.data.raw() else {
@@ -396,7 +414,9 @@ impl Buffer {
             // SAFETY: the guard holds the storage's writer flag; the offset is
             // bounded by the allocation (`Buffer::view`).
             RawBuffer::Cpu { data, .. } => Ok(unsafe { (&mut *data.get()).as_mut_ptr().add(self.offset) }),
-            RawBuffer::Mmap { .. } | RawBuffer::AmdDevice { host_ptr: None, .. } => NotCpuAccessibleSnafu.fail(),
+            RawBuffer::Mmap { .. } | RawBuffer::AmdDevice { host_ptr: None, .. } | RawBuffer::Ascend { .. } => {
+                NotCpuAccessibleSnafu.fail()
+            }
             RawBuffer::Metal { contents, device, .. } => metal_host_ptr(device, *contents, self.offset),
             RawBuffer::Cuda { device_ptr, host_ptr, device, .. } => {
                 cuda_host_ptr(device, *device_ptr, *host_ptr, self.offset)
@@ -469,6 +489,7 @@ impl Buffer {
                 let base = cuda_host_ptr(device, *device_ptr, *host_ptr, self.offset)?;
                 Ok(unsafe { std::slice::from_raw_parts(base, self.size) })
             }
+            RawBuffer::Ascend { .. } => NotCpuAccessibleSnafu.fail(),
             RawBuffer::AmdDevice { host_ptr: Some(ptr), gpu_addr, device, .. } => {
                 // Async dispatch: drain before raw host access — host-pointer
                 // reads/writes aren't ordered on the GPU timeline.
@@ -541,6 +562,7 @@ impl Buffer {
                 let typed = unsafe { std::slice::from_raw_parts(bytes_ptr, count) };
                 ndarray::ArrayViewD::from_shape(ndarray::IxDyn(&self.shape), typed).context(NdarrayShapeSnafu)
             }
+            RawBuffer::Ascend { .. } => NotCpuAccessibleSnafu.fail(),
             RawBuffer::AmdDevice { host_ptr: Some(ptr), gpu_addr, device, .. } => {
                 // Async dispatch: drain before raw host access — host-pointer
                 // reads/writes aren't ordered on the GPU timeline.
@@ -606,6 +628,7 @@ impl Buffer {
                 let count = self.size / T::DTYPE.bytes();
                 Ok(unsafe { std::slice::from_raw_parts(bytes_ptr, count) })
             }
+            RawBuffer::Ascend { .. } => NotCpuAccessibleSnafu.fail(),
             _ => NotCpuAccessibleSnafu.fail(),
         }
     }
@@ -865,6 +888,7 @@ impl Buffer {
             }
             // Device pointer for the kernarg slot, as on AMD.
             RawBuffer::Cuda { device_ptr, .. } => (*device_ptr as usize + self.offset) as *mut u8,
+            RawBuffer::Ascend { device_ptr, .. } => (*device_ptr as usize + self.offset) as *mut u8,
         }
     }
 
@@ -894,6 +918,7 @@ impl Buffer {
             RawBuffer::AmdDevice { gpu_addr, .. } => *gpu_addr as usize,
             RawBuffer::Metal { contents, .. } => contents.as_ptr() as usize,
             RawBuffer::Cuda { device_ptr, .. } => *device_ptr as usize,
+            RawBuffer::Ascend { device_ptr, .. } => *device_ptr as usize,
         }
     }
 }
