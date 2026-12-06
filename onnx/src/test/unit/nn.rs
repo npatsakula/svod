@@ -28,8 +28,8 @@ svod_tensor::codegen_tests! {
         result0.realize_with(&config).unwrap();
         let dims = result0.dims().unwrap();
         assert_eq!(dims, [1, 1, 2, 2]);
-        let view = result0.array_view::<f32>().unwrap();
-        assert!((view[[0, 0, 0, 0]] - 45.0).abs() < 1e-4);
+        let view = result0.as_vec::<f32>().unwrap();
+        assert!((view[0] - 45.0).abs() < 1e-4);
     }
 
     fn test_conv_transpose(config) {
@@ -45,9 +45,9 @@ svod_tensor::codegen_tests! {
         result0.realize_with(&config).unwrap();
         let dims = result0.dims().unwrap();
         assert_eq!(dims, [1, 1, 2, 2]);
-        let view = result0.array_view::<f32>().unwrap();
-        assert!((view[[0, 0, 0, 0]] - 2.0).abs() < 1e-4);
-        assert!((view[[0, 0, 1, 1]] - 8.0).abs() < 1e-4);
+        let view = result0.as_vec::<f32>().unwrap();
+        assert!((view[0] - 2.0).abs() < 1e-4);
+        assert!((view[3] - 8.0).abs() < 1e-4);
     }
 
     fn test_average_pool(config) {
@@ -63,8 +63,8 @@ svod_tensor::codegen_tests! {
         result0.realize_with(&config).unwrap();
         let dims = result0.dims().unwrap();
         assert_eq!(dims, [1, 1, 2, 2]);
-        let view = result0.array_view::<f32>().unwrap();
-        assert!((view[[0, 0, 0, 0]] - 2.5).abs() < 1e-4);
+        let view = result0.as_vec::<f32>().unwrap();
+        assert!((view[0] - 2.5).abs() < 1e-4);
     }
 
     fn test_max_pool(config) {
@@ -81,8 +81,8 @@ svod_tensor::codegen_tests! {
         result0.realize_with(&config).unwrap();
         let dims = result0.dims().unwrap();
         assert_eq!(dims, [1, 1, 2, 2]);
-        let view = result0.array_view::<f32>().unwrap();
-        assert!((view[[0, 0, 0, 0]] - 5.0).abs() < 1e-4);
+        let view = result0.as_vec::<f32>().unwrap();
+        assert!((view[0] - 5.0).abs() < 1e-4);
     }
 
     fn test_max_pool_indices(config) {
@@ -99,8 +99,8 @@ svod_tensor::codegen_tests! {
         result1.realize_with(&config).unwrap();
         let dims = result1.dims().unwrap();
         assert_eq!(dims, [1, 1, 2, 2]);
-        let view = result1.array_view::<i64>().unwrap();
-        assert_eq!(view[[0, 0, 0, 0]], 5);
+        let view = result1.as_vec::<i64>().unwrap();
+        assert_eq!(view[0], 5);
     }
 
     fn test_global_average_pool(config) {
@@ -114,9 +114,9 @@ svod_tensor::codegen_tests! {
         result0.realize_with(&config).unwrap();
         let dims = result0.dims().unwrap();
         assert_eq!(dims, [1, 2, 1, 1]);
-        let view = result0.array_view::<f32>().unwrap();
-        assert!((view[[0, 0, 0, 0]] - 4.0).abs() < 1e-4);
-        assert!((view[[0, 1, 0, 0]] - 13.0).abs() < 1e-4);
+        let view = result0.as_vec::<f32>().unwrap();
+        assert!((view[0] - 4.0).abs() < 1e-4);
+        assert!((view[1] - 13.0).abs() < 1e-4);
     }
 
     fn test_global_max_pool(config) {
@@ -130,9 +130,9 @@ svod_tensor::codegen_tests! {
         result0.realize_with(&config).unwrap();
         let dims = result0.dims().unwrap();
         assert_eq!(dims, [1, 2, 1, 1]);
-        let view = result0.array_view::<f32>().unwrap();
-        assert!((view[[0, 0, 0, 0]] - 8.0).abs() < 1e-4);
-        assert!((view[[0, 1, 0, 0]] - 17.0).abs() < 1e-4);
+        let view = result0.as_vec::<f32>().unwrap();
+        assert!((view[0] - 8.0).abs() < 1e-4);
+        assert!((view[1] - 17.0).abs() < 1e-4);
     }
 
     fn test_layer_norm(config) {
@@ -150,9 +150,9 @@ svod_tensor::codegen_tests! {
         result0.realize_with(&config).unwrap();
         let dims = result0.dims().unwrap();
         assert_eq!(dims, [2, 4]);
-        let view = result0.array_view::<f32>().unwrap();
+        let view = result0.as_vec::<f32>().unwrap();
         for row in 0..2 {
-            let row_data: Vec<f32> = (0..4).map(|c| view[[row, c]]).collect();
+            let row_data = &view[row * 4..(row + 1) * 4];
             let mean: f32 = row_data.iter().sum::<f32>() / 4.0;
             assert!(mean.abs() < 1e-4, "row {row} mean should be ~0, got {mean}");
         }

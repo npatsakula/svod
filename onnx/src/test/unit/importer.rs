@@ -1198,11 +1198,11 @@ svod_tensor::codegen_tests! {
         r.realize_with(&config).unwrap();
         let dims = r.dims().unwrap();
         assert_eq!(dims, [1, 4]);
-        let view = r.array_view::<f32>().unwrap();
+        let view = r.as_vec::<f32>().unwrap();
         let rms_inv = 1.0 / (7.5f32 + 1e-5).sqrt();
         for i in 0..4 {
             let expected = (i + 1) as f32 * rms_inv;
-            assert!((view[[0, i]] - expected).abs() < 1e-4);
+            assert!((view[i] - expected).abs() < 1e-4);
         }
     }
 
@@ -1216,12 +1216,12 @@ svod_tensor::codegen_tests! {
         let result = registry.dispatch_multi("RMSNormalization", "", &inputs, &node, i64::MAX).unwrap();
         let r = result[0].clone().contiguous();
         r.realize_with(&config).unwrap();
-        let view = r.array_view::<f32>().unwrap();
+        let view = r.as_vec::<f32>().unwrap();
         let rms_inv = 1.0 / (7.5f32 + 1e-5).sqrt();
         let scales = [2.0, 0.5, 1.0, 3.0];
         for i in 0..4 {
             let expected = (i + 1) as f32 * rms_inv * scales[i];
-            assert!((view[[0, i]] - expected).abs() < 1e-4);
+            assert!((view[i] - expected).abs() < 1e-4);
         }
     }
 
@@ -1245,8 +1245,8 @@ svod_tensor::codegen_tests! {
         assert!(mean.abs() < 1e-4, "layernorm mean should be ~0, got {mean}");
         let r3 = result[3].clone().contiguous();
         r3.realize_with(&config).unwrap();
-        let x_sum = r3.array_view::<f32>().unwrap();
-        assert!((x_sum[[0, 0]] - 1.1).abs() < 1e-4);
+        let x_sum = r3.as_vec::<f32>().unwrap();
+        assert!((x_sum[0] - 1.1).abs() < 1e-4);
     }
 
     fn test_rotary_embedding_split(config) {
@@ -1288,9 +1288,9 @@ svod_tensor::codegen_tests! {
         r.realize_with(&config).unwrap();
         let dims = r.dims().unwrap();
         assert_eq!(dims, [1, 1, 3, 4]);
-        let view = r.array_view::<f32>().unwrap();
-        assert!((view[[0, 0, 0, 0]] - 1.0).abs() < 1e-4);
-        assert!((view[[0, 0, 0, 1]] - 0.0).abs() < 1e-4);
+        let view = r.as_vec::<f32>().unwrap();
+        assert!((view[0] - 1.0).abs() < 1e-4);
+        assert!((view[1] - 0.0).abs() < 1e-4);
     }
 
     fn test_lp_norm_l1(config) {
@@ -1302,10 +1302,10 @@ svod_tensor::codegen_tests! {
         let result = registry.dispatch("LpNormalization", "", &[x], &node).unwrap();
         let r = result.contiguous();
         r.realize_with(&config).unwrap();
-        let view = r.array_view::<f32>().unwrap();
-        assert!((view[[0, 0]] - 1.0 / 6.0).abs() < 1e-5);
-        assert!((view[[0, 1]] - (-2.0 / 6.0)).abs() < 1e-5);
-        assert!((view[[0, 2]] - 3.0 / 6.0).abs() < 1e-5);
+        let view = r.as_vec::<f32>().unwrap();
+        assert!((view[0] - 1.0 / 6.0).abs() < 1e-5);
+        assert!((view[1] - (-2.0 / 6.0)).abs() < 1e-5);
+        assert!((view[2] - 3.0 / 6.0).abs() < 1e-5);
     }
 
     fn test_lp_norm_l2(config) {
@@ -1317,9 +1317,9 @@ svod_tensor::codegen_tests! {
         let result = registry.dispatch("LpNormalization", "", &[x], &node).unwrap();
         let r = result.contiguous();
         r.realize_with(&config).unwrap();
-        let view = r.array_view::<f32>().unwrap();
-        assert!((view[[0, 0]] - 0.6).abs() < 1e-5);
-        assert!((view[[0, 1]] - 0.8).abs() < 1e-5);
+        let view = r.as_vec::<f32>().unwrap();
+        assert!((view[0] - 0.6).abs() < 1e-5);
+        assert!((view[1] - 0.8).abs() < 1e-5);
     }
 
     fn test_mean_variance_norm(config) {
@@ -1331,9 +1331,9 @@ svod_tensor::codegen_tests! {
         assert_eq!(shape, vec![1, 2, 1, 1]);
         let r = result.contiguous();
         r.realize_with(&config).unwrap();
-        let view = r.array_view::<f32>().unwrap();
-        assert!(view[[0, 0, 0, 0]].abs() < 1e-3);
-        assert!(view[[0, 1, 0, 0]].abs() < 1e-3);
+        let view = r.as_vec::<f32>().unwrap();
+        assert!(view[0].abs() < 1e-3);
+        assert!(view[1].abs() < 1e-3);
     }
 
     fn test_lrn(config) {
@@ -1399,9 +1399,9 @@ svod_tensor::codegen_tests! {
         assert_eq!(shape, vec![1, 3, 3, 2]);
         let r = result[0].clone().contiguous();
         r.realize_with(&config).unwrap();
-        let view = r.array_view::<f32>().unwrap();
-        assert!((view[[0, 0, 0, 0]] - (-1.0)).abs() < 1e-4, "x corner got {}", view[[0, 0, 0, 0]]);
-        assert!((view[[0, 0, 0, 1]] - (-1.0)).abs() < 1e-4, "y corner got {}", view[[0, 0, 0, 1]]);
+        let view = r.as_vec::<f32>().unwrap();
+        assert!((view[0] - (-1.0)).abs() < 1e-4, "x corner got {}", view[0]);
+        assert!((view[1] - (-1.0)).abs() < 1e-4, "y corner got {}", view[1]);
     }
 
     fn test_dropout_v7_inference(config) {
@@ -1466,8 +1466,7 @@ svod_tensor::codegen_tests! {
         Tensor::realize_batch_with(outs, &config).unwrap();
 
         // Minimal model: Identity([1,2,3]) = [1,2,3]
-        let view = outputs["output"].array_view::<f32>().unwrap();
-        assert_eq!(view.as_slice().unwrap(), &[1.0, 2.0, 3.0]);
+        assert_eq!(outputs["output"].as_vec::<f32>().unwrap(), [1.0, 2.0, 3.0]);
     }
 
     /// onnx.md "Placeholder inputs" — inputs.remove + assign + realize the
@@ -1488,8 +1487,7 @@ svod_tensor::codegen_tests! {
 
         let outs: Vec<&Tensor> = outputs.values().collect();
         Tensor::realize_batch_with(outs, &config).unwrap();
-        let view = outputs["y"].array_view::<f32>().unwrap();
-        assert_eq!(view.as_slice().unwrap(), &[20.0, 40.0, 60.0]);
+        assert_eq!(outputs["y"].as_vec::<f32>().unwrap(), [20.0, 40.0, 60.0]);
     }
 
     /// onnx.md "Replay" — prepare_batch over the placeholder, then write the
