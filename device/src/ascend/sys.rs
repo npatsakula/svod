@@ -63,6 +63,7 @@ macro_rules! dl_api {
             $(pub $field: unsafe extern "C" fn($($arg),*) -> AclError,)*
             $(pub $optional: Option<unsafe extern "C" fn($($optional_arg),*) -> $optional_result>,)*
             _library: Library,
+            init_status: OnceLock<AclError>,
         }
 
         impl Api {
@@ -75,6 +76,7 @@ macro_rules! dl_api {
                         .map_err(unavailable)?,)*
                     $($optional,)*
                     _library: library,
+                    init_status: OnceLock::new(),
                 })
             }
         }
@@ -142,8 +144,11 @@ impl Api {
     }
 
     pub fn init(&self) -> Result<()> {
-        // SAFETY: null requests the default CANN configuration.
-        unsafe { (self.init)(std::ptr::null()) }.check("aclInit")
+        let status = *self.init_status.get_or_init(|| {
+            // SAFETY: null requests the default CANN configuration.
+            unsafe { (self.init)(std::ptr::null()) }
+        });
+        status.check("aclInit")
     }
 
     pub fn device_count(&self) -> Result<u32> {
