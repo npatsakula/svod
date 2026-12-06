@@ -20,19 +20,12 @@ crate::codegen_tests! {
         assert_eq!(shape, vec![3, 3]);
         let realized = result.contiguous();
         realized.realize_with(&config).unwrap();
-        let view = realized.array_view::<bool>().unwrap();
-        // Row 0: [true, false, false]
-        assert!(view[[0, 0]]);
-        assert!(!view[[0, 1]]);
-        assert!(!view[[0, 2]]);
-        // Row 1: [false, true, false]
-        assert!(!view[[1, 0]]);
-        assert!(view[[1, 1]]);
-        assert!(!view[[1, 2]]);
-        // Row 2: [false, false, true]
-        assert!(!view[[2, 0]]);
-        assert!(!view[[2, 1]]);
-        assert!(view[[2, 2]]);
+        let values = realized.as_vec::<bool>().unwrap();
+        assert_eq!(
+            values,
+            [true, false, false, false, true, false, false, false, true],
+            "rows should contain one-hot masks"
+        );
     }
 
     // =========================================================================
@@ -46,10 +39,10 @@ crate::codegen_tests! {
         let src = Tensor::from_slice([10.0f32, 20.0, 30.0]);
         let result = x.scatter(0, &idx, &src).unwrap().contiguous();
         result.realize_with(&config).unwrap();
-        let view = result.array_view::<f32>().unwrap();
-        assert_eq!(view[[0]], 30.0); // index 0 got 30
-        assert_eq!(view[[1]], 10.0); // index 1 got 10
-        assert_eq!(view[[3]], 20.0); // index 3 got 20
+        let view = result.as_vec::<f32>().unwrap();
+        assert_eq!(view[0], 30.0); // index 0 got 30
+        assert_eq!(view[1], 10.0); // index 1 got 10
+        assert_eq!(view[3], 20.0); // index 3 got 20
     }
 
     fn test_scatter_reduce_sum(config) {
@@ -61,11 +54,11 @@ crate::codegen_tests! {
             .unwrap()
             .contiguous();
         result.realize_with(&config).unwrap();
-        let view = result.array_view::<f32>().unwrap();
+        let view = result.as_vec::<f32>().unwrap();
         // index 0: 0 + 1 + 2 = 3, index 1: 0 + 3 = 3, index 2: 0
-        assert_eq!(view[[0]], 3.0);
-        assert_eq!(view[[1]], 3.0);
-        assert_eq!(view[[2]], 0.0);
+        assert_eq!(view[0], 3.0);
+        assert_eq!(view[1], 3.0);
+        assert_eq!(view[2], 0.0);
     }
 
     fn test_scatter_2d(config) {
@@ -75,9 +68,9 @@ crate::codegen_tests! {
         let result = x.scatter(0, &idx, &src).unwrap().contiguous();
         result.realize_with(&config).unwrap();
         assert_eq!(get_shape(&result), vec![3, 2]);
-        let view = result.array_view::<f32>().unwrap();
-        assert_eq!(view[[0, 0]], 10.0);
-        assert_eq!(view[[1, 1]], 20.0);
+        let view = result.as_vec::<f32>().unwrap();
+        assert_eq!(view[0], 10.0);
+        assert_eq!(view[3], 20.0);
     }
 
     // =========================================================================
@@ -94,9 +87,9 @@ crate::codegen_tests! {
         indices.realize_with(&config).unwrap();
         assert_eq!(get_shape(&values), vec![2]);
         assert_eq!(get_shape(&indices), vec![2]);
-        let view = values.array_view::<f32>().unwrap();
-        assert_eq!(view[[0]], 4.0);
-        assert_eq!(view[[1]], 3.0);
+        let view = values.as_vec::<f32>().unwrap();
+        assert_eq!(view[0], 4.0);
+        assert_eq!(view[1], 3.0);
     }
 
     fn test_topk_smallest(config) {
@@ -104,9 +97,9 @@ crate::codegen_tests! {
         let (values, _) = t.topk(2, -1, false).unwrap();
         let values = values.contiguous();
         values.realize_with(&config).unwrap();
-        let view = values.array_view::<f32>().unwrap();
-        assert_eq!(view[[0]], 1.0);
-        assert_eq!(view[[1]], 2.0);
+        let view = values.as_vec::<f32>().unwrap();
+        assert_eq!(view[0], 1.0);
+        assert_eq!(view[1], 2.0);
     }
 
     // =========================================================================
@@ -140,10 +133,7 @@ crate::codegen_tests! {
         let result = t.nonzero().unwrap().contiguous();
         result.realize_with(&config).unwrap();
         assert_eq!(get_shape(&result), vec![3, 1]);
-        let view = result.array_view::<i32>().unwrap();
-        assert_eq!(view[[0, 0]], 0); // index of 1
-        assert_eq!(view[[1, 0]], 2); // index of 2
-        assert_eq!(view[[2, 0]], 4); // index of 3
+        assert_eq!(result.as_vec::<i32>().unwrap(), [0, 2, 4]);
     }
 
     fn test_nonzero_scalar_and_empty(config) {
@@ -165,13 +155,7 @@ crate::codegen_tests! {
         let result = t.nonzero().unwrap().contiguous();
         result.realize_with(&config).unwrap();
         assert_eq!(get_shape(&result), vec![3, 2]);
-        let view = result.array_view::<i32>().unwrap();
-        assert_eq!(view[[0, 0]], 0);
-        assert_eq!(view[[0, 1]], 0);
-        assert_eq!(view[[1, 0]], 1);
-        assert_eq!(view[[1, 1]], 0);
-        assert_eq!(view[[2, 0]], 1);
-        assert_eq!(view[[2, 1]], 1);
+        assert_eq!(result.as_vec::<i32>().unwrap(), [0, 0, 1, 0, 1, 1]);
     }
 
     fn test_nonzero_interior_singleton(config) {
@@ -222,7 +206,7 @@ crate::codegen_tests! {
         let got = sym.index_select(1, &head).unwrap().contiguous();
         got.realize_with(&config).unwrap();
         // The result shape is still symbolic, so read the flat realized buffer.
-        let got_flat: Vec<f32> = got.array_view::<f32>().unwrap().view().unwrap().iter().copied().collect();
+        let got_flat: Vec<f32> = crate::jit::to_vec(&got.buffer().unwrap(), 3 * 3 * 2).unwrap();
 
         assert_eq!(got_flat.len(), 3 * 3 * 2);
         assert_eq!(got_flat, want);
@@ -247,7 +231,7 @@ crate::codegen_tests! {
         let idx_sym = idx.try_shrink([Some((SInt::Const(0), b.as_sint())), None]).unwrap();
         let got = data_sym.gather(1, &idx_sym).unwrap().contiguous();
         got.realize_with(&config).unwrap();
-        let got_flat: Vec<f32> = got.array_view::<f32>().unwrap().view().unwrap().iter().copied().collect();
+        let got_flat: Vec<f32> = crate::jit::to_vec(&got.buffer().unwrap(), 3 * 2).unwrap();
 
         assert_eq!(got_flat.len(), 3 * 2);
         assert_eq!(got_flat, want);

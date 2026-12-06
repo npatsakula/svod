@@ -12,11 +12,7 @@ crate::codegen_tests! {
         let result = Tensor::einsum("ij,jk->ik", &[&a, &b]).unwrap();
         result.realize_with(&config).unwrap();
         assert_eq!(get_shape(&result), vec![2, 2]);
-        let view = result.array_view::<f32>().unwrap();
-        assert_eq!(view[[0, 0]], 19.0);
-        assert_eq!(view[[0, 1]], 22.0);
-        assert_eq!(view[[1, 0]], 43.0);
-        assert_eq!(view[[1, 1]], 50.0);
+        assert_eq!(result.as_vec::<f32>().unwrap(), vec![19.0, 22.0, 43.0, 50.0]);
     }
 
     fn test_einsum_trace(config) {
@@ -53,13 +49,7 @@ crate::codegen_tests! {
         let result = Tensor::einsum("i,j->ij", &[&a, &b]).unwrap();
         result.realize_with(&config).unwrap();
         assert_eq!(get_shape(&result), vec![3, 2]);
-        let view = result.array_view::<f32>().unwrap();
-        assert_eq!(view[[0, 0]], 4.0);
-        assert_eq!(view[[0, 1]], 5.0);
-        assert_eq!(view[[1, 0]], 8.0);
-        assert_eq!(view[[1, 1]], 10.0);
-        assert_eq!(view[[2, 0]], 12.0);
-        assert_eq!(view[[2, 1]], 15.0);
+        assert_eq!(result.as_vec::<f32>().unwrap(), vec![4.0, 5.0, 8.0, 10.0, 12.0, 15.0]);
     }
 
     fn test_einsum_batch_matmul(config) {

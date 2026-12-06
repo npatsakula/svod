@@ -234,10 +234,10 @@ crate::codegen_tests! {
         let result = x.conv2d().weight(&w).call().unwrap();
         let result = result.contiguous();
         result.realize_with(&config).unwrap();
-        let view = result.array_view::<f32>().unwrap();
+        let view = result.as_vec::<f32>().unwrap();
         let expected: Vec<f32> = (1..=9).map(|v| v as f32 * 2.0).collect();
-        assert_eq!(view.shape(), &[1, 1, 3, 3]);
-        for (got, exp) in view.view().unwrap().iter().zip(expected.iter()) {
+        assert_eq!(get_shape(&result), vec![1, 1, 3, 3]);
+        for (got, exp) in view.iter().zip(expected.iter()) {
             assert!((got - exp).abs() < 1e-5, "got {got}, expected {exp}");
         }
     }
@@ -251,16 +251,16 @@ crate::codegen_tests! {
         let result = x.conv2d().weight(&w).call().unwrap();
         let result = result.contiguous();
         result.realize_with(&config).unwrap();
-        let view = result.array_view::<f32>().unwrap();
-        assert_eq!(view.shape(), &[1, 1, 2, 2]);
+        let view = result.as_vec::<f32>().unwrap();
+        assert_eq!(get_shape(&result), vec![1, 1, 2, 2]);
         // Top-left 3x3: 0+1+2+4+5+6+8+9+10 = 45
-        assert!((view[[0, 0, 0, 0]] - 45.0).abs() < 1e-4);
+        assert!((view[0] - 45.0).abs() < 1e-4);
         // Top-right 3x3: 1+2+3+5+6+7+9+10+11 = 54
-        assert!((view[[0, 0, 0, 1]] - 54.0).abs() < 1e-4);
+        assert!((view[1] - 54.0).abs() < 1e-4);
         // Bottom-left: 4+5+6+8+9+10+12+13+14 = 81
-        assert!((view[[0, 0, 1, 0]] - 81.0).abs() < 1e-4);
+        assert!((view[2] - 81.0).abs() < 1e-4);
         // Bottom-right: 5+6+7+9+10+11+13+14+15 = 90
-        assert!((view[[0, 0, 1, 1]] - 90.0).abs() < 1e-4);
+        assert!((view[3] - 90.0).abs() < 1e-4);
     }
 
     fn test_conv2d_stride(config) {
@@ -271,12 +271,12 @@ crate::codegen_tests! {
         let result = x.conv2d().weight(&w).stride(&[2, 2]).call().unwrap();
         let result = result.contiguous();
         result.realize_with(&config).unwrap();
-        let view = result.array_view::<f32>().unwrap();
-        assert_eq!(view.shape(), &[1, 1, 2, 2]);
+        let view = result.as_vec::<f32>().unwrap();
+        assert_eq!(get_shape(&result), vec![1, 1, 2, 2]);
         // Top-left: 0+1+4+5 = 10
-        assert!((view[[0, 0, 0, 0]] - 10.0).abs() < 1e-4);
+        assert!((view[0] - 10.0).abs() < 1e-4);
         // Top-right: 2+3+6+7 = 18
-        assert!((view[[0, 0, 0, 1]] - 18.0).abs() < 1e-4);
+        assert!((view[1] - 18.0).abs() < 1e-4);
     }
 
     // NOTE: test_conv2d_groups is disabled — see root cause analysis below.
@@ -310,10 +310,10 @@ crate::codegen_tests! {
         let result = x.conv2d().weight(&w).bias(&b).call().unwrap();
         let result = result.contiguous();
         result.realize_with(&config).unwrap();
-        let view = result.array_view::<f32>().unwrap();
-        assert_eq!(view.shape(), &[1, 1, 2, 2]);
+        let view = result.as_vec::<f32>().unwrap();
+        assert_eq!(get_shape(&result), vec![1, 1, 2, 2]);
         // 1.0 * 1.0 + 10.0 = 11.0
-        assert!((view[[0, 0, 0, 0]] - 11.0).abs() < 1e-4);
+        assert!((view[0] - 11.0).abs() < 1e-4);
     }
 
     fn test_conv2d_padding(config) {
@@ -326,11 +326,11 @@ crate::codegen_tests! {
         assert_eq!(dims, vec![1, 1, 3, 3]);
         let result = result.contiguous();
         result.realize_with(&config).unwrap();
-        let view = result.array_view::<f32>().unwrap();
+        let view = result.as_vec::<f32>().unwrap();
         // Center element: all 9 values = 9.0
-        assert!((view[[0, 0, 1, 1]] - 9.0).abs() < 1e-4);
+        assert!((view[4] - 9.0).abs() < 1e-4);
         // Corner: 4 elements = 4.0
-        assert!((view[[0, 0, 0, 0]] - 4.0).abs() < 1e-4);
+        assert!((view[0] - 4.0).abs() < 1e-4);
     }
 
     fn test_avg_pool2d(config) {
@@ -340,16 +340,16 @@ crate::codegen_tests! {
         let result = x.avg_pool2d().kernel_size(&[2, 2]).stride(&[2, 2]).call().unwrap();
         let result = result.contiguous();
         result.realize_with(&config).unwrap();
-        let view = result.array_view::<f32>().unwrap();
-        assert_eq!(view.shape(), &[1, 1, 2, 2]);
+        let view = result.as_vec::<f32>().unwrap();
+        assert_eq!(get_shape(&result), vec![1, 1, 2, 2]);
         // Top-left: mean(0,1,4,5) = 2.5
-        assert!((view[[0, 0, 0, 0]] - 2.5).abs() < 1e-4);
+        assert!((view[0] - 2.5).abs() < 1e-4);
         // Top-right: mean(2,3,6,7) = 4.5
-        assert!((view[[0, 0, 0, 1]] - 4.5).abs() < 1e-4);
+        assert!((view[1] - 4.5).abs() < 1e-4);
         // Bottom-left: mean(8,9,12,13) = 10.5
-        assert!((view[[0, 0, 1, 0]] - 10.5).abs() < 1e-4);
+        assert!((view[2] - 10.5).abs() < 1e-4);
         // Bottom-right: mean(10,11,14,15) = 12.5
-        assert!((view[[0, 0, 1, 1]] - 12.5).abs() < 1e-4);
+        assert!((view[3] - 12.5).abs() < 1e-4);
     }
 
     fn test_max_pool2d(config) {
@@ -360,16 +360,16 @@ crate::codegen_tests! {
         let result = x.max_pool2d().kernel_size(&[2, 2]).stride(&[2, 2]).call().unwrap();
         let result = result.contiguous();
         result.realize_with(&config).unwrap();
-        let view = result.array_view::<f32>().unwrap();
-        assert_eq!(view.shape(), &[1, 1, 2, 2]);
+        let view = result.as_vec::<f32>().unwrap();
+        assert_eq!(get_shape(&result), vec![1, 1, 2, 2]);
         // Top-left: max(-1, 2, 5, -6) = 5
-        assert!((view[[0, 0, 0, 0]] - 5.0).abs() < 1e-4);
+        assert!((view[0] - 5.0).abs() < 1e-4);
         // Top-right: max(3, -4, 7, 8) = 8
-        assert!((view[[0, 0, 0, 1]] - 8.0).abs() < 1e-4);
+        assert!((view[1] - 8.0).abs() < 1e-4);
         // Bottom-left: max(9, 10, 13, -14) = 13
-        assert!((view[[0, 0, 1, 0]] - 13.0).abs() < 1e-4);
+        assert!((view[2] - 13.0).abs() < 1e-4);
         // Bottom-right: max(-11, 12, 15, 16) = 16
-        assert!((view[[0, 0, 1, 1]] - 16.0).abs() < 1e-4);
+        assert!((view[3] - 16.0).abs() < 1e-4);
     }
 
     fn test_max_pool2d_pad(config) {
@@ -408,21 +408,21 @@ crate::codegen_tests! {
         let (values, indices) = x.max_pool2d_with_indices().kernel_size(&[2, 2]).stride(&[2, 2]).call().unwrap();
         let values = values.contiguous();
         values.realize_with(&config).unwrap();
-        let vals = values.array_view::<f32>().unwrap();
-        assert_eq!(vals.shape(), &[1, 1, 2, 2]);
+        let vals = values.as_vec::<f32>().unwrap();
+        assert_eq!(get_shape(&values), vec![1, 1, 2, 2]);
         // Top-left: max(-1, 2, 5, -6) = 5 at flat index 4
-        assert!((vals[[0, 0, 0, 0]] - 5.0).abs() < 1e-4);
+        assert!((vals[0] - 5.0).abs() < 1e-4);
         // Top-right: max(3, -4, 7, 8) = 8 at flat index 7
-        assert!((vals[[0, 0, 0, 1]] - 8.0).abs() < 1e-4);
+        assert!((vals[1] - 8.0).abs() < 1e-4);
 
         let indices = indices.contiguous();
         indices.realize_with(&config).unwrap();
-        let idx = indices.array_view::<i32>().unwrap();
-        assert_eq!(idx.shape(), &[1, 1, 2, 2]);
+        let idx = indices.as_vec::<i32>().unwrap();
+        assert_eq!(get_shape(&indices), vec![1, 1, 2, 2]);
         // Index of max=5 in flat 4x4: position (1,0) → index 4
-        assert_eq!(idx[[0, 0, 0, 0]], 4);
+        assert_eq!(idx[0], 4);
         // Index of max=8 in flat 4x4: position (1,3) → index 7
-        assert_eq!(idx[[0, 0, 0, 1]], 7);
+        assert_eq!(idx[1], 7);
     }
 
     fn test_layernorm(config) {
@@ -431,12 +431,12 @@ crate::codegen_tests! {
         let result = x.layernorm(-1, 1e-5).unwrap();
         let result = result.contiguous();
         result.realize_with(&config).unwrap();
-        let view = result.array_view::<f32>().unwrap();
-        assert_eq!(view.shape(), &[2, 4]);
+        let view = result.as_vec::<f32>().unwrap();
+        assert_eq!(get_shape(&result), vec![2, 4]);
 
         // For each row, mean should be ~0 and var should be ~1
         for row in 0..2 {
-            let row_data: Vec<f32> = (0..4).map(|c| view[[row, c]]).collect();
+            let row_data = &view[row * 4..(row + 1) * 4];
             let mean: f32 = row_data.iter().sum::<f32>() / 4.0;
             let var: f32 = row_data.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / 4.0;
             assert!(mean.abs() < 1e-4, "mean should be ~0, got {mean}");
@@ -451,15 +451,15 @@ crate::codegen_tests! {
         let result = x.layernorm(-2, 1e-5).unwrap();
         let result = result.contiguous();
         result.realize_with(&config).unwrap();
-        let view = result.array_view::<f32>().unwrap();
-        assert_eq!(view.shape(), &[2, 3, 4]);
+        let view = result.as_vec::<f32>().unwrap();
+        assert_eq!(get_shape(&result), vec![2, 3, 4]);
 
         // For each batch, mean over last 2 dims should be ~0
         for b in 0..2 {
             let mut sum = 0.0f32;
             for h in 0..3 {
                 for w in 0..4 {
-                    sum += view[[b, h, w]];
+                    sum += view[(b * 3 + h) * 4 + w];
                 }
             }
             let mean = sum / 12.0;

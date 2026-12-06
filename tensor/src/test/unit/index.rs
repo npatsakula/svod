@@ -143,11 +143,11 @@ crate::codegen_tests! {
         let manual =
             data.try_shrink([Some((SInt::Const(0), b.as_sint())), None, None]).unwrap().contiguous();
         manual.realize_with(&config).unwrap();
-        let want: Vec<f32> = manual.array_view::<f32>().unwrap().view().unwrap().iter().copied().collect();
+        let want: Vec<f32> = crate::jit::to_vec(&manual.buffer().unwrap(), 3 * 4 * 2).unwrap();
 
         let got = data.getitem(s![Idx::sint(SInt::Const(0), b.as_sint()), .., ..]).unwrap().contiguous();
         got.realize_with(&config).unwrap();
-        let got_flat: Vec<f32> = got.array_view::<f32>().unwrap().view().unwrap().iter().copied().collect();
+        let got_flat: Vec<f32> = crate::jit::to_vec(&got.buffer().unwrap(), 3 * 4 * 2).unwrap();
 
         assert_eq!(got_flat, want);
     }

@@ -60,8 +60,7 @@ crate::codegen_tests! {
     fn test_eye_single(config) {
         let eye = Tensor::eye(1, 1, DType::Float32).unwrap();
         eye.realize_with(&config).unwrap();
-        let view = eye.array_view::<f32>().unwrap();
-        assert_eq!(view[[0, 0]], 1.0);
+        assert_eq!(eye.item::<f32>().unwrap(), 1.0);
     }
 }
 
