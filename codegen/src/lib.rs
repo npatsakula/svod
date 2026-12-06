@@ -30,6 +30,7 @@
 //! these invariants are violated. The staged entrypoints in
 //! [`program_pipeline`] run the cleanup pass automatically.
 
+pub mod ascend;
 pub mod c;
 pub mod common;
 pub mod error;

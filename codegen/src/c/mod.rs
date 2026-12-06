@@ -326,7 +326,7 @@ impl crate::Renderer for CRenderer {
 ///
 /// This handles the case where pm_decomp creates sibling ENDs that share sub-DAG nodes.
 /// The linearizer places the shared node inside one loop, but another consumer is outside.
-fn find_scope_escaping_vars(nodes: &[Arc<UOp>], ref_counts: &HashMap<u64, usize>) -> HashSet<u64> {
+pub(crate) fn find_scope_escaping_vars(nodes: &[Arc<UOp>], ref_counts: &HashMap<u64, usize>) -> HashSet<u64> {
     let mut depth = 0usize;
     let mut def_depth: HashMap<u64, usize> = HashMap::new();
     let mut min_use_depth: HashMap<u64, usize> = HashMap::new();

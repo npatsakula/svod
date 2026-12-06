@@ -1,0 +1,333 @@
+//! Native Ascend C source and CANN launch metadata tests.
+
+use std::sync::Arc;
+
+use smallvec::{SmallVec, smallvec};
+use svod_device::device::{AbiParamDescriptor, AbiParamKind, Renderer as DeviceRenderer};
+use svod_dtype::{AddrSpace, DType, DeviceSpec};
+use svod_ir::{AxisId, AxisType, BinaryOp, ConstValue, Op, ReduceOp, UOp, UnaryOp, ops};
+
+use crate::ascend::{
+    ASCEND_MAX_NUM_BLOCKS, AscendKernelArgKind, AscendRenderer, ascend_kernel_args, ascend_num_blocks,
+    ascend_supported_ops, render,
+};
+
+fn commit_dtypes(root: &Arc<UOp>) -> Arc<UOp> {
+    svod_schedule::graph_rewrite(
+        &svod_schedule::symbolic::pm_lower_index_dtype(),
+        root.clone(),
+        &mut svod_schedule::symbolic::WeakMemo::default(),
+    )
+}
+
+fn linear_of(root: &Arc<UOp>) -> Arc<UOp> {
+    let root = commit_dtypes(root);
+    let nodes = svod_schedule::linearize::line_rewrite_cleanups(svod_schedule::linearize_with_cfg(root));
+    UOp::linear(nodes.into())
+}
+
+fn render_linearized(root: &Arc<UOp>, name: &str) -> crate::Result<crate::RenderedKernel> {
+    render(&linear_of(root), Some(name))
+}
+
+fn element(buffer: Arc<UOp>, index: Arc<UOp>) -> Arc<UOp> {
+    UOp::index().buffer(buffer).indices(vec![index]).call().unwrap()
+}
+
+fn at(buffer: Arc<UOp>, lane: i64) -> Arc<UOp> {
+    element(buffer, UOp::index_const(lane))
+}
+
+fn block(end: i64) -> Arc<UOp> {
+    UOp::special_dtype(UOp::const_(DType::Int32, ConstValue::Int(end)), "gidx0".into(), DType::Int32)
+}
+
+fn slotted_var(name: &str, slot: usize) -> Arc<UOp> {
+    let var = UOp::variable(name.into(), 0, 1024, DType::Int32);
+    let Op::Param(ops::Param { shape, arg }) = var.op() else { unreachable!() };
+    let mut arg = arg.clone();
+    arg.slot = slot;
+    UOp::new(Op::Param(ops::Param { shape: shape.clone(), arg }), DType::Int32)
+}
+
+fn add_sink() -> Arc<UOp> {
+    let index = block(8);
+    let at_block = |slot| element(UOp::param(slot, 8, DType::Float32, None), index.clone());
+    let a = UOp::load().index(at_block(1)).call();
+    let b = UOp::load().index(at_block(2)).call();
+    UOp::sink(vec![at_block(0).store(a.try_add(&b).unwrap())])
+}
+
+#[test]
+fn golden_minimal_f32_addition() {
+    let rendered = render_linearized(&add_sink(), "add_f32").expect("render Ascend f32 addition");
+    let code = &rendered.code;
+    let expected = [
+        "#include \"kernel_operator.h\"",
+        "extern \"C\" __global__ __vector__ void add_f32(GM_ADDR data0, GM_ADDR data1, GM_ADDR data2) {",
+        "  const uint32_t block_idx = AscendC::GetBlockIdx();",
+        "  const uint32_t block_num = AscendC::GetBlockNum();",
+        "  __gm__ float* data0_ptr = (__gm__ float*)data0;",
+        "  __gm__ float* data1_ptr = (__gm__ float*)data1;",
+        "  __gm__ float* data2_ptr = (__gm__ float*)data2;",
+        "  int32_t gidx0 = (int32_t)block_idx;",
+        "  float val0 = *(data1_ptr + gidx0);",
+        "  float val1 = *(data2_ptr + gidx0);",
+        "  *(data0_ptr + gidx0) = (val0 + val1);",
+        "}",
+    ];
+    let mut rest = code.as_str();
+    for line in expected {
+        let Some(position) = rest.find(line) else { panic!("missing/out of order {line:?}:\n{code}") };
+        rest = &rest[position + line.len()..];
+    }
+    for forbidden in ["threadgroup", "thread_position", "uint3 ", "cuda", "blockDim", "threadIdx"] {
+        assert!(!code.contains(forbidden), "unexpected {forbidden}:\n{code}");
+    }
+    assert_eq!(rendered.buffer_args.iter().map(|arg| arg.index).collect::<Vec<_>>(), vec![0, 1, 2]);
+    assert_eq!(rendered.buffer_args.iter().map(|arg| arg.is_output).collect::<Vec<_>>(), vec![true, false, false]);
+}
+
+#[test]
+fn block_bounds_gate_both_load_and_store() {
+    let index = block(8);
+    let n = slotted_var("n", 2);
+    let valid = index.try_cmplt(&n).unwrap();
+    let input = element(UOp::param(1, 8, DType::Float32, None), index.clone());
+    let output = element(UOp::param(0, 8, DType::Float32, None), index);
+    let zero = UOp::const_(DType::Float32, ConstValue::Float(0.0));
+    let load = UOp::load().index(input).alt(zero).gate(valid.clone()).call();
+    let sink = UOp::sink(vec![output.store_gated(load, valid)]);
+
+    let code = render_linearized(&sink, "bounded_copy").expect("render bounded copy").code;
+    assert!(code.contains("< data2"), "{code}");
+    assert!(code.contains("if ("), "{code}");
+    assert!(code.contains(" ? *(data1_ptr + gidx0) : 0.0f)"), "{code}");
+    assert!(code.contains("*(data0_ptr + gidx0) ="), "{code}");
+    assert!(code.contains("const int32_t data2"), "{code}");
+}
+
+#[test]
+fn arithmetic_select_and_explicit_control_flow_render_in_order() {
+    let input = |slot| UOp::load().index(at(UOp::param(slot, 4, DType::Float32, None), 0)).call();
+    let a = input(1);
+    let b = input(2);
+    let product = a.try_mul(&b).unwrap();
+    let sum = product.try_add(&a).unwrap();
+    let positive = sum.try_cmpgt(&UOp::const_(DType::Float32, ConstValue::Float(0.0))).unwrap();
+    let selected = UOp::try_where(positive.clone(), sum, UOp::const_(DType::Float32, ConstValue::Float(0.0))).unwrap();
+    let store = at(UOp::param(0, 4, DType::Float32, None), 0).store_gated(selected, positive);
+    let sink = UOp::sink(vec![store]);
+
+    let code = render_linearized(&sink, "arithmetic_cfg").expect("render arithmetic/control flow").code;
+    for needle in ["(val0 * val1)", "+ val0", " > 0.0f", " ? ", "if (", "*(data0_ptr + 0) ="] {
+        assert!(code.contains(needle), "missing {needle}:\n{code}");
+    }
+    let open = code.find("if (").unwrap();
+    let store = code.find("*(data0_ptr").unwrap();
+    let close = code[store..].find('}').unwrap() + store;
+    assert!(open < store && store < close, "STORE must be inside IF:\n{code}");
+}
+
+#[test]
+fn integer_casts_and_index_widths_are_explicit() {
+    let input = UOp::load().index(at(UOp::param(1, 4, DType::Int16, None), 0)).call();
+    let wide = input.cast(DType::Int32);
+    let output = at(UOp::param(0, 4, DType::Int32, None), 0);
+    let code = render_linearized(&UOp::sink(vec![output.store(wide)]), "integer_cast").expect("render integers").code;
+    assert!(code.contains("__gm__ int16_t* data1_ptr"), "{code}");
+    assert!(code.contains("int16_t val0"), "{code}");
+    assert!(code.contains("(int32_t)val0"), "{code}");
+    assert!(code.contains("data0_ptr + 0"), "{code}");
+}
+
+fn reduce_sink(op: ReduceOp) -> Arc<UOp> {
+    let end = UOp::const_(DType::Int32, ConstValue::Int(4));
+    let range = UOp::new(
+        Op::Range(ops::Range {
+            end,
+            axis_id: AxisId::Renumbered(0),
+            axis_type: AxisType::Reduce,
+            deps: SmallVec::new(),
+        }),
+        DType::Int32,
+    );
+    let input = element(UOp::param(1, 4, DType::Float32, None), range.clone());
+    let value = UOp::load().index(input).call();
+    let reduce = value.reduce(smallvec![range.clone()], op);
+    let output = at(UOp::param(0, 1, DType::Float32, None), 0).store(reduce.clone());
+    UOp::sink(vec![reduce.end(smallvec![range]), output])
+}
+
+#[test_case::test_case(ReduceOp::Add, "0.0f", "+="; "sum")]
+#[test_case::test_case(ReduceOp::Mul, "1.0f", "*="; "product")]
+#[test_case::test_case(ReduceOp::Max, "-__builtin_inff()", ">"; "maximum")]
+#[test_case::test_case(ReduceOp::Min, "__builtin_inff()", "<"; "minimum")]
+fn reductions_render_accumulator_loop_and_final_store(op: ReduceOp, identity: &str, update: &str) {
+    let code = render_linearized(&reduce_sink(op), "reduce").expect("render reduction").code;
+    assert!(code.contains(&format!("= {identity};")), "{code}");
+    assert!(code.contains("for (int32_t ridx0 = 0; ridx0 < 4; ridx0++) {"), "{code}");
+    assert!(code.contains("*(data1_ptr + ridx0)"), "{code}");
+    assert!(code.contains(update), "{code}");
+    let close = code.rfind("\n  }\n").expect("loop close");
+    let store = code.find("*(data0_ptr + 0)").expect("final store");
+    assert!(close < store, "final reduction store must follow the loop:\n{code}");
+}
+
+#[test]
+fn argument_descriptors_follow_mixed_param_slots_and_append_widths() {
+    let sink = UOp::sink(vec![
+        slotted_var("high", 3),
+        UOp::param(2, 1, DType::Float32, None),
+        slotted_var("low", 1),
+        UOp::param(0, 1, DType::Float32, None),
+    ]);
+    let rendered = render_linearized(&sink, "mixed_abi").expect("render mixed ABI");
+    assert_eq!(rendered.var_names, vec!["low", "high"]);
+    assert!(
+        rendered.code.contains("mixed_abi(GM_ADDR data0, const int32_t data1, GM_ADDR data2, const int32_t data3)"),
+        "{}",
+        rendered.code
+    );
+
+    let args = ascend_kernel_args(&rendered.abi).expect("CANN argument metadata");
+    assert_eq!(args.iter().map(|arg| arg.slot).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+    assert_eq!(
+        args.iter().map(|arg| arg.source_name.as_str()).collect::<Vec<_>>(),
+        vec!["data0", "data1", "data2", "data3"]
+    );
+    assert_eq!(
+        args.iter().map(|arg| arg.kind).collect::<Vec<_>>(),
+        vec![
+            AscendKernelArgKind::DevicePointer,
+            AscendKernelArgKind::Scalar,
+            AscendKernelArgKind::DevicePointer,
+            AscendKernelArgKind::Scalar,
+        ]
+    );
+    assert_eq!(
+        args.iter().map(|arg| arg.append_size).collect::<Vec<_>>(),
+        vec![std::mem::size_of::<usize>(), DType::Int32.bytes(), std::mem::size_of::<usize>(), DType::Int32.bytes(),]
+    );
+}
+
+#[test]
+fn scalar_argument_width_comes_from_its_actual_dtype() {
+    let abi = vec![
+        AbiParamDescriptor { slot: 0, kind: AbiParamKind::Scalar, dtype: DType::Int16, name: Some("a".into()) },
+        AbiParamDescriptor { slot: 1, kind: AbiParamKind::Scalar, dtype: DType::Float32, name: Some("b".into()) },
+        AbiParamDescriptor { slot: 2, kind: AbiParamKind::Scalar, dtype: DType::Index, name: Some("c".into()) },
+    ];
+    let args = ascend_kernel_args(&abi).expect("scalar widths");
+    assert_eq!(args.iter().map(|arg| arg.append_size).collect::<Vec<_>>(), vec![2, 4, 8]);
+}
+
+#[test]
+fn device_renderer_publishes_program_spec_geometry_and_buffer_metadata() {
+    let renderer = AscendRenderer::for_device(2);
+    let linear = linear_of(&add_sink());
+    let spec = DeviceRenderer::render(&renderer, &linear, Some("add_f32")).expect("ProgramSpec");
+    assert_eq!(spec.device, DeviceSpec::Ascend { device_id: 2 });
+    assert_eq!(spec.name, "add_f32");
+    assert_eq!(spec.globals, vec![0, 1, 2]);
+    assert_eq!(spec.outs, vec![0]);
+    assert_eq!(spec.ins, vec![1, 2]);
+    assert_eq!(spec.buf_count, 3);
+    assert_eq!(spec.global_size[0].vmax(), &ConstValue::Int(8));
+    assert_eq!(spec.local_size, None);
+    assert_eq!(renderer.gpu_arch(), Some(svod_dtype::GpuArch::Ascend(svod_dtype::AscendArch::Ascend910B)));
+}
+
+#[test]
+fn staged_program_preserves_ascend_source_and_abi() {
+    let renderer = AscendRenderer::new();
+    let program = crate::program_pipeline::program_from_sink_with_renderer(commit_dtypes(&add_sink()), &renderer)
+        .expect("PROGRAM");
+    let (_program, spec) = crate::program_pipeline::do_render(&program, &renderer).expect("SOURCE");
+    assert_eq!(spec.device, DeviceSpec::Ascend { device_id: 0 });
+    assert_eq!(spec.abi.len(), 3);
+    assert!(spec.src.contains("extern \"C\" __global__ __vector__"), "{}", spec.src);
+    assert_eq!(spec.global_size[0].vmax(), &ConstValue::Int(8));
+}
+
+#[test]
+fn launch_geometry_is_checked_for_cann() {
+    assert_eq!(ascend_num_blocks([8, 1, 1], None).unwrap(), 8);
+    assert_eq!(ascend_num_blocks([8, 1, 1], Some([1, 1, 1])).unwrap(), 8);
+    assert_eq!(ascend_num_blocks([ASCEND_MAX_NUM_BLOCKS as usize, 1, 1], None).unwrap(), ASCEND_MAX_NUM_BLOCKS);
+    for (global, local) in [
+        ([0, 1, 1], None),
+        ([ASCEND_MAX_NUM_BLOCKS as usize + 1, 1, 1], None),
+        ([8, 2, 1], None),
+        ([8, 1, 2], None),
+        ([8, 1, 1], Some([2, 1, 1])),
+    ] {
+        assert!(ascend_num_blocks(global, local).is_err(), "accepted {global:?} {local:?}");
+    }
+}
+
+#[test]
+fn operation_table_excludes_operations_requiring_decomposition() {
+    let ops = ascend_supported_ops();
+    for op in [BinaryOp::FloorDiv, BinaryOp::FloorMod, BinaryOp::Pow, BinaryOp::Threefry] {
+        assert!(!ops.supports_binary(op), "{op:?} must not be native");
+    }
+    for op in [UnaryOp::Sin, UnaryOp::Exp, UnaryOp::Exp2, UnaryOp::Log, UnaryOp::Log2, UnaryOp::Sqrt, UnaryOp::Erf] {
+        assert!(!ops.supports_unary(op), "{op:?} must not be native");
+    }
+    assert!(ops.supports_binary(BinaryOp::Add));
+    assert!(ops.supports_unary(UnaryOp::Reciprocal));
+    assert!(crate::Renderer::decompositor(&AscendRenderer::new()).is_some());
+}
+
+#[test_case::test_case(|value: &Arc<UOp>| value.try_sin().unwrap(); "sine")]
+#[test_case::test_case(|value: &Arc<UOp>| value.try_rsqrt().unwrap(); "reciprocal square root")]
+fn scheduler_decomposition_produces_renderable_transcendental_source(build: fn(&Arc<UOp>) -> Arc<UOp>) {
+    let input = UOp::load().index(at(UOp::param(1, 4, DType::Float32, None), 0)).call();
+    let value = build(&input);
+    let output = at(UOp::param(0, 4, DType::Float32, None), 0);
+    let sink = UOp::sink(vec![output.store(value)]);
+    let renderer = AscendRenderer::new();
+    let optimizer = svod_schedule::OptimizerRenderer::ascend_910b().with_codegen_renderer(&renderer);
+    let lowered = svod_schedule::apply_post_optimization_with_renderer(sink, &optimizer).expect("Ascend decomposition");
+    let code = render_linearized(&lowered, "decomposed_sin").expect("render decomposed Sin").code;
+    assert!(code.contains("extern \"C\" __global__ __vector__"), "{code}");
+    assert!(code.contains("*(data0_ptr + 0) ="), "{code}");
+}
+
+#[test_case::test_case(DType::Float16, ConstValue::Float(1.0), "Float16"; "f16")]
+#[test_case::test_case(DType::BFloat16, ConstValue::Float(1.0), "BFloat16"; "bf16")]
+#[test_case::test_case(DType::Float64, ConstValue::Float(1.0), "Float64"; "f64")]
+#[test_case::test_case(DType::FP8E4M3, ConstValue::Float(1.0), "FP8E4M3"; "fp8")]
+fn unsupported_storage_dtypes_are_rejected(dtype: DType, value: ConstValue, message: &str) {
+    let linear = UOp::linear(vec![UOp::const_(dtype, value)].into());
+    let error = render(&linear, Some("bad_dtype")).expect_err("unsupported dtype");
+    assert!(error.to_string().contains(message), "{error}");
+}
+
+#[test]
+fn vector_local_thread_and_unlowered_math_ir_are_rejected() {
+    let vector = UOp::vconst(vec![ConstValue::Float(1.0); 4], DType::Float32);
+    assert!(render(&UOp::linear(vec![vector].into()), Some("vector")).is_err());
+
+    let local = UOp::buffer(0, 4, DType::Float32, AddrSpace::Local, None);
+    let store = at(local, 0).store(UOp::const_(DType::Float32, ConstValue::Float(1.0)));
+    assert!(render_linearized(&UOp::sink(vec![store]), "local").is_err());
+
+    let local_axis = UOp::special_dtype(UOp::native_const(4i32), "lidx0".into(), DType::Int32);
+    let store = at(UOp::param(0, 4, DType::Int32, None), 0).store(local_axis);
+    let error = render_linearized(&UOp::sink(vec![store]), "local_axis").expect_err("local axis");
+    assert!(error.to_string().contains("1D SPMD"), "{error}");
+
+    let value = UOp::load().index(at(UOp::param(0, 4, DType::Float32, None), 0)).call();
+    let sin = value.try_sin().unwrap();
+    let error = render_linearized(&UOp::sink(vec![sin]), "unlowered_sin").expect_err("unlowered Sin");
+    assert!(error.to_string().contains("Sin"), "{error}");
+}
+
+#[test]
+fn non_linear_input_is_rejected() {
+    let sink = UOp::sink(vec![UOp::const_(DType::Float32, ConstValue::Float(1.0))]);
+    let error = render(&sink, Some("not_linear")).expect_err("SINK must fail");
+    assert!(error.to_string().contains("expects LINEAR input"), "{error}");
+}

@@ -1,0 +1,391 @@
+//! Ascend 910B native Ascend C source generation.
+//!
+//! Kernels use CANN's `extern "C" __global__ __vector__` entry point and
+//! `GM_ADDR` storage parameters. Launch geometry is one-dimensional SPMD: the
+//! source reads `AscendC::GetBlockIdx()`/`GetBlockNum()`, and the host passes the
+//! checked [`ascend_num_blocks`] result as `uint32_t numBlocks`.
+
+pub mod ops;
+pub mod types;
+
+use std::sync::Arc;
+
+use svod_device::device::{AbiParamDescriptor, AbiParamKind, ProgramSpec};
+use svod_dtype::{AscendArch, DeviceSpec, GpuArch};
+use svod_ir::pattern::TypedPatternMatcher;
+use svod_ir::{Op, RendererOps, UOp, ops as ir_ops};
+
+use crate::c::find_scope_escaping_vars;
+use crate::c::ops::count_references;
+use crate::common::{collect_abi_params, is_output_buffer};
+use crate::{BufferArg, Error, RenderedKernel, Result};
+
+use self::ops::{AscendContext, reduce_declaration, render_uop};
+use self::types::{ascend_const, ascend_dtype, pointer_type, validate_nodes};
+
+/// Conservative cross-version CANN launch ceiling for Ascend 910B.
+pub const ASCEND_MAX_NUM_BLOCKS: u32 = 65_535;
+
+/// How one argument is appended with `aclrtKernelArgsAppend`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AscendKernelArgKind {
+    /// Append the address of the host device-pointer value, not the pointee.
+    DevicePointer,
+    /// Append the scalar value at its native dtype width.
+    Scalar,
+}
+
+/// Runtime-managed CANN argument metadata in kernel-signature order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AscendKernelArg {
+    pub slot: usize,
+    pub source_name: String,
+    pub kind: AscendKernelArgKind,
+    pub dtype: svod_dtype::DType,
+    /// The `size` passed to `aclrtKernelArgsAppend`.
+    pub append_size: usize,
+}
+
+impl AscendKernelArg {
+    pub fn from_descriptor(param: &AbiParamDescriptor) -> Result<Self> {
+        let (kind, append_size) = match param.kind {
+            AbiParamKind::Storage(svod_ir::AddrSpace::Global) => {
+                (AscendKernelArgKind::DevicePointer, std::mem::size_of::<usize>())
+            }
+            AbiParamKind::Storage(space) => {
+                return Err(Error::InvalidConfig {
+                    reason: format!("Ascend GM_ADDR PARAM slot {} cannot use {space:?} address space", param.slot),
+                });
+            }
+            AbiParamKind::Scalar => {
+                let size = param.dtype.bytes();
+                if size == 0
+                    || matches!(
+                        param.dtype,
+                        svod_dtype::DType::Ptr { .. }
+                            | svod_dtype::DType::Vector { .. }
+                            | svod_dtype::DType::Image { .. }
+                    )
+                {
+                    return Err(Error::InvalidConfig {
+                        reason: format!("Ascend scalar PARAM slot {} has invalid dtype {:?}", param.slot, param.dtype),
+                    });
+                }
+                (AscendKernelArgKind::Scalar, size)
+            }
+            AbiParamKind::TensorMap(_) => {
+                return Err(Error::UnsupportedTensorMapParam { slot: param.slot, target: "Ascend".into() });
+            }
+        };
+        Ok(Self {
+            slot: param.slot,
+            source_name: format!("data{}", param.slot),
+            kind,
+            dtype: param.dtype.clone(),
+            append_size,
+        })
+    }
+}
+
+/// Project an existing PROGRAM ABI into CANN's ordered argument-append calls.
+pub fn ascend_kernel_args(abi: &[AbiParamDescriptor]) -> Result<Vec<AscendKernelArg>> {
+    let mut args = Vec::with_capacity(abi.len());
+    let mut previous = None;
+    for param in abi {
+        if previous.is_some_and(|slot| param.slot <= slot) {
+            return Err(Error::InvalidConfig {
+                reason: "Ascend PARAM descriptors must have strictly increasing slots".into(),
+            });
+        }
+        previous = Some(param.slot);
+        args.push(AscendKernelArg::from_descriptor(param)?);
+    }
+    Ok(args)
+}
+
+/// Resolve `Program::execute` dimensions to CANN's 1D `numBlocks` argument.
+///
+/// `local_size=None` and an all-ones local size both denote one block-level
+/// SPMD lane. Any CUDA/Metal-style local geometry or extra global axes is
+/// rejected rather than silently discarded.
+pub fn ascend_num_blocks(global_size: [usize; 3], local_size: Option<[usize; 3]>) -> Result<u32> {
+    if local_size.is_some_and(|local| local != [1, 1, 1]) {
+        return Err(Error::InvalidConfig {
+            reason: format!("Ascend 910B has no local thread axes, got {local_size:?}"),
+        });
+    }
+    if global_size[1] != 1 || global_size[2] != 1 {
+        return Err(Error::InvalidConfig { reason: format!("Ascend 910B launch must be 1D, got {global_size:?}") });
+    }
+    let blocks = global_size[0];
+    if blocks == 0 || blocks > ASCEND_MAX_NUM_BLOCKS as usize {
+        return Err(Error::InvalidConfig {
+            reason: format!("Ascend 910B numBlocks must be in 1..={ASCEND_MAX_NUM_BLOCKS}, got {blocks}"),
+        });
+    }
+    Ok(blocks as u32)
+}
+
+/// Scalar native Ascend C renderer for the Ascend 910B.
+#[derive(Debug, Clone)]
+pub struct AscendRenderer {
+    device: DeviceSpec,
+}
+
+impl Default for AscendRenderer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AscendRenderer {
+    /// Render for `ASCEND:0`; use [`Self::for_device`] for another device ID.
+    pub fn new() -> Self {
+        Self::for_device(0)
+    }
+
+    pub fn for_device(device_id: usize) -> Self {
+        Self { device: DeviceSpec::Ascend { device_id } }
+    }
+
+    pub fn with_device(device: DeviceSpec) -> Result<Self> {
+        if !matches!(device, DeviceSpec::Ascend { .. }) {
+            return Err(Error::InvalidConfig {
+                reason: format!("AscendRenderer requires an ASCEND device, got {device:?}"),
+            });
+        }
+        Ok(Self { device })
+    }
+
+    fn render_kernel(&self, uop: &Arc<UOp>, name: Option<&str>) -> Result<RenderedKernel> {
+        let kernel_name = name.unwrap_or("kernel");
+        let nodes: Vec<Arc<UOp>> = match uop.op() {
+            Op::Linear(ir_ops::Linear { ops }) => ops.iter().cloned().collect(),
+            other => {
+                return Err(Error::InvalidGraph {
+                    reason: format!("Ascend renderer expects LINEAR input, got {other:?}"),
+                });
+            }
+        };
+        validate_nodes(&nodes)?;
+        let abi_params = collect_abi_params(&nodes)?;
+
+        let mut buffer_args = Vec::new();
+        let mut var_names = Vec::new();
+        for param in &abi_params {
+            let Op::Param(ir_ops::Param { arg, .. }) = param.op() else { unreachable!() };
+            if arg.tensor_map.is_some() {
+                return Err(Error::UnsupportedTensorMapParam { slot: arg.slot, target: "Ascend".into() });
+            }
+            if arg.addrspace.is_some() {
+                if arg.addrspace != Some(svod_ir::AddrSpace::Global) {
+                    return Err(Error::TypeError {
+                        reason: format!("Ascend GM_ADDR PARAM slot {} must use global address space", arg.slot),
+                    });
+                }
+                buffer_args.push(BufferArg {
+                    index: arg.slot,
+                    name: format!("data{}", arg.slot),
+                    dtype: param.dtype(),
+                    is_output: is_output_buffer(param, &nodes),
+                });
+            } else {
+                var_names.push(arg.name.clone().ok_or_else(|| Error::InvalidGraph {
+                    reason: format!("scalar PARAM in slot {} has no name", arg.slot),
+                })?);
+            }
+        }
+
+        let ref_counts = count_references(&nodes);
+        let scope_escaping = find_scope_escaping_vars(&nodes, &ref_counts);
+        let mut ctx = AscendContext::new(ref_counts, scope_escaping);
+        let mut params = Vec::new();
+        let mut aliases = Vec::new();
+        for param in &abi_params {
+            let Op::Param(ir_ops::Param { arg, .. }) = param.op() else { unreachable!() };
+            let source_name = format!("data{}", arg.slot);
+            if arg.addrspace.is_some() {
+                let dtype = param.dtype();
+                let element = match &dtype {
+                    svod_dtype::DType::Ptr { base, .. } => base.as_ref(),
+                    other => other,
+                };
+                let pointer = pointer_type(element, arg.addrspace)?;
+                let volatile = if arg.volatile { "volatile " } else { "" };
+                let alias = format!("{source_name}_ptr");
+                params.push(format!("GM_ADDR {source_name}"));
+                aliases.push(format!("  {volatile}{pointer} {alias} = ({volatile}{pointer}){source_name};"));
+                ctx.register(param.id, alias);
+            } else {
+                let dtype = ascend_dtype(&param.dtype())?;
+                params.push(format!("const {dtype} {source_name}"));
+                ctx.register(param.id, source_name);
+            }
+        }
+
+        let mut lines = vec![
+            "#include \"kernel_operator.h\"".into(),
+            String::new(),
+            format!("extern \"C\" __global__ __vector__ void {kernel_name}({}) {{", params.join(", ")),
+            "  const uint32_t block_idx = AscendC::GetBlockIdx();".into(),
+            "  const uint32_t block_num = AscendC::GetBlockNum();".into(),
+        ];
+        lines.extend(aliases);
+
+        for node in &nodes {
+            if let Op::Reduce(ir_ops::Reduce { reduce_op, ranges, .. }) = node.op()
+                && !ranges.is_empty()
+            {
+                lines.push(reduce_declaration(node, *reduce_op)?);
+                ctx.register(node.id, format!("acc{}", node.id));
+            }
+        }
+        for node in &nodes {
+            match node.op() {
+                Op::Const(value) => {
+                    let value = ascend_const(&value.0, &node.dtype())?;
+                    ctx.register(node.id, value);
+                }
+                Op::Range(ir_ops::Range { axis_id, .. }) => ctx.register(node.id, format!("ridx{}", axis_id.name())),
+                _ => {}
+            }
+        }
+
+        let mut body = Vec::new();
+        for node in &nodes {
+            if matches!(node.op(), Op::Noop | Op::Group(..)) {
+                ctx.register(node.id, String::new());
+                continue;
+            }
+            render_uop(node, &mut ctx, &mut body);
+            if let Some(error) = ctx.take_error() {
+                return Err(error);
+            }
+        }
+        lines.append(&mut ctx.hoisted_declarations);
+        lines.extend(body);
+        lines.push("}".into());
+        lines.push(String::new());
+
+        let mut rendered = RenderedKernel::new(lines.join("\n"), kernel_name.into());
+        rendered.buffer_args = buffer_args;
+        rendered.var_names = var_names;
+        rendered.abi = abi_params
+            .iter()
+            .map(|param| {
+                AbiParamDescriptor::from_param(param).map_err(|error| Error::InvalidGraph { reason: error.to_string() })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(rendered)
+    }
+}
+
+impl crate::Renderer for AscendRenderer {
+    fn render(&self, uop: &Arc<UOp>, name: Option<&str>) -> Result<RenderedKernel> {
+        self.render_kernel(uop, name)
+    }
+
+    fn backend_name(&self) -> &str {
+        "ascend"
+    }
+
+    fn decompositor(&self) -> Option<TypedPatternMatcher<()>> {
+        Some(ascend_decomposition_patterns())
+    }
+}
+
+impl svod_device::device::Renderer for AscendRenderer {
+    fn render(&self, ast: &Arc<UOp>, name: Option<&str>) -> svod_device::Result<ProgramSpec> {
+        let rendered = self
+            .render_kernel(ast, name)
+            .map_err(|error| svod_device::Error::Runtime { message: format!("Ascend C rendering failed: {error}") })?;
+        let mut spec = ProgramSpec::new(rendered.name, rendered.code, self.device.clone(), ast.clone());
+        spec.set_var_names(rendered.var_names);
+        spec.abi = rendered.abi;
+        spec.buf_count = rendered.buffer_args.len();
+        spec.globals = rendered.buffer_args.iter().map(|arg| arg.index).collect();
+        spec.outs = rendered.buffer_args.iter().filter(|arg| arg.is_output).map(|arg| arg.index).collect();
+        spec.ins = rendered.buffer_args.iter().filter(|arg| !arg.is_output).map(|arg| arg.index).collect();
+
+        let one = UOp::index_const(1);
+        let mut blocks = one.clone();
+        if let Op::Linear(ir_ops::Linear { ops }) = ast.op() {
+            for node in ops {
+                if let Op::Special(ir_ops::Special { end, name }) = node.op()
+                    && matches!(name.as_str(), "gidx0" | "idx0")
+                {
+                    blocks = end.clone();
+                    break;
+                }
+            }
+        }
+        spec.set_launch_dims([blocks, one.clone(), one], None);
+        Ok(spec)
+    }
+
+    fn device(&self) -> &DeviceSpec {
+        &self.device
+    }
+
+    fn gpu_arch(&self) -> Option<GpuArch> {
+        Some(GpuArch::Ascend(AscendArch::Ascend910B))
+    }
+
+    fn supported_ops(&self) -> RendererOps {
+        ascend_supported_ops()
+    }
+
+    fn decompositor(&self) -> Option<TypedPatternMatcher<()>> {
+        Some(ascend_decomposition_patterns())
+    }
+}
+
+/// ALUs accepted directly by the scalar renderer. Other operations either have
+/// a shared decomposition or are rejected explicitly at the source boundary.
+pub fn ascend_supported_ops() -> RendererOps {
+    use svod_ir::{BinaryOp as B, TernaryOp as T, UnaryOp as U};
+    RendererOps {
+        unary: [U::Neg, U::Not, U::Abs, U::Reciprocal, U::Sign, U::Square].into_iter().collect(),
+        binary: [
+            B::Add,
+            B::Sub,
+            B::Mul,
+            B::CDiv,
+            B::Fdiv,
+            B::Max,
+            B::Lt,
+            B::Le,
+            B::Gt,
+            B::Ge,
+            B::Eq,
+            B::Ne,
+            B::And,
+            B::Or,
+            B::Xor,
+            B::Shl,
+            B::Shr,
+        ]
+        .into_iter()
+        .collect(),
+        ternary: [T::Where, T::MulAcc].into_iter().collect(),
+    }
+}
+
+/// Polynomial lowerings for Rsqrt/Exp/Log/Cos/Tan/Pow. The scheduler derives the
+/// remaining transcendental, floor-div/mod, Threefry, and Erf lowerings from
+/// [`ascend_supported_ops`].
+pub fn ascend_decomposition_patterns() -> TypedPatternMatcher<()> {
+    let mut rsqrt = TypedPatternMatcher::new();
+    rsqrt.add_wildcard(|uop, _| match uop.op() {
+        Op::Unary(svod_ir::UnaryOp::Rsqrt, src) => {
+            svod_ir::RewriteResult::Rewritten(svod_ir::decompositions::transcendentals::xrsqrt(src))
+        }
+        _ => svod_ir::RewriteResult::NoMatch,
+    });
+    rsqrt + svod_ir::decompositions::amd_decomposition_patterns()
+}
+
+/// Render native Ascend C for `ASCEND:0`.
+pub fn render(uop: &Arc<UOp>, name: Option<&str>) -> Result<RenderedKernel> {
+    crate::Renderer::render(&AscendRenderer::new(), uop, name)
+}

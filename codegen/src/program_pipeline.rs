@@ -451,7 +451,8 @@ pub fn do_compile(program: &Arc<UOp>, compiler: &dyn Compiler) -> Result<(Arc<UO
         };
         let expected_binary = binary_stage_identity(expected_source, compiler.cache_key(), bytes);
         let bytes = validate_binary_stage(&binary_uop, &expected_binary)?;
-        let mut compiled = CompiledSpec::from_bytes(spec.name.clone(), bytes, sink, spec.abi.clone())?;
+        let mut compiled =
+            CompiledSpec::from_bytes_for_device(spec.name.clone(), bytes, sink, spec.abi.clone(), &info.target)?;
         compiled.src = Some(spec.src.clone());
         compiled.global_size = spec.global_size.clone();
         compiled.local_size = spec.local_size.clone();
@@ -507,7 +508,7 @@ pub fn adopt_compiled_bytes(program: &Arc<UOp>, compiler_key: &str, bytes: Vec<u
     let spec = ProgramSpec::from_uop(program)?;
     let expected_source = minted_source_stage_identity(&info, &spec.abi, &source)?;
     let identity = binary_stage_identity(expected_source, compiler_key, &bytes);
-    let mut compiled = CompiledSpec::from_bytes(spec.name, bytes, sink, spec.abi)?;
+    let mut compiled = CompiledSpec::from_bytes_for_device(spec.name, bytes, sink, spec.abi, &info.target)?;
     compiled.src = Some(spec.src);
     compiled.global_size = spec.global_size;
     compiled.local_size = spec.local_size;

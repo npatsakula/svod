@@ -13,12 +13,17 @@ loaders the BINARY stage uses live in `svod-runtime`.
 | `llvm::LlvmTextRenderer::amd(arch)` | AMD, amdgcn LLVM IR | `clang --target=amdgcn-amd-amdhsa` → code object |
 | `llvm::LlvmTextRenderer::nvptx(arch)` | NVIDIA, NVPTX LLVM IR | `clang --target=nvptx64-nvidia-cuda` → PTX, `ptxas` when installed, else driver JIT |
 | `c::CRenderer::metal()` | Apple GPUs, Metal Shading Language | `MTLCodeGenService` → metallib |
+| `ascend::AscendRenderer::new()` | Ascend 910B, scalar native Ascend C | CANN `ascendc_fatbin_library`, BiSheng `--npu-arch=dav-2201` |
 
 Every renderer implements the `Renderer` trait
 (`render(&uop, name) -> Result<RenderedKernel>`). It expects a LINEAR-stage
 UOp: the staged entry points in `program_pipeline` run the required cleanup
 pass themselves, direct callers must run
-`svod_schedule::linearize::line_rewrite_cleanups` first.
+`svod_schedule::linearize::line_rewrite_cleanups` first. The Ascend renderer
+also implements `svod_device::device::Renderer`; its `ProgramSpec` has no local
+launch axes. Runtime loaders use `ascend::ascend_kernel_args` for ordered
+`aclrtKernelArgsAppend` metadata and `ascend::ascend_num_blocks` to validate the
+1D launch geometry.
 
 Documentation:
 
