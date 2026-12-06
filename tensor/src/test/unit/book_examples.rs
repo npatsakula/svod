@@ -332,7 +332,7 @@ crate::codegen_tests! {
         assert!(plan.kernels().count() > 0, "should have at least 1 kernel");
         plan.execute().unwrap();
 
-        let view = c.array_view::<f32>().unwrap();
-        assert_close_f32(view.as_slice().unwrap(), &[5.0, 7.0, 9.0], 1e-6);
+        let values = c.as_vec::<f32>().unwrap();
+        assert_close_f32(&values, &[5.0, 7.0, 9.0], 1e-6);
     }
 }
