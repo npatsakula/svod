@@ -209,6 +209,87 @@ fn numeric_to_boolean_cast_keeps_the_direct_conversion() {
     assert!(!code.contains("val0 ?"), "{code}");
 }
 
+fn numeric_cast_sink(source: DType, target: DType) -> Arc<UOp> {
+    let input = UOp::load().index(at(UOp::param(1, 4, source, None), 0)).call();
+    let output = at(UOp::param(0, 4, target.clone(), None), 0);
+    UOp::sink(vec![output.store(input.cast(target))])
+}
+
+#[test_case::test_case(DType::UInt8, "uint8_t"; "u8")]
+#[test_case::test_case(DType::UInt16, "uint16_t"; "u16")]
+#[test_case::test_case(DType::UInt32, "uint32_t"; "u32")]
+#[test_case::test_case(DType::UInt64, "uint64_t"; "u64")]
+fn float_to_unsigned_casts_route_through_signed_i64(target: DType, c_type: &str) {
+    let code = render_linearized(&numeric_cast_sink(DType::Float32, target), "float_to_unsigned")
+        .expect("render float-to-unsigned cast")
+        .code;
+    assert!(code.contains(&format!("({c_type})(int64_t)val0")), "{code}");
+    assert!(!code.contains(&format!("({c_type})val0")), "{code}");
+}
+
+#[test_case::test_case(DType::UInt8; "u8")]
+#[test_case::test_case(DType::UInt16; "u16")]
+#[test_case::test_case(DType::UInt32; "u32")]
+fn narrow_unsigned_to_float_casts_use_signed_widening(source: DType) {
+    let code = render_linearized(&numeric_cast_sink(source, DType::Float32), "unsigned_to_float")
+        .expect("render unsigned-to-float cast")
+        .code;
+    assert!(code.contains("(float)(int64_t)val0"), "{code}");
+    assert!(!code.contains("(float)val0"), "{code}");
+}
+
+#[test]
+fn float_bitcast_expression_to_u64_avoids_the_reported_forbidden_cast() {
+    let input = UOp::load().index(at(UOp::param(1, 4, DType::Float32, None), 0)).call();
+    let value = input.bitcast(DType::Int32).bitcast(DType::Float32).cast(DType::UInt64);
+    let output = at(UOp::param(0, 4, DType::UInt64, None), 0);
+    let code = render_linearized(&UOp::sink(vec![output.store(value)]), "bitcast_float_to_u64")
+        .expect("render bitcast expression conversion")
+        .code;
+    assert!(code.contains("(uint64_t)(int64_t)"), "{code}");
+    assert!(!code.contains("(uint64_t)__builtin_bit_cast"), "{code}");
+}
+
+#[test]
+fn scaled_float_to_u64_avoids_the_reported_forbidden_cast() {
+    let input = UOp::load().index(at(UOp::param(1, 4, DType::Float32, None), 0)).call();
+    let scale = UOp::const_(DType::Float32, ConstValue::Float(4_294_967_296.0));
+    let value = input.try_mul(&scale).unwrap().cast(DType::UInt64);
+    let output = at(UOp::param(0, 4, DType::UInt64, None), 0);
+    let code = render_linearized(&UOp::sink(vec![output.store(value)]), "scaled_float_to_u64")
+        .expect("render scaled float conversion")
+        .code;
+    assert!(code.contains("(uint64_t)(int64_t)"), "{code}");
+    assert!(code.contains("4294967296.0f"), "{code}");
+    assert!(!code.contains("(uint64_t)(val0 *"), "{code}");
+}
+
+#[test]
+fn masked_u64_to_float_uses_signed_low_bits_and_a_high_bit_offset() {
+    let input = UOp::load().index(at(UOp::param(1, 4, DType::UInt64, None), 0)).call();
+    let mask = UOp::const_(DType::UInt64, ConstValue::UInt(0x3fff_ffff_ffff_ffff));
+    let value = input.and_(&mask).cast(DType::Float32);
+    let output = at(UOp::param(0, 4, DType::Float32, None), 0);
+    let code = render_linearized(&UOp::sink(vec![output.store(value)]), "masked_u64_to_float")
+        .expect("render masked u64 conversion")
+        .code;
+    for needle in [">> 63", "9223372036854775807ULL", "9223372036854775808.0f", "(float)(int64_t)"] {
+        assert!(code.contains(needle), "missing {needle}:\n{code}");
+    }
+    assert!(!code.contains("(float)(val0 &"), "{code}");
+}
+
+#[test]
+fn bitcasts_do_not_use_numeric_cast_lowering() {
+    let input = UOp::load().index(at(UOp::param(1, 4, DType::Float32, None), 0)).call();
+    let output = at(UOp::param(0, 4, DType::UInt32, None), 0);
+    let code = render_linearized(&UOp::sink(vec![output.store(input.bitcast(DType::UInt32))]), "keep_bitcast")
+        .expect("render bitcast")
+        .code;
+    assert!(code.contains("__builtin_bit_cast(uint32_t"), "{code}");
+    assert!(!code.contains("(uint32_t)(int64_t)val0"), "{code}");
+}
+
 fn reduce_sink(op: ReduceOp) -> Arc<UOp> {
     let end = UOp::const_(DType::Int32, ConstValue::Int(4));
     let range = UOp::new(
@@ -361,6 +442,77 @@ fn scheduler_decomposition_produces_renderable_transcendental_source(build: fn(&
     let code = render_linearized(&lowered, "decomposed_sin").expect("render decomposed Sin").code;
     assert!(code.contains("extern \"C\" __global__ __vector__"), "{code}");
     assert!(code.contains("*(data0_ptr + 0) ="), "{code}");
+}
+
+#[test_case::test_case(UnaryOp::Round, UOp::round; "round half to even")]
+#[test_case::test_case(UnaryOp::Floor, UOp::floor; "floor")]
+#[test_case::test_case(UnaryOp::Ceil, UOp::ceil; "ceil")]
+fn scalar_rounding_is_decomposed_into_bounded_renderable_ir(op: UnaryOp, build: fn(Arc<UOp>) -> Arc<UOp>) {
+    let input = UOp::load().index(at(UOp::param(1, 4, DType::Float32, None), 0)).call();
+    let output = at(UOp::param(0, 4, DType::Float32, None), 0);
+    let sink = UOp::sink(vec![output.store(build(input))]);
+    let renderer = AscendRenderer::new();
+    let optimizer = svod_schedule::OptimizerRenderer::ascend_910b().with_codegen_renderer(&renderer);
+    let lowered =
+        svod_schedule::apply_post_optimization_with_renderer(sink, &optimizer).expect("Ascend rounding decomposition");
+    assert!(
+        !lowered.toposort().iter().any(|node| matches!(node.op(), Op::Unary(actual, _) if *actual == op)),
+        "{op:?} survived decomposition"
+    );
+    let code = render_linearized(&lowered, "decomposed_rounding").expect("render decomposed rounding").code;
+    assert!(code.len() < 16_384, "{op:?} expanded to {} bytes", code.len());
+    assert!(code.contains("(int32_t)"), "{code}");
+    assert!(code.contains("8388608.0f"), "{code}");
+    assert!(code.contains("*(data0_ptr + 0) ="), "{code}");
+    for forbidden in ["__builtin_floor", "__builtin_ceil", "__builtin_rint", "rint("] {
+        assert!(!code.contains(forbidden), "unexpected {forbidden}:\n{code}");
+    }
+}
+
+fn fold_rounding(op: UnaryOp, value: f32) -> f32 {
+    let input = UOp::const_(DType::Float32, ConstValue::Float(value as f64));
+    let root = UOp::new(Op::Unary(op, input), DType::Float32);
+    let lowered = svod_ir::decompositions::decompose_with(&root, &crate::ascend::ascend_decomposition_patterns());
+    let patterns = svod_schedule::symbolic::symbolic_simple() + svod_schedule::symbolic::pm_fold_cast_const();
+    let folded = svod_schedule::graph_rewrite(&patterns, lowered, &mut ());
+    let Op::Const(value) = folded.op() else { panic!("rounding did not constant-fold: {}", folded.tree()) };
+    let ConstValue::Float(value) = value.0 else { panic!("rounding produced non-float {value:?}") };
+    value as f32
+}
+
+#[test]
+fn rounding_decomposition_preserves_numerical_edge_cases() {
+    for (value, expected) in
+        [(-1.5, -2.0), (-0.0, -0.0), (0.0, 0.0), (1.5, 1.0), (8_388_608.0, 8_388_608.0), (f32::INFINITY, f32::INFINITY)]
+    {
+        assert_eq!(fold_rounding(UnaryOp::Floor, value).to_bits(), expected.to_bits(), "floor({value})");
+    }
+    for (value, expected) in [
+        (-1.5, -1.0),
+        (-0.1, -0.0),
+        (-0.0, -0.0),
+        (0.1, 1.0),
+        (1.5, 2.0),
+        (-8_388_608.0, -8_388_608.0),
+        (f32::NEG_INFINITY, f32::NEG_INFINITY),
+    ] {
+        assert_eq!(fold_rounding(UnaryOp::Ceil, value).to_bits(), expected.to_bits(), "ceil({value})");
+    }
+    for (value, expected) in [
+        (-2.5f32, -2.0f32),
+        (-1.5, -2.0),
+        (-0.5, -0.0),
+        (-0.1, -0.0),
+        (0.5, 0.0),
+        (1.5, 2.0),
+        (2.5, 2.0),
+        (8_388_608.0, 8_388_608.0),
+    ] {
+        assert_eq!(fold_rounding(UnaryOp::Round, value).to_bits(), expected.to_bits(), "round({value})");
+    }
+    for op in [UnaryOp::Round, UnaryOp::Floor, UnaryOp::Ceil] {
+        assert!(fold_rounding(op, f32::NAN).is_nan(), "{op:?}(NaN)");
+    }
 }
 
 #[test_case::test_case(DType::Float16, ConstValue::Float(1.0), "Float16"; "f16")]

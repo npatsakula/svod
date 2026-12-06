@@ -302,6 +302,14 @@ pub fn render_uop(uop: &Arc<UOp>, ctx: &mut AscendContext, kernel: &mut Vec<Stri
                 } else {
                     format!("({source} ? ({target})1 : ({target})0)")
                 }
+            } else if src.dtype().is_float() && dtype.is_unsigned() {
+                format!("({target})(int64_t){source}")
+            } else if src.dtype().base() == ScalarDType::UInt64 && dtype.is_float() {
+                format!(
+                    "((({source} >> 63) != 0) ? ((float)(int64_t)({source} & 9223372036854775807ULL) + 9223372036854775808.0f) : (float)(int64_t){source})"
+                )
+            } else if src.dtype().is_unsigned() && dtype.is_float() {
+                format!("(float)(int64_t){source}")
             } else {
                 format!("({target}){source}")
             };

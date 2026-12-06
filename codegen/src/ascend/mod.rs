@@ -6,6 +6,7 @@
 //! checked [`ascend_num_blocks`] result as `uint32_t numBlocks`.
 
 pub mod ops;
+mod rounding;
 pub mod types;
 
 use std::sync::Arc;
@@ -371,18 +372,23 @@ pub fn ascend_supported_ops() -> RendererOps {
     }
 }
 
-/// Polynomial lowerings for Rsqrt/Exp/Log/Cos/Tan/Pow. The scheduler derives the
-/// remaining transcendental, floor-div/mod, Threefry, and Erf lowerings from
-/// [`ascend_supported_ops`].
+/// Polynomial lowerings for Rsqrt/Exp/Log/Cos/Tan/Pow and scalar f32 rounding.
+/// The scheduler derives the remaining transcendental, floor-div/mod, Threefry,
+/// and Erf lowerings from [`ascend_supported_ops`].
 pub fn ascend_decomposition_patterns() -> TypedPatternMatcher<()> {
-    let mut rsqrt = TypedPatternMatcher::new();
-    rsqrt.add_wildcard(|uop, _| match uop.op() {
+    let mut scalar = TypedPatternMatcher::new();
+    scalar.add_wildcard(|uop, _| match uop.op() {
         Op::Unary(svod_ir::UnaryOp::Rsqrt, src) => {
             svod_ir::RewriteResult::Rewritten(svod_ir::decompositions::transcendentals::xrsqrt(src))
         }
+        Op::Unary(op @ (svod_ir::UnaryOp::Round | svod_ir::UnaryOp::Floor | svod_ir::UnaryOp::Ceil), src)
+            if src.dtype() == svod_dtype::DType::Float32 =>
+        {
+            svod_ir::RewriteResult::Rewritten(rounding::lower(src, *op))
+        }
         _ => svod_ir::RewriteResult::NoMatch,
     });
-    rsqrt + svod_ir::decompositions::amd_decomposition_patterns()
+    scalar + svod_ir::decompositions::amd_decomposition_patterns()
 }
 
 /// Render native Ascend C for `ASCEND:0`.
