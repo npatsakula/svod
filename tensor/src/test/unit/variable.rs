@@ -504,7 +504,7 @@ crate::codegen_tests! {
             plan.execute_with_vars(&[bound.as_var_val()]).unwrap();
 
             // Read scalar output
-            let result = sum_result.buffer().unwrap().item::<f32>().unwrap();
+            let result = sum_result.item::<f32>().unwrap();
             assert_close_f32(&[result], &[expected], 1e-5);
         }
     }
