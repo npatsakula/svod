@@ -20,9 +20,9 @@ crate::codegen_tests! {
 
         // Manual: mean([1,4,9,16]) = 7.5, rsqrt(7.5 + 1e-5) ≈ 0.36514837
         let rms_inv = 1.0 / (7.5f32 + 1e-5).sqrt();
-        for i in 0..4 {
+        for (i, value) in view.iter().copied().enumerate() {
             let expected = (i + 1) as f32 * rms_inv;
-            assert!((view[i] - expected).abs() < 1e-4, "rms_norm[{i}]: got {}, expected {}", view[i], expected);
+            assert!((value - expected).abs() < 1e-4, "rms_norm[{i}]: got {value}, expected {expected}");
         }
     }
 

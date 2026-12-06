@@ -1200,9 +1200,9 @@ svod_tensor::codegen_tests! {
         assert_eq!(dims, [1, 4]);
         let view = r.as_vec::<f32>().unwrap();
         let rms_inv = 1.0 / (7.5f32 + 1e-5).sqrt();
-        for i in 0..4 {
+        for (i, value) in view.iter().copied().enumerate() {
             let expected = (i + 1) as f32 * rms_inv;
-            assert!((view[i] - expected).abs() < 1e-4);
+            assert!((value - expected).abs() < 1e-4);
         }
     }
 
@@ -1219,9 +1219,9 @@ svod_tensor::codegen_tests! {
         let view = r.as_vec::<f32>().unwrap();
         let rms_inv = 1.0 / (7.5f32 + 1e-5).sqrt();
         let scales = [2.0, 0.5, 1.0, 3.0];
-        for i in 0..4 {
-            let expected = (i + 1) as f32 * rms_inv * scales[i];
-            assert!((view[i] - expected).abs() < 1e-4);
+        for (i, (value, scale)) in view.iter().copied().zip(scales).enumerate() {
+            let expected = (i + 1) as f32 * rms_inv * scale;
+            assert!((value - expected).abs() < 1e-4);
         }
     }
 
