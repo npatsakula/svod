@@ -254,7 +254,11 @@ pub fn render_uop(uop: &Arc<UOp>, ctx: &mut AscendContext, kernel: &mut Vec<Stri
                 ctx.set_unsupported_op(format!("Ascend {op:?}"));
                 return None;
             };
-            ctx.emit_expr(uop, expression, "alu", kernel);
+            if *op == BinaryOp::Max && lhs.dtype().is_float() {
+                ctx.emit_materialized(uop, expression, "alu", kernel, false);
+            } else {
+                ctx.emit_expr(uop, expression, "alu", kernel);
+            }
             Some(())
         }
 
@@ -292,7 +296,16 @@ pub fn render_uop(uop: &Arc<UOp>, ctx: &mut AscendContext, kernel: &mut Vec<Stri
                 return Some(());
             }
             let target = ascend_dtype(dtype).expect("validated Ascend cast dtype");
-            ctx.emit_materialized(uop, format!("({target}){source}"), "cast", kernel, true);
+            let expression = if src.dtype() == DType::Bool && (dtype.is_int() || dtype.is_float()) {
+                if dtype.base() == ScalarDType::Float32 {
+                    format!("({source} ? 1.0f : 0.0f)")
+                } else {
+                    format!("({source} ? ({target})1 : ({target})0)")
+                }
+            } else {
+                format!("({target}){source}")
+            };
+            ctx.emit_materialized(uop, expression, "cast", kernel, true);
             Some(())
         }
 

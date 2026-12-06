@@ -130,6 +130,32 @@ fn arithmetic_select_and_explicit_control_flow_render_in_order() {
 }
 
 #[test]
+fn nested_f32_max_chain_materializes_intermediates_with_linear_source_growth() {
+    let input = UOp::param(1, 8, DType::Float32, None);
+    let mut maximum = UOp::load().index(at(input.clone(), 0)).call();
+    for lane in 1..8 {
+        let value = UOp::load().index(at(input.clone(), lane)).call();
+        maximum = maximum.try_max(&value).unwrap();
+    }
+    let output = at(UOp::param(0, 1, DType::Float32, None), 0);
+    let code =
+        render_linearized(&UOp::sink(vec![output.store(maximum)]), "eight_maxima").expect("render nested maxima").code;
+
+    assert!(code.len() < 16_384, "nested maxima expanded to {} bytes", code.len());
+    assert_eq!(code.lines().filter(|line| line.contains("float alu")).count(), 7, "{code}");
+    assert!(
+        code.contains("float alu8 = (val1 != val1 ? val0 : (val0 != val0 ? val1 : (val0 > val1 ? val0 : val1)));"),
+        "{code}"
+    );
+    assert!(
+        code.contains("float alu9 = (val2 != val2 ? alu8 : (alu8 != alu8 ? val2 : (alu8 > val2 ? alu8 : val2)));"),
+        "{code}"
+    );
+    assert!(code.contains("float alu14 = (val7 != val7 ? alu13 :"), "{code}");
+    assert!(code.contains("*(data0_ptr + 0) = alu14;"), "{code}");
+}
+
+#[test]
 fn integer_casts_and_index_widths_are_explicit() {
     let input = UOp::load().index(at(UOp::param(1, 4, DType::Int16, None), 0)).call();
     let wide = input.cast(DType::Int32);
@@ -139,6 +165,48 @@ fn integer_casts_and_index_widths_are_explicit() {
     assert!(code.contains("int16_t val0"), "{code}");
     assert!(code.contains("(int32_t)val0"), "{code}");
     assert!(code.contains("data0_ptr + 0"), "{code}");
+}
+
+fn boolean_cast_sink(target: DType) -> Arc<UOp> {
+    let input = |slot| UOp::load().index(at(UOp::param(slot, 4, DType::Int32, None), 0)).call();
+    let equal = input(1).try_cmpeq(&input(2)).unwrap();
+    let output = at(UOp::param(0, 4, target.clone(), None), 0);
+    UOp::sink(vec![output.store(equal.cast(target))])
+}
+
+#[test]
+fn boolean_to_f32_cast_renders_a_float_conditional() {
+    let code =
+        render_linearized(&boolean_cast_sink(DType::Float32), "bool_to_f32").expect("render boolean-to-f32 cast").code;
+    assert!(code.contains("((val0 == val1) ? 1.0f : 0.0f)"), "{code}");
+    assert!(!code.contains("(float)(val0 == val1)"), "{code}");
+}
+
+#[test_case::test_case(DType::Int8, "int8_t"; "i8")]
+#[test_case::test_case(DType::UInt8, "uint8_t"; "u8")]
+#[test_case::test_case(DType::Int16, "int16_t"; "i16")]
+#[test_case::test_case(DType::UInt16, "uint16_t"; "u16")]
+#[test_case::test_case(DType::Int32, "int32_t"; "i32")]
+#[test_case::test_case(DType::UInt32, "uint32_t"; "u32")]
+#[test_case::test_case(DType::Int64, "int64_t"; "i64")]
+#[test_case::test_case(DType::UInt64, "uint64_t"; "u64")]
+fn boolean_to_integer_casts_render_typed_conditionals(target: DType, c_type: &str) {
+    let code =
+        render_linearized(&boolean_cast_sink(target), "bool_to_int").expect("render boolean-to-integer cast").code;
+    let expected = format!("((val0 == val1) ? ({c_type})1 : ({c_type})0)");
+    assert!(code.contains(&expected), "missing {expected}:\n{code}");
+    assert!(!code.contains(&format!("({c_type})(val0 == val1)")), "{code}");
+}
+
+#[test]
+fn numeric_to_boolean_cast_keeps_the_direct_conversion() {
+    let input = UOp::load().index(at(UOp::param(1, 4, DType::Int32, None), 0)).call();
+    let output = at(UOp::param(0, 4, DType::Bool, None), 0);
+    let code = render_linearized(&UOp::sink(vec![output.store(input.cast(DType::Bool))]), "int_to_bool")
+        .expect("render numeric-to-boolean cast")
+        .code;
+    assert!(code.contains("(bool)val0"), "{code}");
+    assert!(!code.contains("val0 ?"), "{code}");
 }
 
 fn reduce_sink(op: ReduceOp) -> Arc<UOp> {
