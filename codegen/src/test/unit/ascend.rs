@@ -218,13 +218,23 @@ fn numeric_cast_sink(source: DType, target: DType) -> Arc<UOp> {
 #[test_case::test_case(DType::UInt8, "uint8_t"; "u8")]
 #[test_case::test_case(DType::UInt16, "uint16_t"; "u16")]
 #[test_case::test_case(DType::UInt32, "uint32_t"; "u32")]
-#[test_case::test_case(DType::UInt64, "uint64_t"; "u64")]
 fn float_to_unsigned_casts_route_through_signed_i64(target: DType, c_type: &str) {
     let code = render_linearized(&numeric_cast_sink(DType::Float32, target), "float_to_unsigned")
         .expect("render float-to-unsigned cast")
         .code;
     assert!(code.contains(&format!("({c_type})(int64_t)val0")), "{code}");
     assert!(!code.contains(&format!("({c_type})val0")), "{code}");
+}
+
+#[test]
+fn large_float_to_u64_cast_uses_signed_safe_high_and_low_limbs() {
+    let code = render_linearized(&numeric_cast_sink(DType::Float32, DType::UInt64), "float_to_u64")
+        .expect("render large float-to-u64 cast")
+        .code;
+    for needle in [">= 2147483648.0f", "9.3132257e-10f", "<< 30", "1073741824.0f"] {
+        assert!(code.contains(needle), "missing {needle}:\n{code}");
+    }
+    assert!(code.contains("(uint64_t)(int64_t)"), "{code}");
 }
 
 #[test_case::test_case(DType::UInt8; "u8")]
@@ -442,6 +452,49 @@ fn scheduler_decomposition_produces_renderable_transcendental_source(build: fn(&
     let code = render_linearized(&lowered, "decomposed_sin").expect("render decomposed Sin").code;
     assert!(code.contains("extern \"C\" __global__ __vector__"), "{code}");
     assert!(code.contains("*(data0_ptr + 0) ="), "{code}");
+}
+
+#[test]
+fn large_angle_sin_generated_source_is_bounded_and_matches_host_libm() {
+    let input = UOp::load().index(at(UOp::param(1, 4, DType::Float32, None), 0)).call();
+    let output = at(UOp::param(0, 4, DType::Float32, None), 0);
+    let sink = UOp::sink(vec![output.store(input.try_sin().unwrap())]);
+    let renderer = AscendRenderer::new();
+    let optimizer = svod_schedule::OptimizerRenderer::ascend_910b().with_codegen_renderer(&renderer);
+    let lowered =
+        svod_schedule::apply_post_optimization_with_renderer(sink, &optimizer).expect("Ascend Sin decomposition");
+    let code = render_linearized(&lowered, "decomposed_sin").expect("render large-angle Sin").code;
+    assert!(code.len() < 32_768, "large-angle Sin expanded to {} bytes", code.len());
+    assert!(code.contains("9.3132257e-10f"), "{code}");
+    assert_host_sin_matches_libm(&code);
+}
+
+fn assert_host_sin_matches_libm(code: &str) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let source =
+        code.replace("#include \"kernel_operator.h\"", "").replace("__global__ __vector__ ", "").replace("__gm__ ", "");
+    let source = format!(
+        "#include <cstdint>\n#define GM_ADDR void*\nnamespace AscendC {{ uint32_t GetBlockIdx() {{ return 0; }} uint32_t GetBlockNum() {{ return 1; }} }}\n{source}\nint main() {{\n  float inputs[2] = {{1000000.0f, -1000000.0f}};\n  float expected[2] = {{-0.34999350217129294f, 0.34999350217129294f}};\n  for (int i = 0; i < 2; ++i) {{\n    float actual = 0.0f;\n    decomposed_sin(&actual, &inputs[i]);\n    if (__builtin_fabsf(actual - expected[i]) > 2e-6f) return i + 1;\n  }}\n  return 0;\n}}\n"
+    );
+    let executable = std::env::temp_dir().join(format!("svod-ascend-large-sin-{}", std::process::id()));
+    let Ok(mut child) = Command::new("clang++")
+        .args(["-std=c++20", "-O0", "-x", "c++", "-", "-o"])
+        .arg(&executable)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return;
+    };
+    child.stdin.take().unwrap().write_all(source.as_bytes()).expect("write host Ascend harness");
+    let output = child.wait_with_output().expect("wait for host Ascend compilation");
+    assert!(output.status.success(), "host rejected Ascend source:\n{}", String::from_utf8_lossy(&output.stderr));
+    let result = Command::new(&executable).output().expect("run host Ascend harness");
+    let _ = std::fs::remove_file(&executable);
+    assert!(result.status.success(), "large-angle Ascend source diverged from libm: {result:?}");
 }
 
 #[test_case::test_case(UnaryOp::Round, UOp::round; "round half to even")]

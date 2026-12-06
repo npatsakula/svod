@@ -302,6 +302,11 @@ pub fn render_uop(uop: &Arc<UOp>, ctx: &mut AscendContext, kernel: &mut Vec<Stri
                 } else {
                     format!("({source} ? ({target})1 : ({target})0)")
                 }
+            } else if src.dtype().is_float() && dtype.base() == ScalarDType::UInt64 {
+                let high = format!("(int64_t)({source} * 9.3132257e-10f)");
+                format!(
+                    "(({source} >= 2147483648.0f) ? (((uint64_t){high} << 30) + (uint64_t)(int64_t)({source} - ((float){high} * 1073741824.0f))) : (uint64_t)(int64_t){source})"
+                )
             } else if src.dtype().is_float() && dtype.is_unsigned() {
                 format!("({target})(int64_t){source}")
             } else if src.dtype().base() == ScalarDType::UInt64 && dtype.is_float() {
