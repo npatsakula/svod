@@ -16,8 +16,10 @@
 
 </div>
 
-Svod compiles lazy tensor graphs into fused kernels for CPUs, AMD and NVIDIA GPUs
-with no vendor runtime in the loop: no PyTorch, no ROCm/HIP, no CUDA toolkit.
+Svod compiles lazy tensor graphs into fused kernels for CPUs, AMD and NVIDIA
+GPUs, and Ascend 910B NPUs. The CPU/AMD/NVIDIA paths need no vendor runtime:
+no PyTorch, ROCm/HIP or CUDA toolkit. The Ascend backend uses the CANN compiler
+and runtime.
 It follows [Tinygrad](https://github.com/tinygrad/tinygrad)'s design: a small,
 verifiable IR (UOps), pattern-driven rewrites, and a straight pipeline from
 tensors to machine code.
@@ -34,7 +36,7 @@ PyTorch references, plus an ONNX importer for everything else.
   generator, a buffer allocator and a kernel launcher.
 - **Production Rust.** Static types and native concurrency instead of Python
   glue around the GIL. Deployment is one binary, with no LibTorch or ONNX
-  Runtime bindings and no vendor SDKs.
+  Runtime bindings; CPU, AMD and NVIDIA backends need no vendor SDKs.
 - **A familiar API.** The tensor API mirrors PyTorch, down to named arguments,
   so a model port reads like the reference, and porting it is mostly mechanical.
 - **Speed where it counts.** When the compiler is not enough, the `tk` tile
@@ -125,10 +127,10 @@ See [Pattern system](https://svod.vpermilp.online/docs/architecture/optimization
 ### Zero-copy data paths
 
 ONNX initializers and `Tensor::from_path` tensors are memory-mapped lazily from disk. Device buffers
-support sub-views. Host code reads realized tensors through borrowed `ndarray` views
-(`array_view`) and writes them through a host write guard (`with_host_write`)
-that stores straight into the buffer, so feeding a captured plan needs no
-staging copy.
+support sub-views. Host-visible buffers support borrowed `ndarray` views (`array_view`); device-only
+buffers use copying reads such as `as_vec`. The host write guard (`with_host_write`) stores directly
+into host-visible memory and stages through device copies where required, so one API feeds captured
+plans on every backend.
 
 ### Kernel fusion and attribution
 
@@ -146,12 +148,15 @@ the model code. See [Kernel origins](https://svod.vpermilp.online/docs/architect
 | AMD GPU | `AMD:N` | `clang --target=amdgcn-amd-amdhsa` | Direct KFD queues (AQL/PM4), no HIP or ROCm runtime |
 | NVIDIA GPU | `CUDA:N` | `clang` NVPTX → PTX → `ptxas` or the driver JIT | `libcuda.so.1` loaded at runtime, no CUDA toolkit |
 | Apple GPU | `METAL:N` (default on macOS) | MSL → metallib | Metal frameworks loaded at runtime |
+| Ascend 910B NPU | `ASCEND:N` | Ascend C → CANN `ascendc_fatbin_library` / BiSheng `dav-2201` | `libacl_rt.so` loaded at runtime; one in-order stream and staged host copies |
 
-Every GPU backend is compiled in and registers only when the hardware is
+Every accelerator backend is compiled in and registers only when the hardware is
 present. To pick one, set `SVOD_DEVICE` or call `Tensor::to(device)`.
 
 CPU code is tested on x86_64, aarch64, riscv64 and ppc64le, on Linux and
 macOS. GPUs: AMD RDNA 3.5, RDNA 4 and CDNA 3, NVIDIA sm_80 and newer, and Apple M3 and newer.
+Ascend support targets 910B and is validated on a 910B3 with CANN 9.1; it currently uses scalar
+Ascend C kernels, without tensor cores, `tk` kernels or hardware graph replay.
 
 ## Talks and writing
 

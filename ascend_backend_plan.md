@@ -149,3 +149,47 @@ SVOD_DEVICE=ASCEND:0 cargo test -p svod-device ascend
 SVOD_DEVICE=ASCEND:0 cargo test -p svod-tensor ascend
 SVOD_DEVICE=ASCEND:0 cargo test -p svod-onnx
 ```
+
+## Validated Implementation Status
+
+The `backend-ascend` branch has been exercised on a CANNLab **Ascend 910B3** with
+**CANN 9.1.0**, BiSheng, aarch64 Ubuntu 20.04 and Rust 1.100.1. ACL exposes the
+single device as logical `ASCEND:0`; `npu-smi` labels the physical chip NPU 2.
+
+Environment setup on that machine:
+
+```bash
+source "$HOME/Ascend/cann/set_env.sh"
+export ASCEND_TOOLKIT_HOME="$HOME/Ascend/cann"
+```
+
+Hardware-verified results:
+
+- generated f32 addition compiles to a CANN fatbin, launches and returns the expected values;
+- reusable execution plans work with changed inputs and changing symbolic dimensions;
+- staged host writes preserve view offsets, partial writes, mutable-slice updates and drop publication;
+- final Ascend device suite: **61 passed, 0 failed**;
+- reduction group: **449 passed, 0 failed**;
+- matmul group: **141 passed, 0 failed, 4 ignored**;
+- broad Ascend tensor suite: **446 passed, 0 failed, 1 ignored**, excluding only `test::unit::rand::dtype`, which reaches an unrelated host LLVM BF16 selection failure on this aarch64 environment;
+- full ONNX suite with the pinned ONNX submodule initialized: **700 passed, 0 failed, 2 ignored**, plus its doctests.
+
+Hardware testing also fixed repeated ACL initialization, boolean/numeric casts,
+wide float conversion saturation, bounded nested-max generation, all wide
+integer comparison decompositions, scalar rounding lowerings and emulated
+narrow-float result rounding.
+
+Current Ascend limitations:
+
+- 910B only; validated specifically on 910B3 with CANN 9.1;
+- scalar Ascend C and one-dimensional SPMD blocks, not yet vector-optimized;
+- no tensor cores, `tk` kernels, hardware graph replay or custom `PlanContext`;
+- one in-order stream and wall-clock `execute_timed`;
+- device-only storage with staged host copies; borrowed CPU views are unavailable, while `host_write` supports staged read-modify-write;
+- narrow floats are emulated without claiming native f16/bf16 storage or ALU support.
+
+The host workspace has an unrelated Whisper FP16 fixture failure in
+`model/src/test/unit/whisper/blocks_internal.rs`; that code was not changed by
+the Ascend work. CANNLab also required the standard build packages
+`libclang-18-dev` and `protobuf-compiler` for Svod's existing AMD bindgen and
+ONNX protobuf build scripts.
