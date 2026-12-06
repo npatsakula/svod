@@ -440,6 +440,14 @@ fn f2f_clamp(val: &Arc<UOp>, dt: ScalarDType) -> Arc<UOp> {
     UOp::try_where(is_nan, val.clone(), clamped).expect("f2f_clamp: where failed")
 }
 
+/// Round a wide float through the emulated narrow format and back, retaining a
+/// wide value that consumers can use without native narrow ALU support.
+fn f2f_round(val: &Arc<UOp>, wide: ScalarDType, narrow: ScalarDType) -> Arc<UOp> {
+    let wide_uint = DType::Scalar(wide.float_to_uint().expect("wide float has an integer storage format"));
+    let raw = f2f(&val.bitcast(wide_uint), wide, narrow);
+    f2f(&raw, narrow, wide)
+}
+
 const TAG_DTYPE_DECOMP: usize = 0xFFFF_FFFF_FFFF_FFFC;
 
 fn dtype_decomp_tag(dtype: ScalarDType) -> SmallVec<[usize; 2]> {
@@ -560,11 +568,28 @@ pub fn pm_float_decomp() -> crate::TypedPatternMatcher<Fp8DecompCtx> {
             Some(UOp::const_(DType::Scalar(ctx.to), value.0))
         },
 
-        // Pattern 6: Any op with FP8 output dtype → promote to target float, cast FP8 sources
+        // Pattern 6: Promote emulated float operations and their narrow sources.
         x if !matches!(x.op(), Op::BitCast(..))
             && x.dtype().is_float()
             && ctx.should_decomp(x)
         => {
+            let round_result = x.dtype().vcount() == 1 && matches!(x.op(), Op::Unary(op, _) if matches!(op,
+                svod_ir::UnaryOp::Abs
+                | svod_ir::UnaryOp::Sqrt
+                | svod_ir::UnaryOp::Rsqrt
+                | svod_ir::UnaryOp::Exp
+                | svod_ir::UnaryOp::Exp2
+                | svod_ir::UnaryOp::Log
+                | svod_ir::UnaryOp::Log2
+                | svod_ir::UnaryOp::Sin
+                | svod_ir::UnaryOp::Cos
+                | svod_ir::UnaryOp::Tan
+                | svod_ir::UnaryOp::Floor
+                | svod_ir::UnaryOp::Ceil
+                | svod_ir::UnaryOp::Trunc
+                | svod_ir::UnaryOp::Round
+                | svod_ir::UnaryOp::Erf
+            ));
             let target_dtype = DType::Scalar(ctx.to);
             let new_dtype = if x.dtype().vcount() > 1 {
                 target_dtype.vec(x.dtype().vcount()).expect("scalar dtype is vectorizable")
@@ -578,7 +603,8 @@ pub fn pm_float_decomp() -> crate::TypedPatternMatcher<Fp8DecompCtx> {
                     s.clone()
                 }
             }).collect();
-            Some(x.with_sources(new_sources).with_dtype(new_dtype))
+            let rewritten = x.with_sources(new_sources).with_dtype(new_dtype);
+            Some(if round_result { f2f_round(&rewritten, ctx.to, ctx.from) } else { rewritten })
         },
 
         // STORE of a raw bitcast can keep the word directly.

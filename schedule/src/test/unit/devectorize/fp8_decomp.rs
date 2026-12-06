@@ -9,7 +9,7 @@ use std::sync::Arc;
 use svod_dtype::{AmdArch, DType, ScalarDType};
 use svod_ir::rewrite::graph_rewrite_bottom_up;
 use svod_ir::uop::eval::{eval_binary_op_typed, eval_ternary_op_typed, eval_unary_op_typed};
-use svod_ir::{BinaryOp, ConstValue, Op, TernaryOp, UOp, UnaryOp, ops};
+use svod_ir::{BinaryOp, ConstValue, Op, RendererOps, TernaryOp, UOp, UnaryOp, ops};
 use test_case::test_case;
 fn decompose_to(from: ScalarDType, to: ScalarDType, root: Arc<UOp>) -> Arc<UOp> {
     graph_rewrite_bottom_up(&pm_float_decomp(), root, &mut Fp8DecompCtx { from, to })
@@ -87,6 +87,34 @@ const WEBGPU: &[(ScalarDType, ScalarDType)] = &[
     (ScalarDType::FP8E4M3FNUZ, ScalarDType::Float32),
     (ScalarDType::FP8E5M2FNUZ, ScalarDType::Float32),
 ];
+/// Emulated half builtins compute at f32 but must commit their result to the
+/// half grid before a widening consumer reads it. The f32 control must not
+/// acquire an extra rounding step.
+#[test]
+fn ascend_float16_builtins_round_before_widening() {
+    let half = |value| UOp::const_(DType::Float16, ConstValue::Float(value));
+    let builtin = |op, value| UOp::new(Op::Unary(op, half(value)), DType::Float16).cast(DType::Float32);
+    let f32_sqrt = UOp::native_const(0.5f32).try_sqrt().expect("f32 sqrt");
+    let root = UOp::sink(vec![builtin(UnaryOp::Sqrt, 0.5), builtin(UnaryOp::Exp2, 100.0)]);
+    let renderer = Renderer::ascend_910b();
+    assert!(!renderer.supports_storage_dtype(ScalarDType::Float16));
+    assert!(!renderer.supports_alu_dtype(ScalarDType::Float16));
+    let dtype_decomposed = apply_dtype_decomps(root, renderer.clone());
+    let decomposed = graph_rewrite_bottom_up(
+        &svod_ir::decompositions::get_transcendental_patterns(&RendererOps::default(), false),
+        dtype_decomposed,
+        &mut (),
+    );
+    let Op::Sink(ops::Sink { sources, .. }) = decomposed.op() else { panic!("sink") };
+    let fold_source = |index| fold(&sources[index], &mut HashMap::new());
+    assert_eq!(fold_source(0), ConstValue::Float(0.70703125), "{}", decomposed.tree());
+    assert_eq!(fold_source(1), ConstValue::Float(f64::INFINITY), "{}", decomposed.tree());
+
+    let f32_control = apply_dtype_decomps(UOp::sink(vec![f32_sqrt]), renderer);
+    let Op::Sink(ops::Sink { sources, .. }) = f32_control.op() else { panic!("sink") };
+    assert_eq!(fold(&sources[0], &mut HashMap::new()), ConstValue::Float(f32::sqrt(0.5) as f64));
+}
+
 /// Which storage dtypes need decomposing is a property of the target, not of the AST.
 #[test_case(Renderer::cpu(), FP8_TO_HALF; "cpu lacks every fp8 encoding")]
 #[test_case(Renderer::for_amd_arch(AmdArch::Gfx942), FNUZ_TO_HALF; "cdna3 renders ocp fp8 natively")]
