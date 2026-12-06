@@ -96,6 +96,7 @@ pub struct Lowered {
 /// `params` are the flat buffer UOps in `prog.params()` order (placeholders on
 /// the graph path, `UOp::param`s on the direct one).
 pub fn lower(mut prog: Program, lowering: &Lowering, params: Vec<Arc<UOp>>, device: DeviceSpec) -> Result<Lowered> {
+    ensure!(!matches!(lowering.device.target.arch, GpuArch::Ascend(_)), UnsupportedSnafu { what: "Ascend tk kernels" });
     // An input is never stored to ([`crate::build::Kernel::input`]), which the backend may know.
     let params = params
         .iter()
@@ -170,6 +171,7 @@ pub(crate) fn standalone_device(lowering: &Lowering) -> DeviceSpec {
         GpuArch::Cuda(_) => DeviceSpec::Cuda { device_id: 0 },
         GpuArch::Amd(_) => DeviceSpec::Amd { device_id: 0 },
         GpuArch::Metal(_) => DeviceSpec::Metal { device_id: 0 },
+        GpuArch::Ascend(_) => DeviceSpec::Ascend { device_id: 0 },
     }
 }
 
@@ -192,6 +194,7 @@ impl Lowered {
             GpuArch::Cuda(arch) => LlvmTextRenderer::nvptx(arch),
             GpuArch::Amd(arch) => LlvmTextRenderer::amd(arch),
             GpuArch::Metal(_) => return UnsupportedSnafu { what: "Metal's LLVM text" }.fail(),
+            GpuArch::Ascend(_) => return UnsupportedSnafu { what: "Ascend's LLVM text" }.fail(),
         }
         .rolled(self.marks.rolled.iter().copied());
         if svod_schedule::spec::spec_enabled() {

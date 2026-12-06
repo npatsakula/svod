@@ -338,6 +338,7 @@ fn main() -> Result<()> {
         GpuArch::Cuda(arch) => (cuda(&out, &ir, arch)?, "SASS"),
         GpuArch::Amd(arch) => (amd(&out, &ir, arch)?, "AMDGCN"),
         GpuArch::Metal(_) => return Err("Metal renders no LLVM text".into()),
+        GpuArch::Ascend(_) => return Err("Ascend tk codegen is not implemented".into()),
     };
     let ours = asm.and_then(|asm| histogram(&asm, name));
     if let Some(path) = opt("--compare") {

@@ -177,6 +177,7 @@ fn cpu_worker_init() -> Option<WorkerInit> {
             graph: svod_ir::OptimizerWireGraph::from_root(&svod_ir::UOp::sink(vec![])).ok()?,
             device: DeviceSpec::Cpu,
             gpu_arch: None,
+            ascend_soc: None,
             compiler_key: compiler.cache_key().to_string(),
             renderer_fingerprint: profile.cache_fingerprint(),
             base_opt_count: 0,
@@ -317,12 +318,24 @@ fn worker_misorder_is_a_distinguishable_variant() {
     assert!(misorder.to_string().contains("expected Some(1)"), "{misorder}");
 }
 
+#[test]
+fn ascend_worker_without_an_arch_is_unavailable() {
+    let mut init = cuda_worker_init(None, "unused");
+    init.device = DeviceSpec::Ascend { device_id: 0 };
+    let Err(error) = worker_codegen(&init) else { panic!("Ascend requires an architecture") };
+    assert!(
+        matches!(&error, BeamWorker::WorkerUnavailable { reason } if reason.contains("target architecture")),
+        "{error}"
+    );
+}
+
 fn cuda_worker_init(gpu_arch: Option<GpuArch>, compiler_key: &str) -> WorkerInit {
     WorkerInit {
         protocol_version: BEAM_WORKER_PROTOCOL_VERSION,
         graph: svod_ir::OptimizerWireGraph::from_root(&svod_ir::UOp::sink(vec![])).unwrap(),
         device: DeviceSpec::Cuda { device_id: 0 },
         gpu_arch,
+        ascend_soc: None,
         compiler_key: compiler_key.to_string(),
         renderer_fingerprint: 0,
         base_opt_count: 0,

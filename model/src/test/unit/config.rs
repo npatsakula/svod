@@ -6,6 +6,11 @@ use svod_arch::ctc::CtcDecoder;
 use crate::gigaam::{ConvNormType, GigaAmConfig, SubsamplingMode};
 
 #[test]
+fn ascend_compute_dtype_is_f32() {
+    assert_eq!(crate::compute_dtype_for(&svod_dtype::DeviceSpec::Ascend { device_id: 0 }), svod_dtype::DType::Float32);
+}
+
+#[test]
 fn test_config_from_json() {
     let config = GigaAmConfig::from_json(Path::new("tests/gigaam/ctc_config.json")).unwrap();
 

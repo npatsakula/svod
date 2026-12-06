@@ -162,7 +162,7 @@ pub(crate) fn run_piped(mut command: Command, input: &[u8], what: &str) -> Resul
 /// [`with_compile_deadline`] it is its own process group, so a kill at the
 /// deadline reaches the tools the driver runs (the linker), which would hold
 /// the pipes open.
-fn spawn_compiler(command: &mut Command, what: &'static str) -> Result<std::process::Child> {
+pub(crate) fn spawn_compiler(command: &mut Command, what: &'static str) -> Result<std::process::Child> {
     #[cfg(unix)]
     if DEADLINE.get().is_some() {
         std::os::unix::process::CommandExt::process_group(command, 0);

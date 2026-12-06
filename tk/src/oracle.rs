@@ -61,7 +61,7 @@ fn capabilities(target: &Target) -> Vec<Capability> {
     match target.arch {
         GpuArch::Cuda(c) => cuda(target, c),
         GpuArch::Amd(a) => amd(target, a),
-        GpuArch::Metal(_) => vec![],
+        GpuArch::Metal(_) | GpuArch::Ascend(_) => vec![],
     }
 }
 
@@ -160,7 +160,7 @@ fn assemble(target: &Target, module: &str) -> Option<bool> {
             }
             Some(svod_runtime::amd::assemble_gcn(module, a).is_ok())
         }
-        GpuArch::Metal(_) => None,
+        GpuArch::Metal(_) | GpuArch::Ascend(_) => None,
     }
 }
 

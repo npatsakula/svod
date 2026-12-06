@@ -194,6 +194,7 @@ pub(crate) fn body(lowered: &Lowered, lowering: &Lowering) -> lower::Result<Arc<
     let program = match lowering.device.target.arch {
         GpuArch::Amd(arch) => lowered.source(arch)?,
         GpuArch::Cuda(_) | GpuArch::Metal(_) => lowered.program.clone(),
+        GpuArch::Ascend(_) => return Err(lower::Error::Unsupported { what: "Ascend tk kernels".into() }),
     };
     Ok(program.without_origins())
 }

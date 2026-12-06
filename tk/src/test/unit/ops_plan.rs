@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use svod_dtype::{AmdArch, DType, DeviceSpec, GpuArch, MetalFamily};
+use svod_dtype::{AmdArch, AscendArch, DType, DeviceSpec, GpuArch, MetalFamily};
 use svod_ir::SInt;
 use svod_tensor::{Tensor, Variable};
 use test_case::test_case;
@@ -64,6 +64,10 @@ fn first<C: Clone>(plan: Plan<C>) -> Result<C, Fallback> {
 /// A target with a matrix core and no tables.
 fn apple() -> Target {
     Target { sms: Some(10), ..Target::for_arch(GpuArch::Metal(MetalFamily::Apple(9))) }
+}
+
+fn ascend() -> Target {
+    Target { sms: Some(10), ..Target::for_arch(GpuArch::Ascend(AscendArch::Ascend910B)) }
 }
 
 // ---- linear ------------------------------------------------------------------------
@@ -1211,6 +1215,7 @@ fn gated_linear_drops_a_stage_under_a_static_cap() {
 
 #[test_case(None, &[BF16, BF16], true, Fallback::Target; "no target")]
 #[test_case(Some(apple()), &[BF16, BF16], true, Fallback::Target; "no tables for the arch")]
+#[test_case(Some(ascend()), &[BF16, BF16], true, Fallback::Target; "Ascend keeps the graph")]
 #[test_case(Some(sm86()), &[DType::Float32, DType::Float32], true, Fallback::Dtype; "f32 keeps the graph")]
 #[test_case(Some(sm86()), &[BF16, DType::Float32], true, Fallback::Dtype; "mixed operand types")]
 #[test_case(Some(sm86()), &[DType::Int32, DType::Int32], true, Fallback::Dtype; "integers")]
@@ -1841,6 +1846,9 @@ fn a_pinned_leading_variable_plans_static() {
 #[test]
 fn no_device_no_kernels() {
     assert!(!tk::supported(&DeviceSpec::Cpu));
+    let ascend = DeviceSpec::Ascend { device_id: 0 };
+    assert!(Target::for_device(&ascend).is_none());
+    svod_dtype::default_device::with_default_device(ascend.clone(), || assert!(!tk::supported(&ascend)));
 }
 
 // ---- errors ----------------------------------------------------------------------------

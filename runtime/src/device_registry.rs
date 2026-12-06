@@ -127,6 +127,23 @@ impl DeviceFactoryRegistry {
             );
         }
 
+        // Ascend factory: CANN is dynamically loaded by the device crate. The
+        // compiler still uses the installed toolkit, but registration depends
+        // only on a supported opened SoC, never on a host-only toolchain.
+        if svod_device::ascend::has_devices() {
+            registry.register_factory(
+                "ASCEND",
+                Arc::new(|spec, alloc_reg| {
+                    let svod_ir::DeviceSpec::Ascend { device_id } = spec else {
+                        return Err(svod_device::Error::DeviceUnavailable {
+                            reason: format!("Ascend factory called with non-Ascend spec: {spec:?}"),
+                        });
+                    };
+                    crate::devices::ascend::create_ascend_device(alloc_reg, *device_id)
+                }),
+            );
+        }
+
         registry
     }
 

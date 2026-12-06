@@ -752,6 +752,7 @@ pub(crate) fn device(target: &Target) -> svod_dtype::DeviceSpec {
         GpuArch::Cuda(_) => svod_dtype::DeviceSpec::Cuda { device_id: 0 },
         GpuArch::Amd(_) => svod_dtype::DeviceSpec::Amd { device_id: 0 },
         GpuArch::Metal(_) => svod_dtype::DeviceSpec::Metal { device_id: 0 },
+        GpuArch::Ascend(_) => svod_dtype::DeviceSpec::Ascend { device_id: 0 },
     }
 }
 

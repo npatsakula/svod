@@ -24,12 +24,13 @@ use super::cost::BAND;
 /// Targets with kernels: CUDA sm_80+ on `mma.sync` + `cp.async` + `ldmatrix`,
 /// sm_90 adding the `wgmma` warpgroup core and the TMA bulk copies on
 /// mbarriers, and AMD matrix cores with register-staged fills: RDNA3/3.5/4
-/// WMMA and CDNA3/4 MFMA 16×16×16 on wave64. Metal has atoms but no kernels.
+/// WMMA and CDNA3/4 MFMA 16×16×16 on wave64. Metal has atoms but no kernels;
+/// Ascend keeps the graph until its kernels exist.
 pub fn has_kernels(target: &Target) -> bool {
     match target.arch {
         GpuArch::Cuda(c) => c.major >= 8,
         GpuArch::Amd(a) => a.has_matrix_cores(),
-        GpuArch::Metal(_) => false,
+        GpuArch::Metal(_) | GpuArch::Ascend(_) => false,
     }
 }
 

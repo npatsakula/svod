@@ -2,6 +2,7 @@
 
 mod cpu;
 mod cuda;
+mod device_registry;
 mod leveling;
 mod metal;
 mod object_cache;

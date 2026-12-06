@@ -40,13 +40,15 @@ pub fn default_compute_dtype() -> svod_dtype::DType {
 
 /// The dtype a transformer computes in on `device`: bf16, except on a CUDA
 /// device without bf16 tensor cores (pre-Ampere), whose profile stores no bf16
-/// at all, or one that cannot be opened to tell.
+/// at all, or one that cannot be opened to tell. Ascend computes in f32 until
+/// its backend and dtype support are implemented.
 pub fn compute_dtype_for(device: &svod_dtype::DeviceSpec) -> svod_dtype::DType {
     match device {
         svod_dtype::DeviceSpec::Cuda { device_id } => match svod_device::registry::resolve_cuda_arch(*device_id) {
             Ok(arch) if arch.has_bf16_mma() => svod_dtype::DType::BFloat16,
             _ => svod_dtype::DType::Float32,
         },
+        svod_dtype::DeviceSpec::Ascend { .. } => svod_dtype::DType::Float32,
         _ => svod_dtype::DType::BFloat16,
     }
 }

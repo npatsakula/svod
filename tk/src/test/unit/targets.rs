@@ -842,7 +842,7 @@ fn every_family_lowers_keeps_its_numbers_and_compiles(target: Target, facts: Fac
                 Ok(None) => {}
                 Err(e) => check(false, &e),
             },
-            GpuArch::Metal(_) => unreachable!("Metal has no families"),
+            GpuArch::Metal(_) | GpuArch::Ascend(_) => unreachable!("not a lowered test family"),
         }
         assert!(failed.is_empty(), "{}", failed.join("; "));
     });

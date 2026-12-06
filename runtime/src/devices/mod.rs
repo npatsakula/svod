@@ -1,11 +1,13 @@
 //! Device implementations for different backends.
 
 pub mod amd;
+pub mod ascend;
 pub mod cpu;
 pub mod cuda;
 pub mod metal;
 
 pub use amd::{LocatedAmd, create_amd_codegen, create_amd_device};
+pub use ascend::{create_ascend_codegen, create_ascend_codegen_with_soc, create_ascend_device, create_ascend_program};
 
 /// The [`ProgramSpec`] of a rendered kernel: source, ABI and var names carried
 /// over, `buf_count` from its buffer arguments.

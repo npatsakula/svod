@@ -2,7 +2,7 @@
 //! names one; the lowering picks atoms from the [`Target`] and the inference
 //! propagates their layouts to the values around them.
 
-use svod_dtype::{AmdArch, CudaArch, DType, GpuArch, MetalFamily, ScalarDType};
+use svod_dtype::{AmdArch, AscendArch, CudaArch, DType, GpuArch, MetalFamily, ScalarDType};
 use svod_ir::{AxisId, RendererDevice, WmmaMetadata, WmmaUpcastAxes};
 use svod_schedule::optimizer::{Renderer, TensorCore};
 
@@ -558,6 +558,7 @@ impl Target {
         match self.arch {
             GpuArch::Amd(_) => 1 << 18,
             GpuArch::Cuda(_) | GpuArch::Metal(_) => 1 << 19,
+            GpuArch::Ascend(_) => 0,
         }
     }
 
@@ -566,6 +567,7 @@ impl Target {
             GpuArch::Cuda(c) => cuda(c),
             GpuArch::Amd(a) => amd(a),
             GpuArch::Metal(f) => metal(f),
+            GpuArch::Ascend(a) => ascend(a),
         }
     }
 
@@ -613,7 +615,7 @@ impl Target {
                 return Some(target);
             }
             DeviceSpec::Metal { device_id } => GpuArch::Metal(reg::resolve_metal_family(*device_id).ok()?),
-            DeviceSpec::Cpu | DeviceSpec::WebGpu | DeviceSpec::Disk { .. } => return None,
+            DeviceSpec::Cpu | DeviceSpec::Ascend { .. } | DeviceSpec::WebGpu | DeviceSpec::Disk { .. } => return None,
         };
         let mut target = Self::for_arch(arch);
         if let DeviceSpec::Cuda { device_id } = spec {
@@ -847,6 +849,35 @@ fn amd(a: AmdArch) -> Target {
         },
         lane_move: if cdna { LaneMove::Permute } else { LaneMove::Dpp },
         hardware_exp2: true,
+        approx_div: false,
+    }
+}
+
+/// An Ascend target carries no tk capabilities until its kernels exist.
+fn ascend(a: AscendArch) -> Target {
+    Target {
+        arch: GpuArch::Ascend(a),
+        wave: 1,
+        mma: vec![],
+        wide_mma: vec![],
+        group_mma: vec![],
+        fill: Fill::Staged,
+        ldmatrix: false,
+        tr_load: false,
+        dot2_bf16: false,
+        atomic_add: false,
+        smem_bytes: 0,
+        sms: None,
+        memory_bytes: None,
+        model: None,
+        crews: 1,
+        xcds: 1,
+        shared_banks: None,
+        cache_swizzle: None,
+        occupancy: Occupancy { simds: 0, file: 0, waves: 0, registers: 0, acc_file: 0, blocks: 0 },
+        sync: SyncCaps::default(),
+        lane_move: LaneMove::Shuffle,
+        hardware_exp2: false,
         approx_div: false,
     }
 }

@@ -2,6 +2,20 @@ use crate::*;
 use svod_ir::Op;
 
 #[test]
+fn ascend_f32_addition() {
+    let Some(config) = PrepareConfig::for_ascend_if_available() else {
+        eprintln!("skipped: no Ascend device or CANN fatbin toolchain");
+        return;
+    };
+    let device = svod_dtype::default_device::default_device();
+    let a = Tensor::from_slice([1.0f32, 2.0, 3.0]).to(device.clone());
+    let b = Tensor::from_slice([4.0f32, 5.0, 6.0]).to(device);
+    let c = (&a + &b).unwrap();
+    c.realize_with(&config).expect("Ascend f32 addition");
+    assert_eq!(c.as_vec::<f32>().unwrap(), vec![5.0, 7.0, 9.0]);
+}
+
+#[test]
 fn simple() {
     let tensor = Tensor::from_slice([1i32, 2, 3]);
     assert_eq!(tensor.buffer().unwrap().size(), 3 * 4);

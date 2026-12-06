@@ -1900,7 +1900,13 @@ pub(crate) fn get_optimizer_renderer(device: &Device) -> svod_schedule::Optimize
             .and_then(svod_dtype::GpuArch::amd)
             .map(svod_schedule::OptimizerRenderer::for_amd_arch)
             .unwrap_or_else(svod_schedule::OptimizerRenderer::amd_rdna3),
-        _ => svod_schedule::OptimizerRenderer::cpu(),
+        DeviceSpec::Ascend { .. } => device
+            .renderer
+            .gpu_arch()
+            .and_then(svod_dtype::GpuArch::ascend)
+            .map(svod_schedule::OptimizerRenderer::for_ascend_arch)
+            .unwrap_or_else(svod_schedule::OptimizerRenderer::ascend_910b),
+        DeviceSpec::WebGpu | DeviceSpec::Disk { .. } => svod_schedule::OptimizerRenderer::cpu(),
     };
     renderer.with_codegen_renderer(device.renderer.as_ref())
 }
@@ -1923,8 +1929,10 @@ fn beam_search_optimize(
     // thread budget, CPU compiles in-process.
     let default_workers = match device.device {
         _ if resolved_beam_config.compile_workers > 0 => resolved_beam_config.compile_workers,
-        DeviceSpec::Cuda { .. } | DeviceSpec::Amd { .. } | DeviceSpec::Metal { .. } => config.threads,
-        _ => 0,
+        DeviceSpec::Cuda { .. } | DeviceSpec::Amd { .. } | DeviceSpec::Metal { .. } | DeviceSpec::Ascend { .. } => {
+            config.threads
+        }
+        DeviceSpec::Cpu | DeviceSpec::WebGpu | DeviceSpec::Disk { .. } => 0,
     };
     resolved_beam_config.compile_workers =
         std::env::var("PARALLEL").ok().and_then(|value| value.parse().ok()).unwrap_or(default_workers);
@@ -2002,6 +2010,12 @@ fn beam_search_optimize(
         graph: wire_graph,
         device: device.device.clone(),
         gpu_arch: device.renderer.gpu_arch(),
+        ascend_soc: match device.device {
+            DeviceSpec::Ascend { device_id } => {
+                svod_device::ascend::AscendDevice::opened(device_id).map(|opened| opened.soc_name().to_string())
+            }
+            _ => None,
+        },
         compiler_key: dev_compiler.cache_key().to_string(),
         renderer_fingerprint: renderer.cache_fingerprint(),
         base_opt_count: scheduler.applied_opts.len(),

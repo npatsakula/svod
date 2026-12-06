@@ -28,7 +28,7 @@ use svod_ir::ops;
 
 type Result<T> = std::result::Result<T, BeamWorker>;
 
-pub const BEAM_WORKER_PROTOCOL_VERSION: u32 = 2;
+pub const BEAM_WORKER_PROTOCOL_VERSION: u32 = 3;
 
 /// Names the Unix socket a started worker serves. Set only on a worker.
 pub const WORKER_SOCKET_ENV: &str = "SVOD_BEAM_WORKER_SOCKET";
@@ -245,6 +245,7 @@ pub struct WorkerInit {
     pub graph: OptimizerWireGraph,
     pub device: DeviceSpec,
     pub gpu_arch: Option<GpuArch>,
+    pub ascend_soc: Option<String>,
     pub compiler_key: String,
     pub renderer_fingerprint: u64,
     pub base_opt_count: usize,
@@ -347,7 +348,14 @@ fn worker_codegen(init: &WorkerInit) -> Result<WorkerCodegen> {
                 })?;
                 svod_runtime::create_cuda_codegen(device_id, arch).map_err(BeamWorker::at("CUDA codegen"))?
             }
-            _ => {
+            DeviceSpec::Ascend { device_id } => {
+                let arch = init.gpu_arch.and_then(GpuArch::ascend).ok_or_else(|| BeamWorker::WorkerUnavailable {
+                    reason: "Ascend BEAM worker initialization has no target architecture".into(),
+                })?;
+                svod_runtime::create_ascend_codegen_with_soc(device_id, arch, init.ascend_soc.clone())
+                    .map_err(BeamWorker::at("Ascend codegen"))?
+            }
+            DeviceSpec::WebGpu | DeviceSpec::Disk { .. } => {
                 return Err(BeamWorker::WorkerUnavailable {
                     reason: format!("{:?} has no device-disabled BEAM codegen factory", init.device),
                 });
@@ -383,7 +391,14 @@ fn worker_codegen(init: &WorkerInit) -> Result<WorkerCodegen> {
                 },
             )?
         }
-        _ => {
+        DeviceSpec::Ascend { .. } => {
+            init.gpu_arch.and_then(GpuArch::ascend).map(svod_schedule::OptimizerRenderer::for_ascend_arch).ok_or_else(
+                || BeamWorker::WorkerUnavailable {
+                    reason: "Ascend BEAM worker initialization has no optimizer profile".into(),
+                },
+            )?
+        }
+        DeviceSpec::WebGpu | DeviceSpec::Disk { .. } => {
             return Err(BeamWorker::WorkerUnavailable {
                 reason: format!("{:?} has no BEAM optimizer profile", init.device),
             });

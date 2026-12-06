@@ -156,6 +156,14 @@ impl PrepareConfig {
         Some(Self::from_env())
     }
 
+    /// Ascend variant for the `codegen_tests!` macro. It runs only when the
+    /// active default is an openable Ascend device and CANN can build fatbins.
+    pub fn for_ascend_if_available() -> Option<Self> {
+        let DeviceSpec::Ascend { device_id } = svod_dtype::default_device::default_device() else { return None };
+        svod_device::registry::resolve_ascend_arch(device_id).ok()?;
+        svod_runtime::ascend::has_ascend_toolchain().then(Self::from_env)
+    }
+
     /// Metal variant for the `codegen_tests!` macro. The test runs only when the
     /// active default is a Metal device and an Apple GPU is present.
     pub fn for_metal_if_available() -> Option<Self> {
@@ -187,6 +195,9 @@ pub fn device_supports_storage_dtype(spec: &DeviceSpec, dtype: svod_dtype::Scala
         DeviceSpec::Amd { device_id } => svod_device::registry::resolve_amd_arch_from_topology(*device_id)
             .map(OptimizerRenderer::for_amd_arch)
             .unwrap_or_else(|_| OptimizerRenderer::amd_rdna3()),
+        DeviceSpec::Ascend { device_id } => svod_device::registry::resolve_ascend_arch(*device_id)
+            .map(OptimizerRenderer::for_ascend_arch)
+            .unwrap_or_else(|_| OptimizerRenderer::ascend_910b()),
         DeviceSpec::Metal { .. } => OptimizerRenderer::metal(),
         DeviceSpec::WebGpu => OptimizerRenderer::webgpu(),
     };
@@ -358,6 +369,22 @@ macro_rules! codegen_tests {
                 };
                 $body
             }
+
+            /// Ascend variant — runs only under `SVOD_DEVICE=ASCEND:N` with
+            /// an openable 910B and the CANN fatbin toolchain.
+            #[test]
+            $(#[$meta])*
+            fn ascend() {
+                ::svod_schedule::testing::setup_test_tracing();
+                let $config = match $crate::PrepareConfig::for_ascend_if_available() {
+                    Some(cfg) => cfg,
+                    None => {
+                        eprintln!("ascend codegen_tests variant: skipped (no Ascend device or CANN toolchain)");
+                        return;
+                    }
+                };
+                $body
+            }
         }
         $crate::codegen_tests!($($rest)*);
     };
@@ -467,6 +494,26 @@ macro_rules! codegen_tests {
                     Ok(())
                 }).unwrap();
             }
+
+            #[test]
+            #[allow(unused_parens)]
+            $(#[$meta])*
+            fn ascend() {
+                ::svod_schedule::testing::setup_test_tracing();
+                let ascend_cfg = match $crate::PrepareConfig::for_ascend_if_available() {
+                    Some(cfg) => cfg,
+                    None => {
+                        eprintln!("ascend codegen_tests variant: skipped (no Ascend device or CANN toolchain)");
+                        return;
+                    }
+                };
+                let mut runner = $runner;
+                runner.run(&($($strategy),+), |($($param),+)| {
+                    let $config = ascend_cfg.clone();
+                    $body
+                    Ok(())
+                }).unwrap();
+            }
         }
     };
 
@@ -545,6 +592,24 @@ macro_rules! codegen_tests {
                         Some(cfg) => cfg,
                         None => {
                             eprintln!("cuda codegen_tests variant: skipped (no CUDA device)");
+                            return;
+                        }
+                    };
+                    $body
+                }
+            }
+            mod ascend {
+                #[allow(unused_imports)]
+                use super::super::*;
+                use ::test_case::test_case;
+
+                $(#[$meta])*
+                fn $name($($param: $ty),+) {
+                    ::svod_schedule::testing::setup_test_tracing();
+                    let $config = match $crate::PrepareConfig::for_ascend_if_available() {
+                        Some(cfg) => cfg,
+                        None => {
+                            eprintln!("ascend codegen_tests variant: skipped (no Ascend device or CANN toolchain)");
                             return;
                         }
                     };

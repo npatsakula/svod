@@ -35,8 +35,9 @@ fn storage_dtype_support_follows_the_device_family() {
     for spec in [DeviceSpec::Cpu, DeviceSpec::Amd { device_id: 0 }, DeviceSpec::Cuda { device_id: 0 }] {
         assert!(device_supports_storage_dtype(&spec, ScalarDType::Float64), "{spec:?}");
     }
-    for spec in [DeviceSpec::Metal { device_id: 0 }, DeviceSpec::WebGpu] {
+    for spec in [DeviceSpec::Metal { device_id: 0 }, DeviceSpec::WebGpu, DeviceSpec::Ascend { device_id: 0 }] {
         assert!(!device_supports_storage_dtype(&spec, ScalarDType::Float64), "{spec:?}");
         assert!(device_supports_storage_dtype(&spec, ScalarDType::Float32), "{spec:?}");
     }
+    assert!(!device_supports_storage_dtype(&DeviceSpec::Ascend { device_id: 0 }, ScalarDType::BFloat16));
 }
