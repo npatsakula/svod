@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::sync::Arc;
 
 use proptest::prelude::*;
@@ -5,7 +6,7 @@ use svod_dtype::DType;
 use test_case::test_case;
 
 use crate::error::Error;
-use crate::{Buffer, BufferSpec, CpuAllocator};
+use crate::{Buffer, BufferSpec, CpuAllocator, buffer::flush_staged};
 
 fn buffer(dtype: DType, len: usize) -> Buffer {
     Buffer::allocate(Arc::new(CpuAllocator), dtype, vec![len], BufferSpec::default()).unwrap()
@@ -146,6 +147,54 @@ fn a_failed_acquire_leaves_the_storage_free() {
     assert!(matches!(err, Error::MisalignedHostWrite { offset: 1, align: 4 }), "{err}");
     assert!(!misaligned.is_host_writing(), "the claim is released");
     misaligned.host_write_bytes().unwrap().fill(1);
+}
+
+#[test]
+fn clean_staging_does_not_publish_again() {
+    let calls = Cell::new(0);
+    let mut dirty = false;
+    flush_staged(&mut dirty, || {
+        calls.set(calls.get() + 1);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(calls.get(), 0);
+}
+
+#[test]
+fn successful_staging_flush_clears_dirty_and_coalesces_drop() {
+    let calls = Cell::new(0);
+    let mut dirty = true;
+    for _ in 0..2 {
+        flush_staged(&mut dirty, || {
+            calls.set(calls.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+    }
+    assert!(!dirty);
+    assert_eq!(calls.get(), 1, "the successful publication is not repeated");
+}
+
+#[test]
+fn failed_staging_flush_stays_dirty_and_can_retry() {
+    let calls = Cell::new(0);
+    let mut dirty = true;
+    let error = flush_staged(&mut dirty, || {
+        calls.set(calls.get() + 1);
+        Err(Error::CopyFailed { reason: "injected write-back failure".into() })
+    })
+    .expect_err("publication fails");
+    assert!(matches!(error, Error::CopyFailed { .. }));
+    assert!(dirty, "Drop or an explicit retry must still publish");
+
+    flush_staged(&mut dirty, || {
+        calls.set(calls.get() + 1);
+        Ok(())
+    })
+    .unwrap();
+    assert!(!dirty);
+    assert_eq!(calls.get(), 2);
 }
 
 proptest! {

@@ -16,6 +16,8 @@ use crate::error::{
 mod host_write;
 
 pub use host_write::HostWrite;
+#[cfg(test)]
+pub(crate) use host_write::flush_staged;
 
 /// Global counter for unique buffer IDs.
 ///
@@ -388,7 +390,9 @@ impl Buffer {
     /// # Errors
     /// - `TypeMismatch` if `T` is not the buffer's dtype
     /// - `HostWriteLive` while another guard into the same storage is live
-    /// - `ImmutableBuffer`, `NotCpuAccessible` as for `copyin`
+    /// - `ImmutableBuffer`
+    /// - `NotCpuAccessible` for backends with neither direct nor staged host writes
+    /// - backend copy/synchronization errors while acquiring Ascend staging
     pub fn host_write<T: HasDType + Copy>(&mut self) -> Result<HostWrite<'_, T>> {
         snafu::ensure!(self.dtype == T::DTYPE, TypeMismatchSnafu { expected: T::DTYPE, actual: self.dtype.clone() });
         HostWrite::acquire(self)
@@ -404,7 +408,13 @@ impl Buffer {
         &mut self,
         f: impl FnOnce(&mut HostWrite<'_, T>) -> Result<R>,
     ) -> Result<R> {
-        f(&mut self.host_write::<T>()?)
+        let mut writer = self.host_write::<T>()?;
+        let result = f(&mut writer);
+        let published = writer.flush();
+        match result {
+            Ok(value) => published.map(|()| value),
+            Err(error) => Err(error),
+        }
     }
 
     /// The host address of this view for a [`HostWrite`], once the GPU work

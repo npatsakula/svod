@@ -1,3 +1,8 @@
+use std::sync::Arc;
+
+use svod_dtype::DType;
+
+use crate::Buffer;
 use crate::allocator::{Allocator, BufferSpec};
 use crate::ascend::AscendAllocator;
 
@@ -54,4 +59,37 @@ fn ascend_pool_reuse_is_synchronized_on_hardware() {
     assert!(output.iter().all(|byte| *byte == 0));
     pool.free(reused, 2048, &options);
     pool.empty_cache();
+}
+
+fn download_f32(buffer: &Buffer, len: usize) -> Vec<f32> {
+    let mut bytes = vec![0; len * size_of::<f32>()];
+    buffer.copyout(&mut bytes).expect("device readback");
+    bytes.as_chunks::<4>().0.iter().map(|chunk| f32::from_le_bytes(*chunk)).collect()
+}
+
+/// Hardware validation for owned host staging: a four-element view is read in
+/// full, partially overwritten, changed again after a successful flush, and
+/// published on drop without disturbing elements outside the view.
+#[test]
+fn ascend_host_write_stages_partial_updates_on_hardware() {
+    let Some(allocator) = hardware_allocator() else { return };
+    let allocator: Arc<dyn Allocator> = Arc::new(allocator);
+    let mut buffer = Buffer::allocate_with_zero_init(allocator, DType::Float32, vec![8], BufferSpec::default(), true)
+        .expect("Ascend buffer");
+    buffer.host_write::<f32>().unwrap().copy_from(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]).unwrap();
+
+    let mut view = buffer.view(2 * size_of::<f32>(), 4 * size_of::<f32>()).unwrap();
+    let exclusion = view.clone();
+    {
+        let mut writer = view.host_write::<f32>().expect("staged view acquisition");
+        assert_eq!(writer.as_mut_slice(), [3.0, 4.0, 5.0, 6.0]);
+        writer.copy_at(1, &[40.0, 50.0]).expect("partial write and explicit publication");
+        writer.as_mut_slice()[3] = 60.0;
+        assert!(exclusion.is_host_writing());
+    }
+    assert!(!view.is_host_writing());
+    assert_eq!(download_f32(&buffer, 8), [1.0, 2.0, 3.0, 40.0, 50.0, 60.0, 7.0, 8.0]);
+
+    view.host_write::<f32>().unwrap().fill(9.0);
+    assert_eq!(download_f32(&buffer, 8), [1.0, 2.0, 9.0, 9.0, 9.0, 9.0, 7.0, 8.0]);
 }
