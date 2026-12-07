@@ -1,0 +1,433 @@
+//! Ascend 910B benchmarks for the vector-kernel performance work: f32
+//! elementwise add, f32 sum reduction and f32 square matmul, each at small and
+//! large shapes.
+//!
+//! Which f32 addition kernel runs is selected by `SVOD_ASCEND_VECTOR`: unset
+//! (the default) takes the vector physical-plan path; `SVOD_ASCEND_VECTOR=0`
+//! keeps the old one-block scalar kernel and is the BEFORE baseline. Sum and
+//! matmul have no vector plan at this stage and run their scalar kernels in
+//! both modes. Each case's header prints the effective setting and the plan
+//! identity the generated source carries (`svod-ascend-plan:` lines).
+//!
+//! Measure the two modes in identical fresh processes (same shapes, filter
+//! and object-cache state) and read absolute values: Criterion's change lines
+//! compare only whatever previous run shares the benchmark id, so a vector run
+//! after a scalar run reports the vector/scalar delta and vice versa.
+//!
+//! Groups `ascend_{add,sum,matmul}`, one benchmark per shape, all ended by a
+//! stream sync so they time device completion:
+//! - `execute`: prepared-plan replay with unchanged inputs.
+//! - `replay_changed_inputs`: uploads new values into every input buffer
+//!   (`Buffer::copyin_at`, staged H2D), then executes.
+//! - `end_to_end_readback`: executes and reads the output back
+//!   (`Buffer::copyout_prefix` synchronizes before reading).
+//! - `h2d_upload` / `d2h_readback`: the copies alone, to subtract from the
+//!   composites above.
+//!
+//! Group `ascend_{op}_dispatch`, benchmark `enqueue_only`: `plan.execute()`
+//! with no sync. It measures host submission, not completed work, so it
+//! reports time only (no throughput); it converges to device time once the
+//! stream queue is full and is a lower bound on dispatch overhead.
+//!
+//! Groups `ascend_{op}_prepare`, benchmark `cached`: building a plan from the
+//! schedule and kernel caches, including buffer allocation and release.
+//!
+//! One-time work is printed per case, not sampled: the first prepare (a kernel
+//! compile unless the on-disk object cache is warm; `SVOD_OBJECT_CACHE=0`
+//! forces it; the first case's also opens the device) and the first execute
+//! (lazy context mint). Every case is checked once against a host f64
+//! reference, again after the changed-input replay.
+//!
+//! Throughput counts completed work per iteration, in decimal units: `execute`
+//! and `end_to_end_readback` report GM bytes moved by the computation (three
+//! f32 tensors for add, one for sum; the readback bytes are `d2h_readback`'s),
+//! `h2d_upload` the input bytes, `d2h_readback` the output bytes, and matmul
+//! FLOP/s as `Gelem/s` (GFLOP/s) for 2*M*N*K.
+//!
+//! Run with `SVOD_DEVICE=ASCEND:0 cargo bench -p svod-tensor --bench ascend`.
+//! On any other device the bench is skipped without failing. Element counts and
+//! matmul sizes come from `ASCEND_BENCH_ADD`, `ASCEND_BENCH_SUM` and
+//! `ASCEND_BENCH_MATMUL` (comma-separated; `NAME=` drops the operation, since
+//! every case is prepared and validated regardless of the Criterion filter).
+//! The single-block scalar kernels make the large shapes slow, so filter
+//! (`-- 'ascend_add/execute'`) as needed; every timed variant runs at least
+//! `SAMPLES` iterations.
+
+use std::time::{Duration, Instant};
+
+use criterion::measurement::WallTime;
+use criterion::{BenchmarkGroup, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use svod_dtype::DeviceSpec;
+use svod_runtime::ExecutionPlan;
+use svod_tensor::{PrepareConfig, Tensor, error::Result};
+
+const SAMPLES: usize = 10;
+const F32_BYTES: u64 = size_of::<f32>() as u64;
+
+/// One benchmark case: realized device inputs, how to build the lazy output,
+/// and what a single iteration moves.
+struct Case {
+    op: &'static str,
+    label: String,
+    data: Vec<Vec<f32>>,
+    inputs: Vec<Tensor>,
+    output_numel: usize,
+    gm_bytes: u64,
+    flops: u64,
+    build: fn(&[Tensor]) -> Result<Tensor>,
+    expected: fn(&[Vec<f32>]) -> Vec<f64>,
+    /// Magnitude the f32 accumulation error of one output scales with.
+    scale: fn(&[Vec<f32>]) -> f64,
+}
+
+impl Case {
+    /// Realize the inputs so neither their compile nor their upload is part of
+    /// prepare; the plan binds their storage, as it does for JIT inputs.
+    fn realized(self) -> Self {
+        for input in &self.inputs {
+            input.realize().expect("realize input");
+        }
+        self
+    }
+
+    /// A fresh lazy output over the realized inputs.
+    fn output(&self) -> Tensor {
+        (self.build)(&self.inputs).expect("build output")
+    }
+
+    /// Buffer index of every input inside `plan`, resolved the way JIT wrappers do.
+    fn input_indices(&self, plan: &ExecutionPlan) -> Vec<usize> {
+        self.inputs
+            .iter()
+            .map(|input| {
+                let buffer_id = input.buffer().expect("realized input").id();
+                plan.ast_to_buffer_map()
+                    .get(&input.uop().id)
+                    .copied()
+                    .or_else(|| plan.buffers().iter().position(|buffer| buffer.id() == buffer_id))
+                    .expect("input bound in plan")
+            })
+            .collect()
+    }
+
+    /// Read the plan's output back and compare it with the reference for `data`.
+    fn check(&self, plan: &ExecutionPlan, data: &[Vec<f32>]) {
+        let mut got = vec![0.0f32; self.output_numel];
+        plan.output_buffer().expect("output buffer").copyout_prefix(as_bytes_mut(&mut got)).expect("readback");
+        let expected = (self.expected)(data);
+        let tolerance = 1e-3 * (self.scale)(data) + 1e-6;
+        for (index, (got, want)) in got.iter().zip(&expected).enumerate() {
+            assert!(
+                (*got as f64 - want).abs() <= tolerance,
+                "ascend {} {}: got {got}, want {want} at {index}",
+                self.op,
+                self.label
+            );
+        }
+        assert_eq!(got.len(), expected.len(), "ascend {} {}: output element count", self.op, self.label);
+    }
+}
+
+/// Positive values in `[0, 0.5]`: a wrong or partial computation then lands
+/// far outside the tolerance instead of cancelling.
+fn values(n: usize, step: f32) -> Vec<f32> {
+    (0..n).map(|i| 0.25 + 0.25 * (i as f32 * step).sin()).collect()
+}
+
+fn unit(_: &[Vec<f32>]) -> f64 {
+    1.0
+}
+
+fn abs_sum(data: &[Vec<f32>]) -> f64 {
+    data[0].iter().map(|x| x.abs() as f64).sum()
+}
+
+fn element_label(n: usize) -> String {
+    if n.is_power_of_two() && n >= 1 << 10 {
+        let k = (n.trailing_zeros() / 10) as usize;
+        return format!("{}{}", n >> (10 * k), ["Ki", "Mi", "Gi"][k - 1]);
+    }
+    n.to_string()
+}
+
+fn as_bytes(values: &[f32]) -> &[u8] {
+    // SAFETY: `f32` has no padding and the returned slice borrows `values`.
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), values.len() * F32_BYTES as usize) }
+}
+
+fn as_bytes_mut(values: &mut [f32]) -> &mut [u8] {
+    // SAFETY: `f32` has no padding and the returned slice borrows `values`.
+    unsafe { std::slice::from_raw_parts_mut(values.as_mut_ptr().cast::<u8>(), values.len() * F32_BYTES as usize) }
+}
+
+/// Parse `NAME=v1,v2,...` (`NAME=` for none), falling back to `default`.
+fn sizes(name: &str, default: &[usize]) -> Vec<usize> {
+    match std::env::var(name) {
+        Ok(list) => {
+            list.split(',').filter(|n| !n.trim().is_empty()).map(|n| n.trim().parse().expect("a size")).collect()
+        }
+        Err(_) => default.to_vec(),
+    }
+}
+
+fn add_case(n: usize) -> Case {
+    let data = vec![values(n, 0.01), values(n, 0.013)];
+    let inputs: Vec<Tensor> = data.iter().map(Tensor::from_slice).collect();
+    Case {
+        op: "add",
+        label: element_label(n),
+        data,
+        inputs,
+        output_numel: n,
+        gm_bytes: 3 * n as u64 * F32_BYTES,
+        flops: 0,
+        build: |inputs| &inputs[0] + &inputs[1],
+        expected: |data| data[0].iter().zip(&data[1]).map(|(a, b)| *a as f64 + *b as f64).collect(),
+        scale: unit,
+    }
+    .realized()
+}
+
+fn sum_case(n: usize) -> Case {
+    let data = vec![values(n, 0.01)];
+    let inputs: Vec<Tensor> = data.iter().map(Tensor::from_slice).collect();
+    Case {
+        op: "sum",
+        label: element_label(n),
+        data,
+        inputs,
+        output_numel: 1,
+        gm_bytes: n as u64 * F32_BYTES,
+        flops: 0,
+        build: |inputs| inputs[0].sum(()),
+        expected: |data| vec![data[0].iter().map(|x| *x as f64).sum()],
+        scale: abs_sum,
+    }
+    .realized()
+}
+
+fn matmul_case(n: usize) -> Case {
+    let side = n as isize;
+    let data = vec![values(n * n, 0.01), values(n * n, 0.013)];
+    let inputs: Vec<Tensor> =
+        data.iter().map(|values| Tensor::from_slice(values).try_reshape([side, side]).expect("reshape")).collect();
+    let reference = |data: &[Vec<f32>]| {
+        let (a, b) = (&data[0], &data[1]);
+        let n = (a.len() as f64).sqrt() as usize;
+        (0..n)
+            .flat_map(|i| (0..n).map(move |j| (0..n).map(|k| a[i * n + k] as f64 * b[k * n + j] as f64).sum()))
+            .collect::<Vec<f64>>()
+    };
+    Case {
+        op: "matmul",
+        label: format!("{n}x{n}x{n}"),
+        data,
+        inputs,
+        output_numel: n * n,
+        gm_bytes: 3 * n as u64 * n as u64 * F32_BYTES,
+        flops: 2 * n as u64 * n as u64 * n as u64,
+        build: |inputs| inputs[0].matmul(&inputs[1]),
+        expected: reference,
+        scale: |data| (data[0].len() as f64).sqrt() * 0.25,
+    }
+    .realized()
+}
+
+fn upload(plan: &mut ExecutionPlan, indices: &[usize], data: &[Vec<f32>]) {
+    for (&index, values) in indices.iter().zip(data) {
+        plan.buffer_at_mut(index).expect("input buffer").copyin_at(0, as_bytes(values)).expect("upload");
+    }
+}
+
+fn execute_synced(plan: &ExecutionPlan) {
+    plan.execute().expect("execute");
+    plan.output_buffer().expect("output buffer").synchronize().expect("synchronize");
+}
+
+fn readback(plan: &ExecutionPlan, dst: &mut [f32]) {
+    plan.output_buffer().expect("output buffer").copyout_prefix(as_bytes_mut(dst)).expect("readback");
+}
+
+/// A case whose plan is prepared and validated, ready to be timed. All cases
+/// of an operation are prepared up front so the timed groups can run one after
+/// another; each plan keeps its device buffers alive until the operation ends.
+struct Prepared<'a> {
+    case: &'a Case,
+    plan: ExecutionPlan,
+    indices: Vec<usize>,
+    changed: Vec<Vec<f32>>,
+    readback_dst: Vec<f32>,
+    kernel_throughput: Throughput,
+    input_bytes: u64,
+    output_bytes: u64,
+}
+
+/// The effective f32 addition kernel: `SVOD_ASCEND_VECTOR=0` (or `false`)
+/// keeps the one-block scalar kernel, anything else takes the vector path.
+fn vector_mode() -> String {
+    let setting = std::env::var("SVOD_ASCEND_VECTOR").unwrap_or_default();
+    let disabled = {
+        let value = setting.trim();
+        !value.is_empty() && (value == "0" || value.eq_ignore_ascii_case("false"))
+    };
+    let path = if disabled { "scalar one-block baseline" } else { "vector physical-plan path" };
+    format!("SVOD_ASCEND_VECTOR={setting:?} -> {path}")
+}
+
+/// Prepare the plan, validate both replays, and print the one-time costs.
+fn prepare<'a>(case: &'a Case, config: &PrepareConfig) -> Prepared<'a> {
+    let started = Instant::now();
+    let mut plan = case.output().prepare_with(config).expect("prepare");
+    let first_prepare = started.elapsed();
+    let indices = case.input_indices(&plan);
+
+    let started = Instant::now();
+    execute_synced(&plan);
+    let first_execute = started.elapsed();
+    case.check(&plan, &case.data);
+
+    let changed: Vec<Vec<f32>> =
+        case.data.iter().enumerate().map(|(i, data)| values(data.len(), 0.02 + i as f32 * 0.001)).collect();
+    upload(&mut plan, &indices, &changed);
+    execute_synced(&plan);
+    case.check(&plan, &changed);
+    upload(&mut plan, &indices, &case.data);
+
+    eprintln!(
+        "\n--- ascend_{}/{}: {} bytes/iter, {} FLOP/iter, first_prepare={:.1}ms, first_execute={:.3}ms",
+        case.op,
+        case.label,
+        case.gm_bytes,
+        case.flops,
+        first_prepare.as_secs_f64() * 1e3,
+        first_execute.as_secs_f64() * 1e3
+    );
+    for (i, kernel) in plan.kernels().enumerate() {
+        eprintln!("  k{i}: {}", kernel.entry_point);
+        for line in kernel.code.lines().filter(|line| line.contains("svod-ascend-plan:")) {
+            eprintln!("     {}", line.trim());
+        }
+    }
+
+    Prepared {
+        case,
+        plan,
+        indices,
+        changed,
+        readback_dst: vec![0.0f32; case.output_numel],
+        kernel_throughput: if case.flops > 0 {
+            Throughput::Elements(case.flops)
+        } else {
+            Throughput::BytesDecimal(case.gm_bytes)
+        },
+        input_bytes: case.data.iter().map(|values| values.len() as u64 * F32_BYTES).sum(),
+        output_bytes: case.output_numel as u64 * F32_BYTES,
+    }
+}
+
+fn bench_case(group: &mut BenchmarkGroup<'_, WallTime>, prepared: &mut Prepared<'_>) {
+    let Prepared { case, plan, indices, changed, readback_dst, kernel_throughput, input_bytes, output_bytes } =
+        prepared;
+    let label = case.label.as_str();
+
+    group.throughput(kernel_throughput.clone());
+    group.bench_with_input(BenchmarkId::new("execute", label), &*plan, |bencher, plan| {
+        bencher.iter(|| execute_synced(plan));
+    });
+    group.bench_with_input(
+        BenchmarkId::new("replay_changed_inputs", label),
+        &(indices.as_slice(), changed.as_slice()),
+        |bencher, (indices, changed)| {
+            bencher.iter(|| {
+                upload(plan, indices, changed);
+                execute_synced(plan);
+            });
+        },
+    );
+    group.bench_function(BenchmarkId::new("end_to_end_readback", label), |bencher| {
+        bencher.iter(|| {
+            plan.execute().expect("execute");
+            readback(plan, readback_dst);
+        });
+    });
+    group.throughput(Throughput::BytesDecimal(*input_bytes));
+    group.bench_with_input(
+        BenchmarkId::new("h2d_upload", label),
+        &(indices.as_slice(), case.data.as_slice()),
+        |bencher, (indices, data)| {
+            bencher.iter(|| upload(plan, indices, data));
+        },
+    );
+    group.throughput(Throughput::BytesDecimal(*output_bytes));
+    group.bench_function(BenchmarkId::new("d2h_readback", label), |bencher| {
+        bencher.iter(|| readback(plan, readback_dst));
+    });
+}
+
+/// `plan.execute()` with no sync: host submission, not completed work, hence
+/// no throughput. It converges to device time once the stream queue is full,
+/// so it is a lower bound on dispatch overhead.
+fn bench_dispatch(group: &mut BenchmarkGroup<'_, WallTime>, prepared: &Prepared<'_>) {
+    group.bench_with_input(
+        BenchmarkId::new("enqueue_only", prepared.case.label.as_str()),
+        &prepared.plan,
+        |bencher, plan| {
+            bencher.iter(|| plan.execute().expect("execute"));
+        },
+    );
+}
+
+fn configure(group: &mut BenchmarkGroup<'_, WallTime>) {
+    // The single-block scalar kernels make the large cases slow; the small
+    // sample count and short windows keep a full run bounded.
+    group.sample_size(SAMPLES).warm_up_time(Duration::from_secs(1)).measurement_time(Duration::from_secs(2));
+}
+
+fn bench_op(c: &mut Criterion, op: &'static str, sizes: Vec<usize>, make: fn(usize) -> Case, config: &PrepareConfig) {
+    let cases: Vec<Case> = sizes.into_iter().map(make).collect();
+    let mut prepared: Vec<Prepared<'_>> = cases.iter().map(|case| prepare(case, config)).collect();
+
+    let mut group = c.benchmark_group(format!("ascend_{op}"));
+    configure(&mut group);
+    for prepared in &mut prepared {
+        bench_case(&mut group, prepared);
+    }
+    group.finish();
+
+    let mut group = c.benchmark_group(format!("ascend_{op}_dispatch"));
+    configure(&mut group);
+    for prepared in &prepared {
+        bench_dispatch(&mut group, prepared);
+    }
+    group.finish();
+
+    let mut group = c.benchmark_group(format!("ascend_{op}_prepare"));
+    configure(&mut group);
+    for case in &cases {
+        group.bench_with_input(BenchmarkId::new("cached", case.label.as_str()), case, |bencher, case| {
+            bencher.iter(|| {
+                case.output().prepare_with(config).expect("prepare");
+            });
+        });
+    }
+    group.finish();
+}
+
+fn bench_ascend(c: &mut Criterion) {
+    if !matches!(svod_dtype::default_device::default_device(), DeviceSpec::Ascend { .. }) {
+        eprintln!("ascend bench: skipped, SVOD_DEVICE does not select ASCEND");
+        return;
+    }
+    eprintln!("ascend bench: {}", vector_mode());
+    let config = PrepareConfig::from_env();
+    // 1Ki elements (4 KiB) is dispatch-bound; 1Mi (4 MiB) is one Ascend staging
+    // chunk per copy; 4Mi (16 MiB per tensor) is the large end a vector kernel
+    // should make bandwidth-bound.
+    let element_sizes = [1 << 10, 1 << 16, 1 << 20, 1 << 22];
+    bench_op(c, "add", sizes("ASCEND_BENCH_ADD", &element_sizes), add_case, &config);
+    bench_op(c, "sum", sizes("ASCEND_BENCH_SUM", &element_sizes), sum_case, &config);
+    bench_op(c, "matmul", sizes("ASCEND_BENCH_MATMUL", &[64, 128, 256]), matmul_case, &config);
+}
+
+criterion_group!(benches, bench_ascend);
+criterion_main!(benches);

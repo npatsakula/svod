@@ -49,3 +49,7 @@ harness = false
 [[bench]]
 name = "conformer_ffn"
 harness = false
+
+[[bench]]
+name = "ascend"
+harness = false
