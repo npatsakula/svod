@@ -1,0 +1,299 @@
+# Ascend 910B Hardware and Compiler Notes
+
+This document records the hardware and CANN contracts established by inspecting
+CANN 9.1 headers and tools on the CANNLab Ascend 910B3. It is a reference for
+future implementation work, not a performance result. The correctness-backend
+history is in [ascend_backend_plan.md](ascend_backend_plan.md); the follow-up
+implementation roadmap is in [ascend_performance_plan.md](ascend_performance_plan.md).
+
+## Verified Environment
+
+- SoC: Ascend 910B3, architecture `dav-2201`, `__NPU_ARCH__ == 2201`.
+- CANN 9.1.0, BiSheng/Clang 15.0.5, driver 25.5.0.
+- Host: aarch64 Ubuntu 20.04.
+- ACL exposes one logical device, `ASCEND:0`; `npu-smi` labels it physical NPU 2.
+- CANN root on that machine: `/home/developer/Ascend/cann-9.1.0`.
+
+No general Ascend C sample suite is installed with this CANN distribution.
+Public samples cited below were cross-checked against the installed 9.1 headers.
+Samples marked CANN 9.2 or newer must not be assumed to work unchanged on 9.1.
+
+## Software Layers and the Direct-Kernel Route
+
+Svod's supported route is:
+
+```text
+Svod IR and physical schedule
+  -> generated Ascend C
+  -> BiSheng device compilation
+  -> ld.lld static device link / fatbin object
+  -> aclrtBinaryLoadFromData or aclrtBinaryLoadFromFile
+  -> aclrtBinaryGetFunction
+  -> aclrtLaunchKernelWithConfig
+  -> libruntime / driver / device
+```
+
+The installed CMake implementation is under:
+
+```text
+/home/developer/Ascend/cann-9.1.0/aarch64-linux/tikcpp/ascendc_kernel_cmake/asc_modules/
+```
+
+`FindASC.cmake` provides `ascendc_fatbin_library`. Its ASC compile rule in
+`CMakeASCInformation.cmake` is equivalent to:
+
+```text
+bisheng <defines> <includes> --npu-arch=dav-2201 -std=c++17 \
+  <flags> -o <object> -c --asc-aicore-lang <source>
+```
+
+The module link rule uses:
+
+```text
+ld.lld -m aicorelinux -Ttext=0 <objects> -static -o <target>
+```
+
+This is a Huawei device ELF/fatbin container, not a CUDA-compatible object.
+`msobjdump --list-elf`, `--extract-elf`, summary and verbose modes inspect its
+embedded images, sections and metadata. The installed tool is not an instruction
+disassembler; confirming emitted Vector/DMA/Cube instructions requires a separate
+supported disassembly or profiling route. A plain `bisheng -c` object is not the
+established standalone fatbin route.
+
+The public ACL declarations are in
+`/home/developer/Ascend/cann-9.1.0/aarch64-linux/include/acl/acl_rt.h`.
+Svod correctly uses CANN-managed argument handles:
+
+```cpp
+aclrtBinaryLoadFromData(...);
+aclrtBinaryGetFunction(...);
+aclrtKernelArgsInit(...);
+aclrtKernelArgsAppend(...);
+aclrtKernelArgsFinalize(...);
+aclrtLaunchKernelWithConfig(...);
+```
+
+Device pointers are appended by the address of the native pointer value;
+scalars retain their declared native widths. Do not replace this with an
+invented packed ABI. The runtime dependency chain confirmed with `readelf` is:
+
+```text
+libacl_rt.so -> libacl_rt_impl.so -> libruntime.so -> libascend_hal.so
+```
+
+The direct-kernel route does **not** require GE graph execution, `aclnn`, OPP
+operator registration, TBE host tiling JSON, HCCL, or a vendor graph executor.
+`libascendc_runtime.a` is primarily needed by generated host launch stubs;
+Svod calls ACL directly and does not need those stubs.
+
+## Physical Resources Queried on the 910B3
+
+| Resource | Verified value | Notes |
+|---|---:|---|
+| AIC / Cube cores | 20 | Matrix execution and associated L1/L0 storage |
+| AIV / Vector cores | 40 | Vector execution and associated UB |
+| AICPU cores | 6 | Separate device CPU execution path |
+| Global memory | 65,452,113,920 bytes reported by ACL | Approximately 64 GiB |
+| L2 | 192 MiB | Shared cache, not an explicitly managed scratchpad |
+| UB | 192 KiB physical per AIV | Installed helpers expose 184 KiB normal local storage plus an 8 KiB temporary region; mixed kernels have additional reserves |
+| L1 | 512 KiB physical per AIC | Installed helper reserves 128 bytes; effective availability must follow target helpers |
+| L0A / L0B | 64 KiB each per AIC | Cube inputs |
+| L0C | 128 KiB per AIC | Cube accumulator/output |
+
+The core and memory values came from `aclrtGetDeviceInfo`,
+`aclrtGetResInCurrentThread`, and installed target constants. Public 2201
+documentation also describes a 256-byte mixed-kernel UB reserve, so mixed-kernel
+plans must use target-specific effective-capacity rules rather than assuming the
+entire 184 KiB normal region is available. CUDA-like queries for warp size,
+threads per vector core, and similar properties returned zero; zero is not a
+hardware limit.
+
+Installed constants are in:
+
+```text
+/home/developer/Ascend/cann-9.1.0/aarch64-linux/asc/include/basic_api/
+/home/developer/Ascend/cann-9.1.0/aarch64-linux/asc/impl/basic_api/utils/kernel_utils_constants.h
+```
+
+## Execution Model
+
+### Pure vector kernels
+
+A generated entry such as `extern "C" __global__ __vector__` runs AIV work.
+`GetBlockNum()` is the launch's `numBlocks`; `GetBlockIdx()` is in
+`[0, numBlocks)`.
+
+A block is one software work item, not a CUDA thread, warp, or automatically
+persistent core. Forty AIVs are available on this machine. Additional blocks
+wait for execution resources. A persistent kernel needs an explicit tile or
+grid-stride loop and a deliberately selected block count.
+
+Normal scheduling starts work as resources become available. Batch scheduling
+waits for all requested resources and matters for algorithms that assume
+co-resident blocks, such as global barriers. Avoid introducing such algorithms
+without proving their scheduling requirements.
+
+### Mixed Cube/Vector kernels
+
+On Atlas A2, AIC and AIV have separate scalar schedulers and instruction
+streams. One logical AI Core group contains one AIC and two AIVs. A 1:2 mixed
+kernel launches groups: AIC indices cover `[0, numBlocks)`, while AIV indices
+cover `[0, 2 * numBlocks)`. Cube and Vector cores exchange data through GM,
+with ordinary L2 caching, plus explicit synchronization; L2 is not a workspace
+or direct on-chip AIC-to-AIV path.
+
+AIC/AIV scalar units are weak sequencers for address calculation, control and
+instruction issue. They are not AICPU cores.
+
+## Memory and Pipeline Model
+
+| Storage | Primary role | Typical movement |
+|---|---|---|
+| GM/HBM | Global tensors and workspaces | MTE2 loads; MTE3 stores |
+| UB | Vector input/output and temporary tiles | GM to/from UB through MTE2/MTE3 |
+| L1 | Cube staging and reuse | GM to L1 through MTE2, often with ND/NZ conversion |
+| L0A/L0B | Cube left/right inputs | L1 to L0 through MTE1/`LoadData` |
+| L0C | Cube accumulator | `Mmad` output; Fixpipe drains/converts to GM |
+
+`GlobalTensor<T>` and `LocalTensor<T>` are typed address/length views, not
+allocations. `TPipe` manages local-memory pools and event IDs. `TQue` combines
+buffer slots with producer/consumer hardware events:
+
+- `AllocTensor` obtains a buffer.
+- `EnQue` records queue state and sets the producer-to-consumer event.
+- `DeQue` waits for the event and releases that event ID.
+- - `FreeTensor` makes the slot reusable.
+- `InitBuffer(queue, count, bytes)` allocates `count` slots; internal lengths
+  are rounded to 32 bytes.
+- Event IDs come from `TPipe` (`AllocEventID`/`FetchEventID`, with matching
+  release). `SetFlag` and `WaitFlag` must use identical event types and IDs.
+  Do not manually select arbitrary IDs; public 2201 guidance reserves IDs 6 and 7.
+
+A queue depth of two enables double buffering but does not itself create
+overlap. The generated schedule must allow MTE2 to fill one slot while Vector
+computes another and MTE3 drains a previous result. Relevant pipeline classes
+are Scalar, Vector, Cube, MTE1, MTE2, MTE3 and FIX. Cross-pipeline ordering uses
+`SetFlag`/`WaitFlag`; same-pipeline ordering may use `PipeBarrier`.
+
+There is no implicit global barrier between blocks. Host stream ordering also
+does not replace intra-kernel DMA/Vector/Cube synchronization.
+
+### Alignment and tails
+
+Ordinary count-based `DataCopy` requires `count * sizeof(T)` to be a multiple
+of 32 bytes, with base-address alignment requirements as well. The installed
+implementation warns that an invalid count may be silently rounded down in NPU
+mode. Tail handling therefore requires `DataCopyPad`, masked vector operations,
+or an explicit scalar path. A shorter ordinary `DataCopy` is not sufficient.
+
+Do not infer that an arbitrary Svod buffer view is DMA-aligned merely because
+its base allocation came from `aclrtMalloc`.
+
+## Instruction and Dtype Contracts
+
+### Vector addition and reduction
+
+The installed 2201 vector `Add` implementation accepts `half`, `float`,
+`int16_t`, and `int32_t`. It does not accept `bfloat16_t`; this is an
+Add-specific restriction, not a statement about every Vector instruction.
+
+CANN 9.1 exposes `ReduceSum` and lower-level `ReduceRepeat`/`ReduceDataBlock`
+interfaces. These reduce within one block's local data. A full multi-block
+reduction still needs GM partials and another reduction stage, or a separately
+proven atomic implementation.
+
+The public runtime Add sample uses depth-two queues and a
+CopyIn/Compute/CopyOut loop:
+[add_custom.cpp](https://github.com/hicann/runtime/blob/master/example/kernel_func/add_custom.cpp).
+
+### Cube matrix multiplication
+
+The basic Cube pipeline is:
+
+```text
+GM -> L1 -> L0A/L0B -> Mmad -> L0C -> Fixpipe -> GM
+```
+
+The installed 2201 `Mmad` implementation confirms these combinations:
+
+- f16 inputs, f32 accumulator;
+- bf16 inputs, f32 accumulator;
+- f32 inputs, f32 accumulator;
+- int8/int4 inputs, int32 accumulator.
+
+Fixpipe can convert the f32 accumulator to the selected GM output type. Cube
+layout, fractal, alignment and K-accumulation rules are target-specific. Do not
+map this path onto Svod's SIMT `Wmma` abstraction or assume CUDA TF32 semantics.
+The exact f32 rounding mode still requires hardware measurement.
+
+Public samples cross-checked against the headers:
+
+- [CANN runtime launch sample](https://github.com/hicann/runtime/tree/master/example/2_advanced_features/kernel/0_launch_kernel)
+- [Basic Matmul sample](https://gitcode.com/cann/asc-devkit/blob/master/examples/01_simd_cpp_api/00_introduction/02_matrix/matmul_basic_api/matmul_basic_api.asc)
+- [Reduction sample](https://gitcode.com/cann/asc-devkit/blob/master/examples/01_simd_cpp_api/03_basic_api/01_memory_vector_compute/reduce_computation/reduce_computation.asc)
+
+## What This Means for Svod's Current Backend
+
+The implementation now has one validated hardware-aware path for eligible
+contiguous f32 addition. The generic limitations below still apply to other
+operations:
+
+- Generic global-loop conversion is disabled for Ascend in
+  `schedule/src/optimizer/scheduler.rs:908`, and GPU-dimension injection is
+  skipped in `schedule/src/optimizer/mod.rs:359`.
+- Outside the contiguous-f32-addition fast path, ordinary graph kernels launch
+  **one block**. The addition lowering inserts `gidx0` and a tiled block loop
+  before canonical launch metadata is computed.
+- Scalar-fallback loads and stores are direct GM accesses in
+  `codegen/src/ascend/ops.rs:215`. Eligible addition instead generates
+  GM-to-UB `DataCopy`, Vector `Add`, and UB-to-GM `DataCopy` operations from
+  `codegen/src/ascend/vector.rs`.
+- Shared devectorization scalarizes shaped operations, while
+  `codegen/src/ascend/types.rs:48` rejects vector values and LOCAL storage.
+- Matmul is lowered through the generic scalar reduction path before a final
+  Ascend matcher could recognize `REDUCE(ADD, MUL)`.
+- Generic `LOCAL` means SIMT workgroup-shared memory and activates matching
+  barrier inference. It must not be treated as synonymous with block-private UB.
+- The existing direct fatbin loader, managed argument handles, prepared-plan
+  execution, and ACL stream remain suitable for optimized kernels.
+
+The missing component is therefore not a vendor operator library. It is an
+Ascend-specific physical planning and lowering layer that describes blocks,
+tiles, address spaces, layouts, DMA, instructions, events and workspaces.
+
+## Reusable Prior Art
+
+- [AscendNPU IR / HIVM](https://github.com/Ascend/AscendNPU-IR): explicit GM/UB/L1/L0
+  address spaces, Vector/Cube/MTE operations, events and multi-buffer pipelining.
+- [TileLang Ascend](https://github.com/tile-ai/tilelang-ascend): concrete physical
+  memory planning, liveness-based reuse and automatic synchronization passes.
+- [PTO ISA](https://github.com/hw-native-sys/pto-isa) and
+  [PTOAS](https://github.com/hw-native-sys/PTOAS): typed tiles, layouts, event tokens
+  and a tile-level lowering route.
+- [Triton Ascend](https://github.com/triton-lang/triton-ascend): Linalg/AscendNPU IR
+  integration and toolchain-version handling.
+- [DeepJIT](https://github.com/deepseek-ai/DeepJIT): independent Ascend C compile,
+  cache, load and launch infrastructure through ACL.
+
+These projects validate the direct-compiler approach. They are design
+references, not reasons to replace Svod's graph IR or runtime.
+
+## Remaining Unknowns
+
+The following require experiments, not more assumptions:
+
+- Effective HBM bandwidth, Vector/Cube throughput and optimal tile sizes.
+- BiSheng's actual machine instructions for current scalar kernels and for new
+  explicit vector/Cube kernels. Use `msobjdump` for ELF/section/resource
+  inspection and establish a separate supported instruction-inspection or
+  profiling route.
+- Allocation and view-alignment guarantees needed by each DMA path.
+- Exact f32 Cube rounding and numerical differences from scalar accumulation.
+- Device timestamp/profiling support for steady-state tuning.
+- Block scheduling fairness and whether particular persistent-kernel schemes
+  interact badly with other work.
+- Which fused graphs benefit from Cube/Vector fusion after GM exchange, L2 caching
+  and synchronization costs are included.
+
+Compilation success alone does not establish a legal or fast physical plan.
+Hardware tests remain mandatory for pipeline synchronization and tails.

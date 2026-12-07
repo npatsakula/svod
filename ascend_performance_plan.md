@@ -1,0 +1,419 @@
+# Ascend Performance Implementation Plan
+
+## Goal
+
+Make Svod-generated Ascend kernels use the 910B's block parallelism, Vector
+units, on-chip memory and Cube units while preserving the validated scalar
+backend as a per-kernel correctness fallback.
+
+Svod will continue to own graph optimization, fusion, scheduling, physical
+planning, source generation, memory planning and prepared-plan execution. CANN
+remains the device compiler and low-level runtime boundary. Do not introduce GE,
+`aclnn`, OPP or another vendor graph/operator executor.
+
+Read [ascend_hardware_notes.md](ascend_hardware_notes.md) before implementation.
+The validated correctness baseline and its hardware test results are recorded in
+[ascend_backend_plan.md](ascend_backend_plan.md).
+
+## Architectural Finding
+
+The current performance problem is larger than scalar arithmetic: ordinary
+Ascend graph kernels launch one block. The existing generic GPU scheduler does
+not create an SPMD axis for Ascend, generic devectorization removes shaped
+operations, and the renderer accesses GM scalar-by-scalar.
+
+The main addition is therefore **Ascend physical execution planning**. It has two
+distinct insertion levels:
+
+```text
+Svod graph IR
+  -> existing logical optimization and fusion
+  -> optional graph restructuring for workspaces/layouts/multiple kernels
+  -> rangeify, kernel graph and pre-schedule
+  -> per-kernel Ascend eligibility and physical planning
+  -> Ascend C dataflow and instruction generation
+  -> existing BiSheng/fatbin/ACL path
+```
+
+Decisions that change kernel count, GM workspaces, layout-conversion CALLs or
+cross-kernel dependencies must happen before
+`try_get_kernel_graph`/`create_pre_schedule` in the tensor scheduling pipeline.
+Single-kernel launch, tile and on-chip planning can use the final Ascend matcher
+before canonical `ProgramInfo` is computed.
+
+Increasing `upcast_max`, enabling generic LOCAL scheduling, adding a `TensorCore`
+table entry, or tuning the current one-block launch count cannot solve this.
+
+## Settled Design Constraints
+
+1. **One backend with explicit execution modes.** Use automatic selection among
+   Vector, Cube and scalar lowering. Scalar selection must also be available as
+   a diagnostic override. Eligibility failure selects scalar; a device launch or
+   synchronization failure must not be hidden by silently retrying another path.
+2. **A target-specific physical plan.** Describe execution engine, block/work
+   mapping, tile extents and valid regions, address spaces, layouts, operations,
+   memory effects, buffer slots, synchronization and workspace requirements.
+   Keep it serializable and deterministic so it can participate in cache and BEAM
+   identities.
+3. **Ascend-specific physical operations.** Do not force UB/L1/L0 into generic
+   workgroup-local semantics or Cube into thread-distributed `Wmma`. Reuse generic
+   IR facilities only where their semantics already match.
+4. **Correct synchronous dataflow before overlap.** Start with one UB tile per
+   input/output and explicit CopyIn/Compute/CopyOut ordering. Add double buffering
+   only after slot lifetimes and event dependencies are correct.
+5. **Normal graph storage for global workspaces.** GM partials and multi-kernel
+   dependencies must be introduced before `try_get_kernel_graph` and
+   `create_pre_schedule`, then participate in rangeify, schedule instantiation,
+   liveness and prepared-plan rebinding. Do not hide mutable workspace state in
+   `AscendProgram`.
+6. **Measure every stage.** Compare generated kernels with equivalent native
+   Ascend C kernels on the same 910B3. Preserve numerical correctness and include
+   tails, dynamic shapes and replay in every milestone.
+
+## Physical Plan Contents
+
+The implementation may refine names and representation, but must preserve these
+semantics:
+
+| Area | Required information |
+|---|---|
+| Execution | Vector, Cube or mixed entry; AIC/AIV ratio where applicable |
+| Launch | Block count, block-to-tile mapping, persistent loop bounds |
+| Tiles | Static capacities, symbolic valid extents, axis order and layout |
+| Storage | GM/UB/L1/L0A/L0B/L0C views, sizes, offsets, alignment and lifetimes |
+| Operations | DMA, Vector ALU/reduction, `Mmad`, Fixpipe and scalar operations |
+| Effects | Read/write sets, pipeline class, aliasing and ordering dependencies |
+| Pipelining | Buffer slots, producer/consumer events, prologue/steady-state/drain |
+| ABI | Tensor/scalar arguments, dynamic dimensions and global workspaces |
+| Identity | SoC, toolchain, plan format, tile/layout choices and numeric options |
+
+For the first vector milestones, this plan can remain an Ascend-internal lowering
+representation rather than a new public graph IR. Global graph rewrites are still
+required when introducing additional kernels or GM workspaces.
+
+## Milestone 0: Baseline and Inspection
+
+### Work
+
+- Follow existing benchmark conventions and dependencies; measure f32 addition,
+  sum reduction and matmul at small and large shapes.
+- Separate first execution/compilation from prepared-plan replay. Report kernel
+  time, end-to-end time, GB/s or TFLOP/s as appropriate.
+- Measure staged H2D writes and D2H reads independently of device computation.
+- Build equivalent native Ascend C reference kernels for the same operations.
+- Save generated Ascend C and inspect fatbin ELF images, sections and resources
+  with `msobjdump`; do not infer machine vectorization from source or container
+  inspection alone. Establish a supported instruction-disassembly or profiling
+  route where available, and record any inspection gap explicitly.
+- Query and record actual AIC/AIV resources and relevant target limits rather than
+  hardcoding 40/20 as universal Ascend constants.
+
+### Exit criteria
+
+- Reproducible baseline tables identify dispatch, copy and kernel costs.
+- Native reference kernels produce correct results and provide performance
+  yardsticks.
+- Benchmark and inspection commands work on the CANNLab machine and are recorded
+  with the relevant source changes.
+
+## Milestone 1: Physical-Plan Skeleton and Vector F32 Addition
+
+### Work
+
+- Add the target kernel router and a minimal physical-plan representation covering
+  one flattened contiguous f32 elementwise region.
+- Introduce block parallelism before canonical `ProgramInfo` computes launch and
+  ABI metadata. The existing final renderer matcher is a candidate insertion point;
+  validate that it is sufficient rather than enabling generic SIMT scheduling.
+- Generate a persistent block/tile loop using `GetBlockIdx()` and `GetBlockNum()`.
+- Generate the real Vector dataflow:
+
+  ```text
+  GM -> aligned UB input tiles -> vector Add -> UB output tile -> GM
+  ```
+
+- Begin with one buffer per tile and explicit synchronization. Use a calibrated
+  one-wave block count as the initial candidate, not a hardcoded optimum.
+- Handle aligned full tiles and lengths that are not multiples of the vector/DataCopy
+  granularity. Initially, an explicit scalar tail is acceptable when its ordering
+  with DMA/Vector work is correct.
+- Leave broadcast-heavy, gathered, unaligned or otherwise unproven graphs on the
+  scalar path.
+
+### Verification
+
+- Parity with the scalar backend for empty, tiny, aligned, unaligned, tail and large
+  inputs, including non-zero view offsets.
+- Repeated prepared-plan replay with changed inputs and dynamic lengths.
+- ELF/section/resource inspection validates the emitted artifact. Use the
+  instruction-inspection or profiling route established in Milestone 0 where
+  available; container inspection alone does not prove Vector/DMA instructions.
+- Performance is reported against both the old kernel and native Ascend C Add.
+
+### Gate
+
+Do not generalize the planner until this vertical slice is correct and its generated
+source, physical plan, launch geometry and binary have been inspected.
+
+## Validated Milestone 0–1 Results
+
+The benchmark harness is `tensor/benches/ascend.rs`. It verifies outputs against
+an f64 host reference, distinguishes synchronized execution from host enqueue,
+and separately measures changed-input replay, copies, readback and preparation.
+Use `SVOD_ASCEND_VECTOR=0` for the old one-block addition baseline; the default
+uses vector lowering. Sum and matmul remain scalar at this stage.
+
+CANN 9.1 / 910B3 measurements below are medians with a warm object cache. Svod
+`execute` and native `exec` include launch plus stream synchronization and no
+readback. Bandwidth counts three f32 tensors. Scalar and vector runs used the
+same shapes, ten samples, one-second warm-up and two-second measurement windows.
+
+| Elements | Scalar execute | Vector execute | Native Ascend C exec | Vector bandwidth |
+|---:|---:|---:|---:|---:|
+| 1 Ki | 117.5 us | 28.1 us | 26.1 us | 0.44 GB/s |
+| 64 Ki | 1.346 ms | 29.4 us | 28.3 us | 26.8 GB/s |
+| 1 Mi | 88.7 ms | 30.8 us | 50.6 us | 408 GB/s |
+| 4 Mi | 358.6 ms | 38.5 us | 69.4 us | 1,308 GB/s |
+| 64 Mi | 5.686 s | 703.8 us | 740.3 us | 1,144 GB/s |
+
+The native yardstick is a direct Ascend C TPipe/TQue f32 kernel with one buffer,
+8192-element tiles and at most 40 AIV blocks, launched through the same ACL
+binary/argument APIs. It is a reference, not a tuned performance ceiling. The
+working sets through 4 Mi elements fit in the 192 MiB L2; the 64 Mi point has a
+768 MiB working set. HBM peak remains unmeasured, so these numbers do not claim
+a fraction of theoretical peak.
+
+Measured consequences:
+
+- Scalar-to-vector speedups range from 4.2x at 1 Ki elements to approximately
+  8,000x at 64 Mi; the old scalar path sustains only about 142 MB/s.
+- Small shapes are bounded by a roughly 26–30 us launch/synchronization floor.
+- Svod's vector kernel is at the native yardstick at 64 Mi and faster than this
+  particular reference configuration at 1–4 Mi elements.
+- Staged Svod copies reach approximately 5.3–7 GB/s, versus 25–28 GB/s for the
+  native direct `aclrtMemcpy` reference. Copies now dominate end-to-end transfer
+  cases; this is a later runtime milestone, not a reason to retune the vector
+  arithmetic without evidence.
+
+Correctness validation on the final recognizer included tiny/tail/multi-tile
+sizes, dynamic lengths with changed-input replay, odd view offsets and transposed
+inputs falling back to scalar, scalar-mode parity, and 450 final post-review tail
+stress replays. The earlier 1,200-iteration stress run also passed before the
+recognizer was tightened. Host codegeneration has 28 focused Ascend-plan tests,
+including host execution through an alignment/bounds-checking Ascend C mock.
+`svod-codegen` passed 480 tests and the schedule optimizer group passed 492.
+
+The focused Ascend device suite passed 61 tests during this implementation. A
+broad tensor run's 37 failures were reproduced unchanged with the new files
+reverted; they are pre-existing device-selection/host-assumption failures, not
+vector regressions. The unrelated host Whisper fixture failure remains as
+recorded in `ascend_backend_plan.md`.
+
+Raw benchmark logs are under `/tmp/ascend_add_*` on the CANNLab machine, and the
+native reference is `/tmp/ascend_native_add/`; these are diagnostic artifacts,
+not repository dependencies.
+
+## Milestone 2: General Contiguous Elementwise Lowering
+
+### Work
+
+- Extend physical-plan construction from addition to fused elementwise expressions
+  whose indexing, dtypes and alignment can be proven legal.
+- Represent per-operation dtype support explicitly; do not assume all Vector APIs
+  accept the same types.
+- Add masked or padded tails where they improve performance without weakening
+  correctness. Preserve scalar fallback for arbitrary views and irregular control
+  flow.
+- Add per-address-space resource calculation, 32-byte rounding, liveness and alias
+  checks. Reject plans that exceed effective UB capacity before compilation;
+  mixed-kernel plans must include target-specific reserves rather than assuming
+  the entire normal UB region is allocatable.
+- Include the physical-plan version and all tile choices in optimizer/compiler cache
+  identities.
+
+### Verification
+
+- Differential tests against scalar kernels across fused expressions, broadcasts,
+  views and symbolic dimensions.
+- Resource-boundary tests around UB capacity and tile-size limits.
+- Benchmarks establish when the vector path is beneficial; keep a measured fallback
+  for cases where it is not.
+
+## Milestone 3: Explicit Pipelining and Double Buffering
+
+### Work
+
+- Extend physical operations and effects so DMA completion, Vector consumption,
+  output draining and slot reuse are explicit.
+- Allocate multiple physical slots per logical tile buffer and track RAW/WAR/WAW
+  dependencies across their actual address ranges.
+- Generate prologue, steady state and drain. Allocate event IDs through `TPipe`,
+  pair identical `SetFlag`/`WaitFlag` types and IDs, and release IDs according to
+  their lifetimes. Do not manually rotate arbitrary numeric IDs.
+- Produce the fast plan and scalar-tail/fallback expansion during final target
+  lowering. Insert Ascend async/effect synchronization before or alongside generic
+  `add_implicit_barriers`; ordinary pre-ISEL is too late for launch/workspace
+  changes because `ProgramInfo` is already fixed.
+- Run synchronization analysis after physical lowering and fallback expansion so
+  scalar operations cannot bypass it.
+- Keep single-buffer mode as a correctness and performance bisection option.
+
+### Verification
+
+- Stress steady-state execution with sentinel-filled outputs, zero/one/many tile
+  iterations, concurrent plans and repeated replay.
+- Test every supported tail and slot count. CPU simulation, if added, is not accepted
+  as evidence of race freedom.
+- Enable double buffering by default only for measured wins; account for the smaller
+  tiles caused by increased UB usage.
+
+## Milestone 4: Vector Reductions
+
+### Work
+
+- Add one-block streaming reductions using UB tiles and hardware/local reduction
+  primitives where legal.
+- Add deterministic multi-block reduction as two graph kernels:
+
+  ```text
+  input -> per-block GM partials -> final reduction -> output
+  ```
+
+- Introduce partial buffers and kernel dependencies before
+  `try_get_kernel_graph`/`create_pre_schedule` so ordinary allocation, liveness
+  and replay machinery owns them.
+- Select one-block versus two-stage lowering using measured shape thresholds.
+- Do not use floating-point atomics or reassociation unless their numerical contract
+  is explicitly accepted and tested.
+
+### Verification
+
+- Reuse the full existing reduction suite, including empty inputs, NaNs, infinities,
+  signed zero, min/max, dynamic axes and wide dtypes.
+- Differential tests against scalar reduction and native references.
+- Report bandwidth and replay overhead for small and large reductions.
+
+## Milestone 5: Cube Matmul
+
+### Work
+
+- Add a target hook before generic reduction lowering destroys the matmul pattern.
+  Reuse the existing matmul axis analysis where its semantics fit.
+- Define a Cube physical plan for M/N/K tiles, K accumulation, operand layouts,
+  GM->L1->L0 data movement, `Mmad`, L0C accumulation and Fixpipe output.
+- Start with a restricted f32 vertical slice on proven shapes. The installed CANN
+  9.1 headers confirm f32 `Mmad`; measure its numerical behavior rather than assuming
+  CUDA-like TF32 semantics.
+- Add f16/bf16 inputs with f32 accumulation after native storage and surrounding
+  Vector/epilogue support are ready.
+- Materialize required layout conversions explicitly and include their cost in
+  fusion decisions. If they introduce additional CALLs or workspaces, perform
+  that restructuring at the early graph-planning level, not in the final kernel
+  matcher. Unsupported layouts and shapes retain scalar matmul.
+- Do not route Cube through the existing SIMT `TensorCore`/`Wmma` lowering.
+
+### Verification
+
+- Compare against scalar matmul and native Ascend C Cube references over aligned,
+  unaligned, rectangular, batched, transposed and K-accumulation cases.
+- Test accumulator initialization, partial tiles, Fixpipe conversion and all
+  synchronization stages on hardware.
+- Report TFLOP/s including and excluding layout/epilogue work where relevant.
+
+## Milestone 6: Tuning and Prepared-Plan Integration
+
+### Work
+
+- Add tile shape, block count, layout, buffering depth and workspace choices to the
+  tuning space and persistent artifact identity.
+- Extend BEAM artifacts with physical resource requirements and plan identity; a
+  source hash alone is not an adequate tuning descriptor. Bump
+  `BEAM_WORKER_PROTOCOL_VERSION` and the relevant Ascend object-cache/ABI schema
+  identities whenever these contracts change.
+- Evaluate symbolic shapes across representative bound values, not only one midpoint.
+- Add device timestamps or hardware profiling if supported, while retaining
+  wall-clock end-to-end measurements.
+- Inspect resource usage and actual instructions for tuned artifacts.
+
+### Verification
+
+- Cache hits reproduce the exact physical plan and binary contract.
+- Dynamic-shape replay never uses stale workspace sizes or launch values.
+- Tune-store corruption or incompatible CANN/toolchain identities fail safely.
+
+## Milestone 7: Runtime Overhead and Model Enablement
+
+Only after the important kernels are fast:
+
+- Reuse pinned staging allocations and avoid unnecessary per-copy synchronization.
+- Improve argument preparation, asynchronous retirement and allocation reuse while
+  preserving the rule that frees cannot race in-flight work.
+- Add custom plan contexts/completion tracking or multiple streams only when traces
+  show a benefit and lifetime semantics remain explicit.
+- Consider hardware graph replay after kernel and copy costs are understood.
+- Enable native f16/bf16 model compute only after storage, Vector, Cube, casts and
+  numerics are validated end to end. Update `model/src/lib.rs` based on measurements,
+  not on the availability of `Mmad` alone.
+- Evaluate mixed Cube/Vector fusion with GM exchange, L2 caching and
+  synchronization costs included; fusion is not automatically beneficial on A2.
+
+## Implementation Order and Agent Ownership
+
+The physical-plan and cache/ABI contracts must land before parallel kernel work.
+After that, independent agents can own:
+
+| Workstream | Primary scope | Dependency |
+|---|---|---|
+| Baselines and native references | Existing bench/test locations, hardware measurement | Can start immediately |
+| Physical planner and router | Ascend lowering, schedule/codegen integration | Integration-owner work; lands first |
+| Vector elementwise | Vector planner and emitter | Physical-plan skeleton |
+| Reduction | Graph workspace rewriting, Vector reduction | Vector planner; early graph-hook agreement |
+| Cube | Pre-reduction hook, Cube planner and emitter | Matmul-hook contract; can then proceed independently |
+| Runtime/tuning | Prepared plans, BEAM, staging and profiling | Stable physical-plan identity |
+
+The integration owner should reconcile shared schedule, IR, ABI and cache changes.
+Each milestone should be a separate commit series and pass hardware correctness
+before the next milestone builds on it.
+
+## Standard Verification
+
+For every milestone:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- --deny warnings
+SVOD_DEVICE=CPU cargo test --workspace
+```
+
+Run the relevant existing Ascend device, tensor and ONNX suites on the 910B3, plus
+focused differential tests against the scalar path. Do not claim the host suite is
+green while the pre-existing Whisper FP16 fixture failure documented in
+`ascend_backend_plan.md` remains unchanged.
+
+Performance reports must include:
+
+- exact commit, CANN/BiSheng version and SoC;
+- shape, dtype, layout and dynamic bindings;
+- warm-up and steady-state methodology;
+- old Svod, new Svod and native Ascend C results;
+- whether copies, compilation and layout conversion are included;
+- correctness results for the same artifact.
+
+## Completion Criteria
+
+The performance phase is complete when:
+
+- hardware-aware Vector and Cube paths are the primary lowering for their proven
+  operation/shape classes, with scalar fallback for the rest;
+- physical plans validate resources, layouts, effects and synchronization before
+  compilation;
+- prepared plans preserve buffers, workspaces, launch values and cache identity
+  across replay and dynamic shapes;
+- full Ascend correctness suites pass without weakening numerical tests;
+- representative elementwise and reduction kernels approach measured native
+  Ascend C bandwidth, and matmul is compared honestly with native Cube code;
+- remaining performance gaps are attributed with measurements rather than guesses.
+
+No universal percentage-of-peak or parity claim is a precondition. The target is
+measured, reproducible use of Ascend's hardware through Svod's own compiler and
+runtime.

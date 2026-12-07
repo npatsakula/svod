@@ -182,8 +182,8 @@ narrow-float result rounding.
 Current Ascend limitations:
 
 - 910B only; validated specifically on 910B3 with CANN 9.1;
-- scalar Ascend C and one-dimensional SPMD blocks, not yet vector-optimized;
-- no tensor cores, `tk` kernels, hardware graph replay or custom `PlanContext`;
+- eligible contiguous f32 addition uses block-parallel UB/Vector lowering; other graph operations use single-block scalar Ascend C;
+- no generalized vector lowering, tensor cores, `tk` kernels, hardware graph replay or custom `PlanContext`;
 - one in-order stream and wall-clock `execute_timed`;
 - device-only storage with staged host copies; borrowed CPU views are unavailable, while `host_write` supports staged read-modify-write;
 - narrow floats are emulated without claiming native f16/bf16 storage or ALU support.
@@ -193,3 +193,9 @@ The host workspace has an unrelated Whisper FP16 fixture failure in
 the Ascend work. CANNLab also required the standard build packages
 `libclang-18-dev` and `protobuf-compiler` for Svod's existing AMD bindgen and
 ONNX protobuf build scripts.
+
+## Performance Follow-Up
+
+The inspected hardware/compiler contracts are recorded in
+[ascend_hardware_notes.md](ascend_hardware_notes.md). The physical-planning and
+optimization roadmap is in [ascend_performance_plan.md](ascend_performance_plan.md).

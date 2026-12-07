@@ -155,8 +155,11 @@ present. To pick one, set `SVOD_DEVICE` or call `Tensor::to(device)`.
 
 CPU code is tested on x86_64, aarch64, riscv64 and ppc64le, on Linux and
 macOS. GPUs: AMD RDNA 3.5, RDNA 4 and CDNA 3, NVIDIA sm_80 and newer, and Apple M3 and newer.
-Ascend support targets 910B and is validated on a 910B3 with CANN 9.1; it currently uses scalar
-Ascend C kernels, without tensor cores, `tk` kernels or hardware graph replay.
+Ascend support targets 910B and is validated on a 910B3 with CANN 9.1. Eligible contiguous f32
+addition uses block-parallel UB/Vector kernels; other graph operations currently use single-block
+scalar Ascend C, without tensor cores, `tk` kernels or hardware graph replay.
+See the [hardware and compiler notes](ascend_hardware_notes.md) and
+[performance implementation plan](ascend_performance_plan.md) for measured results and follow-up work.
 
 ## Talks and writing
 
