@@ -68,9 +68,13 @@ pub(crate) fn ascend_compiler_identity(
         target_architecture: format!("{arch}/dav-2201;soc={}", soc_name.unwrap_or("Ascend910B")),
         toolchain: toolchain.identity(),
         flags: ascend_flags(soc_name),
+        // The argument handles are unchanged; the physical-plan version
+        // identifies the generated kernel contract (block/tile loops, UB
+        // tiles, synchronization) a cached fatbin was built for.
         abi: format!(
-            "ascendc-kernel-args-v1;pointer-width={};native-scalar-widths;block-spmd-v1",
-            std::mem::size_of::<usize>()
+            "ascendc-kernel-args-v1;pointer-width={};native-scalar-widths;block-spmd-v1;physical-plan-v{}",
+            std::mem::size_of::<usize>(),
+            svod_codegen::ascend::plan::PHYSICAL_PLAN_VERSION
         ),
         object_format: "elf64-ascend-cann-fatbin-v1".into(),
     }

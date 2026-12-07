@@ -97,6 +97,19 @@ mod pipeline_composition {
         assert_same!(result, original);
         assert_eq!(result.tag().as_deref(), Some(&[99][..]));
     }
+    /// An inner END whose bound depends on the enclosing loop variable is
+    /// already nested; rebuilding it from its scopes would make it its own
+    /// parent (tinygrad's `split_end` returns None for a single-range END).
+    #[test]
+    fn test_pm_split_ends_leaves_a_nested_end_with_a_dependent_inner_bound_alone() {
+        let computation = UOp::native_const(3.0f32);
+        let outer = loop_range(4, 0);
+        let bound = outer.cast(DType::Int32).add(&UOp::native_const(1i32));
+        let inner = UOp::range_axis_dtype(bound, AxisId::Renumbered(0).child(1), Loop, DType::Int32);
+        let nested = computation.end(smallvec![inner.clone()]).end(smallvec![outer.clone()]);
+        let result = graph_rewrite(pm_split_ends(), nested.clone(), &mut ());
+        assert_same!(result, nested);
+    }
     #[test]
     fn test_pm_split_ends_sorts_nested_axis_ids_and_preserves_range_dependencies() {
         let computation = UOp::native_const(3.0f32);

@@ -4,16 +4,25 @@
 //! `GM_ADDR` storage parameters. Launch geometry is one-dimensional SPMD: the
 //! source reads `AscendC::GetBlockIdx()`/`GetBlockNum()`, and the host passes the
 //! checked [`ascend_num_blocks`] result as `uint32_t numBlocks`.
+//!
+//! Kernels render scalar-by-scalar unless the final matcher ([`Self::extra_matcher`])
+//! recognizes a provable contiguous f32 addition and lowers it into a block-tile
+//! loop ([`plan`]); the renderer then emits the UB-based vector dataflow of
+//! [`vector`] for that loop. The scalar rendering of the same IR stays correct,
+//! so it is the fallback for everything the planner cannot prove.
 
 pub mod ops;
+pub mod plan;
 mod rounding;
 pub mod types;
+pub mod vector;
 
 use std::sync::Arc;
 
 use svod_device::device::{AbiParamDescriptor, AbiParamKind, ProgramSpec};
 use svod_dtype::{AscendArch, DeviceSpec, GpuArch};
-use svod_ir::pattern::TypedPatternMatcher;
+use svod_ir::op::pattern_derived::OpKey;
+use svod_ir::pattern::{RewriteResult, TypedPatternMatcher};
 use svod_ir::{Op, RendererOps, UOp, ops as ir_ops};
 
 use crate::c::find_scope_escaping_vars;
@@ -127,10 +136,28 @@ pub fn ascend_num_blocks(global_size: [usize; 3], local_size: Option<[usize; 3]>
     Ok(blocks as u32)
 }
 
-/// Scalar native Ascend C renderer for the Ascend 910B.
+/// Diagnostic override: `SVOD_ASCEND_VECTOR=0` keeps every kernel on the
+/// scalar path. Read once per renderer like the CUDA tf32 switch; with the
+/// vector path off the renderer has no extra matcher, which moves the
+/// optimizer profile's identity.
+pub(crate) fn vector_enabled_in(var: impl Fn(&str) -> Option<String>) -> bool {
+    !var("SVOD_ASCEND_VECTOR").is_some_and(|value| {
+        let value = value.trim();
+        !value.is_empty() && (value == "0" || value.eq_ignore_ascii_case("false"))
+    })
+}
+
+fn vector_enabled() -> bool {
+    vector_enabled_in(|key| std::env::var(key).ok())
+}
+
+/// Native Ascend C renderer for the Ascend 910B: scalar code with a
+/// physical-plan vector path for recognized kernels.
 #[derive(Debug, Clone)]
 pub struct AscendRenderer {
     device: DeviceSpec,
+    target: plan::AscendTarget,
+    vector: bool,
 }
 
 impl Default for AscendRenderer {
@@ -146,7 +173,45 @@ impl AscendRenderer {
     }
 
     pub fn for_device(device_id: usize) -> Self {
-        Self { device: DeviceSpec::Ascend { device_id } }
+        Self {
+            device: DeviceSpec::Ascend { device_id },
+            target: plan::AscendTarget::for_arch(AscendArch::Ascend910B),
+            vector: vector_enabled(),
+        }
+    }
+
+    /// The renderer with the vector path forced on or off, regardless of the
+    /// environment; the optimizer profile's identity follows the extra matcher.
+    pub fn with_vector(mut self, vector: bool) -> Self {
+        self.vector = vector;
+        self
+    }
+
+    /// The target the physical plans are calibrated against.
+    pub fn target(&self) -> &plan::AscendTarget {
+        &self.target
+    }
+
+    /// Calibrate plans against explicit target capabilities.
+    pub fn with_target(mut self, target: plan::AscendTarget) -> Self {
+        self.target = target;
+        self
+    }
+
+    /// The final matcher: lowers a provable contiguous f32 addition into the
+    /// block-tile loop of its [`plan::VectorAddPlan`]. Kernels that already
+    /// carry a hardware index, or that fail to prove the pattern, are left
+    /// untouched, so the matcher is idempotent under rewrites.
+    pub fn extra_matcher(&self) -> Option<TypedPatternMatcher<()>> {
+        if !self.vector {
+            return None;
+        }
+        let mut matcher = TypedPatternMatcher::new();
+        let target = self.target;
+        matcher.add(&[OpKey::Sink], move |sink, _| {
+            plan::lower_contiguous_add(sink, &target).map_or(RewriteResult::NoMatch, RewriteResult::Rewritten)
+        });
+        Some(matcher)
     }
 
     pub fn with_device(device: DeviceSpec) -> Result<Self> {
@@ -155,7 +220,7 @@ impl AscendRenderer {
                 reason: format!("AscendRenderer requires an ASCEND device, got {device:?}"),
             });
         }
-        Ok(Self { device })
+        Ok(Self { device, target: plan::AscendTarget::for_arch(AscendArch::Ascend910B), vector: vector_enabled() })
     }
 
     fn render_kernel(&self, uop: &Arc<UOp>, name: Option<&str>) -> Result<RenderedKernel> {
@@ -199,6 +264,7 @@ impl AscendRenderer {
 
         let ref_counts = count_references(&nodes);
         let scope_escaping = find_scope_escaping_vars(&nodes, &ref_counts);
+        let tiled = if self.vector { plan::recognize_tiled_region(&nodes, &self.target) } else { None };
         let mut ctx = AscendContext::new(ref_counts, scope_escaping);
         let mut params = Vec::new();
         let mut aliases = Vec::new();
@@ -232,6 +298,9 @@ impl AscendRenderer {
             "  const uint32_t block_num = AscendC::GetBlockNum();".into(),
         ];
         lines.extend(aliases);
+        if let Some(region) = &tiled {
+            lines.extend(vector::preamble(region));
+        }
 
         for node in &nodes {
             if let Op::Reduce(ir_ops::Reduce { reduce_op, ranges, .. }) = node.op()
@@ -257,6 +326,25 @@ impl AscendRenderer {
             if matches!(node.op(), Op::Noop | Op::Group(..)) {
                 ctx.register(node.id, String::new());
                 continue;
+            }
+            if let Some(region) = &tiled {
+                if Arc::ptr_eq(node, &region.trigger) {
+                    vector::emit(region, &mut ctx, &mut body);
+                    continue;
+                }
+                if region.skip.contains(&node.id) {
+                    // The outer tile loop is scalar-rendered, so its END still
+                    // closes that loop; the element loop is the emitter's own.
+                    if let Op::End(ir_ops::End { ranges, .. }) = node.op() {
+                        for range in ranges {
+                            if !region.skip.contains(&range.id) {
+                                ctx.pop_indent();
+                                body.push(format!("{}}}", ctx.indent()));
+                            }
+                        }
+                    }
+                    continue;
+                }
             }
             render_uop(node, &mut ctx, &mut body);
             if let Some(error) = ctx.take_error() {
@@ -338,6 +426,10 @@ impl svod_device::device::Renderer for AscendRenderer {
 
     fn decompositor(&self) -> Option<TypedPatternMatcher<()>> {
         Some(ascend_decomposition_patterns())
+    }
+
+    fn extra_matcher(&self) -> Option<TypedPatternMatcher<()>> {
+        self.extra_matcher()
     }
 }
 

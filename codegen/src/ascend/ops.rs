@@ -1,4 +1,8 @@
 //! Scalar Ascend C operation rendering.
+//!
+//! This is also the fallback for every kernel the vector planner does not
+//! recognize, and it renders the scalar arithmetic around a recognized tile
+//! loop (`codegen/src/ascend/plan.rs`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -71,15 +75,15 @@ impl AscendContext {
         name
     }
 
-    fn indent(&self) -> String {
+    pub(super) fn indent(&self) -> String {
         "  ".repeat(self.depth)
     }
 
-    fn push_indent(&mut self) {
+    pub(super) fn push_indent(&mut self) {
         self.depth += 1;
     }
 
-    fn pop_indent(&mut self) {
+    pub(super) fn pop_indent(&mut self) {
         self.depth = self.depth.saturating_sub(1);
     }
 

@@ -42,6 +42,10 @@ pub enum Error {
     #[snafu(display("Invalid configuration: {reason}"))]
     InvalidConfig { reason: String },
 
+    /// An Ascend physical plan exceeded its target's resources.
+    #[snafu(display("Ascend physical plan rejected: {reason}"))]
+    AscendPlan { reason: String },
+
     /// Error from IR layer.
     #[snafu(display("IR error: {source}"))]
     IrError {

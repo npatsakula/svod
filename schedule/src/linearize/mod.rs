@@ -88,6 +88,13 @@ pub(crate) fn split_end_with_tag(
     sources: &SmallVec<[Arc<UOp>; 4]>,
     tag: Option<smallvec::SmallVec<[usize; 2]>>,
 ) -> Option<Arc<UOp>> {
+    // Tinygrad's `split_end` leaves a single RANGE alone (an END over a
+    // non-RANGE, such as a thread index, still dissolves as before). Rebuilding
+    // a genuine loop close from its scopes would re-nest an inner loop whose
+    // bound depends on the enclosing loop variable into its own parent.
+    if sources.len() == 1 && matches!(sources[0].op(), Op::Range(..)) {
+        return None;
+    }
     let (backedges, targets): (Vec<Arc<UOp>>, Vec<Arc<UOp>>) =
         sources.iter().cloned().partition(|source| source.dtype() == DType::Void || source.dtype() == DType::Bool);
     let mut sorted_ranges = UOp::sink(targets).ranges().clone();
