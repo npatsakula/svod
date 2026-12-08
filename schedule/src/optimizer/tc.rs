@@ -33,15 +33,54 @@ pub struct MatmulPattern {
     pub axis_choices: Vec<(Arc<UOp>, Arc<UOp>, Arc<UOp>)>,
 }
 
-/// Detect matmul pattern: REDUCE(ADD, MUL(in0, in1), ...reduce_ranges)
-pub fn detect_matmul(scheduler: &Scheduler) -> Result<Option<MatmulPattern>, OptError> {
-    let reduce_op = match scheduler.reduceop() {
-        Some(op) => op,
-        None => {
-            tracing::debug!("no matmul: the kernel has no REDUCE");
-            return Ok(None);
+impl From<&crate::optimizer::matmul::MatmulCandidate> for MatmulPattern {
+    fn from(candidate: &crate::optimizer::matmul::MatmulCandidate) -> Self {
+        let spec = &candidate.spec;
+        let ranges = |bindings: &[crate::optimizer::matmul::AxisBinding]| {
+            bindings.iter().map(|binding| binding.range.clone()).collect::<Vec<_>>()
+        };
+        let mut red_ranges = ranges(&spec.axes.k);
+        red_ranges.sort_by_key(|range| std::cmp::Reverse(get_axis_id(range)));
+        Self {
+            reduce_op: candidate.reduce.clone(),
+            in0: spec.operands.a.value.clone(),
+            in1: spec.operands.b.value.clone(),
+            in0_ranges: ranges(&spec.axes.m),
+            in1_ranges: ranges(&spec.axes.n),
+            red_ranges,
+            axis_choices: spec
+                .axis_choices
+                .iter()
+                .map(|choice| (choice.n.clone(), choice.m.clone(), choice.k.clone()))
+                .collect(),
         }
+    }
+}
+
+/// Detect the matmul pattern at the kernel's first REDUCE, in toposort order.
+///
+/// A kernel with several REDUCEs has no implicit claim: when the first is an
+/// independent reduction and the GEMM comes second, this declines. A caller
+/// that knows which REDUCE it wants names it with [`detect_matmul_for_root`].
+pub fn detect_matmul(scheduler: &Scheduler) -> Result<Option<MatmulPattern>, OptError> {
+    let Some(reduce_op) = scheduler.reduceop() else {
+        tracing::debug!("no matmul: the kernel has no REDUCE");
+        return Ok(None);
     };
+    detect_matmul_for_root(scheduler, &reduce_op)
+}
+
+/// Detect the matmul pattern at `root`: REDUCE(ADD, MUL(in0, in1), ...reduce_ranges).
+///
+/// `root` is matched by identity against the REDUCEs of `scheduler`'s current
+/// AST, so a candidate from an analysis of this snapshot keeps its claim exact.
+/// A root the AST no longer holds is an error, never a fall back to another
+/// REDUCE: the caller's analysis is stale and must be redone.
+pub fn detect_matmul_for_root(scheduler: &Scheduler, root: &Arc<UOp>) -> Result<Option<MatmulPattern>, OptError> {
+    if !scheduler.reduceops().iter().any(|reduce| Arc::ptr_eq(reduce, root)) {
+        return ValidationFailedSnafu { op: "TC", reason: "selected REDUCE is not in the kernel" }.fail();
+    }
+    let reduce_op = root.clone();
 
     let Some((in0, in1)) = matmul_operands(&reduce_op) else {
         tracing::debug!(
@@ -332,6 +371,129 @@ fn within_pad_budget(size: usize, tile: usize) -> bool {
     (padded - size) * 100 <= size * TC_PAD_BUDGET_PERCENT
 }
 
+// ============================================================================
+// ROOT CLAIM
+// ============================================================================
+
+/// What no tensor-core rewrite touches in a REDUCE: the buffers each MUL
+/// operand reads, in MUL order, and the axes it sums over.
+///
+/// `shift_to` and `PADTO` replace RANGEs, keeping the axis id of the one they
+/// split or pad, rewrite INDEX validity, and rebuild every node above them;
+/// none of that moves a buffer or a reduce axis. So a REDUCE unique in its
+/// anchor before such a rewrite is the one unique match after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReduceAnchor {
+    operands: Vec<Vec<Arc<UOp>>>,
+    k_axes: Vec<AxisId>,
+}
+
+impl ReduceAnchor {
+    /// `None` for a REDUCE that is not an ADD over a MUL.
+    fn of(reduce: &Arc<UOp>) -> Option<Self> {
+        let Op::Reduce(svod_ir::ops::Reduce { ranges, .. }) = reduce.op() else { return None };
+        let (a, b) = matmul_operands(reduce)?;
+        let buffers = |operand: &Arc<UOp>| {
+            operand.backward_slice().into_iter().filter(|node| matches!(node.op(), Op::Buffer(..))).collect::<Vec<_>>()
+        };
+        // After a split the REDUCE's range is an arithmetic expression over the
+        // reduced RANGE and the split's new one. Only the reduce types proper
+        // are K axes: `is_reduce` would count the UNROLL the split added, and
+        // the anchor has to read the same on both sides of the rewrite.
+        let mut k_axes = ranges
+            .iter()
+            .flat_map(|range| std::iter::once(range.clone()).chain(range.backward_slice()))
+            .filter_map(|node| match node.op() {
+                Op::Range(svod_ir::ops::Range {
+                    axis_id, axis_type: AxisType::Reduce | AxisType::GroupReduce, ..
+                }) => Some(axis_id.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        k_axes.sort_unstable();
+        k_axes.dedup();
+        Some(Self { operands: vec![buffers(&a), buffers(&b)], k_axes })
+    }
+
+    /// The REDUCEs of `scheduler`'s AST this anchor identifies.
+    fn matches_in(&self, scheduler: &Scheduler) -> Vec<Arc<UOp>> {
+        scheduler.reduceops().iter().filter(|reduce| ReduceAnchor::of(reduce).as_ref() == Some(self)).cloned().collect()
+    }
+}
+
+/// The one REDUCE a tensor-core application claims, carried through the rewrites.
+///
+/// `shift_to`, `PADTO` and the operand commutation all rebuild the AST, which
+/// ends `Arc` identity for the claimed REDUCE, so it is never looked up as
+/// "the first REDUCE" again on the way. A rewrite by a substitution map this
+/// module owns carries the exact image; a scheduler rewrite with no observable
+/// map re-resolves the claim by its [`ReduceAnchor`], which must be unique on
+/// both sides of the rewrite. Either way the claim stays atomic: a REDUCE that
+/// cannot be told apart or has vanished fails the trial whole.
+#[derive(Clone)]
+struct ReduceClaim {
+    reduce: Arc<UOp>,
+}
+
+impl ReduceClaim {
+    /// Claim `root`, which must be a REDUCE of `scheduler`'s current AST.
+    fn new(scheduler: &Scheduler, root: &Arc<UOp>) -> Result<Self, OptError> {
+        if !scheduler.reduceops().iter().any(|reduce| Arc::ptr_eq(reduce, root)) {
+            return ValidationFailedSnafu { op: "TC", reason: "selected REDUCE is not in the kernel" }.fail();
+        }
+        Ok(Self { reduce: root.clone() })
+    }
+
+    /// Carry the claim through `scheduler.ast().substitute(map)`: the REDUCE's
+    /// image under the same map is the node the same rewrite puts in the AST,
+    /// hash consing being identity for structurally equal nodes.
+    fn rewrite(&mut self, map: &HashMap<UOpKey, Arc<UOp>>) {
+        self.reduce = self.reduce.substitute(map);
+    }
+
+    /// Run `rewrite` on `scheduler` and re-establish the claim afterwards.
+    ///
+    /// The scheduler rewrites keep their substitution map to themselves, so the
+    /// claim is re-resolved by anchor. These rewrites neither create nor remove
+    /// a REDUCE, so a claim that is the only REDUCE in its anchor beforehand is
+    /// the only one afterwards; it is never guessed at.
+    fn tracked<T>(
+        &mut self,
+        scheduler: &mut Scheduler,
+        rewrite: impl FnOnce(&mut Scheduler) -> Result<T, OptError>,
+    ) -> Result<T, OptError> {
+        let ambiguous = || {
+            ValidationFailedSnafu {
+                op: "TC",
+                reason: "the selected REDUCE cannot be told apart from another reduction",
+            }
+            .build()
+        };
+        let anchor = ReduceAnchor::of(&self.reduce)
+            .ok_or_else(|| ValidationFailedSnafu { op: "TC", reason: "expected MUL inside REDUCE" }.build())?;
+        if anchor.matches_in(scheduler).len() != 1 {
+            return Err(ambiguous());
+        }
+        let result = rewrite(scheduler)?;
+        match anchor.matches_in(scheduler).as_slice() {
+            [reduce] => self.reduce = reduce.clone(),
+            [] => return Err(ValidationFailedSnafu { op: "TC", reason: "REDUCE missing after rewrite" }.build()),
+            _ => return Err(ambiguous()),
+        }
+        Ok(result)
+    }
+
+    /// The claimed REDUCE as `scheduler`'s AST holds it now.
+    fn resolve(&self, scheduler: &Scheduler) -> Result<Arc<UOp>, OptError> {
+        scheduler
+            .reduceops()
+            .iter()
+            .find(|reduce| Arc::ptr_eq(reduce, &self.reduce))
+            .cloned()
+            .ok_or_else(|| ValidationFailedSnafu { op: "TC", reason: "REDUCE missing after shift_to" }.build())
+    }
+}
+
 fn apply_axis_choice_impl(
     scheduler: &mut Scheduler,
     pattern: &MatmulPattern,
@@ -352,20 +514,24 @@ fn apply_axis_choice_impl(
     let tc = scheduler.ren.tensor_cores[tc_selection.tc_index].clone();
     let (n_range, m_range, k_range) = &tc_selection.axes;
 
+    // The pattern's REDUCE is this trial's claim. Every rewrite below is
+    // carried through it; the first REDUCE in toposort order, which may be an
+    // unrelated reduction, is never consulted again.
+    let mut claim = ReduceClaim::new(scheduler, &pattern.reduce_op)?;
+
     // A choice that takes N from in0 wants the operands the other way round:
     // the WMMA below reads A from the MUL's first source and B from its second,
     // and each has its own fragment layout.
     if pattern.in0_ranges.iter().any(|r| Arc::ptr_eq(r, n_range)) {
-        let reduce =
-            scheduler.reduceop().ok_or_else(|| ValidationFailedSnafu { op: "TC", reason: "REDUCE missing" }.build())?;
-        let Op::Reduce(svod_ir::ops::Reduce { src, .. }) = reduce.op() else { unreachable!() };
+        let Op::Reduce(svod_ir::ops::Reduce { src, .. }) = claim.reduce.op() else { unreachable!() };
         let mul = src.unwrap_cast();
         let Op::Binary(BinaryOp::Mul, a, b) = mul.op() else {
             return ValidationFailedSnafu { op: "TC", reason: "expected MUL inside REDUCE" }.fail();
         };
         let commuted = mul.with_sources(vec![b.clone(), a.clone()]);
-        let new_ast = scheduler.ast().substitute(&HashMap::from([(UOpKey(mul.clone()), commuted)]));
-        scheduler.set_ast(new_ast);
+        let subst = HashMap::from([(UOpKey(mul.clone()), commuted)]);
+        claim.rewrite(&subst);
+        scheduler.set_ast(scheduler.ast().substitute(&subst));
     }
     // Mutable axes array - may be updated after PADTO
     let mut axes = [n_range.clone(), m_range.clone(), k_range.clone()];
@@ -414,7 +580,13 @@ fn apply_axis_choice_impl(
         // limit, unsafe ops, symbolic extent) is more actionable than a generic
         // "padding failed" message.
         for (axes_idx, scheduler_idx, tc_dim) in padding_ops {
-            crate::optimizer::opts::apply_opt(scheduler, &crate::optimizer::Opt::padto(scheduler_idx, tc_dim), false)?;
+            claim.tracked(scheduler, |scheduler| {
+                crate::optimizer::opts::apply_opt(
+                    scheduler,
+                    &crate::optimizer::Opt::padto(scheduler_idx, tc_dim),
+                    false,
+                )
+            })?;
 
             // Update axes to the new padded range (PADTO substitutes the old range)
             axes[axes_idx] = scheduler.rngs()[scheduler_idx].clone();
@@ -446,14 +618,17 @@ fn apply_axis_choice_impl(
         AxisType::Warp,
     );
 
-    // Step 1: Apply TC opts via shift_to — splits each axis into (reduced, new_rng)
+    // Step 1: Apply TC opts via shift_to — splits each axis into (reduced, new_rng).
+    // Each split rewrites the AST; the claim follows it.
     let two = UOp::index_const(2);
     let mut ne: Vec<Arc<UOp>> = Vec::with_capacity(tc.opts.len());
 
     for opt in &tc.opts {
         match opt {
             TcOpt::Upcast(dim) => {
-                let (replaced, new_rng) = scheduler.shift_to(axes[*dim].clone(), 2, AxisType::Upcast, false, None)?;
+                let (replaced, new_rng) = claim.tracked(scheduler, |scheduler| {
+                    scheduler.shift_to(axes[*dim].clone(), 2, AxisType::Upcast, false, None)
+                })?;
                 axes[*dim] = replaced;
                 ne.push(new_rng);
             }
@@ -461,8 +636,9 @@ fn apply_axis_choice_impl(
                 let warp_mod = warp
                     .try_mod(&two)
                     .map_err(|_| ValidationFailedSnafu { op: "TC", reason: "warp mod failed" }.build())?;
-                let (replaced, new_rng) =
-                    scheduler.shift_to(axes[*dim].clone(), 2, AxisType::Local, false, Some(warp_mod))?;
+                let (replaced, new_rng) = claim.tracked(scheduler, |scheduler| {
+                    scheduler.shift_to(axes[*dim].clone(), 2, AxisType::Local, false, Some(warp_mod.clone()))
+                })?;
                 axes[*dim] = replaced;
                 warp = warp
                     .try_div(&two)
@@ -474,17 +650,16 @@ fn apply_axis_choice_impl(
 
     // K-dimension UNROLL splits
     for (_idx, amt) in tc.get_reduce_axes() {
-        let (replaced, new_rng) = scheduler.shift_to(axes[2].clone(), amt, AxisType::Unroll, false, None)?;
+        let (replaced, new_rng) = claim
+            .tracked(scheduler, |scheduler| scheduler.shift_to(axes[2].clone(), amt, AxisType::Unroll, false, None))?;
         axes[2] = replaced;
         ne.push(new_rng);
     }
 
     // Build WMMA UOp (if use_tensor_cores == 1)
     if use_tensor_cores == 1 {
-        // Step 2: Re-extract sources from updated AST
-        let updated_reduce = scheduler
-            .reduceop()
-            .ok_or_else(|| ValidationFailedSnafu { op: "TC", reason: "REDUCE missing after shift_to" }.build())?;
+        // Step 2: The claimed REDUCE as the rewrites left it
+        let updated_reduce = claim.resolve(scheduler)?;
 
         // Validate that the REDUCE still contains MUL pattern after shift_to
         let (reduce_src, updated_reduce_ranges) = match updated_reduce.op() {
@@ -658,7 +833,41 @@ fn tc_reject_reason(err: &OptError) -> &'static str {
     }
 }
 
-/// Apply tensor core optimization to the scheduler.
+/// Apply tensor core optimization directly from one analyzed candidate.
+pub fn apply_for_candidate(
+    scheduler: &mut Scheduler,
+    candidate: &crate::optimizer::matmul::MatmulCandidate,
+    tc_select: i32,
+    tc_opt: usize,
+    use_tensor_cores: usize,
+    axis_choice: Option<usize>,
+) -> Result<[Arc<UOp>; 3], OptError> {
+    if candidate.spec.initialization != crate::optimizer::matmul::AccumulatorInitialization::Zero {
+        return ValidationFailedSnafu { op: "TC", reason: "tensor cores require zero accumulator initialization" }
+            .fail();
+    }
+    apply_impl(scheduler, Some(&candidate.reduce), tc_select, tc_opt, use_tensor_cores, axis_choice, Some(candidate))
+}
+
+/// Apply tensor core optimization to the matmul at `root`.
+///
+/// `root` is a REDUCE of `scheduler`'s current AST, typically the `reduce` of
+/// a candidate an analysis of this snapshot produced. It is the only REDUCE the
+/// core claims: a kernel with an independent reduction ahead of the GEMM in
+/// toposort order leaves that reduction whole for the generic lowering. The
+/// arguments and the axis-choice search are those of [`apply_with_axis_choice`].
+pub fn apply_for_root(
+    scheduler: &mut Scheduler,
+    root: &Arc<UOp>,
+    tc_select: i32,
+    tc_opt: usize,
+    use_tensor_cores: usize,
+    axis_choice: Option<usize>,
+) -> Result<[Arc<UOp>; 3], OptError> {
+    apply_impl(scheduler, Some(root), tc_select, tc_opt, use_tensor_cores, axis_choice, None)
+}
+
+/// Apply tensor core optimization to the scheduler, claiming its first REDUCE.
 ///
 /// If `axis_choice` is provided, only that axis candidate is attempted.
 /// Otherwise all axis candidates are tried in order until one succeeds.
@@ -668,6 +877,21 @@ pub fn apply_with_axis_choice(
     tc_opt: usize,
     use_tensor_cores: usize,
     axis_choice: Option<usize>,
+) -> Result<[Arc<UOp>; 3], OptError> {
+    let root = scheduler.reduceop();
+    apply_impl(scheduler, root.as_ref(), tc_select, tc_opt, use_tensor_cores, axis_choice, None)
+}
+
+/// The shared body of all entries: `root` is the REDUCE to claim, `None` for
+/// a kernel without one. An analyzed candidate supplies the pattern directly.
+fn apply_impl(
+    scheduler: &mut Scheduler,
+    root: Option<&Arc<UOp>>,
+    tc_select: i32,
+    tc_opt: usize,
+    use_tensor_cores: usize,
+    axis_choice: Option<usize>,
+    candidate: Option<&crate::optimizer::matmul::MatmulCandidate>,
 ) -> Result<[Arc<UOp>; 3], OptError> {
     if !scheduler.applied_opts.is_empty() {
         return ValidationFailedSnafu { op: "TC", reason: "tensor core opts must be first" }.fail();
@@ -682,8 +906,17 @@ pub fn apply_with_axis_choice(
         return ValidationFailedSnafu { op: "TC", reason: "tc_select must be >= -1" }.fail();
     }
 
-    let pattern = detect_matmul(scheduler)?
-        .ok_or_else(|| ValidationFailedSnafu { op: "TC", reason: "no matmul pattern detected" }.build())?;
+    let pattern = match candidate {
+        Some(candidate) => Some(MatmulPattern::from(candidate)),
+        None => match root {
+            Some(root) => detect_matmul_for_root(scheduler, root)?,
+            None => {
+                tracing::debug!("no matmul: the kernel has no REDUCE");
+                None
+            }
+        },
+    }
+    .ok_or_else(|| ValidationFailedSnafu { op: "TC", reason: "no matmul pattern detected" }.build())?;
 
     // A tensor core splits M and N into warp, local and upcast fragments. An
     // output axis a downstream REDUCE still sums over (`min_over_K(x @ cᵀ)`, a
@@ -787,7 +1020,7 @@ pub fn apply(
 
 /// Pattern matching functions (was opts::tc::matching).
 pub mod matching {
-    pub use super::{MatmulPattern, detect_matmul};
+    pub use super::{MatmulPattern, detect_matmul, detect_matmul_for_root};
 }
 
 /// Selection functions (was opts::tc::selection).

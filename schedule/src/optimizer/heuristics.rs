@@ -1476,21 +1476,23 @@ fn apply_tc_tiling(scheduler: &mut Scheduler, axes: &[Arc<UOp>; 3]) {
     }
 }
 
-/// Tensor core optimization for matmul patterns.
-///
-/// - Guard: skip when >1 reduce axis under [`TcOpt::Strict`]
-/// - Apply TC opts via tc::apply, capturing returned axes `[N, M, K]`
-/// - Post-TC: tile across warps and blocks (`apply_tc_tiling`)
-pub fn try_tensor_cores(scheduler: &mut Scheduler, config: &HeuristicsConfig) -> bool {
+/// An intermediate tensor-core claim. The ordinary post pipeline still owns
+/// expansion, residual reduction lowering, decompositions, and final rewrites.
+pub struct ClaimedKernel {
+    pub sink: Arc<UOp>,
+    applied_opts: Vec<Opt>,
+    selected_tc_index: Option<usize>,
+}
+
+/// Plan the first eligible matmul in an optimizer-entry sink without mutating it.
+pub fn plan_kernel(sink: &Arc<UOp>, renderer: &Renderer, config: &HeuristicsConfig) -> Option<ClaimedKernel> {
     use crate::optimizer::config::TcUsage;
     use crate::optimizer::tc;
 
-    if config.tc_enabled == TcUsage::Disabled {
-        return false;
+    if config.tc_enabled == TcUsage::Disabled || renderer.tensor_cores.is_empty() {
+        return None;
     }
-    if scheduler.renderer().tensor_cores.is_empty() {
-        return false;
-    }
+    let scheduler = Scheduler::new(sink.clone(), renderer.clone());
 
     // Strict keeps tinygrad's TC_OPT=0 rule: one reduce axis only. Relaxed and
     // above (the default is Padded) let `tc::apply` pick a divisible reduce
@@ -1498,57 +1500,76 @@ pub fn try_tensor_cores(scheduler: &mut Scheduler, config: &HeuristicsConfig) ->
     // reduce needs.
     let reduce_count = scheduler.axes_of(&[AxisType::GroupReduce, AxisType::Reduce]).len();
     if reduce_count != 1 && config.tc_opt == TcOpt::Strict {
-        return false;
+        return None;
     }
 
-    let pattern = match tc::detect_matmul(scheduler) {
-        Ok(Some(pattern)) => pattern,
-        _ => return false,
-    };
-
-    let axis_choice_count = pattern.axis_choices.len();
-
+    let analysis = crate::optimizer::matmul::analyze_matmul(scheduler.ast());
+    tracing::debug!(declines = ?analysis.declines, candidates = analysis.candidates.len(), "plan_kernel: analyzed matmul candidates");
     let mut rejections = Vec::new();
 
-    // Padded rows stream the same weights and multiply the MACs, so an axis
-    // assignment the tiles divide beats one that pads: a conv whose 40-wide
-    // spatial axis misses the 16-side takes the 8-side instead of padding to
-    // 48. Every choice is tried unpadded before the configured level may pad.
-    let configured = config.tc_opt.as_usize();
-    let levels =
-        (configured >= TcOpt::Padded.as_usize()).then_some(TcOpt::Relaxed.as_usize()).into_iter().chain([configured]);
+    for candidate in analysis.candidates {
+        if candidate.spec.initialization != crate::optimizer::matmul::AccumulatorInitialization::Zero {
+            continue;
+        }
+        let axis_choice_count = candidate.spec.axis_choices.len();
 
-    for (tc_opt, axis_choice) in levels.flat_map(|level| (0..axis_choice_count).map(move |choice| (level, choice))) {
-        // Clone the scheduler for trial - if this axis choice fails, no partial mutations.
-        let mut trial = scheduler.clone();
-        let tc_result = tc::apply_with_axis_choice(
-            &mut trial,
-            config.tc_select.as_i32(),
-            tc_opt,
-            config.tc_enabled.as_usize(),
-            Some(axis_choice),
-        );
+        // Padded rows stream the same weights and multiply the MACs, so an axis
+        // assignment the tiles divide beats one that pads: a conv whose 40-wide
+        // spatial axis misses the 16-side takes the 8-side instead of padding to
+        // 48. Every choice is tried unpadded before the configured level may pad.
+        let configured = config.tc_opt.as_usize();
+        let levels = (configured >= TcOpt::Padded.as_usize())
+            .then_some(TcOpt::Relaxed.as_usize())
+            .into_iter()
+            .chain([configured]);
 
-        let axes = match tc_result {
-            Ok(axes) => axes,
-            Err(err) => {
-                let err_msg = err.to_string();
-                tracing::debug!(tc_opt, axis_choice, reason = %err_msg, "try_tensor_cores: axis choice rejected");
-                rejections.push((tc_opt, axis_choice, err_msg));
-                continue;
-            }
-        };
+        for (tc_opt, axis_choice) in levels.flat_map(|level| (0..axis_choice_count).map(move |choice| (level, choice)))
+        {
+            let mut trial = scheduler.clone();
+            let tc_result = tc::apply_for_candidate(
+                &mut trial,
+                &candidate,
+                config.tc_select.as_i32(),
+                tc_opt,
+                config.tc_enabled.as_usize(),
+                Some(axis_choice),
+            );
 
-        // Record the TC opt with the axis choice and the level that applied it.
-        let opt = Opt::tc(Some(axis_choice), config.tc_select.as_i32(), tc_opt, config.tc_enabled.as_usize());
-        trial.applied_opts.push(opt);
+            let axes = match tc_result {
+                Ok(axes) => axes,
+                Err(err) => {
+                    let err_msg = err.to_string();
+                    tracing::debug!(tc_opt, axis_choice, reason = %err_msg, "plan_kernel: axis choice rejected");
+                    rejections.push((tc_opt, axis_choice, err_msg));
+                    continue;
+                }
+            };
 
-        apply_tc_tiling(&mut trial, &axes);
+            let opt = Opt::tc(Some(axis_choice), config.tc_select.as_i32(), tc_opt, config.tc_enabled.as_usize());
+            trial.applied_opts.push(opt);
+            apply_tc_tiling(&mut trial, &axes);
 
-        *scheduler = trial;
-        return true;
+            return Some(ClaimedKernel {
+                sink: trial.ast().clone(),
+                applied_opts: trial.applied_opts,
+                selected_tc_index: trial.selected_tc_index,
+            });
+        }
     }
 
-    tracing::debug!(?rejections, "try_tensor_cores: all axis choices rejected");
-    false
+    tracing::debug!(?rejections, "plan_kernel: all matmul candidates and axis choices rejected");
+    None
+}
+
+/// Tensor core optimization for matmul patterns, committed only after a
+/// complete target plan succeeds.
+pub fn try_tensor_cores(scheduler: &mut Scheduler, config: &HeuristicsConfig) -> bool {
+    if !scheduler.applied_opts.is_empty() {
+        return false;
+    }
+    let Some(claimed) = plan_kernel(scheduler.ast(), scheduler.renderer(), config) else { return false };
+    scheduler.set_ast(claimed.sink);
+    scheduler.applied_opts = claimed.applied_opts;
+    scheduler.selected_tc_index = claimed.selected_tc_index;
+    true
 }

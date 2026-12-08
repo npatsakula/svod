@@ -47,6 +47,7 @@ pub mod error;
 pub mod heuristics;
 pub(crate) mod implicit_barriers;
 pub mod kernel_info;
+pub mod matmul;
 pub mod opts;
 pub mod renderer;
 pub mod scheduler;
@@ -62,7 +63,7 @@ pub use config::{
     BeamConfig, HeuristicsConfig, OptStrategy, OptimizerConfig, TcOpt as TcOptLevel, TcSelect, TcUsage, thread_budget,
 };
 pub use error::OptError;
-pub use heuristics::hand_coded_optimizations;
+pub use heuristics::{ClaimedKernel, hand_coded_optimizations, plan_kernel};
 pub use kernel_info::KernelInfo;
 pub use opts::apply_opt;
 pub use renderer::{Renderer, TcOpt, TensorCore};

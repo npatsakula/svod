@@ -44,6 +44,19 @@ fn conv_like_weak(m: i64, n: i64, k: i64, taps: i64) -> Arc<UOp> {
     kernel.sink(product.reduce(vec![kernel.range(2), kernel.range(3)].into(), ReduceOp::Add), &[0, 1])
 }
 
+/// One output containing an independent reduction followed by a GEMM in toposort.
+fn independent_reduce_plus_matmul(m: i64, n: i64, k: i64, r: i64) -> (Arc<UOp>, Arc<UOp>, Arc<UOp>) {
+    let kernel =
+        Ranged::new(&[(m, AxisType::Global), (n, AxisType::Global), (k, AxisType::Reduce), (r, AxisType::Reduce)]);
+    let independent =
+        kernel.index(&DType::Float32, r, kernel.range(3)).reduce(vec![kernel.range(3)].into(), ReduceOp::Add);
+    let a = kernel.index(&DType::Float16, m * k, plus(times(&kernel.range(0), k), kernel.range(2)));
+    let b = kernel.index(&DType::Float16, k * n, plus(times(&kernel.range(2), n), kernel.range(1)));
+    let gemm = a.try_mul(&b).expect("mul").cast(DType::Float32).reduce(vec![kernel.range(2)].into(), ReduceOp::Add);
+    let output = plus(independent.clone(), gemm.clone());
+    (kernel.sink(output, &[0, 1]), independent, gemm)
+}
+
 /// `out[r, c] = x[r, c] * s[r]`: row-major elementwise with a per-row broadcast.
 fn row_scaled(rows: i64, cols: i64, dtype: DType) -> Arc<UOp> {
     let kernel = Ranged::new(&[(rows, AxisType::Global), (cols, AxisType::Global)]);
@@ -178,6 +191,26 @@ fn range_axis(range: &Arc<UOp>) -> Option<(AxisType, i64)> {
 }
 
 // TENSOR CORES
+
+#[test]
+fn try_tensor_cores_claims_a_matmul_after_an_independent_reduce() {
+    let (sink, independent, gemm) = independent_reduce_plus_matmul(16, 16, 16, 16);
+    let mut scheduler = Scheduler::new(sink, Renderer::cuda());
+    assert_eq!(scheduler.reduceops().len(), 2);
+    assert!(Arc::ptr_eq(&scheduler.reduceops()[0], &independent));
+    assert!(Arc::ptr_eq(&scheduler.reduceops()[1], &gemm));
+    eprintln!("optimizer-entry fused kernel:\n{}", scheduler.ast().tree());
+
+    assert!(try_tensor_cores(&mut scheduler, &HeuristicsConfig::default()));
+    assert!(has_op(scheduler.ast(), |op| matches!(op, Op::Wmma(..))));
+    assert!(scheduler.ast().toposort().contains(&independent));
+
+    let renderer = scheduler.renderer().clone().with_rewrite_capabilities(svod_ir::RendererOps::all(), None, None);
+    let post = crate::optimizer::apply_post_optimization_with_renderer(scheduler.ast().clone(), &renderer)
+        .expect("claimed sink must use the ordinary post pipeline");
+    assert!(has_op(&post, |op| matches!(op, Op::Wmma(..))));
+    assert!(!has_op(&post, |op| matches!(op, Op::Reduce(..))), "the unrelated reduction must lower normally");
+}
 
 /// A widening integer cast on the operands is exact under the int8→int32 WMMA,
 #[test_case(DType::Int8, DType::Int32, true; "int8 operands widened to int32 use the integer wmma")]

@@ -10,7 +10,10 @@ use test_case::test_case;
 
 use crate::optimizer::error::OptError;
 use crate::optimizer::renderer::{AMD_CDNA_161632, CUDA_81616, METAL_888, SwizzleAxis, TcTilePolicy, TensorCore};
-use crate::optimizer::tc::{TcSelection, apply, apply_with_axis_choice, matching, selection, swizzle, tc_operand};
+use crate::optimizer::tc::{
+    TcSelection, apply, apply_for_root, apply_with_axis_choice, detect_matmul_for_root, matching, selection, swizzle,
+    tc_operand,
+};
 use crate::optimizer::{Opt, Renderer, Scheduler, prepare_scheduler};
 use crate::test::support::prelude::*;
 use crate::test::unit::optimizer::kernels::{
@@ -492,6 +495,152 @@ fn apply_rejects_a_graph_without_a_matmul() {
     let mut scheduler = Scheduler::new(UOp::sink(vec![UOp::native_const(1.0f32)]), Renderer::cuda());
     let error = apply(&mut scheduler, -1, 0, 1).expect_err("no matmul pattern");
     assert!(matches!(error, OptError::ValidationFailed { op: "TC", reason: "no matmul pattern detected" }));
+}
+
+/// One output holding an independent reduction and a GEMM, the reduction
+/// first in toposort order. It sums over its own axis, or over the GEMM's M
+/// axis when `over_m`, so a tensor-core rewrite of M rebuilds it as well.
+fn reduce_then_matmul(m: i64, n: i64, k: i64, over_m: bool) -> (Arc<UOp>, Arc<UOp>, Arc<UOp>) {
+    let spec = [(m, AxisType::Global), (n, AxisType::Global), (k, AxisType::Reduce)];
+    let kernel = if over_m {
+        Ranged::new(&spec)
+    } else {
+        Ranged::new(&spec.into_iter().chain([(m, AxisType::Reduce)]).collect::<Vec<_>>())
+    };
+    let reduce_axis = kernel.range(if over_m { 0 } else { 3 });
+    let independent =
+        kernel.index(&DType::Float32, m, reduce_axis.clone()).reduce(vec![reduce_axis].into(), ReduceOp::Add);
+    let a = kernel.index(&DType::Float16, m * k, plus(times(&kernel.range(0), k), kernel.range(2)));
+    let b = kernel.index(&DType::Float16, k * n, plus(times(&kernel.range(2), n), kernel.range(1)));
+    let gemm = a.try_mul(&b).expect("mul").cast(DType::Float32).reduce(vec![kernel.range(2)].into(), ReduceOp::Add);
+    (kernel.sink(plus(independent.clone(), gemm.clone()), &[0, 1]), independent, gemm)
+}
+
+/// A fused output whose independent REDUCE leads the toposort has no implicit
+/// claim, and the first-REDUCE entry goes on declining it. Named as the root,
+/// the GEMM takes the core through every rewrite: the WMMA replaces that
+/// REDUCE alone, and the other is left whole, the very `Arc`, for the generic
+/// lowering.
+#[test]
+fn apply_for_root_claims_the_gemm_behind_an_independent_reduce() {
+    let (sink, independent, gemm) = reduce_then_matmul(16, 16, 16, false);
+
+    let mut implicit = Scheduler::new(sink.clone(), Renderer::cuda());
+    let error =
+        apply_with_axis_choice(&mut implicit, -1, 0, 1, None).expect_err("the implicit claim is the first REDUCE");
+    assert!(matches!(error, OptError::ValidationFailed { op: "TC", reason: "no matmul pattern detected" }));
+
+    let mut scheduler = Scheduler::new(sink, Renderer::cuda());
+    assert_eq!(scheduler.reduceops().len(), 2);
+    assert!(Arc::ptr_eq(&scheduler.reduceops()[0], &independent), "the independent REDUCE comes first");
+    assert!(Arc::ptr_eq(&scheduler.reduceops()[1], &gemm), "and the GEMM second");
+    let pattern = detect_matmul_for_root(&scheduler, &gemm).expect("detection must not fail").expect("the GEMM");
+    assert!(Arc::ptr_eq(&pattern.reduce_op, &gemm), "the pattern is the named root, not the first REDUCE");
+
+    apply_for_root(&mut scheduler, &gemm, -1, 0, 1, None).expect("the named GEMM takes the core");
+    assert_eq!(
+        count(scheduler.ast(), |node| matches!(node.op(), Op::Wmma(..))),
+        1,
+        "one WMMA for the one claimed REDUCE"
+    );
+    let nodes = scheduler.ast().toposort();
+    assert!(nodes.contains(&independent), "the independent REDUCE is left untouched");
+    assert!(!nodes.contains(&gemm), "the claimed REDUCE alone gives way to the WMMA");
+}
+
+/// The claim survives rewrites it shares with the other reduction. The
+/// independent REDUCE sums over the GEMM's M axis, which the swapped choice
+/// pads (20 -> 24 on the N side, after commuting the operands) and then
+/// splits, rebuilding both REDUCEs. The claim is re-resolved by what the
+/// rewrites cannot change, its buffers and its K axis, so the WMMA still lands
+/// on the GEMM, operands commuted, and the reduction over the same axis
+/// survives as a REDUCE of its own buffer.
+#[test]
+fn apply_for_root_keeps_the_claim_through_a_rewrite_shared_with_the_other_reduction() {
+    let (sink, independent, gemm) = reduce_then_matmul(20, 768, 64, true);
+    let buffer = first_op(&independent, |op| matches!(op, Op::Buffer(..))).expect("the reduction's buffer");
+    let m_axis = AxisId::Renumbered(0);
+
+    let mut scheduler = Scheduler::new(sink, Renderer::cuda());
+    let [n, m, _] = apply_for_root(&mut scheduler, &gemm, 0, 2, 1, None).expect("the swapped choice pads 20 -> 24");
+    assert_eq!(count(scheduler.ast(), |node| matches!(node.op(), Op::Wmma(..))), 1);
+
+    let wmma = first_op(scheduler.ast(), |op| matches!(op, Op::Wmma(..))).expect("a WMMA");
+    let Op::Wmma(ops::Wmma { a, b, .. }) = wmma.op() else { unreachable!() };
+    let axis_id = |range: &Arc<UOp>| unwrap_op!(range, Op::Range(ops::Range { axis_id, .. }) => axis_id).clone();
+    let carries = |operand: &Arc<UOp>, range: &Arc<UOp>| {
+        let want = axis_id(range);
+        operand
+            .toposort()
+            .iter()
+            .any(|node| matches!(node.op(), Op::Range(ops::Range { axis_id, .. }) if *axis_id == want))
+    };
+    assert!(carries(a, &m) && !carries(a, &n), "the commutation landed on the GEMM: A carries M (the 768 axis)");
+    assert!(carries(b, &n) && !carries(b, &m), "B carries the padded N axis (20 -> 24)");
+
+    let others: Vec<Arc<UOp>> = scheduler
+        .ast()
+        .toposort()
+        .into_iter()
+        .filter(|node| matches!(node.op(), Op::Reduce(ops::Reduce { reduce_op: ReduceOp::Add, .. })))
+        .filter(|node| node.any_in_subtree(|src| Arc::ptr_eq(src, &buffer)))
+        .collect();
+    assert_eq!(others.len(), 1, "the independent reduction survives as one REDUCE over its buffer");
+    assert!(!others[0].any_in_subtree(|src| matches!(src.op(), Op::Wmma(..))), "and never over the WMMA");
+    let Op::Reduce(ops::Reduce { ranges, .. }) = others[0].op() else { unreachable!() };
+    assert!(
+        ranges.iter().any(|range| range
+            .any_in_subtree(|node| matches!(node.op(), Op::Range(ops::Range { axis_id, .. }) if *axis_id == m_axis))),
+        "it still sums over the M axis the split left in place"
+    );
+}
+
+/// A root from another snapshot is refused, neither matched structurally nor
+/// swapped for a look-alike REDUCE of the kernel.
+#[test]
+fn apply_for_root_rejects_a_root_outside_the_kernel() {
+    let (sink, _, _) = reduce_then_matmul(16, 16, 16, false);
+    let (_, _, foreign) = reduce_then_matmul(32, 16, 16, false);
+
+    let mut scheduler = Scheduler::new(sink, Renderer::cuda());
+    let error = apply_for_root(&mut scheduler, &foreign, -1, 0, 1, None).expect_err("a root the AST does not hold");
+    assert!(matches!(error, OptError::ValidationFailed { op: "TC", reason: "selected REDUCE is not in the kernel" }));
+    assert!(!has_op(scheduler.ast(), |op| matches!(op, Op::Wmma(..))));
+}
+
+/// Two GEMMs over the same buffers and the same K range differ only in their
+/// index arithmetic, which the splits rebuild. With nothing left to tell the
+/// claimed REDUCE from its twin across a rewrite, the trial is refused rather
+/// than risk the core landing on the other one. Distinct buffers, the usual
+/// case, do tell GEMMs apart: `apply_for_root_keeps_the_claim_through_a_rewrite_shared_with_the_other_reduction`
+/// re-resolves its claim through a split the other reduction shares.
+#[test]
+fn apply_for_root_refuses_a_claim_it_cannot_tell_apart() {
+    let kernel = Ranged::new(&[(16, AxisType::Global), (16, AxisType::Global), (16, AxisType::Reduce)]);
+    let (m, n, k) = (kernel.range(0), kernel.range(1), kernel.range(2));
+    let shared = buffer_of(256, DType::Float16.base());
+    let at = |index: Arc<UOp>| index_of(shared.clone(), index);
+    let (a, b, b_t) =
+        (at(plus(times(&m, 16), k.clone())), at(plus(times(&k, 16), n.clone())), at(plus(times(&n, 16), k.clone())));
+    let gemm = |left: &Arc<UOp>, right: &Arc<UOp>| {
+        left.try_mul(right).expect("mul").cast(DType::Float32).reduce(vec![k.clone()].into(), ReduceOp::Add)
+    };
+    let (forward, transposed) = (gemm(&a, &b), gemm(&a, &b_t));
+    assert!(!Arc::ptr_eq(&forward, &transposed));
+
+    let mut scheduler = Scheduler::new(kernel.sink(plus(forward.clone(), transposed), &[0, 1]), Renderer::cuda());
+    let error = apply_for_root(&mut scheduler, &forward, -1, 0, 1, None).expect_err("the twin shares every anchor");
+    assert!(
+        matches!(
+            error,
+            OptError::ValidationFailed {
+                op: "TC",
+                reason: "the selected REDUCE cannot be told apart from another reduction"
+            }
+        ),
+        "{error}"
+    );
+    assert!(!has_op(scheduler.ast(), |op| matches!(op, Op::Wmma(..))));
 }
 
 /// An explicit axis choice that cannot divide is not retried; the auto path is,
