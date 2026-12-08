@@ -1,7 +1,7 @@
-//! Benchmark comparing beam search vs heuristic optimization.
+//! Benchmarks for heuristic, beam-search, and tensor-core optimization.
 //!
-//! Measures EXECUTION time only (not compilation/optimization time).
-//! Reports throughput in GFLOPS.
+//! Criterion samples EXECUTION time; the fused second-reduction case reports
+//! preparation separately. Reports throughput in GFLOPS.
 //!
 //! Run with: `cargo bench -p svod-tensor`
 //!
@@ -12,7 +12,9 @@ const KEY: &str = "TREE";
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use ndarray::{Array, Dim};
 use std::env;
-use svod_schedule::{HeuristicsConfig, OptStrategy, OptimizerConfig, TcOptLevel};
+use std::time::Instant;
+use svod_dtype::{DType, DeviceSpec};
+use svod_schedule::{HeuristicsConfig, OptStrategy, OptimizerConfig, TcOptLevel, TcUsage};
 use svod_tensor::{PrepareConfig, Tensor};
 
 /// Create a test matrix of given size with sequential values.
@@ -46,6 +48,54 @@ fn print_tree(config: &str, size: usize, plan: &svod_runtime::ExecutionPlan, res
             eprintln!("{}", kernel.kernel.code);
         }
     }
+}
+
+fn bench_second_reduce_matmul(c: &mut Criterion) {
+    const SIZE: usize = 256;
+
+    let data = |rows: usize, cols: usize, stride: usize| {
+        Array::from_shape_fn((rows, cols), |(row, col)| ((row + stride * col) % 7) as f32 / 64.0)
+    };
+    let a_nd = data(SIZE, SIZE, 1);
+    let b_nd = data(SIZE, SIZE, 2);
+    let a = Tensor::from_ndarray(&a_nd).cast(DType::Float16);
+    let b = Tensor::from_ndarray(&b_nd).cast(DType::Float16);
+    if !matches!(a.device(), DeviceSpec::Cuda { .. }) {
+        eprintln!("second_reduce_matmul: skipped (set SVOD_DEVICE=CUDA:N)");
+        return;
+    }
+    a.realize().expect("realize A");
+    b.realize().expect("realize B");
+    let x = Tensor::from_slice((0..SIZE).map(|value| value as f32 / 64.0).collect::<Vec<_>>());
+    let build = || a.matmul(&b).expect("matmul").try_add(x.sum(0).expect("sum")).expect("add");
+
+    let mut group = c.benchmark_group("second_reduce_matmul");
+    group.throughput(Throughput::Elements(matmul_flops(SIZE, SIZE, SIZE)));
+    for (name, tc_usage) in [("generic", TcUsage::Disabled), ("tensor_core", TcUsage::Enabled)] {
+        let config: PrepareConfig = OptimizerConfig::builder()
+            .strategy(OptStrategy::Heuristic)
+            .heuristics(HeuristicsConfig::builder().tc_enabled(tc_usage).tc_opt(TcOptLevel::Padded).build())
+            .build()
+            .into();
+        let started = Instant::now();
+        let plan = build().prepare_with(&config).expect("prepare");
+        eprintln!("second_reduce_matmul/{name}: prepare {:?}", started.elapsed());
+        assert_eq!(plan.kernels().count(), 1, "the two reductions must stay in one kernel");
+        assert_eq!(plan.kernels().any(|kernel| kernel.code.contains("mma.sync")), tc_usage == TcUsage::Enabled);
+
+        let result = build();
+        result.realize_with(&config).expect("validate");
+        let got = result.cast(DType::Float32).as_vec::<f32>().expect("readback");
+        let expected = a_nd.dot(&b_nd).mapv(|value| value + (SIZE - 1) as f32 * SIZE as f32 / 128.0);
+        for (index, (got, expected)) in got.iter().zip(expected.iter()).enumerate() {
+            assert!((got - expected).abs() < 0.05, "{name}: mismatch at {index}: got {got}, expected {expected}");
+        }
+
+        group.bench_with_input(BenchmarkId::new(name, SIZE), &plan, |bencher, plan| {
+            bencher.iter(|| plan.execute().expect("execute"));
+        });
+    }
+    group.finish();
 }
 
 fn bench_matmul(c: &mut Criterion) {
@@ -115,5 +165,5 @@ fn bench_matmul(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_matmul);
+criterion_group!(benches, bench_second_reduce_matmul, bench_matmul);
 criterion_main!(benches);

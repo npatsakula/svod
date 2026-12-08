@@ -1162,6 +1162,34 @@ fn test_matmul_fp8_mfma_validated() {
 // ========== Validated Matmul Tests (64x64 with env_config) ==========
 
 #[test]
+fn test_independent_reduce_plus_matmul_uses_one_kernel() {
+    let a_nd = Array2::from_shape_fn((16, 16), |(m, k)| ((m + k) % 7) as f32 / 16.0);
+    let b_nd = Array2::from_shape_fn((16, 16), |(k, n)| ((k + 2 * n) % 5) as f32 / 16.0);
+    let a = Tensor::from_ndarray(&a_nd).cast(DType::Float16);
+    let b = Tensor::from_ndarray(&b_nd).cast(DType::Float16);
+    a.realize().unwrap();
+    b.realize().unwrap();
+    let x = Tensor::from_slice((0..16).map(|value| value as f32 / 8.0).collect::<Vec<_>>());
+    let build = || a.matmul(&b).unwrap().try_add(x.sum(0).unwrap()).unwrap();
+    let config: PrepareConfig = OptimizerConfig::builder()
+        .strategy(OptStrategy::Heuristic)
+        .heuristics(HeuristicsConfig::builder().tc_opt(TcOptLevel::Padded).build())
+        .build()
+        .into();
+
+    let plan = build().prepare_with(&config).unwrap();
+    assert_eq!(plan.kernels().count(), 1, "the independent reduction and GEMM must reach one optimizer call");
+    if matches!(a.device(), DeviceSpec::Cuda { .. }) {
+        assert!(plan.kernels().any(|kernel| kernel.code.contains("mma.sync")), "CUDA must claim the second GEMM");
+    }
+
+    let result = build();
+    result.realize_with(&config).unwrap();
+    let expected = a_nd.dot(&b_nd).mapv(|value| value + 15.0);
+    assert_matmul_close(&result.cast(DType::Float32).as_vec::<f32>().unwrap(), &expected, 1e-3);
+}
+
+#[test]
 fn test_matmul_validated_64x64() {
     // 64x64 test with varied data
     const SIZE: usize = 64;
