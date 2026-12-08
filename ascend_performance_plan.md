@@ -295,6 +295,14 @@ not repository dependencies.
 
 ## Milestone 5: Cube Matmul
 
+The target-neutral design and implementation sequence are detailed in
+[Target-Neutral Matmul Execution Plan](matmul_execution_plan.md). That document
+refines this milestone with pure semantic recognition, atomic claim-before-
+rewrite planning, target-owned physical plans and artifacts, and out-of-tree
+backend registration. A declined claim leaves the canonical generic graph
+unchanged; there is no semantic-to-generic reverse expansion or post-claim
+runtime fallback.
+
 ### Work
 
 - Add a target hook before generic reduction lowering destroys the matmul pattern.
