@@ -81,7 +81,10 @@ fn bench_second_reduce_matmul(c: &mut Criterion) {
         let plan = build().prepare_with(&config).expect("prepare");
         eprintln!("second_reduce_matmul/{name}: prepare {:?}", started.elapsed());
         assert_eq!(plan.kernels().count(), 1, "the two reductions must stay in one kernel");
-        assert_eq!(plan.kernels().any(|kernel| kernel.code.contains("mma.sync")), tc_usage == TcUsage::Enabled);
+        assert_eq!(
+            plan.kernels().any(|kernel| kernel.code.contains("mma.sync") || kernel.code.contains("llvm.nvvm.mma")),
+            tc_usage == TcUsage::Enabled
+        );
 
         let result = build();
         result.realize_with(&config).expect("validate");

@@ -1180,7 +1180,10 @@ fn test_independent_reduce_plus_matmul_uses_one_kernel() {
     let plan = build().prepare_with(&config).unwrap();
     assert_eq!(plan.kernels().count(), 1, "the independent reduction and GEMM must reach one optimizer call");
     if matches!(a.device(), DeviceSpec::Cuda { .. }) {
-        assert!(plan.kernels().any(|kernel| kernel.code.contains("mma.sync")), "CUDA must claim the second GEMM");
+        assert!(
+            plan.kernels().any(|kernel| kernel.code.contains("mma.sync") || kernel.code.contains("llvm.nvvm.mma")),
+            "CUDA must claim the second GEMM"
+        );
     }
 
     let result = build();
