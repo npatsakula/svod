@@ -1299,6 +1299,11 @@ pub trait Renderer: Send + Sync {
         None
     }
 
+    /// Renderer-owned physical rewrites that must precede unsupported-op decomposition.
+    fn pre_decomposition_matcher(&self) -> Option<svod_ir::pattern::TypedPatternMatcher<()>> {
+        None
+    }
+
     /// Renderer-local final rewrites, separate from unsupported-op decomposition.
     fn extra_matcher(&self) -> Option<svod_ir::pattern::TypedPatternMatcher<()>> {
         None

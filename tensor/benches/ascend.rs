@@ -126,12 +126,26 @@ impl Case {
         let expected = (self.expected)(data);
         let tolerance = 1e-3 * (self.scale)(data) + 1e-6;
         for (index, (got, want)) in got.iter().zip(&expected).enumerate() {
-            assert!(
-                (*got as f64 - want).abs() <= tolerance,
-                "ascend {} {}: got {got}, want {want} at {index}",
-                self.op,
-                self.label
-            );
+            if want.is_nan() {
+                assert!(got.is_nan(), "ascend {} {}: got {got}, want NaN at {index}", self.op, self.label);
+            } else if want.is_infinite() {
+                assert!(*got as f64 == *want, "ascend {} {}: got {got}, want {want} at {index}", self.op, self.label);
+            } else if *want == 0.0 {
+                assert_eq!(
+                    got.to_bits(),
+                    (*want as f32).to_bits(),
+                    "ascend {} {}: signed zero mismatch at {index}",
+                    self.op,
+                    self.label
+                );
+            } else {
+                assert!(
+                    (*got as f64 - want).abs() <= tolerance,
+                    "ascend {} {}: got {got}, want {want} at {index}",
+                    self.op,
+                    self.label
+                );
+            }
         }
         assert_eq!(got.len(), expected.len(), "ascend {} {}: output element count", self.op, self.label);
     }
@@ -300,8 +314,52 @@ fn silu_value(x: f64) -> f64 {
     x / (1.0 + (-x / std::f64::consts::LN_2).exp2())
 }
 
+fn signed_values(n: usize, step: f32) -> Vec<f32> {
+    (0..n).map(|i| 0.5 * (i as f32 * step).sin()).collect()
+}
+
+fn silu_values(n: usize, step: f32) -> Vec<f32> {
+    const SPECIAL: [f32; 25] = [
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        0.5,
+        -0.5,
+        10.0,
+        -10.0,
+        80.0,
+        -80.0,
+        88.0,
+        -88.0,
+        100.0,
+        -100.0,
+        1000.0,
+        -1000.0,
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        1e-40,
+        -1e-40,
+        f32::MAX,
+        -f32::MAX,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    (0..n)
+        .map(|i| {
+            if i < SPECIAL.len() {
+                SPECIAL[i]
+            } else {
+                let magnitude = 10f32.powf((i % 9) as f32 - 4.0);
+                (i as f32 * step).sin() * magnitude
+            }
+        })
+        .collect()
+}
+
 fn silu_case(n: usize) -> Case {
-    let data = vec![values(n, 0.01)];
+    let data = vec![silu_values(n, 0.01)];
     let inputs: Vec<Tensor> = data.iter().map(Tensor::from_slice).collect();
     Case {
         op: "silu",
@@ -336,7 +394,8 @@ fn matmul_silu_sequence(inputs: &[Tensor]) -> Result<Tensor> {
 }
 
 fn matmul_epilogue_case([m, n, k]: [usize; 3], silu: bool, sequence: bool) -> Case {
-    let mut data = vec![values(m * k, 0.01), values(k * n, 0.013)];
+    let make_values = if silu { signed_values } else { values };
+    let mut data = vec![make_values(m * k, 0.01), make_values(k * n, 0.013)];
     if !silu {
         data.push(values(m * n, 0.017));
     }

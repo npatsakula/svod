@@ -7,7 +7,7 @@
 //! [`ascend_num_blocks`] result as `uint32_t numBlocks`.
 //!
 //! Kernels render scalar-by-scalar unless the final matcher ([`Self::extra_matcher`])
-//! recognizes provable contiguous f32 Add/Mul regions and lowers them into a block-tile
+//! recognizes provable contiguous f32 elementwise regions and lowers them into a block-tile
 //! loop ([`plan`]); the renderer then emits the UB-based vector dataflow of
 //! [`vector`] for that loop. The scalar rendering of the same IR stays correct,
 //! so it is the fallback for everything the planner cannot prove.
@@ -217,6 +217,19 @@ impl AscendRenderer {
     pub fn with_target(mut self, target: plan::AscendTarget) -> Self {
         self.target = target;
         self
+    }
+
+    /// Claim the exact SiLU graph before generic Exp2 decomposition.
+    pub fn pre_decomposition_matcher(&self) -> Option<TypedPatternMatcher<()>> {
+        if !self.vector {
+            return None;
+        }
+        let mut matcher = TypedPatternMatcher::new();
+        let target = self.target;
+        matcher.add(&[OpKey::Sink], move |sink, _| {
+            plan::lower_contiguous_silu(sink, &target).map_or(RewriteResult::NoMatch, RewriteResult::Rewritten)
+        });
+        Some(matcher)
     }
 
     /// The final matcher: lowers a provable contiguous f32 Add/Mul region into the
@@ -541,6 +554,10 @@ impl svod_device::device::Renderer for AscendRenderer {
 
     fn decompositor(&self) -> Option<TypedPatternMatcher<()>> {
         Some(ascend_decomposition_patterns())
+    }
+
+    fn pre_decomposition_matcher(&self) -> Option<TypedPatternMatcher<()>> {
+        self.pre_decomposition_matcher()
     }
 
     fn extra_matcher(&self) -> Option<TypedPatternMatcher<()>> {

@@ -6,10 +6,10 @@ use std::sync::Arc;
 use svod_device::device::{ProgramSpec, Renderer as DeviceRenderer};
 use svod_dtype::DType;
 use svod_ir::ops;
-use svod_ir::{AxisId, AxisType, BinaryOp, ConstValue, Op, UOp};
+use svod_ir::{AxisId, AxisType, ConstValue, Op, UOp};
 
 use crate::ascend::AscendRenderer;
-use crate::ascend::plan::{self, AscendTarget, TileBase, TileLoop};
+use crate::ascend::plan::{self, AscendTarget, TileBase, TileLoop, VectorOperation};
 
 const TARGET: AscendTarget = AscendTarget { aiv_cores: 40, ub_normal_bytes: 184 * 1024 };
 const ELEMENTS: usize = 1 << 20;
@@ -63,8 +63,25 @@ fn f32_chain(n: Arc<UOp>) -> Arc<UOp> {
     UOp::sink_with_info(vec![store.end([range].into_iter().collect())], Box::new(info))
 }
 
+fn f32_silu(n: Arc<UOp>) -> Arc<UOp> {
+    let range = UOp::range_axis_dtype(n, AxisId::Renumbered(0), AxisType::Weak, DType::Int32);
+    let x = UOp::load().index(element(buffer(1, DType::Float32), range.clone())).call();
+    let scale = UOp::const_(DType::Float32, ConstValue::Float(-1.0 / std::f64::consts::LN_2));
+    let exp2 = x.try_mul(&scale).unwrap().try_exp2().unwrap();
+    let one = UOp::const_(DType::Float32, ConstValue::Float(1.0));
+    let sigmoid = UOp::try_reciprocal(&one.try_add(&exp2).unwrap()).unwrap();
+    let store = element(buffer(0, DType::Float32), range.clone()).store(x.try_mul(&sigmoid).unwrap());
+    let info = svod_ir::KernelInfo {
+        opts_to_apply: None,
+        applied_opts: Vec::new(),
+        dont_use_locals: false,
+        name: Some("silu".into()),
+    };
+    UOp::sink_with_info(vec![store.end([range].into_iter().collect())], Box::new(info))
+}
+
 fn vector_plan(length: Option<u64>, target: &AscendTarget) -> crate::Result<plan::VectorPlan> {
-    plan::VectorPlan::for_region(length, 2, vec![BinaryOp::Add], target)
+    plan::VectorPlan::for_region(length, 2, vec![VectorOperation::Add], target)
 }
 
 fn vector_renderer() -> AscendRenderer {
@@ -199,7 +216,7 @@ fn add_mul_regions_use_one_ub_expression_and_include_it_in_identity() {
     let sink = f32_chain(length(1003));
     let region = lower(&sink);
     assert_eq!(region.inputs.len(), 3);
-    assert_eq!(region.plan.operations, vec![BinaryOp::Add, BinaryOp::Mul]);
+    assert_eq!(region.plan.operations, vec![VectorOperation::Add, VectorOperation::Mul]);
     assert_eq!(region.plan.ub_bytes, 5 * 512);
     assert!(region.plan.identity().contains("inputs=3;ops=Add,Mul"));
     assert_ne!(region.plan.identity(), lower(&f32_add(length(1003))).plan.identity());
@@ -221,6 +238,32 @@ fn add_mul_regions_use_one_ub_expression_and_include_it_in_identity() {
         ],
     );
     assert_eq!(code.matches("AscendC::DataCopy(gm_out").count(), 1, "{code}");
+}
+
+#[test]
+fn silu_uses_the_direct_vector_primitive_and_numerical_tail() {
+    let sink = f32_silu(length(1003));
+    assert!(plan::recognize_contiguous_region(&sink).is_some());
+    let region = lower(&sink);
+    assert_eq!(region.inputs.len(), 1);
+    assert_eq!(region.plan.operations, vec![VectorOperation::Silu]);
+    assert_eq!(region.plan.ub_bytes, 2 * 512);
+    assert!(region.plan.identity().contains("inputs=1;ops=Silu"));
+    let code = source(&sink);
+    ordered(
+        &code,
+        &[
+            "AscendC::Silu(out_local, input_0, tile_aligned);",
+            "out_queue.EnQue(out_local);",
+            "if (tile_tail > 0) {",
+            "const float tail_scaled = tail_x * -1.4426950216293335f;",
+            "const bool tail_nan = (tail_scaled != tail_scaled);",
+            "const float tail_exp2 = (tail_scaled >= 128.0f) ? __builtin_inff()",
+            "const float tail_limited = (tail_scaled < -150.0f) ? 0.0f : tail_exp2;",
+            "tail_x * (1.0f / (1.0f + tail_exp2_special));",
+        ],
+    );
+    assert!(!code.contains("temp_buffer_0"), "{code}");
 }
 
 #[test]
@@ -269,7 +312,7 @@ fn a_dynamic_length_binds_the_tile_count_to_the_kernel_scalar() {
     let chain = f32_chain(n);
     let region = lower(&chain);
     assert_eq!(region.plan.tile_loop, TileLoop::Persistent);
-    assert_eq!(region.plan.operations, vec![BinaryOp::Add, BinaryOp::Mul]);
+    assert_eq!(region.plan.operations, vec![VectorOperation::Add, VectorOperation::Mul]);
     assert!(source(&chain).contains("AscendC::Mul(out_local"));
 }
 
@@ -629,6 +672,8 @@ fn the_scalar_override_removes_the_matcher_and_moves_the_profile_identity() {
 
     let vector = vector_renderer();
     let scalar = AscendRenderer::new().with_vector(false);
+    assert!(DeviceRenderer::pre_decomposition_matcher(&vector).is_some());
+    assert!(DeviceRenderer::pre_decomposition_matcher(&scalar).is_none());
     assert!(DeviceRenderer::extra_matcher(&vector).is_some());
     assert!(DeviceRenderer::extra_matcher(&scalar).is_none());
     let bind =
@@ -656,6 +701,7 @@ fn the_lowered_scalar_rendering_is_a_correct_block_parallel_kernel() {
 /// normal capacity, and one live slot per queue.
 const ASCENDC_MOCK: &str = r#"
 #include <cstdint>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -746,6 +792,9 @@ template <typename T> void Add(LocalTensor<T> dst, LocalTensor<T> a, LocalTensor
 }
 template <typename T> void Mul(LocalTensor<T> dst, LocalTensor<T> a, LocalTensor<T> b, int count) {
   for (int i = 0; i < count; ++i) dst.ptr[i] = a.ptr[i] * b.ptr[i];
+}
+template <typename T> void Silu(LocalTensor<T> dst, LocalTensor<T> src, int count) {
+  for (int i = 0; i < count; ++i) dst.ptr[i] = src.ptr[i] / (1.0f + std::exp(-src.ptr[i]));
 }
 }  // namespace AscendC
 "#;

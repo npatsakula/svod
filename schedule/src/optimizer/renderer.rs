@@ -179,6 +179,9 @@ pub struct Renderer {
     /// skips wide load/store generation.
     pub supports_float4: bool,
 
+    /// Renderer-owned physical rewrites before unsupported-op decomposition.
+    pre_decomposition_matcher: Option<TypedPatternMatcher>,
+
     /// Renderer-owned final rewrite rules (`Renderer.extra_matcher` in tinygrad).
     extra_matcher: Option<TypedPatternMatcher>,
 
@@ -322,6 +325,7 @@ impl Renderer {
             tensor_cores: vec![],
             supports_float4: true,
             extra_matcher: None,
+            pre_decomposition_matcher: None,
             decomposition_matcher: None,
             renderer_ops: None,
             codegen_renderer: None,
@@ -352,6 +356,7 @@ impl Renderer {
             tensor_cores: vec![],
             supports_float4: true,
             extra_matcher: None,
+            pre_decomposition_matcher: None,
             decomposition_matcher: None,
             renderer_ops: Some(RendererOps::default()),
             codegen_renderer: None,
@@ -407,6 +412,7 @@ impl Renderer {
             tensor_cores: TensorCore::sm75_tensor_cores(),
             supports_float4: true,
             extra_matcher: None,
+            pre_decomposition_matcher: None,
             decomposition_matcher: None,
             renderer_ops: None,
             codegen_renderer: None,
@@ -433,6 +439,7 @@ impl Renderer {
             tensor_cores: TensorCore::sm80_tensor_cores(allow_tf32),
             supports_float4: true,
             extra_matcher: None,
+            pre_decomposition_matcher: None,
             decomposition_matcher: None,
             renderer_ops: None,
             codegen_renderer: None,
@@ -460,6 +467,7 @@ impl Renderer {
             tensor_cores: TensorCore::sm89_tensor_cores(allow_tf32),
             supports_float4: true,
             extra_matcher: None,
+            pre_decomposition_matcher: None,
             decomposition_matcher: None,
             renderer_ops: None,
             codegen_renderer: None,
@@ -491,6 +499,7 @@ impl Renderer {
             tensor_cores: vec![],
             supports_float4: false,
             extra_matcher: None,
+            pre_decomposition_matcher: None,
             decomposition_matcher: None,
             renderer_ops: None,
             codegen_renderer: None,
@@ -541,6 +550,7 @@ impl Renderer {
             tensor_cores: TensorCore::metal_tensor_cores(),
             supports_float4: true,
             extra_matcher: None,
+            pre_decomposition_matcher: None,
             decomposition_matcher: None,
             renderer_ops: None,
             codegen_renderer: None,
@@ -567,6 +577,7 @@ impl Renderer {
             tensor_cores: TensorCore::rdna3_tensor_cores(),
             supports_float4: true,
             extra_matcher: None,
+            pre_decomposition_matcher: None,
             decomposition_matcher: None,
             renderer_ops: None,
             codegen_renderer: None,
@@ -593,6 +604,7 @@ impl Renderer {
             tensor_cores: TensorCore::rdna4_tensor_cores(),
             supports_float4: true,
             extra_matcher: None,
+            pre_decomposition_matcher: None,
             decomposition_matcher: None,
             renderer_ops: None,
             codegen_renderer: None,
@@ -619,6 +631,7 @@ impl Renderer {
             tensor_cores: TensorCore::cdna3_tensor_cores(),
             supports_float4: true,
             extra_matcher: None,
+            pre_decomposition_matcher: None,
             decomposition_matcher: None,
             renderer_ops: None,
             codegen_renderer: None,
@@ -647,6 +660,7 @@ impl Renderer {
             tensor_cores: TensorCore::cdna4_tensor_cores(),
             supports_float4: true,
             extra_matcher: None,
+            pre_decomposition_matcher: None,
             decomposition_matcher: None,
             renderer_ops: None,
             codegen_renderer: None,
@@ -719,6 +733,7 @@ impl Renderer {
             tensor_cores: TensorCore::intel_tensor_cores(),
             supports_float4: true,
             extra_matcher: None,
+            pre_decomposition_matcher: None,
             decomposition_matcher: None,
             renderer_ops: None,
             codegen_renderer: None,
@@ -745,6 +760,7 @@ impl Renderer {
             tensor_cores: vec![],
             supports_float4: false,
             extra_matcher: None,
+            pre_decomposition_matcher: None,
             decomposition_matcher: None,
             renderer_ops: None,
             codegen_renderer: None,
@@ -758,6 +774,7 @@ impl Renderer {
     /// rewrites to this hardware optimization profile.
     pub fn with_codegen_renderer(mut self, renderer: &dyn svod_device::device::Renderer) -> Self {
         self.renderer_ops = Some(renderer.supported_ops());
+        self.pre_decomposition_matcher = renderer.pre_decomposition_matcher();
         self.decomposition_matcher = renderer.decompositor();
         self.extra_matcher = renderer.extra_matcher();
         self.target = renderer.gpu_arch().map(svod_dtype::GpuArch::target_name);
@@ -776,7 +793,12 @@ impl Renderer {
         } else {
             "none"
         };
-        self.extra_profile = if self.extra_matcher.is_some() {
+        self.extra_profile = if self.pre_decomposition_matcher.is_some() {
+            match self.device {
+                RendererDevice::Ascend910B => "ascend-pre-decomposition-v1",
+                _ => "backend-pre-decomposition-v1",
+            }
+        } else if self.extra_matcher.is_some() {
             match self.device {
                 RendererDevice::Cpu => "llvm-cpu-extra-v1",
                 RendererDevice::AmdRdna3
@@ -893,6 +915,10 @@ impl Renderer {
 
     pub(crate) fn decomposition_matcher(&self) -> Option<&TypedPatternMatcher> {
         self.decomposition_matcher.as_ref()
+    }
+
+    pub(crate) fn pre_decomposition_matcher(&self) -> Option<&TypedPatternMatcher> {
+        self.pre_decomposition_matcher.as_ref()
     }
 
     pub(crate) fn extra_matcher(&self) -> Option<&TypedPatternMatcher> {

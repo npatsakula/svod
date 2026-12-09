@@ -10,7 +10,9 @@
 //! Default shapes match GigaAM-V3 fp32 inference (B=5, T=550, D=768, FF=3072).
 //! Override via env vars: `BT=2750 D=768 FF=3072`.
 //! `FFN_CONFIGS=heuristic` selects only that configuration; the default is
-//! `heuristic,beam_w4`.
+//! `heuristic,beam_w4`. `FFN_MATERIALIZE_SILU=1` inserts graph boundaries around
+//! SiLU to measure the clean Cube/Vector/Cube sequence instead of the default
+//! fused first kernel.
 //!
 //! Run with:
 //!   `cargo bench -p svod-tensor --bench conformer_ffn`
@@ -56,7 +58,7 @@ fn input_data(shape: FfnShape, first_step: f32) -> InputData {
 }
 
 /// Build the FFN forward graph over inputs realized before preparation.
-fn build_ffn(shape: FfnShape, data: &InputData) -> (Tensor, Vec<Tensor>) {
+fn build_ffn(shape: FfnShape, data: &InputData, materialize_silu: bool) -> (Tensor, Vec<Tensor>) {
     let x = Tensor::from_slice(&data[0]).try_reshape([shape.bt as isize, shape.d as isize]).expect("reshape x");
     let w1 = Tensor::from_slice(&data[1]).try_reshape([shape.d as isize, shape.ff as isize]).expect("reshape w1");
     let w2 = Tensor::from_slice(&data[2]).try_reshape([shape.ff as isize, shape.d as isize]).expect("reshape w2");
@@ -65,7 +67,9 @@ fn build_ffn(shape: FfnShape, data: &InputData) -> (Tensor, Vec<Tensor>) {
     }
     let inputs = vec![x.clone(), w1.clone(), w2.clone()];
     let h = x.matmul(&w1).expect("matmul w1");
+    let h = if materialize_silu { h.contiguous() } else { h };
     let h = h.silu().expect("silu");
+    let h = if materialize_silu { h.contiguous() } else { h };
     (h.matmul(&w2).expect("matmul w2"), inputs)
 }
 
@@ -183,7 +187,8 @@ fn bench_ffn(c: &mut Criterion) {
         // Build + prepare OUTSIDE timing. Beam search compilation cost is
         // not what we want to measure (and it's non-trivial: 200s+ per kernel
         // shape with width=4 in some cases).
-        let (result, inputs) = build_ffn(shape, &original);
+        let materialize_silu = std::env::var("FFN_MATERIALIZE_SILU").is_ok_and(|value| value == "1");
+        let (result, inputs) = build_ffn(shape, &original, materialize_silu);
         let prepare_start = std::time::Instant::now();
         let mut plan = result.prepare_with(&config).expect("prepare should succeed");
         let prepare_ms = prepare_start.elapsed().as_secs_f64() * 1000.0;

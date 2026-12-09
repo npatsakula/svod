@@ -516,6 +516,13 @@ fn apply_post_optimization_configured_with_capture(
     );
     print_stage("19c-dtype_decompositions", &dtype_decomposed);
 
+    // Target-owned physical rewrites that must precede generic decomposition.
+    let pre_decomposed = if let Some(matcher) = renderer_ctx.pre_decomposition_matcher() {
+        graph_rewrite(matcher, dtype_decomposed, &mut ())
+    } else {
+        dtype_decomposed
+    };
+
     // Stage 18: Late decompositions. Gate movement must run after this pass.
     let t_stage = std::time::Instant::now();
     let force_transcendental = transcendental >= 2;
@@ -525,7 +532,7 @@ fn apply_post_optimization_configured_with_capture(
     if let Some(matcher) = renderer_ctx.decomposition_matcher() {
         pm_decomp = pm_decomp + matcher.clone();
     }
-    let late_decomposed = graph_rewrite(&pm_decomp, dtype_decomposed, &mut ());
+    let late_decomposed = graph_rewrite(&pm_decomp, pre_decomposed, &mut ());
     tracing::debug!(
         ast.optimized = late_decomposed.tree(),
         node_count = late_decomposed.node_count(),

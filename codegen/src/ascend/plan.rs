@@ -23,14 +23,14 @@ use std::sync::Arc;
 
 use svod_dtype::{AddrSpace, AscendArch, DType, ScalarDType};
 use svod_ir::ops;
-use svod_ir::{AxisId, AxisType, BinaryOp, ConstValue, KernelInfo, Op, UOp, UOpKey};
+use svod_ir::{AxisId, AxisType, BinaryOp, ConstValue, KernelInfo, Op, UOp, UOpKey, UnaryOp};
 
 use crate::{Error, Result};
 
 /// Version of the generated physical-plan contract. Bump it whenever the
 /// emitted dataflow, tile mapping or synchronization changes: it joins the
 /// Ascend compiler identity so cached fatbins never mix contracts.
-pub const PHYSICAL_PLAN_VERSION: u32 = 3;
+pub const PHYSICAL_PLAN_VERSION: u32 = 4;
 
 /// Elements one ordinary `DataCopy` of f32 moves at least: 32 bytes.
 pub const VECTOR_ALIGN: i64 = 8;
@@ -93,7 +93,25 @@ pub enum TileLoop {
     Persistent,
 }
 
-/// GM -> UB -> fused f32 Add/Mul expression -> UB -> GM over one contiguous region.
+/// Operations with a direct f32 Vector lowering in an elementwise region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VectorOperation {
+    Add,
+    Mul,
+    Silu,
+}
+
+impl VectorOperation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Add => "Add",
+            Self::Mul => "Mul",
+            Self::Silu => "Silu",
+        }
+    }
+}
+
+/// GM -> UB -> fused f32 expression -> UB -> GM over one contiguous region.
 ///
 /// Single-buffered: one UB tile per distinct input, one per expression result,
 /// and every tile ordered CopyIn (MTE2) -> Vector -> CopyOut (MTE3). Non-root
@@ -111,7 +129,7 @@ pub struct VectorPlan {
     pub dynamic_length: bool,
     pub input_buffers: usize,
     /// Expression operations in topological order, including the root.
-    pub operations: Vec<BinaryOp>,
+    pub operations: Vec<VectorOperation>,
     /// 32-byte-rounded UB tiles for inputs, temporaries and the output.
     pub ub_bytes: usize,
 }
@@ -123,7 +141,7 @@ impl VectorPlan {
     pub fn for_region(
         length: Option<u64>,
         input_buffers: usize,
-        operations: Vec<BinaryOp>,
+        operations: Vec<VectorOperation>,
         target: &AscendTarget,
     ) -> Result<Self> {
         target.validate()?;
@@ -161,9 +179,13 @@ impl VectorPlan {
         }
         if self.input_buffers == 0
             || self.operations.is_empty()
-            || !self.operations.iter().all(|op| matches!(op, BinaryOp::Add | BinaryOp::Mul))
+            || !self
+                .operations
+                .iter()
+                .all(|op| matches!(op, VectorOperation::Add | VectorOperation::Mul | VectorOperation::Silu))
+            || self.operations.contains(&VectorOperation::Silu) && self.operations.len() != 1
         {
-            return Err(Error::AscendPlan { reason: "Vector regions need inputs and only Add/Mul operations".into() });
+            return Err(Error::AscendPlan { reason: "Vector regions need inputs and supported operations".into() });
         }
         let required = ub_bytes(self.tile_elements, self.input_buffers, self.operations.len());
         if self.ub_bytes != required || self.ub_bytes > target.ub_normal_bytes {
@@ -190,7 +212,7 @@ impl VectorPlan {
 
     /// Deterministic text identity of every plan choice that shapes the binary.
     pub fn identity(&self) -> String {
-        let operations = self.operations.iter().map(|op| op.as_ref()).collect::<Vec<_>>().join(",");
+        let operations = self.operations.iter().map(|op| op.as_str()).collect::<Vec<_>>().join(",");
         format!(
             "vector-region-v{PHYSICAL_PLAN_VERSION};engine=vector;loop={:?};blocks={};tile={};length={};inputs={};ops={operations};ub={};sync=tque-single;tail=scalar-mte3s",
             self.tile_loop,
@@ -234,17 +256,18 @@ pub(crate) fn round_up(value: usize, alignment: usize) -> usize {
     value.div_ceil(alignment) * alignment
 }
 
-/// The provable contiguous f32 Add/Mul region a [`VectorPlan`] lowers.
+/// The provable contiguous f32 elementwise region a [`VectorPlan`] lowers.
 #[derive(Debug, Clone)]
 pub struct ContiguousRegion {
     pub out: Arc<UOp>,
     /// Distinct global input PARAMs in topological order.
     pub inputs: Vec<Arc<UOp>>,
     pub value: Arc<UOp>,
-    pub operations: Vec<BinaryOp>,
+    pub operations: Vec<VectorOperation>,
     /// Element count: the single RANGE's end, a constant or a kernel scalar.
     pub length: Arc<UOp>,
     pub axis: AxisId,
+    pub info: Option<Box<KernelInfo>>,
 }
 
 /// The declared `[min, max]` of a length: a constant, or the bounds of a
@@ -289,14 +312,76 @@ fn eligible_operands(out: &Arc<UOp>, inputs: &[Arc<UOp>]) -> bool {
 #[derive(Debug, Clone)]
 struct ElementwiseExpression {
     inputs: Vec<Arc<UOp>>,
-    operations: Vec<BinaryOp>,
+    operations: Vec<VectorOperation>,
     index_count: usize,
+}
+
+fn float_constant(node: &Arc<UOp>) -> Option<f64> {
+    let Op::Const(value) = node.op() else { return None };
+    value.0.try_float()
+}
+
+/// The two reads of x in Svod's exact SiLU decomposition.
+fn silu_operands(value: &Arc<UOp>) -> Option<[Arc<UOp>; 2]> {
+    let Op::Binary(BinaryOp::Mul, lhs, rhs) = value.op() else { return None };
+    let (x, reciprocal) = match (lhs.op(), rhs.op()) {
+        (_, Op::Unary(UnaryOp::Reciprocal, ..)) => (lhs, rhs),
+        (Op::Unary(UnaryOp::Reciprocal, ..), _) => (rhs, lhs),
+        _ => return None,
+    };
+    let Op::Unary(UnaryOp::Reciprocal, denominator) = reciprocal.op() else { unreachable!() };
+    let Op::Binary(BinaryOp::Add, lhs, rhs) = denominator.op() else { return None };
+    let exp2 = if float_constant(&lhs) == Some(1.0) {
+        rhs
+    } else if float_constant(&rhs) == Some(1.0) {
+        lhs
+    } else {
+        return None;
+    };
+    let Op::Unary(UnaryOp::Exp2, scaled) = exp2.op() else { return None };
+    let Op::Binary(BinaryOp::Mul, lhs, rhs) = scaled.op() else { return None };
+    let scale = (-1.0 / std::f64::consts::LN_2) as f32 as f64;
+    let scaled_x = if float_constant(&lhs) == Some(scale) {
+        rhs
+    } else if float_constant(&rhs) == Some(scale) {
+        lhs
+    } else {
+        return None;
+    };
+    if !matches!(x.op(), Op::Load(..))
+        || !matches!(scaled_x.op(), Op::Load(..))
+        || [value, reciprocal, denominator, exp2, scaled].iter().any(|node| node.dtype() != DType::Float32)
+    {
+        return None;
+    }
+    Some([x.clone(), scaled_x.clone()])
+}
+
+fn silu_expression(value: &Arc<UOp>, range: &Arc<UOp>) -> Option<ElementwiseExpression> {
+    let loads = silu_operands(value)?;
+    let input = load_of(&loads[0], range)?;
+    let scaled_input = load_of(&loads[1], range)?;
+    if global_f32_slot(&input)? != global_f32_slot(&scaled_input)? {
+        return None;
+    }
+    let index_count = loads
+        .iter()
+        .map(|load| match load.op() {
+            Op::Load(ops::Load { index, .. }) => index.id,
+            _ => unreachable!(),
+        })
+        .collect::<HashSet<_>>()
+        .len();
+    Some(ElementwiseExpression { inputs: vec![input], operations: vec![VectorOperation::Silu], index_count })
 }
 
 /// Only loads at the region index and f32 Add/Mul nodes belong to the expression.
 /// Constants/PARAMs/RANGEs are permitted only as infrastructure of those exact
 /// indices; arithmetic in an index or any other value operation declines.
 fn elementwise_expression(value: &Arc<UOp>, range: &Arc<UOp>) -> Option<ElementwiseExpression> {
+    if let Some(silu) = silu_expression(value, range) {
+        return Some(silu);
+    }
     if !matches!(value.op(), Op::Binary(BinaryOp::Add | BinaryOp::Mul, ..)) || value.dtype() != DType::Float32 {
         return None;
     }
@@ -315,7 +400,11 @@ fn elementwise_expression(value: &Arc<UOp>, range: &Arc<UOp>) -> Option<Elementw
                 }
             }
             Op::Binary(op @ (BinaryOp::Add | BinaryOp::Mul), ..) if node.dtype() == DType::Float32 => {
-                operations.push(*op);
+                operations.push(match op {
+                    BinaryOp::Add => VectorOperation::Add,
+                    BinaryOp::Mul => VectorOperation::Mul,
+                    _ => unreachable!(),
+                });
             }
             Op::Index(..) | Op::Param(..) | Op::Const(_) | Op::Range(..) | Op::Stack(..) => {}
             _ => return None,
@@ -329,7 +418,7 @@ fn elementwise_expression(value: &Arc<UOp>, range: &Arc<UOp>) -> Option<Elementw
 /// Views, strides, broadcasts, gates, other dtypes, reductions, hardware indices
 /// and control flow do not match.
 pub fn recognize_contiguous_region(sink: &Arc<UOp>) -> Option<ContiguousRegion> {
-    let Op::Sink(ops::Sink { sources, .. }) = sink.op() else { return None };
+    let Op::Sink(ops::Sink { sources, info, .. }) = sink.op() else { return None };
     let [end] = sources.as_slice() else { return None };
     let Op::End(ops::End { computation: store, ranges }) = end.op() else { return None };
     let [range] = ranges.as_slice() else { return None };
@@ -357,13 +446,26 @@ pub fn recognize_contiguous_region(sink: &Arc<UOp>) -> Option<ContiguousRegion> 
         operations: expression.operations,
         length: length.clone(),
         axis: axis_id.clone(),
+        info: info.clone(),
     })
 }
 
-/// The final-matcher entry: plan a provable contiguous f32 Add/Mul region as
-/// a block-tile loop, otherwise leave it to the scalar path.
-pub fn lower_contiguous_region(sink: &Arc<UOp>, target: &AscendTarget) -> Option<Arc<UOp>> {
+/// Claim SiLU before the generic Exp2 decomposition destroys its graph shape.
+pub fn lower_contiguous_silu(sink: &Arc<UOp>, target: &AscendTarget) -> Option<Arc<UOp>> {
     let region = recognize_contiguous_region(sink)?;
+    if region.operations.as_slice() != [VectorOperation::Silu] {
+        return None;
+    }
+    lower_region(region, target)
+}
+
+/// The final-matcher entry: plan a provable contiguous f32 region as a
+/// block-tile loop, otherwise leave it to the scalar path.
+pub fn lower_contiguous_region(sink: &Arc<UOp>, target: &AscendTarget) -> Option<Arc<UOp>> {
+    lower_region(recognize_contiguous_region(sink)?, target)
+}
+
+fn lower_region(region: ContiguousRegion, target: &AscendTarget) -> Option<Arc<UOp>> {
     let (lower, upper) = length_bounds(&region.length)?;
     let length = match region.length.op() {
         Op::Const(value) => Some(u64::try_from(value.0.try_int()?).ok()?),
@@ -385,11 +487,7 @@ pub fn lower_contiguous_region(sink: &Arc<UOp>, target: &AscendTarget) -> Option
         );
         return None;
     }
-    let info = match sink.op() {
-        Op::Sink(ops::Sink { info, .. }) => info.clone(),
-        _ => unreachable!("recognized SINK"),
-    };
-    Some(tiled_loop(&region, &plan, info))
+    Some(tiled_loop(&region, &plan, region.info.clone()))
 }
 
 /// Rewrite the recognized expression for `r in [0, N)` into the per-block tile
@@ -442,7 +540,13 @@ fn tiled_loop(region: &ContiguousRegion, plan: &VectorPlan, info: Option<Box<Ker
         let load = UOp::load().index(element(buffer)).call();
         replacements.insert(UOpKey(node), load);
     }
-    let value = region.value.substitute(&replacements);
+    let value = if region.operations.as_slice() == [VectorOperation::Silu] {
+        let loads = silu_operands(&region.value).expect("recognized SiLU operands");
+        let x = replacements.get(&UOpKey(loads[0].clone())).expect("SiLU input replacement").clone();
+        UOp::custom(vec![x].into(), "svod.ascend.vector.silu".into(), DType::Float32)
+    } else {
+        region.value.substitute(&replacements)
+    };
     let store = element(&region.out).store(value);
     // One END listing both ranges: the final `pm_split_ends` nests them with
     // the element loop (axis `0_1`) innermost.
@@ -590,16 +694,20 @@ struct TileBody {
     out: Arc<UOp>,
     inputs: Vec<Arc<UOp>>,
     value: Arc<UOp>,
-    operations: Vec<BinaryOp>,
+    operations: Vec<VectorOperation>,
     base: Option<TileBase>,
 }
 
-/// The loop body is one f32 Add/Mul expression at `I = base + r`, with the
+/// The loop body is one supported f32 expression at `I = base + r`, with the
 /// same int32 base for output and every input and unit stride in `r`.
 fn tile_body(store: &Arc<UOp>, body: &[Arc<UOp>], inner: &Arc<UOp>) -> Option<TileBody> {
     let code: Vec<&Arc<UOp>> = body.iter().filter(|node| !matches!(node.op(), Op::Const(_) | Op::Param(..))).collect();
     let Op::Store(ops::Store { index: out_index, value, gate: None }) = store.op() else { return None };
-    if !matches!(value.op(), Op::Binary(BinaryOp::Add | BinaryOp::Mul, ..)) || value.dtype() != DType::Float32 {
+    let silu = silu_operands(value).is_some()
+        || matches!(value.op(), Op::Custom(ops::Custom { code, .. }) if code == "svod.ascend.vector.silu");
+    if !silu
+        && (!matches!(value.op(), Op::Binary(BinaryOp::Add | BinaryOp::Mul, ..)) || value.dtype() != DType::Float32)
+    {
         return None;
     }
     let Op::Index(ops::Index { buffer: out, indices }) = out_index.op() else { return None };
@@ -618,6 +726,13 @@ fn tile_body(store: &Arc<UOp>, body: &[Arc<UOp>], inner: &Arc<UOp>) -> Option<Ti
                 stack.push(lhs.clone());
                 stack.push(rhs.clone());
             }
+            Op::Unary(UnaryOp::Exp2 | UnaryOp::Reciprocal, src) if silu && node.dtype() == DType::Float32 => {
+                stack.push(src.clone());
+            }
+            Op::Const(_) if silu => {}
+            Op::Custom(ops::Custom { deps, code }) if code == "svod.ascend.vector.silu" && deps.len() == 1 => {
+                stack.push(deps[0].clone());
+            }
             Op::Load(ops::Load { index, alt: None, gate: None }) => {
                 let Op::Index(ops::Index { buffer, indices }) = index.op() else { return None };
                 let [position] = indices.as_slice() else { return None };
@@ -633,14 +748,24 @@ fn tile_body(store: &Arc<UOp>, body: &[Arc<UOp>], inner: &Arc<UOp>) -> Option<Ti
         }
     }
     inputs.sort_by_key(|input| global_f32_slot(input).expect("validated input slot"));
-    let operations = value
-        .toposort()
-        .into_iter()
-        .filter_map(|node| match node.op() {
-            Op::Binary(op @ (BinaryOp::Add | BinaryOp::Mul), ..) if expression_nodes.contains(&node.id) => Some(*op),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
+    let operations = if silu {
+        vec![VectorOperation::Silu]
+    } else {
+        value
+            .toposort()
+            .into_iter()
+            .filter_map(|node| match node.op() {
+                Op::Binary(BinaryOp::Add | BinaryOp::Mul, ..) if expression_nodes.contains(&node.id) => {
+                    Some(if matches!(node.op(), Op::Binary(BinaryOp::Add, ..)) {
+                        VectorOperation::Add
+                    } else {
+                        VectorOperation::Mul
+                    })
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
     if operations.is_empty() || !eligible_operands(out, &inputs) {
         return None;
     }

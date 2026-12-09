@@ -1,4 +1,4 @@
-//! Vector f32 Add/Mul regions: Ascend C for one recognized [`TiledRegion`].
+//! Vector f32 elementwise regions: Ascend C for one recognized [`TiledRegion`].
 //!
 //! Every tile of the region runs the single-buffered dataflow
 //!
@@ -19,7 +19,7 @@ use std::sync::Arc;
 use svod_ir::{BinaryOp, Op, UOp, ops};
 
 use super::ops::AscendContext;
-use super::plan::{TileBase, TiledRegion, VECTOR_ALIGN};
+use super::plan::{TileBase, TiledRegion, VECTOR_ALIGN, VectorOperation};
 
 const ELEMENT: &str = "float";
 
@@ -91,13 +91,17 @@ pub fn emit(region: &TiledRegion, ctx: &mut AscendContext, kernel: &mut Vec<Stri
     out.line(ctx, format!("const int32_t tile_aligned = tile_valid & ~{};", VECTOR_ALIGN - 1));
     out.line(ctx, "const int32_t tile_tail = tile_valid - tile_aligned;");
     copy_compute(region, ctx, &mut out);
-    let expression = scalar_expression(&region.value, region, &inputs);
-    scalar_tail(ctx, &mut out, &dst, &expression);
+    if region.plan.operations.as_slice() == [VectorOperation::Silu] {
+        scalar_silu_tail(ctx, &mut out, &dst, &inputs[0]);
+    } else {
+        let expression = scalar_expression(&region.value, region, &inputs);
+        scalar_tail(ctx, &mut out, &dst, &expression);
+    }
     out.close(ctx);
     out.close(ctx);
 }
 
-/// Aligned body: GM -> UB -> fused Add/Mul expression -> UB -> GM.
+/// Aligned body: GM -> UB -> fused elementwise expression -> UB -> GM.
 fn copy_compute(region: &TiledRegion, ctx: &mut AscendContext, out: &mut Emitter<'_>) {
     out.open(ctx, "if (tile_aligned > 0) {");
     for index in 0..region.inputs.len() {
@@ -154,6 +158,12 @@ impl ExpressionEmitter<'_, '_, '_> {
         if let Some(existing) = self.emitted.get(&node.id) {
             return existing.clone();
         }
+        if self.region.plan.operations.as_slice() == [VectorOperation::Silu] {
+            assert!(Arc::ptr_eq(node, &self.region.value), "SiLU must be the region root");
+            self.out.line(ctx, "AscendC::Silu(out_local, input_0, tile_aligned);");
+            self.emitted.insert(node.id, "out_local".into());
+            return "out_local".into();
+        }
         match node.op() {
             Op::Load(ops::Load { index, alt: None, gate: None }) => {
                 let Op::Index(ops::Index { buffer, .. }) = index.op() else { unreachable!("recognized load INDEX") };
@@ -209,6 +219,43 @@ fn scalar_expression(node: &Arc<UOp>, region: &TiledRegion, inputs: &[String]) -
         }
         _ => unreachable!("recognized Add/Mul expression"),
     }
+}
+
+/// SiLU tail with the same `xexp2` decomposition as the ordinary Ascend path.
+fn scalar_silu_tail(ctx: &mut AscendContext, out: &mut Emitter<'_>, dst: &str, input: &str) {
+    out.open(ctx, "if (tile_tail > 0) {");
+    out.open(ctx, "if (tile_aligned > 0) {");
+    out.line(ctx, "const AscendC::TEventID drain_event = pipe.FetchEventID(AscendC::HardEvent::MTE3_S);");
+    out.line(ctx, "AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(drain_event);");
+    out.line(ctx, "AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(drain_event);");
+    out.line(ctx, "pipe.ReleaseEventID<AscendC::HardEvent::MTE3_S>(drain_event);");
+    out.close(ctx);
+    out.open(ctx, "for (int32_t tail_i = tile_offset + tile_aligned; tail_i < tile_offset + tile_valid; ++tail_i) {");
+    out.line(ctx, format!("const float tail_x = *({input} + (tile_base + tail_i));"));
+    out.line(ctx, "const float tail_scaled = tail_x * -1.4426950216293335f;");
+    out.line(ctx, "const bool tail_nan = (tail_scaled != tail_scaled);");
+    out.line(ctx, "const float tail_no_neg_inf = (tail_scaled != -__builtin_inff()) ? tail_scaled : 0.0f;");
+    out.line(ctx, "const float tail_no_nan = tail_nan ? 0.0f : tail_no_neg_inf;");
+    out.line(ctx, "const float tail_bounded = (tail_scaled != __builtin_inff()) ? tail_no_nan : 0.0f;");
+    out.line(ctx, "const float tail_adjust = (tail_bounded < 0.0f) ? -0.5f : 0.5f;");
+    out.line(ctx, "const int32_t tail_q = (int32_t)(tail_bounded + tail_adjust);");
+    out.line(ctx, "const int32_t tail_q_half = tail_q >> 1;");
+    out.line(ctx, "const float tail_fraction = tail_bounded - (float)tail_q;");
+    out.line(ctx, "float tail_poly = 0.0f;");
+    for coefficient in
+        ["1.5359209e-4", "1.3392627e-3", "9.618385e-3", "5.5503473e-2", "2.4022645e-1", "6.931472e-1", "1.0"]
+    {
+        out.line(ctx, format!("tail_poly = tail_poly * tail_fraction + {coefficient}f;"));
+    }
+    out.line(
+        ctx,
+        "const float tail_exp2 = (tail_scaled >= 128.0f) ? __builtin_inff() : (tail_poly * __builtin_bit_cast(float, (int32_t)((tail_q_half + 127) << 23)) * __builtin_bit_cast(float, (int32_t)(((tail_q - tail_q_half) + 127) << 23)));",
+    );
+    out.line(ctx, "const float tail_limited = (tail_scaled < -150.0f) ? 0.0f : tail_exp2;");
+    out.line(ctx, "const float tail_exp2_special = tail_nan ? __builtin_nanf(\"\") : tail_limited;");
+    out.line(ctx, format!("*({dst} + (tile_base + tail_i)) = tail_x * (1.0f / (1.0f + tail_exp2_special));"));
+    out.close(ctx);
+    out.close(ctx);
 }
 
 /// Sub-32-byte tail by scalar GM accesses, after the body's MTE3 drain.
