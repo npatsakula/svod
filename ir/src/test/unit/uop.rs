@@ -667,6 +667,7 @@ fn stage_identity_participates_in_hash_consing_and_content_hash() {
         entry_name: "kernel".into(),
         linear_sha256: crate::StageDigest([1; 32]),
         source_sha256: crate::StageDigest([2; 32]),
+        plan: None,
     };
     let other_identity = crate::SourceStageIdentity { entry_name: "other".into(), ..identity.clone() };
     let raw = UOp::source("source".into());

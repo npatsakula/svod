@@ -830,6 +830,7 @@ fn tc_reject_reason(err: &OptError) -> &'static str {
         OptError::MissingRendererCapabilities => "missing renderer capabilities",
         OptError::DeviceLimitExceeded { .. } => "device limit exceeded",
         OptError::BeamWorker { .. } => "BEAM worker failure",
+        OptError::PhysicalPlanning { .. } => "target physical planning failure",
     }
 }
 

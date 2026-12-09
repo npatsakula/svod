@@ -11,6 +11,7 @@ pub mod memory;
 pub mod movement;
 pub mod origin;
 pub mod pattern;
+pub mod physical_plan;
 pub mod reduction;
 pub mod shape;
 pub mod sint;

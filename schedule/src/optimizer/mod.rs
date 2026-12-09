@@ -961,6 +961,22 @@ pub fn apply_pre_optimization(ast: Arc<svod_ir::UOp>) -> Result<Arc<svod_ir::UOp
     Ok(sink)
 }
 
+pub struct OptimizedKernel {
+    pub sink: Arc<svod_ir::UOp>,
+    pub pending: Option<Arc<dyn svod_ir::PhysicalPlan>>,
+}
+
+impl OptimizedKernel {
+    fn into_sink(self) -> Result<Arc<svod_ir::UOp>, OptError> {
+        if self.pending.is_some() {
+            return Err(OptError::PhysicalPlanning {
+                message: "a sink-only optimization entry would drop the target execution plan".into(),
+            });
+        }
+        Ok(self.sink)
+    }
+}
+
 /// Apply optimizations with explicit configuration.
 ///
 /// Use this when you need explicit control over the optimization settings.
@@ -973,7 +989,7 @@ pub fn optimize_kernel_with_config(
     renderer: &Renderer,
     config: &OptimizerConfig,
 ) -> Result<Arc<svod_ir::UOp>, OptError> {
-    optimize_kernel_with_config_impl(ast, renderer, config, None, KernelNaming::Unique)
+    optimize_kernel_with_config_impl(ast, renderer, config, None, KernelNaming::Unique)?.into_sink()
 }
 
 /// `optimize_kernel_with_config` with the kernel-name step chosen by the caller.
@@ -983,6 +999,15 @@ pub fn optimize_kernel_with_naming(
     config: &OptimizerConfig,
     naming: KernelNaming,
 ) -> Result<Arc<svod_ir::UOp>, OptError> {
+    optimize_kernel_with_config_impl(ast, renderer, config, None, naming)?.into_sink()
+}
+
+pub fn optimize_kernel_execution_with_naming(
+    ast: Arc<svod_ir::UOp>,
+    renderer: &Renderer,
+    config: &OptimizerConfig,
+    naming: KernelNaming,
+) -> Result<OptimizedKernel, OptError> {
     optimize_kernel_with_config_impl(ast, renderer, config, None, naming)
 }
 
@@ -996,7 +1021,8 @@ pub fn optimize_kernel_with_config_and_final_rewrite(
 ) -> Result<(Arc<svod_ir::UOp>, Arc<svod_ir::UOp>), OptError> {
     let mut final_rewrite = None;
     let optimized =
-        optimize_kernel_with_config_impl(ast, renderer, config, Some(&mut final_rewrite), KernelNaming::Unique)?;
+        optimize_kernel_with_config_impl(ast, renderer, config, Some(&mut final_rewrite), KernelNaming::Unique)?
+            .into_sink()?;
     Ok((final_rewrite.expect("post-optimization must capture final rewrite"), optimized))
 }
 
@@ -1006,14 +1032,14 @@ fn optimize_kernel_with_config_impl(
     config: &OptimizerConfig,
     final_rewrite_capture: Option<&mut Option<Arc<svod_ir::UOp>>>,
     naming: KernelNaming,
-) -> Result<Arc<svod_ir::UOp>, OptError> {
+) -> Result<OptimizedKernel, OptError> {
     if renderer.supported_ops().is_none() {
         return Err(OptError::MissingRendererCapabilities);
     }
     // A PROGRAM is past optimization (`UOp::linear_program`): no pre/post pass
     // may reorder or rewrite an author-ordered list.
     if matches!(ast.op(), svod_ir::Op::Program(..)) {
-        return Ok(ast);
+        return Ok(OptimizedKernel { sink: ast, pending: None });
     }
     // Author-supplied `opts_to_apply` (tinygrad parity) is read from the kernel
     // SINK marker BEFORE pre-optimization. When set, it overrides the strategy:
@@ -1025,36 +1051,37 @@ fn optimize_kernel_with_config_impl(
     let pre_optimized = apply_pre_optimization(ast)?;
 
     let optimized = if let Some(opts) = explicit_opts {
-        apply_explicit_opts(pre_optimized, renderer, &opts, naming)?
+        OptimizedKernel { sink: apply_explicit_opts(pre_optimized, renderer, &opts, naming)?, pending: None }
     } else {
         match config.strategy {
-            OptStrategy::None => pre_optimized, // No heuristic optimization, but post-optimization still needed
-            OptStrategy::Heuristic => optimize_heuristic(pre_optimized, renderer, &config.heuristics, naming),
+            OptStrategy::None => OptimizedKernel { sink: pre_optimized, pending: None },
+            OptStrategy::Heuristic => optimize_heuristic(pre_optimized, renderer, &config.heuristics, naming)?,
             OptStrategy::Beam { .. } => {
                 // Beam search requires a compile_and_time function.
                 // Use optimize_kernel_beam() for actual beam search.
                 // Fall back to heuristics for the simple API.
-                optimize_heuristic(pre_optimized, renderer, &config.heuristics, naming)
+                optimize_heuristic(pre_optimized, renderer, &config.heuristics, naming)?
             }
         }
     };
 
     // Svod applies PADTO in the same optimizer transaction as the other
     // schedule opts, so optimized and postrange are one concrete boundary.
-    svod_ir::dump_canonical_stage("optimized", &optimized);
-    svod_ir::dump_canonical_stage("postrange", &optimized);
+    svod_ir::dump_canonical_stage("optimized", &optimized.sink);
+    svod_ir::dump_canonical_stage("postrange", &optimized.sink);
 
     // apply_post_optimization contains correctness transforms (pm_add_loads wraps INDEX
     // with LOAD for arithmetic ops) and must run even when optimizations are disabled.
     // Pass the renderer to enable GPU dimension injection for GPU backends.
 
-    apply_post_optimization_configured_with_capture(
-        optimized,
+    let sink = apply_post_optimization_configured_with_capture(
+        optimized.sink,
         renderer,
         config.transcendental,
         config.disable_fast_idiv,
         final_rewrite_capture,
-    )
+    )?;
+    Ok(OptimizedKernel { sink, pending: optimized.pending })
 }
 
 #[cfg(test)]
@@ -1200,7 +1227,7 @@ fn optimize_heuristic(
     renderer: &Renderer,
     config: &HeuristicsConfig,
     naming: KernelNaming,
-) -> Arc<svod_ir::UOp> {
+) -> Result<OptimizedKernel, OptError> {
     // Step 1: Create scheduler (AST already simplified by apply_pre_optimization Stage 3)
     let mut scheduler = Scheduler::new(ast, renderer.clone());
 
@@ -1208,8 +1235,9 @@ fn optimize_heuristic(
     let _ = scheduler.convert_loop_to_global(); // GPU: LOOP→GLOBAL
 
     // Step 4: Apply hand-coded heuristics with config
-    heuristics::hand_coded_optimizations(&mut scheduler, config);
+    heuristics::hand_coded_optimizations(&mut scheduler, config)?;
 
     // Step 5: Extract optimized AST
-    scheduler.get_optimized_ast_with_naming(naming)
+    let sink = scheduler.get_optimized_ast_with_naming(naming);
+    Ok(OptimizedKernel { sink, pending: scheduler.pending_plan })
 }

@@ -141,6 +141,10 @@ pub struct Scheduler {
     /// f16, bf16). `None` until a TC is applied.
     pub selected_tc_index: Option<usize>,
 
+    /// Target-owned choices waiting for the ordinary post pipeline and final
+    /// PROGRAM construction. Artifact-free targets leave this empty.
+    pub pending_plan: Option<Arc<dyn svod_ir::PhysicalPlan>>,
+
     // Cached properties (computed lazily, cleared by set_ast/clear_caches)
     /// Cached list of all RANGE operations, sorted by (axis_type.priority(), axis_id).
     rngs_cache: OnceCell<Vec<Arc<UOp>>>,
@@ -172,6 +176,7 @@ impl Scheduler {
             dont_use_locals: false,
             applied_opts: Vec::new(),
             selected_tc_index: None,
+            pending_plan: None,
             rngs_cache: OnceCell::new(),
             maxarg_cache: OnceCell::new(),
             toposort_cache: OnceCell::new(),
@@ -1057,6 +1062,7 @@ impl Clone for Scheduler {
             dont_use_locals: self.dont_use_locals,
             applied_opts: self.applied_opts.clone(),
             selected_tc_index: self.selected_tc_index,
+            pending_plan: self.pending_plan.clone(),
             // Clear caches in clone - they'll be recomputed on demand
             rngs_cache: OnceCell::new(),
             maxarg_cache: OnceCell::new(),

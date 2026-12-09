@@ -137,7 +137,7 @@ fn run(
 /// The post-TC opt sequence a matmul gets on `renderer`, as `(op, axis, arg)`.
 fn tc_plan(m: i64, n: i64, k: i64, renderer: Renderer) -> Vec<(OptOps, Option<usize>, OptArg)> {
     let mut scheduler = Scheduler::new(matmul_accum(m, n, k, DType::Float16, DType::Float32), renderer);
-    assert!(try_tensor_cores(&mut scheduler, &HeuristicsConfig::builder().build()));
+    assert!(try_tensor_cores(&mut scheduler, &HeuristicsConfig::builder().build()).unwrap());
     scheduler
         .applied_opts
         .iter()
@@ -175,7 +175,7 @@ fn conv_plan_on(
 ) -> Option<Vec<(OptOps, Option<usize>, OptArg)>> {
     let (m1, m2, n, k, taps) = shape;
     let mut scheduler = Scheduler::new(taps_conv(m1, m2, n, k, taps, channels_last), renderer);
-    try_tensor_cores(&mut scheduler, &HeuristicsConfig::builder().build()).then(|| {
+    try_tensor_cores(&mut scheduler, &HeuristicsConfig::builder().build()).unwrap().then(|| {
         scheduler
             .applied_opts
             .iter()
@@ -201,7 +201,7 @@ fn try_tensor_cores_claims_a_matmul_after_an_independent_reduce() {
     assert!(Arc::ptr_eq(&scheduler.reduceops()[1], &gemm));
     eprintln!("optimizer-entry fused kernel:\n{}", scheduler.ast().tree());
 
-    assert!(try_tensor_cores(&mut scheduler, &HeuristicsConfig::default()));
+    assert!(try_tensor_cores(&mut scheduler, &HeuristicsConfig::default()).unwrap());
     assert!(has_op(scheduler.ast(), |op| matches!(op, Op::Wmma(..))));
     assert!(scheduler.ast().toposort().contains(&independent));
 
@@ -217,7 +217,9 @@ fn try_tensor_cores_claims_a_matmul_after_an_independent_reduce() {
 #[test_case(DType::Float16, DType::Float32, false; "float16 operands widened to float32 stay scalar")]
 fn try_tensor_cores_sees_through_widening_integer_casts(stored: DType, wide: DType, uses_tc: bool) {
     let sink = matmul_with(16, 16, 16, stored.clone(), move |value| value.cast(wide.clone()));
-    let (applied, scheduler) = run(sink, Renderer::amd_rdna3(), &HeuristicsConfig::default(), try_tensor_cores);
+    let (applied, scheduler) = run(sink, Renderer::amd_rdna3(), &HeuristicsConfig::default(), |scheduler, config| {
+        try_tensor_cores(scheduler, config).unwrap()
+    });
     assert_eq!(applied, uses_tc);
     let wmma_in = first_op(scheduler.ast(), |op| matches!(op, Op::Wmma(..))).map(|u| {
         let Op::Wmma(ops::Wmma { metadata, .. }) = u.op() else { unreachable!() };
@@ -234,7 +236,7 @@ fn try_tensor_cores_accepts_fused_operands() {
         matmul_with(16, 16, 16, DType::Float16, relu),
         Renderer::amd_rdna3(),
         &HeuristicsConfig::default(),
-        try_tensor_cores,
+        |scheduler, config| try_tensor_cores(scheduler, config).unwrap(),
     );
     assert!(applied);
     assert!(has_op(scheduler.ast(), |op| matches!(op, Op::Wmma(..))));
@@ -251,7 +253,7 @@ fn try_tensor_cores_on_conv_shaped_double_reduce(channels: i64, taps: i64, tc_op
         conv_like_weak(32, 32, channels, taps),
         Renderer::cuda(),
         &HeuristicsConfig::builder().tc_opt(tc_opt).build(),
-        try_tensor_cores,
+        |scheduler, config| try_tensor_cores(scheduler, config).unwrap(),
     );
     let uses_tc = leftover.is_some();
     assert_eq!(applied, uses_tc);
@@ -393,7 +395,7 @@ proptest! {
         let renderer = Renderer::cuda();
         let run_once = |renderer: Renderer| {
             let mut scheduler = Scheduler::new(matmul_accum(m, n, k, DType::Float16, DType::Float32), renderer);
-            try_tensor_cores(&mut scheduler, &HeuristicsConfig::builder().build()).then_some(scheduler.applied_opts)
+            try_tensor_cores(&mut scheduler, &HeuristicsConfig::builder().build()).unwrap().then_some(scheduler.applied_opts)
         };
         let Some(opts) = run_once(renderer.clone()) else {
             prop_assert!(false, "a fully divisible f16 matmul must take the tensor core");
@@ -432,7 +434,7 @@ proptest! {
 fn try_tensor_cores_default_matches_strict_on_plain_matmul() {
     let plan = |tc_opt: TcOpt| {
         let mut scheduler = Scheduler::new(matmul_with(64, 64, 64, DType::Float16, |v| v), Renderer::cuda());
-        assert!(try_tensor_cores(&mut scheduler, &HeuristicsConfig::builder().tc_opt(tc_opt).build()));
+        assert!(try_tensor_cores(&mut scheduler, &HeuristicsConfig::builder().tc_opt(tc_opt).build()).unwrap());
         (
             scheduler.applied_opts.iter().map(|opt| (opt.op, opt.axis)).collect::<Vec<_>>(),
             scheduler.rngs().iter().map(range_axis).collect::<Vec<_>>(),
@@ -452,7 +454,7 @@ fn try_tensor_cores_pads_only_when_no_axis_choice_divides(m: i64, n: i64, tc_opt
         conv_like_weak(m, n, 64, 3),
         Renderer::cuda(),
         &HeuristicsConfig::builder().tc_opt(tc_opt).build(),
-        try_tensor_cores,
+        |scheduler, config| try_tensor_cores(scheduler, config).unwrap(),
     );
     assert!(applied);
     let tc = scheduler.applied_opts.iter().find(|opt| opt.op == OptOps::TC).expect("TC opt recorded");
@@ -469,7 +471,7 @@ fn try_tensor_cores_retries_axis_choices() {
         two_n_matmul(15, 16),
         Renderer::metal(),
         &HeuristicsConfig::builder().tc_opt(TcOpt::Relaxed).build(),
-        try_tensor_cores,
+        |scheduler, config| try_tensor_cores(scheduler, config).unwrap(),
     );
     assert!(applied, "try_tensor_cores should recover with a later axis choice");
     let tc_opt = scheduler.applied_opts.iter().find(|opt| opt.op == OptOps::TC).expect("TC opt recorded");
@@ -855,7 +857,7 @@ fn apply_matmul_tiling_needs_two_output_axes_and_the_alias_delegates() {
 fn hand_coded_optimizations_stops_after_grouping() {
     let sink = reduce_sink(&[4, 4, 128], &[128], ReduceOp::Add);
     let mut scheduler = Scheduler::new(sink, Renderer::cuda());
-    hand_coded_optimizations(&mut scheduler, &HeuristicsConfig::default());
+    hand_coded_optimizations(&mut scheduler, &HeuristicsConfig::default()).unwrap();
     assert_eq!(scheduler.applied_opts, vec![Opt::grouptop(0, 16)]);
     assert!(scheduler.group_for_reduces() > 0);
 }
@@ -864,7 +866,7 @@ fn hand_coded_optimizations_stops_after_grouping() {
 #[test]
 fn hand_coded_optimizations_returns_after_tensor_cores() {
     let mut scheduler = Scheduler::new(matmul_with(64, 64, 64, DType::Float16, |v| v), Renderer::cuda());
-    hand_coded_optimizations(&mut scheduler, &HeuristicsConfig::default());
+    hand_coded_optimizations(&mut scheduler, &HeuristicsConfig::default()).unwrap();
     assert_eq!(scheduler.applied_opts.first().map(|opt| opt.op), Some(OptOps::TC));
     assert!(scheduler.axes_of(&[AxisType::Local]).is_empty(), "post-TC tiling must not stack a block");
 }
@@ -873,7 +875,7 @@ fn hand_coded_optimizations_returns_after_tensor_cores() {
 #[test]
 fn hand_coded_optimizations_runs_the_elementwise_ladder_in_order() {
     let mut scheduler = Scheduler::new(elementwise_load(&[1024], AxisType::Global), Renderer::cuda());
-    hand_coded_optimizations(&mut scheduler, &HeuristicsConfig::default());
+    hand_coded_optimizations(&mut scheduler, &HeuristicsConfig::default()).unwrap();
     assert_eq!(scheduler.applied_opts, vec![Opt::upcast(0, 4), Opt::local(0, 32)]);
 }
 

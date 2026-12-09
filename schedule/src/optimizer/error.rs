@@ -27,4 +27,6 @@ pub enum OptError {
     DeviceLimitExceeded { limit_type: &'static str, value: usize, max: usize },
     #[snafu(display("BEAM worker failed: {message}"))]
     BeamWorker { message: String },
+    #[snafu(display("target physical planning failed: {message}"))]
+    PhysicalPlanning { message: String },
 }

@@ -744,7 +744,8 @@ fn apply_opt_is_total() {
                 | OptError::UnsupportedFeature { .. }
                 | OptError::MissingRendererCapabilities
                 | OptError::DeviceLimitExceeded { .. }
-                | OptError::BeamWorker { .. } => {}
+                | OptError::BeamWorker { .. }
+                | OptError::PhysicalPlanning { .. } => {}
             },
         }
     });

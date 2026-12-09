@@ -4,6 +4,8 @@
 //! It describes what optimizations a backend supports (local memory, threading, etc.)
 //! and provides tensor core configurations for hardware-accelerated matrix multiplication.
 
+use std::sync::Arc;
+
 use smallvec::SmallVec;
 use svod_dtype::{AmdArch, AscendArch, CudaArch, DType, MetalFamily, ScalarDType};
 use svod_ir::{RendererDevice, RendererOps, TypedPatternMatcher};
@@ -187,6 +189,8 @@ pub struct Renderer {
     /// Exact operation table reported by the selected code renderer.
     renderer_ops: Option<RendererOps>,
 
+    pub(crate) codegen_renderer: Option<Arc<dyn svod_device::device::Renderer>>,
+
     /// Scalar storage and conversion formats accepted by this target. Matrix
     /// support is described by `tensor_cores`; ordinary ALU support may be
     /// narrower and is queried separately.
@@ -320,6 +324,7 @@ impl Renderer {
             extra_matcher: None,
             decomposition_matcher: None,
             renderer_ops: None,
+            codegen_renderer: None,
             supported_dtypes: Self::common_dtypes(),
             decomposition_profile: "none",
             extra_profile: "none",
@@ -349,6 +354,7 @@ impl Renderer {
             extra_matcher: None,
             decomposition_matcher: None,
             renderer_ops: Some(RendererOps::default()),
+            codegen_renderer: None,
             supported_dtypes: Self::common_dtypes(),
             decomposition_profile: "none",
             extra_profile: "none",
@@ -403,6 +409,7 @@ impl Renderer {
             extra_matcher: None,
             decomposition_matcher: None,
             renderer_ops: None,
+            codegen_renderer: None,
             supported_dtypes: Self::pre_bf16_dtypes(),
             decomposition_profile: "none",
             extra_profile: "none",
@@ -428,6 +435,7 @@ impl Renderer {
             extra_matcher: None,
             decomposition_matcher: None,
             renderer_ops: None,
+            codegen_renderer: None,
             supported_dtypes: Self::common_dtypes(),
             decomposition_profile: "none",
             extra_profile: "none",
@@ -454,6 +462,7 @@ impl Renderer {
             extra_matcher: None,
             decomposition_matcher: None,
             renderer_ops: None,
+            codegen_renderer: None,
             supported_dtypes: Self::fp8_dtypes(),
             decomposition_profile: "none",
             extra_profile: "none",
@@ -484,6 +493,7 @@ impl Renderer {
             extra_matcher: None,
             decomposition_matcher: None,
             renderer_ops: None,
+            codegen_renderer: None,
             supported_dtypes: Self::ascend_dtypes(),
             decomposition_profile: "none",
             extra_profile: "none",
@@ -533,6 +543,7 @@ impl Renderer {
             extra_matcher: None,
             decomposition_matcher: None,
             renderer_ops: None,
+            codegen_renderer: None,
             supported_dtypes: Self::metal_dtypes(),
             decomposition_profile: "none",
             extra_profile: "none",
@@ -558,6 +569,7 @@ impl Renderer {
             extra_matcher: None,
             decomposition_matcher: None,
             renderer_ops: None,
+            codegen_renderer: None,
             supported_dtypes: Self::common_dtypes(),
             decomposition_profile: "none",
             extra_profile: "none",
@@ -583,6 +595,7 @@ impl Renderer {
             extra_matcher: None,
             decomposition_matcher: None,
             renderer_ops: None,
+            codegen_renderer: None,
             supported_dtypes: Self::fp8_dtypes(),
             decomposition_profile: "none",
             extra_profile: "none",
@@ -608,6 +621,7 @@ impl Renderer {
             extra_matcher: None,
             decomposition_matcher: None,
             renderer_ops: None,
+            codegen_renderer: None,
             // gfx942 has native OCP FP8 MFMA operands even though HIP does not
             // expose FP8 as a general-purpose storage/ALU type on this arch.
             supported_dtypes: Self::fp8_dtypes(),
@@ -635,6 +649,7 @@ impl Renderer {
             extra_matcher: None,
             decomposition_matcher: None,
             renderer_ops: None,
+            codegen_renderer: None,
             supported_dtypes: Self::fp8_dtypes(),
             decomposition_profile: "none",
             extra_profile: "none",
@@ -706,6 +721,7 @@ impl Renderer {
             extra_matcher: None,
             decomposition_matcher: None,
             renderer_ops: None,
+            codegen_renderer: None,
             supported_dtypes: Self::common_dtypes(),
             decomposition_profile: "none",
             extra_profile: "none",
@@ -731,6 +747,7 @@ impl Renderer {
             extra_matcher: None,
             decomposition_matcher: None,
             renderer_ops: None,
+            codegen_renderer: None,
             supported_dtypes: Self::webgpu_dtypes(),
             decomposition_profile: "none",
             extra_profile: "none",
@@ -776,6 +793,12 @@ impl Renderer {
         self
     }
 
+    pub fn with_shared_codegen_renderer(mut self, renderer: Arc<dyn svod_device::device::Renderer>) -> Self {
+        self = self.with_codegen_renderer(renderer.as_ref());
+        self.codegen_renderer = Some(renderer);
+        self
+    }
+
     /// Bind explicit renderer capabilities. This is primarily useful for
     /// renderer unit tests and non-device embedding layers.
     pub fn with_rewrite_capabilities(
@@ -814,6 +837,7 @@ impl Renderer {
         self.supports_float4.hash(&mut hasher);
         self.decomposition_profile.hash(&mut hasher);
         self.extra_profile.hash(&mut hasher);
+        self.codegen_renderer.as_ref().and_then(|renderer| renderer.physical_planner_identity()).hash(&mut hasher);
 
         let mut dtypes = self.supported_dtypes.iter().copied().collect::<Vec<_>>();
         dtypes.sort();

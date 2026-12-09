@@ -16,8 +16,9 @@ use sha2::{Digest, Sha256};
 use svod_dtype::{AddrSpace, DType, DeviceSpec, ScalarDType};
 use svod_ir::ops;
 use svod_ir::{
-    BINARY_STAGE_IDENTITY_VERSION, BinaryOp, BinaryStageIdentity, ConstValue, Op, SOURCE_STAGE_IDENTITY_VERSION,
-    SourceStageIdentity, StageAbiParam, StageAbiParamKind, StageDigest, TernaryOp, UOp, UnaryOp,
+    BINARY_STAGE_IDENTITY_VERSION, BinaryOp, BinaryStageIdentity, ConstValue, Op, PhysicalPlan, PhysicalProgramPlan,
+    SOURCE_STAGE_IDENTITY_VERSION, SourceStageIdentity, StageAbiParam, StageAbiParamKind, StageDigest, TernaryOp, UOp,
+    UOpKey, UnaryOp,
 };
 
 use crate::allocator::Allocator;
@@ -360,6 +361,9 @@ pub struct CompiledSpec {
     /// Complete kernel argument ABI in source-signature order.
     pub abi: Vec<AbiParamDescriptor>,
 
+    /// The immutable target execution artifact, when this program requires one.
+    pub plan: Option<Arc<PhysicalProgramPlan>>,
+
     stage_identity: Option<BinaryStageIdentity>,
 }
 
@@ -489,23 +493,6 @@ fn linear_sha256(linear: &Arc<UOp>) -> Result<StageDigest> {
     Ok(StageDigest(hasher.0.finalize().into()))
 }
 
-fn source_stage_identity_from_parts(
-    abi: &[AbiParamDescriptor],
-    target: &DeviceSpec,
-    entry_name: String,
-    linear: &Arc<UOp>,
-    source: &str,
-) -> Result<SourceStageIdentity> {
-    Ok(SourceStageIdentity {
-        version: SOURCE_STAGE_IDENTITY_VERSION,
-        abi: stage_abi(abi),
-        target: target.clone(),
-        entry_name,
-        linear_sha256: linear_sha256(linear)?,
-        source_sha256: sha256(source.as_bytes()),
-    })
-}
-
 /// Construct the semantic identity for one rendered SOURCE stage. This is the
 /// only place the LINEAR digest is computed; later stages read it back through
 /// [`minted_source_stage_identity`].
@@ -515,7 +502,15 @@ pub fn source_stage_identity(
     linear: &Arc<UOp>,
     source: &str,
 ) -> Result<SourceStageIdentity> {
-    source_stage_identity_from_parts(abi, &info.target, info.function_name(), linear, source)
+    Ok(SourceStageIdentity {
+        version: SOURCE_STAGE_IDENTITY_VERSION,
+        abi: stage_abi(abi),
+        target: info.target.clone(),
+        entry_name: info.function_name(),
+        linear_sha256: linear_sha256(linear)?,
+        source_sha256: sha256(source.as_bytes()),
+        plan: info.plan.clone(),
+    })
 }
 
 /// The identity a SOURCE stage was minted with, re-checked against the PROGRAM
@@ -544,6 +539,7 @@ pub fn minted_source_stage_identity(
         entry_name: info.function_name(),
         linear_sha256: minted.linear_sha256,
         source_sha256: sha256(code.as_bytes()),
+        plan: info.plan.clone(),
     };
     if **minted != expected {
         return Err(Error::ProgramStageMismatch {
@@ -799,6 +795,7 @@ impl CompiledSpec {
             local_size: None,
             buf_count,
             abi,
+            plan: None,
             stage_identity: Some(identity),
         };
         spec.validate_stage_identity(target, compiler_key)?;
@@ -824,6 +821,7 @@ impl CompiledSpec {
             local_size: Some(default_launch_size()),
             buf_count,
             abi,
+            plan: None,
             stage_identity: None,
         })
     }
@@ -868,6 +866,7 @@ impl CompiledSpec {
             local_size: Some(default_launch_size()),
             buf_count,
             abi,
+            plan: None,
             stage_identity: None,
         })
     }
@@ -898,6 +897,7 @@ impl CompiledSpec {
             local_size: local_size.map(concrete_launch_size),
             buf_count,
             abi,
+            plan: None,
             stage_identity: None,
         })
     }
@@ -932,6 +932,7 @@ impl CompiledSpec {
             entry_name: self.name.clone(),
             linear_sha256: identity.source.linear_sha256,
             source_sha256: sha256(source.as_bytes()),
+            plan: self.plan.as_ref().map(|plan| plan.identity.clone()),
         };
         if identity.source != expected_source {
             return Err(Error::ProgramStageMismatch {
@@ -1208,6 +1209,11 @@ pub trait Compiler: Send + Sync {
     fn cache_key(&self) -> &str;
 }
 
+pub struct PhysicalKernelClaim {
+    pub sink: Arc<UOp>,
+    pub pending: Arc<dyn PhysicalPlan>,
+}
+
 /// A renderer that transforms UOp graphs into source code.
 ///
 /// This trait abstracts over different code generation backends:
@@ -1233,6 +1239,30 @@ pub trait Renderer: Send + Sync {
     /// - Work sizes (for GPU backends)
     fn render(&self, ast: &Arc<UOp>, name: Option<&str>) -> Result<ProgramSpec>;
 
+    fn plan_kernel(&self, _sink: &Arc<UOp>) -> Result<Option<PhysicalKernelClaim>> {
+        Ok(None)
+    }
+
+    fn finalize_execution(
+        &self,
+        _post_sink: Arc<UOp>,
+        _pending: Arc<dyn PhysicalPlan>,
+    ) -> Result<Arc<PhysicalProgramPlan>> {
+        Err(Error::Runtime { message: "renderer does not support physical execution plans".into() })
+    }
+
+    /// Render a finalized physical-plan program. Artifact-owning renderers must
+    /// override this method; no legacy rendering fallback is permitted.
+    fn render_planned(
+        &self,
+        _ast: &Arc<UOp>,
+        _name: Option<&str>,
+        _plan: &Arc<PhysicalProgramPlan>,
+        _info: &svod_ir::ProgramInfo,
+    ) -> Result<ProgramSpec> {
+        Err(Error::Runtime { message: "renderer does not support physical execution plans".into() })
+    }
+
     /// Get the device spec for this renderer.
     ///
     /// This is used for cache key construction and device selection.
@@ -1243,6 +1273,12 @@ pub trait Renderer: Send + Sync {
     /// the scheduler can pick the matching optimizer profile (wave size, matrix
     /// cores, …). CPU and backends without an arch distinction return `None`.
     fn gpu_arch(&self) -> Option<svod_dtype::GpuArch> {
+        None
+    }
+
+    /// Stable identity of the target's physical planner, included in optimizer
+    /// and schedule-cache fingerprints. Legacy renderers have no physical planner.
+    fn physical_planner_identity(&self) -> Option<&'static str> {
         None
     }
 
@@ -1454,6 +1490,9 @@ pub struct ProgramSpec {
 
     /// Complete kernel argument ABI in source-signature order.
     pub abi: Vec<AbiParamDescriptor>,
+
+    /// The immutable target execution artifact, when rendering requires one.
+    pub plan: Option<Arc<PhysicalProgramPlan>>,
 }
 
 impl ProgramSpec {
@@ -1479,6 +1518,23 @@ impl ProgramSpec {
     /// allocation identity. The returned descriptors remain the runtime ABI
     /// projection; PARAM semantics are checked separately before projection.
     pub fn validate_program_param_abi(sink: &Arc<UOp>, info: &svod_ir::ProgramInfo) -> Result<Vec<AbiParamDescriptor>> {
+        Self::validate_program_param_abi_with_plan(sink, info, None)
+    }
+
+    /// Validate a planned PROGRAM without comparing its launch to canonical
+    /// SPECIAL discovery. The artifact must be the one named by `ProgramInfo`.
+    pub fn validate_program_param_abi_with_plan(
+        sink: &Arc<UOp>,
+        info: &svod_ir::ProgramInfo,
+        plan: Option<&Arc<PhysicalProgramPlan>>,
+    ) -> Result<Vec<AbiParamDescriptor>> {
+        if info.plan.is_some() != plan.is_some() || plan.is_some_and(|plan| info.plan.as_ref() != Some(&plan.identity))
+        {
+            return Err(Error::ProgramStageMismatch {
+                stage: "PROGRAM",
+                reason: "plan-required PROGRAM must carry the matching physical execution artifact".into(),
+            });
+        }
         let mut occupied: HashMap<usize, String> = HashMap::new();
         let executable = sink.toposort_call_aware(false);
         let executable_ids = executable.iter().map(|node| node.id).collect::<std::collections::HashSet<_>>();
@@ -1569,19 +1625,39 @@ impl ProgramSpec {
                 ),
             });
         }
-        if !Self::same_uops(&info.global_size, &expected.global_size) {
-            return Err(Error::ProgramAbiMismatch {
-                reason: "ProgramInfo.global_size does not match canonical sink launch dimensions".into(),
-            });
-        }
-        if match (&info.local_size, &expected.local_size) {
-            (Some(actual), Some(expected)) => !Self::same_uops(actual, expected),
-            (None, None) => false,
-            _ => true,
-        } {
-            return Err(Error::ProgramAbiMismatch {
-                reason: "ProgramInfo.local_size does not match canonical sink launch dimensions".into(),
-            });
+        if let Some(_plan) = plan {
+            let members =
+                sink.toposort_call_aware(false).into_iter().map(UOpKey).collect::<std::collections::HashSet<_>>();
+            for dim in info.global_size.iter().chain(info.local_size.iter().flatten()) {
+                if !members.contains(&UOpKey(dim.clone())) {
+                    return Err(Error::ProgramAbiMismatch {
+                        reason: "planned launch UOp is not a member of the executable program".into(),
+                    });
+                }
+                if let Op::Const(value) = dim.op() {
+                    let size = const_value_to_i64(value.0)?;
+                    if size <= 0 {
+                        return Err(Error::ProgramAbiMismatch {
+                            reason: format!("planned launch dimension must be positive, got {size}"),
+                        });
+                    }
+                }
+            }
+        } else {
+            if !Self::same_uops(&info.global_size, &expected.global_size) {
+                return Err(Error::ProgramAbiMismatch {
+                    reason: "ProgramInfo.global_size does not match canonical sink launch dimensions".into(),
+                });
+            }
+            if match (&info.local_size, &expected.local_size) {
+                (Some(actual), Some(expected)) => !Self::same_uops(actual, expected),
+                (None, None) => false,
+                _ => true,
+            } {
+                return Err(Error::ProgramAbiMismatch {
+                    reason: "ProgramInfo.local_size does not match canonical sink launch dimensions".into(),
+                });
+            }
         }
         if info.outs.iter().chain(&info.ins).any(|slot| !info.globals.contains(slot)) {
             return Err(Error::ProgramAbiMismatch { reason: "ProgramInfo ins/outs contains a non-global slot".into() });
@@ -1605,6 +1681,7 @@ impl ProgramSpec {
             ins: Vec::new(),
             buf_count: 0,
             abi: Vec::new(),
+            plan: None,
         }
     }
 
@@ -1658,6 +1735,15 @@ impl ProgramSpec {
     ///
     /// Validates PROGRAM stage shape and derives metadata from PROGRAM itself.
     pub fn from_uop(program: &Arc<UOp>) -> Result<Self> {
+        Self::from_uop_impl(program, None)
+    }
+
+    /// Reconstruct a planned specification while retaining the exact artifact.
+    pub fn from_uop_with_plan(program: &Arc<UOp>, plan: &Arc<PhysicalProgramPlan>) -> Result<Self> {
+        Self::from_uop_impl(program, Some(plan))
+    }
+
+    fn from_uop_impl(program: &Arc<UOp>, plan: Option<&Arc<PhysicalProgramPlan>>) -> Result<Self> {
         let Op::Program(ops::Program { sink, info, linear, source, binary }) = program.op() else {
             return WrongStageSnafu { expected: "PROGRAM", got: format!("{:?}", program.op()) }.fail();
         };
@@ -1685,7 +1771,7 @@ impl ProgramSpec {
             }
         };
 
-        let abi = Self::validate_program_param_abi(sink, info)?;
+        let abi = Self::validate_program_param_abi_with_plan(sink, info, plan)?;
         let expected_source = minted_source_stage_identity(info, &abi, source)?;
 
         if let Some(binary) = binary {
@@ -1742,6 +1828,7 @@ impl ProgramSpec {
         spec.abi = abi;
         spec.global_size = info.global_size.clone();
         spec.local_size = info.local_size.clone();
+        spec.plan = plan.cloned();
 
         validate_abi_descriptors_for_device(&spec.abi, spec.buf_count, &spec.var_names, &spec.device)?;
 

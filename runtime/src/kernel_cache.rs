@@ -1,7 +1,7 @@
 //! Global kernel deduplication cache.
 //!
 //! This module provides a global concurrent cache that maps (program content hash,
-//! compiler key) pairs to compiled kernels.
+//! compiler key, optional physical-plan identity) triples to compiled kernels.
 //! Uses papaya's lock-free HashMap for thread-safe access across parallel tensor operations.
 //!
 //! # Thread Safety
@@ -14,13 +14,14 @@
 //! Callers key by the structural content hash of the rendered program
 //! (`UOp::content_hash`) plus the compiler's `cache_key()`, so
 //! identical programs share one compiled kernel while different compilers
-//! (backend, target arch, options) never collide.
+//! (backend, target arch, options) never collide. Artifact-owning programs also
+//! include their complete physical-plan identity.
 
 use std::sync::{Arc, OnceLock};
 
 use papaya::HashMap;
 use svod_device::device::Program;
-use svod_ir::UOp;
+use svod_ir::{PhysicalProgramPlan, PlanIdentity, UOp};
 
 /// Cached kernel that can be reused across tensors.
 ///
@@ -51,14 +52,16 @@ pub struct CachedKernel {
     pub global_size: [Arc<UOp>; 3],
     /// Symbolic local work size. None means direct global-id execution.
     pub local_size: Option<[Arc<UOp>; 3]>,
+    /// Target execution artifact retained for backends with hidden launch state.
+    pub plan: Option<Arc<PhysicalProgramPlan>>,
 }
 
-/// Cache key: (program content hash, compiler cache key).
-type KernelKey = (u64, String);
+/// Cache key: (program content hash, compiler cache key, complete plan identity).
+type KernelKey = (u64, String, Option<PlanIdentity>);
 
 // Global kernel dedup cache using lock-free concurrent HashMap.
 //
-// Maps (program hash, compiler key) -> Arc<CachedKernel>.
+// Maps (program hash, compiler key, optional plan identity) -> Arc<CachedKernel>.
 // Kernels live for the process lifetime — the cache is never torn down.
 static KERNELS: OnceLock<HashMap<KernelKey, Arc<CachedKernel>>> = OnceLock::new();
 
@@ -89,18 +92,41 @@ pub fn get_or_compile_kernel<F, E>(program_hash: u64, compiler_key: &str, compil
 where
     F: FnOnce() -> Result<CachedKernel, E>,
 {
-    let key = (program_hash, compiler_key.to_string());
+    get_or_compile_kernel_planned(program_hash, compiler_key, None, compile_fn)
+}
+
+/// Legacy-path lookup by program content and compiler identity.
+pub fn cached_kernel(program_hash: u64, compiler_key: &str) -> Option<Arc<CachedKernel>> {
+    cached_kernel_planned(program_hash, compiler_key, None)
+}
+
+/// Get or compile a kernel with its complete physical-plan identity in the key.
+pub fn get_or_compile_kernel_planned<F, E>(
+    program_hash: u64,
+    compiler_key: &str,
+    plan: Option<&PlanIdentity>,
+    compile_fn: F,
+) -> Result<Arc<CachedKernel>, E>
+where
+    F: FnOnce() -> Result<CachedKernel, E>,
+{
+    let key = (program_hash, compiler_key.to_string(), plan.cloned());
     let map = kernels();
     let guard = map.guard();
 
     // Fast path: kernel already cached
-    if let Some(cached) = map.get(&key, &guard) {
+    if let Some(cached) = map.get(&key, &guard)
+        && cached.plan.as_ref().map(|plan| &plan.identity) == key.2.as_ref()
+    {
         return Ok(Arc::clone(cached));
     }
 
     // Slow path: compile kernel (expensive)
     let compiled = compile_fn()?;
     let cached = Arc::new(compiled);
+    if cached.plan.as_ref().map(|plan| &plan.identity) != key.2.as_ref() {
+        return Ok(cached);
+    }
 
     // Atomic insert - if another thread beat us, use their kernel
     use papaya::{Compute, Operation};
@@ -118,15 +144,20 @@ where
     }
 }
 
-/// The kernel cached under `(program_hash, compiler_key)`, if any.
-pub fn cached_kernel(program_hash: u64, compiler_key: &str) -> Option<Arc<CachedKernel>> {
+/// The kernel cached under `(program_hash, compiler_key, plan)`, if any.
+pub fn cached_kernel_planned(
+    program_hash: u64,
+    compiler_key: &str,
+    plan: Option<&PlanIdentity>,
+) -> Option<Arc<CachedKernel>> {
     let map = kernels();
     let guard = map.guard();
-    map.get(&(program_hash, compiler_key.to_string()), &guard).cloned()
+    let key = (program_hash, compiler_key.to_string(), plan.cloned());
+    map.get(&key, &guard).filter(|cached| cached.plan.as_ref().map(|plan| &plan.identity) == key.2.as_ref()).cloned()
 }
 
 // No `clear_all` / `gc_unused_kernels`: the cache is intentionally
-// process-static and deduped by `(program_hash, compiler_key)`. Identical programs share an
+// process-static and deduped by `(program_hash, compiler_key, plan_identity)`. Identical programs share an
 // `Arc<CachedKernel>` so cross-test interference is moot; a public bulk
 // drop would burst `AmdProgram::Drop` (and equivalents) through the cache
 // while in-flight dispatches still resolve through it — exactly the

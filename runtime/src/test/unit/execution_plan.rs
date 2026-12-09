@@ -47,6 +47,7 @@ fn cached(program: Box<dyn Program>, buffers: usize) -> CachedKernel {
         ins: (1..buffers).collect(),
         global_size: unit_launch_size(),
         local_size: Some(unit_launch_size()),
+        plan: None,
     }
 }
 

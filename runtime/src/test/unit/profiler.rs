@@ -335,6 +335,7 @@ fn cached_kernel(name: &'static str) -> Arc<CachedKernel> {
         ins: Vec::new(),
         global_size: unit(),
         local_size: Some(unit()),
+        plan: None,
     })
 }
 

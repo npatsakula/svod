@@ -1285,7 +1285,7 @@ impl KernelSite {
 
     /// Optimize with the kernel name left un-suffixed (`finalize_kernel_name`
     /// assigns it in schedule order).
-    fn optimize(&self, config: &PrepareConfig) -> Result<Arc<UOp>> {
+    fn optimize(&self, config: &PrepareConfig) -> Result<svod_schedule::OptimizedKernel> {
         // Author-supplied `opts_to_apply` short-circuits before beam: such
         // kernels must go through the heuristic entry so `apply_explicit_opts`
         // honors the exact opt list (empty = none).
@@ -1295,8 +1295,9 @@ impl KernelSite {
             || matches!(self.ast.op(), Op::Sink(ops::Sink { info: Some(ki), .. }) if ki.opts_to_apply.is_some());
         if !has_explicit_opts && matches!(config.optimizer.strategy, svod_schedule::OptStrategy::Beam { .. }) {
             beam_search_optimize(self.ast.clone(), &self.renderer, &self.device, &self.buffers, config)
+                .map(|sink| svod_schedule::OptimizedKernel { sink, pending: None })
         } else {
-            svod_schedule::optimize_kernel_with_naming(
+            svod_schedule::optimize_kernel_execution_with_naming(
                 self.ast.clone(),
                 &self.renderer,
                 &config.optimizer,
@@ -1313,29 +1314,62 @@ impl KernelSite {
     /// a tuner) moves no counter and the kernels prepared after it keep
     /// the names, and the compiled objects, they have in a process that
     /// compiled no candidate.
-    fn named(optimized: &Arc<UOp>, config: &PrepareConfig) -> Arc<UOp> {
-        if config.ephemeral { optimized.clone() } else { finalize_kernel_name(optimized) }
+    fn named(optimized: &svod_schedule::OptimizedKernel, config: &PrepareConfig) -> svod_schedule::OptimizedKernel {
+        let sink = if config.ephemeral { optimized.sink.clone() } else { finalize_kernel_name(&optimized.sink) };
+        svod_schedule::OptimizedKernel { sink, pending: optimized.pending.clone() }
     }
 
     /// Render and compile a named optimized kernel, then publish it under
     /// `key`; an `ephemeral` prepare reads the compiled-program cache but
     /// publishes in neither.
-    fn compile(&self, optimized: Arc<UOp>, ephemeral: bool) -> Result<Arc<CachedKernel>> {
-        let program =
-            svod_codegen::program_pipeline::program_from_sink_with_renderer(optimized, self.device.renderer.as_ref())
-                .context(RenderKernelSnafu)?;
+    fn compile(&self, optimized: svod_schedule::OptimizedKernel, ephemeral: bool) -> Result<Arc<CachedKernel>> {
+        let svod_schedule::OptimizedKernel { sink, pending } = optimized;
+        let (program, execution_plan) = match pending {
+            Some(pending) => {
+                let plan = self.device.renderer.finalize_execution(sink, pending).context(RenderKernelSnafu)?;
+                let program = svod_codegen::program_pipeline::program_from_plan(&plan, self.device.renderer.as_ref())
+                    .context(RenderKernelSnafu)?;
+                (program, Some(plan))
+            }
+            None => (
+                svod_codegen::program_pipeline::program_from_sink_with_renderer(sink, self.device.renderer.as_ref())
+                    .context(RenderKernelSnafu)?,
+                None,
+            ),
+        };
         let codegen = self.codegen();
         debug_assert!(
             program.toposort().iter().all(|node| node.origin().is_none()),
             "rendered programs inherit the stripped body, so the compiled-program cache stays shared"
         );
         let hash = crate::schedule_cache::content_hash(&program);
+        let plan = match program.op() {
+            Op::Program(ops::Program { info, .. }) => info.plan.clone(),
+            _ => None,
+        };
         let compile = || {
-            let (spec, compiled) = compile_with_program_pipeline_components(
-                program.clone(),
-                self.device.renderer.as_ref(),
-                self.device.compiler.as_ref(),
-            )?;
+            let (spec, compiled) = match &execution_plan {
+                Some(plan) => {
+                    let (rendered, spec) = svod_codegen::program_pipeline::do_render_planned(
+                        &program,
+                        self.device.renderer.as_ref(),
+                        plan,
+                    )
+                    .context(RenderKernelSnafu)?;
+                    let (_, compiled) = svod_codegen::program_pipeline::do_compile_planned(
+                        &rendered,
+                        self.device.compiler.as_ref(),
+                        plan,
+                    )
+                    .context(CompileKernelSnafu)?;
+                    (spec, compiled)
+                }
+                None => compile_with_program_pipeline_components(
+                    program.clone(),
+                    self.device.renderer.as_ref(),
+                    self.device.compiler.as_ref(),
+                )?,
+            };
             let program = (self.device.runtime)(&compiled).context(CreateProgramSnafu)?;
             Ok::<_, Error>(CachedKernel {
                 program,
@@ -1348,15 +1382,16 @@ impl KernelSite {
                 ins: spec.ins,
                 global_size: spec.global_size,
                 local_size: spec.local_size,
+                plan: spec.plan,
             })
         };
         if ephemeral {
-            return match svod_runtime::kernel_cache::cached_kernel(hash, codegen) {
+            return match svod_runtime::kernel_cache::cached_kernel_planned(hash, codegen, plan.as_ref()) {
                 Some(kernel) => Ok(kernel),
                 None => Ok(Arc::new(compile()?)),
             };
         }
-        let result = svod_runtime::kernel_cache::get_or_compile_kernel(hash, codegen, compile)?;
+        let result = svod_runtime::kernel_cache::get_or_compile_kernel_planned(hash, codegen, plan.as_ref(), compile)?;
         opt_cache().insert(self.key.clone(), Arc::clone(&result));
         Ok(result)
     }
@@ -1908,7 +1943,7 @@ pub(crate) fn get_optimizer_renderer(device: &Device) -> svod_schedule::Optimize
             .unwrap_or_else(svod_schedule::OptimizerRenderer::ascend_910b),
         DeviceSpec::WebGpu | DeviceSpec::Disk { .. } => svod_schedule::OptimizerRenderer::cpu(),
     };
-    renderer.with_codegen_renderer(device.renderer.as_ref())
+    renderer.with_shared_codegen_renderer(device.renderer.clone())
 }
 
 /// Optimize a kernel AST using beam search auto-tuning.

@@ -300,7 +300,8 @@ fn heuristic_seed(scheduler: &Scheduler, config: &BeamConfig) -> Option<Schedule
         return None;
     }
     let mut seed = scheduler.clone();
-    super::heuristics::hand_coded_optimizations(&mut seed, &HeuristicsConfig::from_env());
+    seed.ren.codegen_renderer = None;
+    super::heuristics::hand_coded_optimizations(&mut seed, &HeuristicsConfig::from_env()).ok()?;
     (seed.applied_opts != scheduler.applied_opts && validate_limits(&seed, config)).then_some(seed)
 }
 

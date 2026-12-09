@@ -451,6 +451,7 @@ fn canonical_program_info_preserves_launch_and_abi_metadata() {
         outs: vec![7],
         ins: vec![3],
         target: DeviceSpec::Cuda { device_id: 1 },
+        plan: None,
     };
     let graph = CanonicalGraph::from_root("program", &UOp::program(sink, info, None, None, None)).unwrap();
     let program = graph.nodes.last().unwrap();

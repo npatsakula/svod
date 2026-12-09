@@ -2,11 +2,12 @@ use std::sync::Arc;
 
 use svod_device::device::{CompiledSpec, Compiler, ProgramSpec, Renderer};
 use svod_dtype::{DType, DeviceSpec};
-use svod_ir::{BinaryOp, InsArg, Op, ParamArg, RewriteResult, TypedPatternMatcher, UOp};
+use svod_ir::{BinaryOp, InsArg, Op, ParamArg, ProgramInfo, RewriteResult, TypedPatternMatcher, UOp};
 
 use crate::program_pipeline::{
-    ProgramTarget, do_compile, do_linearize, do_render, executable_params, get_program, number_params,
-    program_from_sink, program_from_sink_with_renderer,
+    ProgramTarget, adopt_compiled_bytes_planned, do_compile, do_compile_planned, do_linearize, do_render,
+    do_render_planned, executable_params, finalize_execution, get_program, get_program_planned, number_params,
+    program_from_plan, program_from_sink, program_from_sink_with_renderer,
 };
 use svod_ir::ops;
 
@@ -1059,4 +1060,286 @@ fn isa_selection_is_bottom_up_after_program_info_and_renders_program_source() {
         panic!("expected PROGRAM SOURCE")
     };
     assert!(matches!(source.op(), Op::Source(ops::Source { code, .. }) if code == &spec.src));
+}
+
+// ── physical execution plans ───────────────────────────────────────────────
+
+struct TestPhysicalPlan {
+    identity: svod_ir::PlanIdentity,
+    expected_program: Option<u64>,
+}
+
+impl svod_ir::PhysicalPlan for TestPhysicalPlan {
+    fn identity(&self) -> &svod_ir::PlanIdentity {
+        &self.identity
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn validate_post_sink(&self, post_sink: &Arc<UOp>) -> svod_ir::Result<()> {
+        if self.expected_program.is_some_and(|expected| expected != post_sink.content_hash) {
+            return Err(svod_ir::Error::CanonicalSerialization { detail: "target region changed after post".into() });
+        }
+        Ok(())
+    }
+}
+
+fn physical_plan(
+    sink: Arc<UOp>,
+    launch: svod_ir::LaunchProjection,
+    guarded: bool,
+) -> Arc<svod_ir::PhysicalProgramPlan> {
+    let identity =
+        svod_ir::PlanIdentity::for_program(&sink, &launch, "CPU".into(), 1, svod_ir::StageDigest([7; 32])).unwrap();
+    let expected_program = guarded.then_some(sink.content_hash);
+    finalize_execution(sink.clone(), Arc::new(TestPhysicalPlan { identity, expected_program }), launch.clone())
+        .unwrap_or_else(|error| {
+            panic!("physical plan failed: {error}; sink={}; launch={:?}", sink.tree(), launch.global_size[0].tree())
+        })
+}
+
+fn planned_store_sink(name: &str) -> Arc<UOp> {
+    let output = global(0);
+    let index = UOp::index().buffer(output).indices(vec![UOp::index_const(0)]).call().unwrap();
+    let extent = var(name).add(&UOp::index_const(1));
+    let value = var(name).cast(DType::Float32).mul(&extent.cast(DType::Float32));
+    committed_sink(vec![index.store(value)])
+}
+
+fn planned_renderer_spec(
+    ast: &Arc<UOp>,
+    name: Option<&str>,
+    plan: &Arc<svod_ir::PhysicalProgramPlan>,
+    info: &svod_ir::ProgramInfo,
+    device: DeviceSpec,
+    change_launch: bool,
+    wrong_abi: bool,
+) -> svod_device::Result<ProgramSpec> {
+    let Op::Linear(ops::Linear { ops }) = ast.op() else { panic!("planned renderer must receive LINEAR") };
+    let mut spec = ProgramSpec::new(name.unwrap_or("kernel").into(), "// planned source".into(), device, ast.clone());
+    spec.abi = ops
+        .iter()
+        .filter(|u| matches!(u.op(), Op::Param(..)))
+        .map(svod_device::device::AbiParamDescriptor::from_param)
+        .collect::<svod_device::Result<_>>()?;
+    spec.abi.sort_by_key(|param| param.slot);
+    if wrong_abi {
+        spec.abi.push(svod_device::device::AbiParamDescriptor {
+            slot: 99,
+            kind: svod_device::device::AbiParamKind::Scalar,
+            dtype: DType::Int32,
+            name: Some("injected".into()),
+        });
+    }
+    spec.var_names =
+        spec.abi.iter().filter(|param| param.is_scalar()).map(|param| param.name.clone().unwrap()).collect();
+    spec.buf_count = spec.abi.iter().filter(|param| param.is_storage()).count();
+    spec.global_size = info.global_size.clone();
+    spec.local_size = info.local_size.clone();
+    if change_launch {
+        spec.global_size[1] = UOp::index_const(2);
+    }
+    spec.plan = Some(plan.clone());
+    Ok(spec)
+}
+
+#[derive(Clone)]
+struct PlannedRenderer {
+    device: DeviceSpec,
+    change_launch: bool,
+    wrong_abi: bool,
+}
+
+impl Renderer for PlannedRenderer {
+    fn supported_ops(&self) -> svod_ir::RendererOps {
+        svod_ir::RendererOps::all()
+    }
+
+    fn render(&self, _ast: &Arc<UOp>, _name: Option<&str>) -> svod_device::Result<ProgramSpec> {
+        panic!("planned PROGRAM must not use the legacy renderer entry")
+    }
+
+    fn render_planned(
+        &self,
+        ast: &Arc<UOp>,
+        name: Option<&str>,
+        plan: &Arc<svod_ir::PhysicalProgramPlan>,
+        info: &svod_ir::ProgramInfo,
+    ) -> svod_device::Result<ProgramSpec> {
+        planned_renderer_spec(ast, name, plan, info, self.device.clone(), self.change_launch, self.wrong_abi)
+    }
+
+    fn device(&self) -> &DeviceSpec {
+        &self.device
+    }
+}
+
+fn planned_fixture() -> (Arc<svod_ir::PhysicalProgramPlan>, PlannedRenderer) {
+    let sink = planned_store_sink("planned_n");
+    let n = var("planned_n");
+    let one = UOp::const_(DType::Int32, 1.into());
+    let launch = svod_ir::LaunchProjection {
+        global_size: [n.add(&one), one.clone(), one.clone()],
+        local_size: Some([one.clone(), one.clone(), one]),
+    };
+    (
+        physical_plan(sink, launch, false),
+        PlannedRenderer { device: DeviceSpec::Cpu, change_launch: false, wrong_abi: false },
+    )
+}
+
+#[test]
+fn planned_program_accepts_noncanonical_launch_and_numbers_params_with_the_sink() {
+    let (plan, renderer) = planned_fixture();
+    let program = program_from_plan(&plan, &renderer).unwrap();
+    let Op::Program(ops::Program { sink, info, .. }) = program.op() else { panic!("expected PROGRAM") };
+    assert_eq!(info.plan.as_ref(), Some(&plan.identity));
+    assert_ne!(info.global_size[0].content_hash, UOp::index_const(1).content_hash);
+    assert_ne!(
+        info.global_size[0].content_hash,
+        ProgramInfo::from_sink(sink, DeviceSpec::Cpu).global_size[0].content_hash
+    );
+
+    let slot = param_slot(&program, "planned_n");
+    assert_ne!(slot, usize::MAX);
+    let launch_param = info.global_size[0]
+        .toposort()
+        .into_iter()
+        .find_map(|u| match u.op() {
+            Op::Param(ops::Param { arg, .. }) if arg.name.as_deref() == Some("planned_n") => Some(arg.slot),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(launch_param, slot, "launch must use the final numbered PARAM");
+
+    let (rendered, spec) = do_render_planned(&program, &renderer, &plan).unwrap();
+    assert!(Arc::ptr_eq(spec.plan.as_ref().unwrap(), &plan));
+    let (compiled_program, compiled) = do_compile_planned(&rendered, &MockCompiler, &plan).unwrap();
+    assert!(Arc::ptr_eq(compiled.plan.as_ref().unwrap(), &plan));
+    compiled.validate_stage_identity(&DeviceSpec::Cpu, "mock").unwrap();
+    let values = std::collections::HashMap::from([("planned_n", 4)]);
+    let dims = ProgramSpec::resolve_launch_dims(&compiled.global_size, compiled.local_size.as_ref(), &values).unwrap();
+    assert_eq!(dims.global_size, [5, 1, 1]);
+    let (_, cached_spec) = do_render_planned(&compiled_program, &renderer, &plan).unwrap();
+    assert!(Arc::ptr_eq(cached_spec.plan.as_ref().unwrap(), &plan));
+    let binary = adopt_compiled_bytes_planned(&rendered, "mock", vec![1, 2, 3], &plan).unwrap();
+    assert!(Arc::ptr_eq(binary.plan.as_ref().unwrap(), &plan));
+}
+
+#[test]
+fn planned_pipeline_rejects_detached_launch_and_post_mutation() {
+    let detached = var("detached");
+    let sink = committed_sink(vec![]);
+    let launch = svod_ir::LaunchProjection {
+        global_size: [detached, UOp::index_const(1), UOp::index_const(1)],
+        local_size: None,
+    };
+    let error = finalize_execution(
+        sink,
+        Arc::new(TestPhysicalPlan {
+            identity: svod_ir::PlanIdentity::for_program(
+                &committed_sink(vec![]),
+                &launch,
+                "CPU".into(),
+                1,
+                svod_ir::StageDigest([1; 32]),
+            )
+            .unwrap(),
+            expected_program: None,
+        }),
+        launch,
+    )
+    .expect_err("detached launch must fail");
+    assert!(format!("{error}").contains("outside the claimed-post program"), "{error}");
+
+    let sink = planned_store_sink("guarded_n");
+    let one = UOp::const_(DType::Int32, 1.into());
+    let launch = svod_ir::LaunchProjection { global_size: [one.clone(), one.clone(), one], local_size: None };
+    let expected_program = sink.content_hash;
+    let guarded = physical_plan(sink, launch, true);
+    let mutated = planned_store_sink("other_n");
+    let error = finalize_execution(mutated.clone(), guarded.physical.clone(), guarded.launch.clone())
+        .expect_err("post mutation must fail");
+    assert!(format!("{error}").contains("identity mismatch"), "{error}");
+
+    let matching_identity = TestPhysicalPlan {
+        identity: svod_ir::PlanIdentity::for_program(
+            &mutated,
+            &guarded.launch,
+            "CPU".into(),
+            1,
+            svod_ir::StageDigest([7; 32]),
+        )
+        .unwrap(),
+        expected_program: Some(expected_program),
+    };
+    let error = finalize_execution(mutated, Arc::new(matching_identity), guarded.launch.clone())
+        .expect_err("target region validation must reject the changed post sink");
+    assert!(format!("{error}").contains("did not survive post passes"), "{error}");
+}
+
+#[test]
+fn planned_program_rejects_nonpositive_member_launch_bounds() {
+    let output = global(0);
+    let index = UOp::index().buffer(output).indices(vec![UOp::index_const(0)]).call().unwrap();
+    let zero = UOp::const_(DType::Int32, 0.into());
+    let sink = committed_sink(vec![index.store(zero.cast(DType::Float32))]);
+    let launch = svod_ir::LaunchProjection { global_size: [zero.clone(), zero.clone(), zero], local_size: None };
+    let plan = physical_plan(sink, launch, false);
+    let renderer = PlannedRenderer { device: DeviceSpec::Cpu, change_launch: false, wrong_abi: false };
+    let error = program_from_plan(&plan, &renderer).unwrap_err();
+    assert!(format!("{error}").contains("must be positive"), "{error}");
+}
+
+#[test]
+fn planned_validator_rejects_var_bounds_abi_device_and_renderer_launch_mismatch() {
+    let (plan, renderer) = planned_fixture();
+    let program = program_from_plan(&plan, &renderer).unwrap();
+    let Op::Program(ops::Program { sink, info, linear, .. }) = program.op() else { panic!("expected PROGRAM") };
+    let mut missing_vars = info.as_ref().clone();
+    missing_vars.vars.clear();
+    let error = ProgramSpec::validate_program_param_abi_with_plan(sink, &missing_vars, Some(&plan)).unwrap_err();
+    assert!(format!("{error}").contains("vars semantic mismatch"), "{error}");
+
+    let mut negative = info.as_ref().clone();
+    negative.global_size[0] = UOp::index_const(-1);
+    let error = ProgramSpec::validate_program_param_abi_with_plan(sink, &negative, Some(&plan)).unwrap_err();
+    assert!(format!("{error}").contains("not a member"), "{error}");
+
+    for wrong in [
+        PlannedRenderer { device: DeviceSpec::Cpu, change_launch: true, wrong_abi: false },
+        PlannedRenderer { device: DeviceSpec::Cpu, change_launch: false, wrong_abi: true },
+        PlannedRenderer { device: DeviceSpec::Cuda { device_id: 0 }, change_launch: false, wrong_abi: false },
+    ] {
+        let error = do_render_planned(&program, &wrong, &plan).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                svod_device::Error::ProgramAbiMismatch { .. } | svod_device::Error::ProgramTargetMismatch { .. }
+            ),
+            "{error}"
+        );
+    }
+    assert!(do_render(&program, &renderer).is_err(), "legacy render cannot discard a plan");
+    assert!(ProgramSpec::from_uop(&program).is_err(), "bare plan-required PROGRAM must fail");
+    assert!(do_linearize(&program).is_err(), "legacy linearization cannot discard a plan");
+    assert!(linear.is_none());
+}
+
+#[test]
+fn planned_replay_uses_all_stage_entry_and_legacy_binary_cannot_drop_plan() {
+    let (plan, renderer) = planned_fixture();
+    let program = program_from_plan(&plan, &renderer).unwrap();
+    let binary = get_program_planned(&program, &renderer, &MockCompiler, ProgramTarget::Binary, &plan).unwrap();
+    let spec = ProgramSpec::from_uop_with_plan(&binary, &plan).unwrap();
+    assert!(Arc::ptr_eq(spec.plan.as_ref().unwrap(), &plan));
+    assert!(get_program(&program, &renderer, &MockCompiler, ProgramTarget::Source).is_err());
+    assert!(ProgramSpec::from_uop(&binary).is_err(), "bare plan-required BINARY must fail");
+    assert!(do_compile(&binary, &MockCompiler).is_err());
+
+    let wrong_backend = PlannedRenderer { device: DeviceSpec::Cuda { device_id: 0 }, ..renderer };
+    let error = program_from_plan(&plan, &wrong_backend).unwrap_err();
+    assert!(format!("{error}").contains("backend"), "{error}");
 }

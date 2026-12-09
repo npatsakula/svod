@@ -3,26 +3,166 @@
 //! This module contains all the fundamental type enums and structs used throughout
 //! the IR, including operation types, constant values, and metadata structures.
 
+use std::any::Any;
 use std::hash::{Hash, Hasher};
 use std::mem::discriminant;
 use std::sync::Arc;
 
 use crate::ops;
+use sha2::{Digest, Sha256};
 use smallvec::SmallVec;
 use svod_dtype::DeviceSpec;
 use svod_dtype::cast::commit_float;
 use svod_dtype::{DType, ScalarDType};
 
-/// Schema version for semantic SOURCE stage identities. v2 hashes the LINEAR
-/// canonical graph as bincode instead of pretty JSON.
-pub const SOURCE_STAGE_IDENTITY_VERSION: u32 = 2;
+/// Schema version for semantic SOURCE stage identities. v3 binds the optional
+/// target execution plan required by artifact-owning backends.
+pub const SOURCE_STAGE_IDENTITY_VERSION: u32 = 3;
 
-/// Schema version for semantic BINARY stage identities.
-pub const BINARY_STAGE_IDENTITY_VERSION: u32 = 1;
+/// Schema version for semantic BINARY stage identities. v2 nests SOURCE v3.
+pub const BINARY_STAGE_IDENTITY_VERSION: u32 = 2;
 
 /// A collision-resistant digest used by staged executable IR identities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct StageDigest(pub [u8; 32]);
+
+impl StageDigest {
+    pub fn sha256(bytes: &[u8]) -> Self {
+        Self(Sha256::digest(bytes).into())
+    }
+}
+
+/// Hash the canonical, allocation-independent encoding of one or more UOp roots.
+pub fn canonical_graph_digest(stage: &str, roots: &[Arc<crate::UOp>]) -> crate::Result<StageDigest> {
+    struct HashWriter(Sha256);
+    impl std::io::Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let graph = crate::CanonicalGraph::from_roots(stage, roots)?;
+    let mut writer = HashWriter(Sha256::new());
+    graph.encode_into(&mut writer).map_err(|error| crate::Error::CanonicalSerialization {
+        detail: format!("cannot serialize physical-plan digest: {error}"),
+    })?;
+    Ok(StageDigest(writer.0.finalize().into()))
+}
+
+/// Stable, serializable identity of the backend that owns a physical plan.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct BackendId(String);
+
+impl BackendId {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for BackendId {
+    fn from(value: &str) -> Self {
+        Self::new(value)
+    }
+}
+
+impl From<String> for BackendId {
+    fn from(value: String) -> Self {
+        Self::new(value)
+    }
+}
+
+/// Complete identity of a target-owned execution artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct PlanIdentity {
+    pub backend: BackendId,
+    pub schema: u32,
+    pub choices: StageDigest,
+    pub planned_program: StageDigest,
+    pub launch: StageDigest,
+}
+
+impl PlanIdentity {
+    pub fn for_program(
+        program: &Arc<crate::UOp>,
+        launch: &LaunchProjection,
+        backend: BackendId,
+        schema: u32,
+        choices: StageDigest,
+    ) -> crate::Result<Self> {
+        Ok(Self {
+            backend,
+            schema,
+            choices,
+            planned_program: canonical_graph_digest("physical-plan-program-v1", std::slice::from_ref(program))?,
+            launch: launch.digest()?,
+        })
+    }
+}
+
+/// The generic launch dimensions projected by a physical plan. Target-specific
+/// launch configuration remains in the concrete physical plan.
+#[derive(Debug, Clone)]
+pub struct LaunchProjection {
+    pub global_size: [Arc<crate::UOp>; 3],
+    pub local_size: Option<[Arc<crate::UOp>; 3]>,
+}
+
+impl LaunchProjection {
+    pub fn digest(&self) -> crate::Result<StageDigest> {
+        let mut roots = self.global_size.to_vec();
+        roots.extend(self.local_size.iter().flatten().cloned());
+        canonical_graph_digest("physical-plan-launch-v1", &roots)
+    }
+}
+
+/// Target-owned choices and validation hidden behind the common execution artifact.
+pub trait PhysicalPlan: Send + Sync + Any {
+    fn identity(&self) -> &PlanIdentity;
+
+    fn as_any(&self) -> &dyn Any;
+
+    /// Validate target nodes, effects, ordering, and operands after post passes.
+    fn validate_post_sink(&self, _post_sink: &Arc<crate::UOp>) -> crate::Result<()> {
+        Ok(())
+    }
+}
+
+/// An immutable claimed-post program and the target state needed to execute it.
+#[derive(Clone)]
+pub struct PhysicalProgramPlan {
+    pub identity: PlanIdentity,
+    pub program: Arc<crate::UOp>,
+    pub launch: LaunchProjection,
+    pub physical: Arc<dyn PhysicalPlan>,
+}
+
+impl std::fmt::Debug for PhysicalProgramPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PhysicalProgramPlan")
+            .field("identity", &self.identity)
+            .field("program", &self.program.content_hash)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PhysicalProgramPlan {
+    pub fn physical(&self) -> &dyn PhysicalPlan {
+        self.physical.as_ref()
+    }
+
+    pub fn physical_as<T: PhysicalPlan>(&self) -> Option<&T> {
+        self.physical.as_ref().as_any().downcast_ref()
+    }
+}
 
 /// ABI argument class in an executable SOURCE identity.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -50,6 +190,7 @@ pub struct SourceStageIdentity {
     pub entry_name: String,
     pub linear_sha256: StageDigest,
     pub source_sha256: StageDigest,
+    pub plan: Option<PlanIdentity>,
 }
 
 /// Semantic proof that BINARY was compiled from one exact SOURCE identity.
@@ -661,6 +802,7 @@ pub struct ProgramInfo {
     pub outs: Vec<usize>,
     pub ins: Vec<usize>,
     pub target: DeviceSpec,
+    pub plan: Option<PlanIdentity>,
 }
 
 impl Default for ProgramInfo {
@@ -675,6 +817,7 @@ impl Default for ProgramInfo {
             outs: Vec::new(),
             ins: Vec::new(),
             target: DeviceSpec::Cpu,
+            plan: None,
         }
     }
 }
@@ -697,6 +840,7 @@ impl PartialEq for ProgramInfo {
             && self.outs == other.outs
             && self.ins == other.ins
             && self.target == other.target
+            && self.plan == other.plan
     }
 }
 
@@ -712,6 +856,7 @@ impl Hash for ProgramInfo {
         self.outs.hash(state);
         self.ins.hash(state);
         self.target.hash(state);
+        self.plan.hash(state);
     }
 }
 
@@ -900,7 +1045,7 @@ impl ProgramInfo {
             Op::Sink(ops::Sink { info: Some(info), .. }) => info.name.clone().unwrap_or_else(|| "test".to_string()),
             _ => "test".to_string(),
         };
-        Self { name, global_size, local_size, vars, globals, outs, ins, target }
+        Self { name, global_size, local_size, vars, globals, outs, ins, target, plan: None }
     }
 }
 

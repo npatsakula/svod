@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use test_case::test_case;
 
 use crate::{DeviceSpec, registry::DeviceSpecExt};
@@ -522,6 +523,83 @@ fn program_spec_from_uop_rechecks_every_minted_identity_field_but_the_linear_dig
         let err = crate::device::ProgramSpec::from_uop(&staged(source)).expect_err("tampered SOURCE must be rejected");
         assert!(matches!(err, crate::Error::ProgramStageMismatch { stage: "SOURCE", .. }), "{err:?}");
     }
+}
+
+// ------------------------------------------------------------ physical plans
+
+struct TestPhysicalPlan(svod_ir::PlanIdentity);
+
+impl svod_ir::PhysicalPlan for TestPhysicalPlan {
+    fn identity(&self) -> &svod_ir::PlanIdentity {
+        &self.0
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+fn planned_artifact() -> (Arc<UOp>, svod_ir::ProgramInfo, Arc<svod_ir::PhysicalProgramPlan>) {
+    let one = UOp::index_const(1);
+    let sink = UOp::sink(vec![one.clone()]);
+    let launch = svod_ir::LaunchProjection {
+        global_size: [one.clone(), one.clone(), one.clone()],
+        local_size: Some([one.clone(), one.clone(), one]),
+    };
+    let identity =
+        svod_ir::PlanIdentity::for_program(&sink, &launch, "CPU".into(), 3, svod_ir::StageDigest([9; 32])).unwrap();
+    let plan = Arc::new(svod_ir::PhysicalProgramPlan {
+        identity: identity.clone(),
+        program: sink.clone(),
+        launch,
+        physical: Arc::new(TestPhysicalPlan(identity.clone())),
+    });
+    let mut info = svod_ir::ProgramInfo::from_sink(&sink, DeviceSpec::Cpu);
+    info.plan = Some(identity);
+    (sink, info, plan)
+}
+
+#[test]
+fn plan_required_source_and_binary_reject_a_missing_artifact() {
+    let (sink, info, plan) = planned_artifact();
+    let linear = UOp::linear(sink.toposort().into());
+    let abi = crate::device::ProgramSpec::validate_program_param_abi_with_plan(&sink, &info, Some(&plan)).unwrap();
+    let source = crate::device::source_stage_identity(&info, &abi, &linear, "source").unwrap();
+    assert_eq!(source.plan.as_ref(), Some(&plan.identity));
+    let binary = crate::device::binary_stage_identity(source, "compiler", &[1, 2, 3]);
+
+    let mut compiled = crate::device::CompiledSpec::from_bytes(info.function_name(), vec![1, 2, 3], sink, abi).unwrap();
+    compiled.src = Some("source".into());
+    let error = compiled.bind_program_stage(&DeviceSpec::Cpu, "compiler", binary).unwrap_err();
+    assert!(matches!(error, crate::Error::ProgramStageMismatch { stage: "SOURCE", .. }), "{error:?}");
+}
+
+#[test]
+fn compiled_spec_validates_and_retains_the_exact_physical_artifact() {
+    let (sink, info, plan) = planned_artifact();
+    let linear = UOp::linear(sink.toposort().into());
+    let abi = crate::device::ProgramSpec::validate_program_param_abi_with_plan(&sink, &info, Some(&plan)).unwrap();
+    let source = crate::device::source_stage_identity(&info, &abi, &linear, "source").unwrap();
+    let identity = crate::device::binary_stage_identity(source, "compiler", &[1, 2, 3]);
+    let mut compiled = crate::device::CompiledSpec::from_bytes(info.function_name(), vec![1, 2, 3], sink, abi).unwrap();
+    compiled.src = Some("source".into());
+    compiled.plan = Some(plan.clone());
+    compiled.bind_program_stage(&DeviceSpec::Cpu, "compiler", identity).unwrap();
+    assert!(Arc::ptr_eq(compiled.plan.as_ref().unwrap(), &plan));
+    let cloned = compiled.clone();
+    assert!(Arc::ptr_eq(cloned.plan.as_ref().unwrap(), &plan));
+
+    let error = cloned.validate_stage_identity(&DeviceSpec::Cuda { device_id: 0 }, "compiler").unwrap_err();
+    assert!(matches!(error, crate::Error::ProgramStageMismatch { .. }), "{error:?}");
+    let wrong = crate::device::CompiledSpec::from_bytes(
+        info.function_name(),
+        vec![1, 2, 3],
+        plan.program.clone(),
+        compiled.abi,
+    )
+    .unwrap();
+    let error = wrong.validate_stage_identity(&DeviceSpec::Cpu, "compiler").unwrap_err();
+    assert!(matches!(error, crate::Error::ProgramStageMismatch { stage: "BINARY", .. }), "{error:?}");
 }
 
 // ------------------------------------------------------------ tensor-map ABI

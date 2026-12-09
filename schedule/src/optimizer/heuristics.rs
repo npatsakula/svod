@@ -116,16 +116,16 @@ fn local_fallback(size: usize, cumulative: usize, budget: usize, wave_size: usiz
 /// 7. Default upcast (fallback)
 /// 8. Local dims (GPU workgroup)
 /// 9. Threading (CPU parallel)
-pub fn hand_coded_optimizations(scheduler: &mut Scheduler, config: &HeuristicsConfig) {
+pub fn hand_coded_optimizations(scheduler: &mut Scheduler, config: &HeuristicsConfig) -> Result<(), crate::OptError> {
     use tracing::debug;
 
     debug!("hand_coded_optimizations: starting");
 
     // 1. Tensor cores (skip other opts if applied). Try TC first; return on
     // success (with post-TC UPCAST/LOCAL extras).
-    if try_tensor_cores(scheduler, config) {
+    if try_tensor_cores(scheduler, config)? {
         debug!("hand_coded_optimizations: tensor cores applied, skipping remaining opts");
-        return;
+        return Ok(());
     }
 
     // 2. Image upcasts
@@ -134,7 +134,7 @@ pub fn hand_coded_optimizations(scheduler: &mut Scheduler, config: &HeuristicsCo
     // 2.5. Matvec fast-path
     if apply_matvec_fast_path(scheduler, config) {
         debug!("hand_coded_optimizations: matvec fast-path applied, skipping remaining opts");
-        return;
+        return Ok(());
     }
 
     // 3. Grouped reduction: few outputs share a block, many outputs get a wave
@@ -146,7 +146,7 @@ pub fn hand_coded_optimizations(scheduler: &mut Scheduler, config: &HeuristicsCo
     // Guard: no more opts if we are grouping.
     if scheduler.group_for_reduces() > 0 {
         debug!("hand_coded_optimizations: group_for_reduces active, skipping remaining opts");
-        return;
+        return Ok(());
     }
 
     // 4. Masked upcasts
@@ -168,6 +168,7 @@ pub fn hand_coded_optimizations(scheduler: &mut Scheduler, config: &HeuristicsCo
     debug!("hand_coded_optimizations: calling apply_threading with max_threads={}", config.thread_count);
     let threading_applied = apply_threading(scheduler, config.thread_count);
     debug!(threading_applied, "hand_coded_optimizations: apply_threading completed");
+    Ok(())
 }
 
 // ============================================================================
@@ -1480,17 +1481,39 @@ fn apply_tc_tiling(scheduler: &mut Scheduler, axes: &[Arc<UOp>; 3]) {
 /// expansion, residual reduction lowering, decompositions, and final rewrites.
 pub struct ClaimedKernel {
     pub sink: Arc<UOp>,
+    pub pending: Option<Arc<dyn svod_ir::PhysicalPlan>>,
     applied_opts: Vec<Opt>,
     selected_tc_index: Option<usize>,
 }
 
 /// Plan the first eligible matmul in an optimizer-entry sink without mutating it.
-pub fn plan_kernel(sink: &Arc<UOp>, renderer: &Renderer, config: &HeuristicsConfig) -> Option<ClaimedKernel> {
+pub fn plan_kernel(
+    sink: &Arc<UOp>,
+    renderer: &Renderer,
+    config: &HeuristicsConfig,
+) -> Result<Option<ClaimedKernel>, crate::OptError> {
     use crate::optimizer::config::TcUsage;
     use crate::optimizer::tc;
 
-    if config.tc_enabled == TcUsage::Disabled || renderer.tensor_cores.is_empty() {
-        return None;
+    if config.tc_enabled == TcUsage::Disabled {
+        return Ok(None);
+    }
+
+    if let Some(codegen) = &renderer.codegen_renderer
+        && let Some(claimed) = codegen
+            .plan_kernel(sink)
+            .map_err(|error| crate::OptError::PhysicalPlanning { message: error.to_string() })?
+    {
+        return Ok(Some(ClaimedKernel {
+            sink: claimed.sink,
+            pending: Some(claimed.pending),
+            applied_opts: Vec::new(),
+            selected_tc_index: None,
+        }));
+    }
+
+    if renderer.tensor_cores.is_empty() {
+        return Ok(None);
     }
     let scheduler = Scheduler::new(sink.clone(), renderer.clone());
 
@@ -1500,7 +1523,7 @@ pub fn plan_kernel(sink: &Arc<UOp>, renderer: &Renderer, config: &HeuristicsConf
     // reduce needs.
     let reduce_count = scheduler.axes_of(&[AxisType::GroupReduce, AxisType::Reduce]).len();
     if reduce_count != 1 && config.tc_opt == TcOpt::Strict {
-        return None;
+        return Ok(None);
     }
 
     let analysis = crate::optimizer::matmul::analyze_matmul(scheduler.ast());
@@ -1549,27 +1572,29 @@ pub fn plan_kernel(sink: &Arc<UOp>, renderer: &Renderer, config: &HeuristicsConf
             trial.applied_opts.push(opt);
             apply_tc_tiling(&mut trial, &axes);
 
-            return Some(ClaimedKernel {
+            return Ok(Some(ClaimedKernel {
                 sink: trial.ast().clone(),
+                pending: None,
                 applied_opts: trial.applied_opts,
                 selected_tc_index: trial.selected_tc_index,
-            });
+            }));
         }
     }
 
     tracing::debug!(?rejections, "plan_kernel: all matmul candidates and axis choices rejected");
-    None
+    Ok(None)
 }
 
 /// Tensor core optimization for matmul patterns, committed only after a
 /// complete target plan succeeds.
-pub fn try_tensor_cores(scheduler: &mut Scheduler, config: &HeuristicsConfig) -> bool {
+pub fn try_tensor_cores(scheduler: &mut Scheduler, config: &HeuristicsConfig) -> Result<bool, crate::OptError> {
     if !scheduler.applied_opts.is_empty() {
-        return false;
+        return Ok(false);
     }
-    let Some(claimed) = plan_kernel(scheduler.ast(), scheduler.renderer(), config) else { return false };
+    let Some(claimed) = plan_kernel(scheduler.ast(), scheduler.renderer(), config)? else { return Ok(false) };
     scheduler.set_ast(claimed.sink);
     scheduler.applied_opts = claimed.applied_opts;
     scheduler.selected_tc_index = claimed.selected_tc_index;
-    true
+    scheduler.pending_plan = claimed.pending;
+    Ok(true)
 }
