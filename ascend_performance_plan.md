@@ -320,6 +320,8 @@ runtime fallback.
   matcher. Unsupported layouts and shapes retain scalar matmul.
 - Do not route Cube through the existing SIMT `TensorCore`/`Wmma` lowering.
 
+**Implementation status:** the target-owned execution artifact and restricted 16x16x8 f32 AIC path are implemented and host-tested, including deterministic plan identity, post-pass validation, planned launch/render/cache handling, and decline coverage. The native reference and rectangular sentinel/replay/stress benchmarks are ready for CANNLab. Cube is opt-in with `SVOD_ASCEND_CUBE=1` and an exact target snapshot, including `SVOD_ASCEND_DRIVER_VERSION=25.5.0`; it is disabled by default. Hardware numerics, correctness, inspection and measurements are pending.
+
 ### Verification
 
 - Compare against scalar matmul and native Ascend C Cube references over aligned,

@@ -250,16 +250,19 @@ operations:
   `codegen/src/ascend/vector.rs`.
 - Shared devectorization scalarizes shaped operations, while
   `codegen/src/ascend/types.rs:48` rejects vector values and LOCAL storage.
-- Matmul is lowered through the generic scalar reduction path before a final
-  Ascend matcher could recognize `REDUCE(ADD, MUL)`.
+- Eligible static, aligned, row-major 2-D f32 GEMMs are claimed before generic
+  reduction lowering and use the restricted AIC Cube path in
+  `codegen/src/ascend/cube.rs` when explicitly enabled on the validated target.
+  Other matmuls retain the generic scalar path.
 - Generic `LOCAL` means SIMT workgroup-shared memory and activates matching
   barrier inference. It must not be treated as synonymous with block-private UB.
 - The existing direct fatbin loader, managed argument handles, prepared-plan
   execution, and ACL stream remain suitable for optimized kernels.
 
-The missing component is therefore not a vendor operator library. It is an
-Ascend-specific physical planning and lowering layer that describes blocks,
-tiles, address spaces, layouts, DMA, instructions, events and workspaces.
+The restricted Cube implementation uses the direct compiler/runtime route and a
+target-owned execution artifact for its AIC launch and physical choices. Its
+CANN source has host-side tests, but hardware numerics, synchronization and
+performance are not yet validated.
 
 ## Reusable Prior Art
 

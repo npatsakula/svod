@@ -1,13 +1,10 @@
-//! Ascend 910B benchmarks for the vector-kernel performance work: f32
-//! elementwise add, f32 sum reduction and f32 square matmul, each at small and
-//! large shapes.
+//! Ascend 910B benchmarks for f32 elementwise add, sum reduction and matmul.
 //!
-//! Which f32 addition kernel runs is selected by `SVOD_ASCEND_VECTOR`: unset
-//! (the default) takes the vector physical-plan path; `SVOD_ASCEND_VECTOR=0`
-//! keeps the old one-block scalar kernel and is the BEFORE baseline. Sum and
-//! matmul have no vector plan at this stage and run their scalar kernels in
-//! both modes. Each case's header prints the effective setting and the plan
-//! identity the generated source carries (`svod-ascend-plan:` lines).
+//! `SVOD_ASCEND_VECTOR=0` selects the scalar addition baseline.
+//! `SVOD_ASCEND_CUBE=1` opts eligible aligned f32 GEMMs into the AIC Cube
+//! planner; the default is the generic matmul baseline. Production validation
+//! also requires the matching `SVOD_ASCEND_DRIVER_VERSION` snapshot. Each case's
+//! header prints the plan identity embedded in the generated source.
 //!
 //! Measure the two modes in identical fresh processes (same shapes, filter
 //! and object-cache state) and read absolute values: Criterion's change lines
@@ -47,12 +44,13 @@
 //! Run with `SVOD_DEVICE=ASCEND:0 cargo bench -p svod-tensor --bench ascend`.
 //! On any other device the bench is skipped without failing. Element counts and
 //! matmul sizes come from `ASCEND_BENCH_ADD`, `ASCEND_BENCH_SUM` and
-//! `ASCEND_BENCH_MATMUL` (comma-separated; `NAME=` drops the operation, since
-//! every case is prepared and validated regardless of the Criterion filter).
+//! `ASCEND_BENCH_MATMUL` (comma-separated `N` or `MxNxK`; `NAME=` drops the
+//! operation, since every case is prepared and validated regardless of filter).
 //! The single-block scalar kernels make the large shapes slow, so filter
 //! (`-- 'ascend_add/execute'`) as needed; every timed variant runs at least
 //! `SAMPLES` iterations.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use criterion::measurement::WallTime;
@@ -63,6 +61,9 @@ use svod_tensor::{PrepareConfig, Tensor, error::Result};
 
 const SAMPLES: usize = 10;
 const F32_BYTES: u64 = size_of::<f32>() as u64;
+
+type Reference = Arc<dyn Fn(&[Vec<f32>]) -> Vec<f64> + Send + Sync>;
+type ErrorScale = Arc<dyn Fn(&[Vec<f32>]) -> f64 + Send + Sync>;
 
 /// One benchmark case: realized device inputs, how to build the lazy output,
 /// and what a single iteration moves.
@@ -75,9 +76,10 @@ struct Case {
     gm_bytes: u64,
     flops: u64,
     build: fn(&[Tensor]) -> Result<Tensor>,
-    expected: fn(&[Vec<f32>]) -> Vec<f64>,
+    expected: Reference,
     /// Magnitude the f32 accumulation error of one output scales with.
-    scale: fn(&[Vec<f32>]) -> f64,
+    scale: ErrorScale,
+    cube_eligible: bool,
 }
 
 impl Case {
@@ -114,6 +116,8 @@ impl Case {
     fn check(&self, plan: &ExecutionPlan, data: &[Vec<f32>]) {
         let mut got = vec![0.0f32; self.output_numel];
         plan.output_buffer().expect("output buffer").copyout_prefix(as_bytes_mut(&mut got)).expect("readback");
+        let sentinels = got.iter().filter(|value| value.to_bits() == 0xcdcd_cdcd).count();
+        assert_eq!(sentinels, 0, "ascend {} {}: output contains unwritten sentinel elements", self.op, self.label);
         let expected = (self.expected)(data);
         let tolerance = 1e-3 * (self.scale)(data) + 1e-6;
         for (index, (got, want)) in got.iter().zip(&expected).enumerate() {
@@ -170,6 +174,25 @@ fn sizes(name: &str, default: &[usize]) -> Vec<usize> {
     }
 }
 
+fn matmul_sizes(name: &str, default: &[[usize; 3]]) -> Vec<[usize; 3]> {
+    let Ok(list) = std::env::var(name) else { return default.to_vec() };
+    list.split(',')
+        .filter(|shape| !shape.trim().is_empty())
+        .map(|shape| {
+            let shape = shape.trim();
+            let dims = shape
+                .split(['x', 'X', '*'])
+                .map(|dim| dim.parse::<usize>().expect("matmul dimension"))
+                .collect::<Vec<_>>();
+            match dims.as_slice() {
+                [n] => [*n, *n, *n],
+                [m, n, k] => [*m, *n, *k],
+                _ => panic!("matmul shape must be N or MxNxK, got {shape}"),
+            }
+        })
+        .collect()
+}
+
 fn add_case(n: usize) -> Case {
     let data = vec![values(n, 0.01), values(n, 0.013)];
     let inputs: Vec<Tensor> = data.iter().map(Tensor::from_slice).collect();
@@ -182,8 +205,9 @@ fn add_case(n: usize) -> Case {
         gm_bytes: 3 * n as u64 * F32_BYTES,
         flops: 0,
         build: |inputs| &inputs[0] + &inputs[1],
-        expected: |data| data[0].iter().zip(&data[1]).map(|(a, b)| *a as f64 + *b as f64).collect(),
-        scale: unit,
+        expected: Arc::new(|data| data[0].iter().zip(&data[1]).map(|(a, b)| *a as f64 + *b as f64).collect()),
+        scale: Arc::new(unit),
+        cube_eligible: false,
     }
     .realized()
 }
@@ -200,35 +224,40 @@ fn sum_case(n: usize) -> Case {
         gm_bytes: n as u64 * F32_BYTES,
         flops: 0,
         build: |inputs| inputs[0].sum(()),
-        expected: |data| vec![data[0].iter().map(|x| *x as f64).sum()],
-        scale: abs_sum,
+        expected: Arc::new(|data| vec![data[0].iter().map(|x| *x as f64).sum()]),
+        scale: Arc::new(abs_sum),
+        cube_eligible: false,
     }
     .realized()
 }
 
-fn matmul_case(n: usize) -> Case {
-    let side = n as isize;
-    let data = vec![values(n * n, 0.01), values(n * n, 0.013)];
-    let inputs: Vec<Tensor> =
-        data.iter().map(|values| Tensor::from_slice(values).try_reshape([side, side]).expect("reshape")).collect();
-    let reference = |data: &[Vec<f32>]| {
+fn matmul_case([m, n, k]: [usize; 3]) -> Case {
+    let data = vec![values(m * k, 0.01), values(k * n, 0.013)];
+    let inputs: Vec<Tensor> = data
+        .iter()
+        .zip([(m, k), (k, n)])
+        .map(|(values, (rows, cols))| {
+            Tensor::from_slice(values).try_reshape([rows as isize, cols as isize]).expect("reshape")
+        })
+        .collect();
+    let reference = move |data: &[Vec<f32>]| {
         let (a, b) = (&data[0], &data[1]);
-        let n = (a.len() as f64).sqrt() as usize;
-        (0..n)
-            .flat_map(|i| (0..n).map(move |j| (0..n).map(|k| a[i * n + k] as f64 * b[k * n + j] as f64).sum()))
+        (0..m)
+            .flat_map(|i| (0..n).map(move |j| (0..k).map(|l| a[i * k + l] as f64 * b[l * n + j] as f64).sum()))
             .collect::<Vec<f64>>()
     };
     Case {
         op: "matmul",
-        label: format!("{n}x{n}x{n}"),
+        label: format!("{m}x{n}x{k}"),
         data,
         inputs,
-        output_numel: n * n,
-        gm_bytes: 3 * n as u64 * n as u64 * F32_BYTES,
-        flops: 2 * n as u64 * n as u64 * n as u64,
+        output_numel: m * n,
+        gm_bytes: (m * k + k * n + m * n) as u64 * F32_BYTES,
+        flops: 2 * m as u64 * n as u64 * k as u64,
         build: |inputs| inputs[0].matmul(&inputs[1]),
-        expected: reference,
-        scale: |data| (data[0].len() as f64).sqrt() * 0.25,
+        expected: Arc::new(reference),
+        scale: Arc::new(move |_| k as f64 * 0.25),
+        cube_eligible: m % 16 == 0 && n % 16 == 0 && (k == 1 || k % 8 == 0),
     }
     .realized()
 }
@@ -274,6 +303,19 @@ fn vector_mode() -> String {
     format!("SVOD_ASCEND_VECTOR={setting:?} -> {path}")
 }
 
+fn fill_sentinel(plan: &mut ExecutionPlan, output_numel: usize) {
+    let index = plan.output_buffer_idx().expect("output index");
+    let bytes = vec![0xcdu8; output_numel * F32_BYTES as usize];
+    plan.buffer_at_mut(index).expect("output buffer").copyin_at(0, &bytes).expect("sentinel output");
+}
+
+fn cube_enabled() -> bool {
+    std::env::var("SVOD_ASCEND_CUBE").is_ok_and(|value| {
+        let value = value.trim();
+        value == "1" || value.eq_ignore_ascii_case("true")
+    })
+}
+
 /// Prepare the plan, validate both replays, and print the one-time costs.
 fn prepare<'a>(case: &'a Case, config: &PrepareConfig) -> Prepared<'a> {
     let started = Instant::now();
@@ -281,6 +323,7 @@ fn prepare<'a>(case: &'a Case, config: &PrepareConfig) -> Prepared<'a> {
     let first_prepare = started.elapsed();
     let indices = case.input_indices(&plan);
 
+    fill_sentinel(&mut plan, case.output_numel);
     let started = Instant::now();
     execute_synced(&plan);
     let first_execute = started.elapsed();
@@ -289,8 +332,23 @@ fn prepare<'a>(case: &'a Case, config: &PrepareConfig) -> Prepared<'a> {
     let changed: Vec<Vec<f32>> =
         case.data.iter().enumerate().map(|(i, data)| values(data.len(), 0.02 + i as f32 * 0.001)).collect();
     upload(&mut plan, &indices, &changed);
+    fill_sentinel(&mut plan, case.output_numel);
     execute_synced(&plan);
     case.check(&plan, &changed);
+
+    if case.cube_eligible {
+        let used_cube = plan.kernels().any(|kernel| kernel.code.contains("__cube__"));
+        assert_eq!(used_cube, cube_enabled(), "ascend matmul {}: unexpected physical path", case.label);
+        if used_cube {
+            for iteration in 0..8 {
+                let data = if iteration % 2 == 0 { &case.data } else { &changed };
+                upload(&mut plan, &indices, data);
+                fill_sentinel(&mut plan, case.output_numel);
+                execute_synced(&plan);
+                case.check(&plan, data);
+            }
+        }
+    }
     upload(&mut plan, &indices, &case.data);
 
     eprintln!(
@@ -383,7 +441,7 @@ fn configure(group: &mut BenchmarkGroup<'_, WallTime>) {
     group.sample_size(SAMPLES).warm_up_time(Duration::from_secs(1)).measurement_time(Duration::from_secs(2));
 }
 
-fn bench_op(c: &mut Criterion, op: &'static str, sizes: Vec<usize>, make: fn(usize) -> Case, config: &PrepareConfig) {
+fn bench_op<T: Copy>(c: &mut Criterion, op: &'static str, sizes: Vec<T>, make: fn(T) -> Case, config: &PrepareConfig) {
     let cases: Vec<Case> = sizes.into_iter().map(make).collect();
     let mut prepared: Vec<Prepared<'_>> = cases.iter().map(|case| prepare(case, config)).collect();
 
@@ -418,7 +476,7 @@ fn bench_ascend(c: &mut Criterion) {
         eprintln!("ascend bench: skipped, SVOD_DEVICE does not select ASCEND");
         return;
     }
-    eprintln!("ascend bench: {}", vector_mode());
+    eprintln!("ascend bench: {}; SVOD_ASCEND_CUBE enabled={}", vector_mode(), cube_enabled());
     let config = PrepareConfig::from_env();
     // 1Ki elements (4 KiB) is dispatch-bound; 1Mi (4 MiB) is one Ascend staging
     // chunk per copy; 4Mi (16 MiB per tensor) is the large end a vector kernel
@@ -426,7 +484,16 @@ fn bench_ascend(c: &mut Criterion) {
     let element_sizes = [1 << 10, 1 << 16, 1 << 20, 1 << 22];
     bench_op(c, "add", sizes("ASCEND_BENCH_ADD", &element_sizes), add_case, &config);
     bench_op(c, "sum", sizes("ASCEND_BENCH_SUM", &element_sizes), sum_case, &config);
-    bench_op(c, "matmul", sizes("ASCEND_BENCH_MATMUL", &[64, 128, 256]), matmul_case, &config);
+    bench_op(
+        c,
+        "matmul",
+        matmul_sizes(
+            "ASCEND_BENCH_MATMUL",
+            &[[64, 64, 64], [128, 128, 128], [256, 256, 256], [32, 48, 16], [16, 16, 1]],
+        ),
+        matmul_case,
+        &config,
+    );
 }
 
 criterion_group!(benches, bench_ascend);
