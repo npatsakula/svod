@@ -260,9 +260,14 @@ operations:
   execution, and ACL stream remain suitable for optimized kernels.
 
 The restricted Cube implementation uses the direct compiler/runtime route and a
-target-owned execution artifact for its AIC launch and physical choices. Its
-CANN source has host-side tests, but hardware numerics, synchronization and
-performance are not yet validated.
+target-owned execution artifact for its AIC launch and physical choices. The
+conservative shared kernel has passed changed-input, sentinel and bit-exact
+stress validation on this 910B3 for `16x16x1`, `16x16x8`, `32x48x16` and
+`64x64x64`. This does not validate other shapes or general matmul support.
+Narrower synchronization experiments and their timings are recorded in
+[ascend_performance_plan.md](ascend_performance_plan.md); the full drains remain
+because the correct narrower barriers did not show a repeatable across-shape
+win, and an explicit `MTE2_MTE1` event hung during stress replay.
 
 ## Reusable Prior Art
 

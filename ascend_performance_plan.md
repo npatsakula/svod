@@ -320,7 +320,54 @@ runtime fallback.
   matcher. Unsupported layouts and shapes retain scalar matmul.
 - Do not route Cube through the existing SIMT `TensorCore`/`Wmma` lowering.
 
-**Implementation status:** the target-owned execution artifact and restricted 16x16x8 f32 AIC path are implemented and host-tested, including deterministic plan identity, post-pass validation, planned launch/render/cache handling, and decline coverage. The native reference and rectangular sentinel/replay/stress benchmarks are ready for CANNLab. Cube is opt-in with `SVOD_ASCEND_CUBE=1` and an exact target snapshot, including `SVOD_ASCEND_DRIVER_VERSION=25.5.0`; it is disabled by default. Hardware numerics, correctness, inspection and measurements are pending.
+**Implementation status:** the target-owned execution artifact and restricted
+16x16x8 f32 AIC path are implemented and host-tested, including deterministic
+plan identity, post-pass validation, planned launch/render/cache handling, and
+decline coverage. The generated and native harnesses share
+`codegen/src/ascend/cube_kernel.cpp`. Cube is opt-in with `SVOD_ASCEND_CUBE=1`
+and an exact target snapshot, including `SVOD_ASCEND_DRIVER_VERSION=25.5.0`; it
+is disabled by default. Hardware correctness and launch-plus-synchronization
+measurements are now established for the restricted shapes below; this is not
+general matmul support or a peak-performance claim.
+
+### Validated Cube Baseline and Synchronization Experiments
+
+On the Ascend 910B3 (`dav-2201`, CANN 9.1.0, driver 25.5.0), the conservative
+shared-kernel baseline passed host-reference checks for two changed input sets,
+wrote every sentinel-filled output, and produced zero differences across 20
+bit-exact stress replays for `16x16x1`, `16x16x8`, `32x48x16`, and `64x64x64`.
+These measurements use checkout base `bfc307e7` plus the intentional
+working-tree Cube implementation. Each timing run used five warm-ups and 200
+launch-plus-synchronization iterations; readback and input copies are excluded.
+
+Three post-`CopyIn`/post-`Fixpipe` schedules were compared. The table lists the
+median launch-plus-synchronization time from each of three independent runs, in
+microseconds.
+
+| Post-CopyIn / post-Fixpipe | 16x16x1 | 16x16x8 | 32x48x16 | 64x64x64 |
+|---|---:|---:|---:|---:|
+| `PIPE_ALL` / `PIPE_ALL` | 13.3, 16.2, 13.6 | 13.4, 19.3, 10.8 | 18.4, 22.9, 14.5 | 23.3, 22.8, 23.2 |
+| `PIPE_MTE2` / `PIPE_ALL` | 18.9, 13.7, 13.9 | 20.0, 13.8, 13.9 | 24.6, 20.2, 21.6 | 24.4, 22.3, 23.9 |
+| `PIPE_ALL` / `PIPE_FIX` | 13.4, 21.5, 17.3 | 13.7, 21.0, 13.7 | 17.5, 15.7, 18.3 | 23.1, 21.9, 22.5 |
+
+Both single-pipeline barrier variants passed the same native correctness and
+stress checks in their initial run and all three timing runs. Neither
+demonstrated a repeatable across-shape win: the MTE2-only drain was generally
+slower, while the FIX-only drain regressed the small shapes and improved only
+the larger-shape medians. Both were reverted and the conservative full drains
+remain in the implementation.
+
+The requested explicit `MTE2_MTE1` event after `CopyIn` was also tested. On an
+isolated `16x16x1` run it reported zero mismatches and sentinels for both input
+sets, then hung during stress replay and was terminated by a 30-second timeout;
+no stress result was produced. The earlier all-shape invocation also hung.
+Restoring `PIPE_ALL` immediately passed the same isolated shape and then the
+complete suite. This event variant is rejected, not treated as correct.
+
+Because no narrower schedule passed native validation **and** demonstrated a
+repeatable performance win, no experimental variant advanced to generated-Svod
+replay. Double buffering was not started. Generated-Svod replay therefore
+remains required before accepting any future native synchronization winner.
 
 ### Verification
 
