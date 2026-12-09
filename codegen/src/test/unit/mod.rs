@@ -1,4 +1,5 @@
 pub mod ascend;
+pub mod ascend_cube;
 pub mod ascend_plan;
 pub mod c;
 pub mod llvm;

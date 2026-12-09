@@ -15,7 +15,10 @@ fn cache_identity_covers_the_soc_toolchain_flags_and_fatbin_abi() {
     assert!(identity.object_format.contains("fatbin"));
 
     let stale = crate::object_cache::CompilerIdentity {
-        abi: identity.abi.replace("physical-plan-v1", "physical-plan-v0"),
+        abi: identity.abi.replace(
+            &format!("physical-plan-v{}", svod_codegen::ascend::plan::PHYSICAL_PLAN_VERSION),
+            "physical-plan-v0",
+        ),
         ..identity.clone()
     };
     assert_ne!(identity.cache_key(), stale.cache_key(), "a fatbin of another physical-plan contract is never reused");

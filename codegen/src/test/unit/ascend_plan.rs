@@ -134,8 +134,10 @@ fn tiling_spreads_a_constant_length_over_at_most_one_wave(n: u64, tile: u32, blo
     assert_eq!(
         plan.identity(),
         format!(
-            "vector-add-v1;engine=vector;loop={:?};blocks={blocks};tile={tile};length=const;ub={};sync=tque-single;tail=scalar-mte3s",
-            plan.tile_loop, plan.ub_bytes
+            "vector-add-v{};engine=vector;loop={:?};blocks={blocks};tile={tile};length=const;ub={};sync=tque-single;tail=scalar-mte3s",
+            plan::PHYSICAL_PLAN_VERSION,
+            plan.tile_loop,
+            plan.ub_bytes
         )
     );
 }
@@ -405,11 +407,15 @@ fn spec_blocks(sink: &Arc<UOp>) -> i64 {
 #[test]
 fn vector_source_orders_copy_compute_copy_out_and_the_scalar_tail() {
     let code = source(&f32_add(length(1003)));
+    let identity = format!(
+        "// svod-ascend-plan: vector-add-v{};engine=vector;loop=Single;blocks=8;tile=128;length=const;ub=1536;sync=tque-single;tail=scalar-mte3s",
+        plan::PHYSICAL_PLAN_VERSION
+    );
     ordered(
         &code,
         &[
             "AscendC::GetBlockIdx()",
-            "// svod-ascend-plan: vector-add-v1;engine=vector;loop=Single;blocks=8;tile=128;length=const;ub=1536;sync=tque-single;tail=scalar-mte3s",
+            identity.as_str(),
             "pipe.InitBuffer(in_queue_lhs, 1, 512)",
             "pipe.InitBuffer(out_queue, 1, 512)",
             "int32_t gidx0 = (int32_t)block_idx",

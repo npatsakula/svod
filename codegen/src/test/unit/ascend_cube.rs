@@ -1,0 +1,483 @@
+//! Restricted Ascend Cube planner, physical IR, launch, identity, and source tests.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use svod_dtype::{DType, DeviceSpec};
+use svod_ir::ops;
+use svod_ir::{AxisId, AxisType, ConstValue, Op, ReduceOp, UOp, UOpKey};
+
+use crate::ascend::cube::{
+    CUBE_F32_C0, CubeBlockMapping, CubeDecline, CubeLayout, CubePlanDecision, CubeSyncStep, CubeTarget, plan_kernel,
+    plan_kernel_detailed,
+};
+
+fn target() -> CubeTarget {
+    CubeTarget::ascend_910b3()
+}
+
+fn param(slot: usize, elements: usize, dtype: DType) -> Arc<UOp> {
+    UOp::param(slot, elements, dtype, Some(DeviceSpec::Ascend { device_id: 0 }))
+}
+
+fn element(buffer: Arc<UOp>, index: Arc<UOp>) -> Arc<UOp> {
+    UOp::index().buffer(buffer).indices(vec![index]).call().unwrap()
+}
+
+fn load(buffer: Arc<UOp>, index: Arc<UOp>) -> Arc<UOp> {
+    UOp::load().index(element(buffer, index)).call()
+}
+
+fn range(end: i64, axis: usize, kind: AxisType) -> Arc<UOp> {
+    let dtype = if end > i32::MAX as i64 || end < i32::MIN as i64 { DType::Int64 } else { DType::Int32 };
+    UOp::range_axis_dtype(UOp::const_(dtype.clone(), ConstValue::Int(end)), AxisId::Renumbered(axis), kind, dtype)
+}
+
+fn cast_index(value: Arc<UOp>) -> Arc<UOp> {
+    value.cast(DType::Int32)
+}
+
+fn plus(lhs: Arc<UOp>, rhs: Arc<UOp>) -> Arc<UOp> {
+    lhs.try_add(&rhs).unwrap()
+}
+
+fn times(lhs: Arc<UOp>, rhs: i64) -> Arc<UOp> {
+    lhs.try_mul(&UOp::const_(DType::Int32, ConstValue::Int(rhs))).unwrap()
+}
+
+fn row_major(m: &Arc<UOp>, n: &Arc<UOp>, n_size: i64) -> Arc<UOp> {
+    plus(times(cast_index(m.clone()), n_size), cast_index(n.clone()))
+}
+
+fn gemm_with(m: i64, n: i64, k: i64, dtype: DType, base: usize) -> Arc<UOp> {
+    let (m_range, n_range, k_range) =
+        (range(m, base, AxisType::Global), range(n, base + 1, AxisType::Global), range(k, base + 2, AxisType::Reduce));
+    let a_index = plus(times(cast_index(m_range.clone()), k), cast_index(k_range.clone()));
+    let b_index = plus(times(cast_index(k_range.clone()), n), cast_index(n_range.clone()));
+    let a = load(param(1, (m * k) as usize, dtype.clone()), a_index);
+    let b = load(param(2, (k * n) as usize, dtype.clone()), b_index);
+    let product = a.try_mul(&b).unwrap();
+    let reduce = product.reduce(vec![k_range].into(), ReduceOp::Add);
+    let output_index = row_major(&m_range, &n_range, n);
+    let store = element(param(0, (m * n) as usize, dtype), output_index).store(reduce);
+    UOp::sink(vec![store.end(vec![m_range, n_range].into())])
+}
+
+fn gemm(m: i64, n: i64, k: i64) -> Arc<UOp> {
+    gemm_with(m, n, k, DType::Float32, 0)
+}
+
+fn claim(sink: &Arc<UOp>) -> crate::ascend::cube::CubeClaim {
+    let decision = plan_kernel_detailed(sink, &target());
+    let CubePlanDecision::Claimed(claim) = decision else {
+        panic!("expected Cube claim, got {decision:?} for {}", sink.tree())
+    };
+    claim
+}
+
+fn declined(sink: &Arc<UOp>, expected: CubeDecline) {
+    assert_eq!(plan_kernel_detailed(sink, &target()), CubePlanDecision::Declined(expected), "{}", sink.tree());
+    assert!(plan_kernel(sink, &target()).unwrap().is_none());
+}
+
+fn optimize_claimed(sink: &Arc<UOp>) -> Arc<UOp> {
+    let renderer = crate::ascend::AscendRenderer::new().with_vector(false);
+    let optimizer = svod_schedule::OptimizerRenderer::ascend_910b().with_codegen_renderer(&renderer);
+    svod_schedule::apply_post_optimization_with_renderer(sink.clone(), &optimizer).expect("Cube claimed post passes")
+}
+
+fn replace_node(root: &Arc<UOp>, old: &Arc<UOp>, new: Arc<UOp>) -> Arc<UOp> {
+    let map = HashMap::from([(UOpKey(old.clone()), new)]);
+    root.substitute(&map)
+}
+
+#[test_case::test_case(16, 16, 1, 1; "single tile k1")]
+#[test_case::test_case(16, 16, 8, 1; "single tile k8")]
+#[test_case::test_case(16, 16, 16, 1; "single tile k16")]
+#[test_case::test_case(32, 48, 32, 6; "rectangular multiple k tiles")]
+#[test_case::test_case(48, 32, 1, 6; "rectangular k1")]
+fn accepts_aligned_row_major_f32_gemm(m: i64, n: i64, k: i64, blocks: u32) {
+    let sink = gemm(m, n, k);
+    let original_hash = sink.content_hash;
+    let claim = claim(&sink);
+    assert_eq!(sink.content_hash, original_hash, "planning mutated the input");
+    let plan = claim.pending;
+    assert_eq!(plan.shape(), crate::ascend::cube::CubeShape { m: m as u32, n: n as u32, k: k as u32 });
+    assert_eq!(plan.tile(), crate::ascend::cube::CubeTile { m: 16, n: 16, k: 8 });
+    assert_eq!(plan.blocks(), blocks);
+    assert_eq!(plan.block_mapping, CubeBlockMapping::OneBlockPerOutputTileNFastest);
+    assert_eq!(plan.layouts().l0a, CubeLayout::Zz { c0: CUBE_F32_C0 });
+    assert_eq!(plan.layouts().l0b, CubeLayout::Zn { c0: CUBE_F32_C0 });
+    assert_eq!(plan.layouts().fixpipe, CubeLayout::Nz2Nd);
+    assert_eq!(plan.memory().pipeline_depth, 1);
+    assert!(!plan.memory().double_buffering);
+    assert_eq!(plan.memory().l1_a_offset, 0);
+    assert_eq!(plan.memory().l1_b_offset, 512);
+    assert!(!claim.sink.toposort().iter().any(|node| matches!(node.op(), Op::Reduce(..))));
+    assert_eq!(plan.physical().len(), 5);
+    plan.validate_post(&claim.sink).expect("claimed physical invariants");
+    let launch = plan.launch_for_post(&claim.sink).unwrap();
+    assert_eq!(launch.blocks(), blocks);
+    assert_eq!(launch.local_size, None);
+    for value in &launch.global_size {
+        assert!(claim.sink.toposort().iter().any(|node| Arc::ptr_eq(node, value)));
+    }
+    assert!(!claim.sink.toposort().iter().any(|node| matches!(node.op(), Op::Special(..))));
+}
+
+#[test]
+fn contract_entry_claims_and_deterministically_replans() {
+    let first = gemm(32, 48, 32);
+    let second = gemm(32, 48, 32);
+    let a = plan_kernel(&first, &target()).unwrap().unwrap();
+    let b = plan_kernel(&second, &target()).unwrap().unwrap();
+    assert_eq!(a.pending.choices_encoding(), b.pending.choices_encoding());
+    assert_eq!(a.pending.identity_encoding(&a.sink).unwrap(), b.pending.identity_encoding(&b.sink).unwrap());
+    assert_eq!(a.pending.emit_source(&a.sink, "gemm").unwrap(), b.pending.emit_source(&b.sink, "gemm").unwrap());
+    assert_eq!(
+        svod_ir::PhysicalPlan::identity(&*a.pending).choices,
+        svod_ir::StageDigest::sha256(&a.pending.choices_encoding())
+    );
+    let artifact_a = a.pending.finalize_execution(a.sink.clone()).unwrap();
+    let artifact_b = b.pending.finalize_execution(b.sink.clone()).unwrap();
+    assert_eq!(artifact_a.identity, artifact_b.identity);
+}
+
+#[test]
+fn source_emits_exact_synchronous_aic_dataflow() {
+    let claim = claim(&gemm(32, 48, 32));
+    let code = claim.pending.emit_source(&claim.sink, "cube_gemm").unwrap();
+    for needle in [
+        "extern \"C\" __global__ __cube__ void cube_gemm(GM_ADDR data0, GM_ADDR data1, GM_ADDR data2)",
+        "KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);",
+        "gm_a.SetGlobalBuffer((__gm__ float*)data1, (uint64_t)M * K);",
+        "gm_b.SetGlobalBuffer((__gm__ float*)data2, (uint64_t)K * N);",
+        "gm_c.SetGlobalBuffer((__gm__ float*)data0, (uint64_t)M * N);",
+        "constexpr uint32_t M = 32, N = 48, K = 32;",
+        "constexpr uint32_t BLOCKS = 6, TILES_N = N / 16;",
+        "AscendC::GetBlockIdx()",
+        "LocalMemAllocator<AscendC::Hardware::L1>",
+        "LocalMemAllocator<AscendC::Hardware::L0A>",
+        "LocalMemAllocator<AscendC::Hardware::L0B>",
+        "LocalMemAllocator<AscendC::Hardware::L0C>",
+        "for (uint32_t k0 = 0; k0 < K; k0 += 8)",
+        "AscendC::DataCopy(a1, gm_a[m0 * K + k0], AscendC::Nd2NzParams{1, 16, k1, 0, K, 16, 1, 0});",
+        "AscendC::DataCopy(b1, gm_b[(uint64_t)k0 * N + n0], AscendC::Nd2NzParams{1, k1, 16, 0, N, k1, 1, 0});",
+        "SetFlag<AscendC::HardEvent::MTE2_MTE1>",
+        "WaitFlag<AscendC::HardEvent::MTE2_MTE1>",
+        "AscendC::LoadData(a2, a1, AscendC::LoadData2DParams{0, 1, 1, 0, 0, false, 0});",
+        "AscendC::LoadData(b2, b1, AscendC::LoadData2DParams{0, 1, 1, 0, 0, true, 0});",
+        "SetFlag<AscendC::HardEvent::MTE1_M>",
+        "WaitFlag<AscendC::HardEvent::MTE1_M>",
+        "AscendC::Mmad(c0, a2, b2, AscendC::MmadParams{16, 16, k1, 0, false, k0 == 0});",
+        "SetFlag<AscendC::HardEvent::M_MTE1>",
+        "WaitFlag<AscendC::HardEvent::M_MTE1>",
+        "SetFlag<AscendC::HardEvent::MTE1_MTE2>",
+        "WaitFlag<AscendC::HardEvent::MTE1_MTE2>",
+        "SetFlag<AscendC::HardEvent::M_FIX>",
+        "WaitFlag<AscendC::HardEvent::M_FIX>",
+        "fixpipe.nSize = 16;",
+        "fixpipe.mSize = 16;",
+        "fixpipe.srcStride = 16;",
+        "fixpipe.dstStride = N;",
+        "fixpipe.quantPre = AscendC::QuantMode_t::NoQuant;",
+        "fixpipe.unitFlag = 0;",
+        "fixpipe.ndNum = 1;",
+        "fixpipe.srcNdStride = 0;",
+        "fixpipe.dstNdStride = 0;",
+        "AscendC::Fixpipe(gm_c[m0 * N + n0], c0, fixpipe);",
+        "AscendC::PipeBarrier<PIPE_ALL>();",
+    ] {
+        assert!(code.contains(needle), "missing {needle:?}:\n{code}");
+    }
+    let mut rest = code.as_str();
+    for ordered in [
+        "DataCopy(a1",
+        "DataCopy(b1",
+        "WaitFlag<AscendC::HardEvent::MTE2_MTE1>",
+        "LoadData(a2",
+        "WaitFlag<AscendC::HardEvent::MTE1_M>",
+        "Mmad(c0",
+        "WaitFlag<AscendC::HardEvent::M_MTE1>",
+        "WaitFlag<AscendC::HardEvent::MTE1_MTE2>",
+        "Fixpipe(",
+        "PipeBarrier<PIPE_ALL>()",
+    ] {
+        let at = rest.find(ordered).unwrap_or_else(|| panic!("missing ordered {ordered}:\n{code}"));
+        rest = &rest[at + ordered.len()..];
+    }
+    assert_eq!(code.matches("FetchEventID(").count(), 5);
+    assert_eq!(code.matches("ReleaseEventID<").count(), 5);
+    assert_eq!(code.matches("AscendC::Mmad(").count(), 1);
+    assert_eq!(code.matches("AscendC::Fixpipe(").count(), 1);
+    assert_eq!(code.matches("Alloc<").count(), 5);
+    assert_eq!(code.matches('{').count(), code.matches('}').count(), "{code}");
+    for forbidden in [
+        "__vector__",
+        "GetBlockNum",
+        "gidx0",
+        "VECIN",
+        "TQue",
+        "DataCopyPad",
+        "SyncAll",
+        "AtomicAdd",
+        "SetHF32Mode",
+        "aclnn",
+        "aclrtLaunch",
+        "WMMA",
+        "Op::Matmul",
+        "half",
+    ] {
+        assert!(!code.contains(forbidden), "unexpected {forbidden}:\n{code}");
+    }
+    assert!(claim.pending.emit_source(&claim.sink, "bad-name").is_err());
+}
+
+#[test]
+fn k1_source_keeps_valid_region_short_and_initializes_once() {
+    let claim = claim(&gemm(16, 16, 1));
+    let code = claim.pending.emit_source(&claim.sink, "gemm_k1").unwrap();
+    assert!(code.contains("constexpr uint32_t M = 16, N = 16, K = 1;"), "{code}");
+    assert!(code.contains("Nd2NzParams{1, 16, k1, 0, K, 16, 1, 0}"), "{code}");
+    assert!(code.contains("MmadParams{16, 16, k1, 0, false, k0 == 0}"), "{code}");
+}
+
+#[test]
+fn all_preclaim_decline_classes_preserve_the_input() {
+    let no_reduce = UOp::sink(vec![param(0, 1, DType::Float32)]);
+    declined(&no_reduce, CubeDecline::NoCandidate);
+
+    let (m, n, k) = (range(16, 0, AxisType::Global), range(16, 1, AxisType::Global), range(16, 2, AxisType::Reduce));
+    let a = load(param(1, 256, DType::Float32), plus(times(cast_index(m.clone()), 16), cast_index(k.clone())));
+    let b = load(param(2, 256, DType::Float32), plus(times(cast_index(k.clone()), 16), cast_index(n.clone())));
+    let reduce = a.try_mul(&b).unwrap().reduce(vec![k].into(), ReduceOp::Add);
+    declined(&UOp::sink(vec![reduce, m, n]), CubeDecline::NotSingleStoredGemm);
+
+    declined(&gemm_with(16, 16, 16, DType::Float16, 0), CubeDecline::UnsupportedDtype(DType::Float16));
+    declined(&gemm(16, 16, 0), CubeDecline::EmptyDimension);
+    declined(&gemm(17, 16, 16), CubeDecline::Tail);
+    declined(&gemm(16, 17, 16), CubeDecline::Tail);
+    declined(&gemm(16, 16, 17), CubeDecline::Tail);
+
+    let mut bad_target = target();
+    bad_target.cann = "9.1.1".into();
+    assert_eq!(
+        plan_kernel_detailed(&gemm(16, 16, 16), &bad_target),
+        CubePlanDecision::Declined(CubeDecline::TargetUnsupported)
+    );
+
+    let first = gemm_with(16, 16, 16, DType::Float32, 0);
+    let second = gemm_with(16, 16, 16, DType::Float32, 10);
+    let Op::Sink(ops::Sink { sources: first_sources, .. }) = first.op() else { unreachable!() };
+    let Op::Sink(ops::Sink { sources: second_sources, .. }) = second.op() else { unreachable!() };
+    let mut sources = first_sources.to_vec();
+    sources.extend(second_sources.to_vec());
+    declined(&UOp::sink(sources), CubeDecline::MultipleCandidates);
+
+    let mut with_special = gemm(16, 16, 16);
+    let special = UOp::special_dtype(UOp::const_(DType::Int32, ConstValue::Int(1)), "gidx0".into(), DType::Int32);
+    let Op::Sink(ops::Sink { sources, .. }) = with_special.op() else { unreachable!() };
+    let mut sources = sources.to_vec();
+    sources.push(special);
+    with_special = UOp::sink(sources);
+    declined(&with_special, CubeDecline::UnexpectedGraph);
+}
+
+#[test]
+fn post_add_dynamic_batch_layout_view_and_alias_decline() {
+    let (m, n, k) = (range(16, 0, AxisType::Global), range(16, 1, AxisType::Global), range(16, 2, AxisType::Reduce));
+    let a = load(param(1, 256, DType::Float32), plus(times(cast_index(m.clone()), 16), cast_index(k.clone())));
+    let b = load(param(2, 256, DType::Float32), plus(times(cast_index(k.clone()), 16), cast_index(n.clone())));
+    let reduce = a.try_mul(&b).unwrap().reduce(vec![k].into(), ReduceOp::Add);
+    let c = load(param(3, 256, DType::Float32), row_major(&m, &n, 16));
+    let post_add = reduce.try_add(&c).unwrap();
+    let store = element(param(0, 256, DType::Float32), row_major(&m, &n, 16)).store(post_add);
+    let post_add_sink = UOp::sink(vec![store.end(vec![m, n].into())]);
+    declined(&post_add_sink, CubeDecline::PostAdd);
+
+    let dynamic = UOp::variable("k".into(), 1, 64, DType::Int32);
+    let (m, n) = (range(16, 0, AxisType::Global), range(16, 1, AxisType::Global));
+    let k_range = UOp::range_axis_dtype(dynamic, AxisId::Renumbered(2), AxisType::Reduce, DType::Int32);
+    let a = load(param(1, 256, DType::Float32), plus(times(cast_index(m.clone()), 16), cast_index(k_range.clone())));
+    let b = load(param(2, 256, DType::Float32), plus(times(cast_index(k_range.clone()), 16), cast_index(n.clone())));
+    let reduce = a.try_mul(&b).unwrap().reduce(vec![k_range].into(), ReduceOp::Add);
+    let store = element(param(0, 256, DType::Float32), row_major(&m, &n, 16)).store(reduce);
+    let dynamic_sink = UOp::sink(vec![store.end(vec![m, n].into())]);
+    declined(&dynamic_sink, CubeDecline::DynamicDimension);
+
+    let (batch, m, n, k) = (
+        range(2, 0, AxisType::Global),
+        range(16, 1, AxisType::Global),
+        range(16, 2, AxisType::Global),
+        range(16, 3, AxisType::Reduce),
+    );
+    let a_index =
+        plus(times(cast_index(batch.clone()), 256), plus(times(cast_index(m.clone()), 16), cast_index(k.clone())));
+    let b_index =
+        plus(times(cast_index(batch.clone()), 256), plus(times(cast_index(k.clone()), 16), cast_index(n.clone())));
+    let c_index = plus(times(cast_index(batch.clone()), 256), row_major(&m, &n, 16));
+    let a = load(param(1, 512, DType::Float32), a_index);
+    let b = load(param(2, 512, DType::Float32), b_index);
+    let reduce = a.try_mul(&b).unwrap().reduce(vec![k].into(), ReduceOp::Add);
+    let store = element(param(0, 512, DType::Float32), c_index).store(reduce);
+    let batch_sink = UOp::sink(vec![store.end(vec![batch, m, n].into())]);
+    declined(&batch_sink, CubeDecline::BatchedOrSplitAxes);
+
+    let (m, n, k) = (range(16, 0, AxisType::Global), range(16, 1, AxisType::Global), range(16, 2, AxisType::Reduce));
+    let transposed_a = plus(times(cast_index(k.clone()), 16), cast_index(m.clone()));
+    let a = load(param(1, 256, DType::Float32), transposed_a);
+    let b = load(param(2, 256, DType::Float32), plus(times(cast_index(k.clone()), 16), cast_index(n.clone())));
+    let reduce = a.try_mul(&b).unwrap().reduce(vec![k.clone()].into(), ReduceOp::Add);
+    let store = element(param(0, 256, DType::Float32), row_major(&m, &n, 16)).store(reduce);
+    let layout_sink = UOp::sink(vec![store.end(vec![m.clone(), n.clone()].into())]);
+    declined(&layout_sink, CubeDecline::UnsupportedLayout("row-major-affine-address"));
+
+    let a_buffer = param(1, 260, DType::Float32).contiguous_slice(256, 4, DType::Float32);
+    let a = load(a_buffer, plus(times(cast_index(m.clone()), 16), cast_index(k.clone())));
+    let b = load(param(2, 256, DType::Float32), plus(times(cast_index(k.clone()), 16), cast_index(n.clone())));
+    let reduce = a.try_mul(&b).unwrap().reduce(vec![k].into(), ReduceOp::Add);
+    let store = element(param(0, 256, DType::Float32), row_major(&m, &n, 16)).store(reduce);
+    let view_sink = UOp::sink(vec![store.end(vec![m, n].into())]);
+    declined(&view_sink, CubeDecline::UnalignedBaseView);
+
+    let alias_sink = gemm_with_output(param(1, 256, DType::Float32));
+    let CubePlanDecision::Declined(reason) = plan_kernel_detailed(&alias_sink, &target()) else {
+        panic!("expected alias decline")
+    };
+    assert!(matches!(
+        reason,
+        CubeDecline::CandidateHazard(svod_schedule::optimizer::matmul::MatmulDeclineReason::CandidateHazard(_))
+    ));
+}
+
+fn gemm_with_output(output: Arc<UOp>) -> Arc<UOp> {
+    let (m, n, k) = (range(16, 0, AxisType::Global), range(16, 1, AxisType::Global), range(16, 2, AxisType::Reduce));
+    let a = load(param(1, 256, DType::Float32), plus(times(cast_index(m.clone()), 16), cast_index(k.clone())));
+    let b = load(param(2, 256, DType::Float32), plus(times(cast_index(k.clone()), 16), cast_index(n.clone())));
+    let reduce = a.try_mul(&b).unwrap().reduce(vec![k].into(), ReduceOp::Add);
+    let store = element(output, row_major(&m, &n, 16)).store(reduce);
+    UOp::sink(vec![store.end(vec![m, n].into())])
+}
+
+#[test]
+fn resource_limit_and_overflow_decline() {
+    declined(&gemm(2_147_483_648, 16, 16), CubeDecline::IndexOverflow);
+    declined(&gemm(4_294_967_296, 16, 16), CubeDecline::IndexOverflow);
+    declined(&gemm(65_536, 1024, 16), CubeDecline::TooManyBlocks);
+}
+
+#[test]
+fn material_choices_changes_identity_bytes() {
+    let sink = gemm(32, 48, 32);
+    let plan = claim(&sink).pending.as_ref().clone();
+    let baseline = plan.choices_encoding();
+    let other = claim(&gemm(48, 48, 32)).pending;
+    assert_ne!(baseline, other.choices_encoding());
+
+    let changed = |change: &dyn Fn(&mut crate::ascend::cube::CubePlan)| {
+        let mut changed = plan.clone();
+        change(&mut changed);
+        let bytes = changed.choices_encoding();
+        assert_ne!(baseline, bytes);
+        assert!(changed.validate_post(&plan.claimed().clone()).is_err(), "invalid edited plan passed post validation");
+    };
+    changed(&|plan| plan.target.cann = "9.1.1".into());
+    changed(&|plan| plan.tile.k = 16);
+    changed(&|plan| plan.blocks += 1);
+    changed(&|plan| plan.memory.l0a_offset = 128);
+    changed(&|plan| plan.sync.final_drain[0] = CubeSyncStep::PipeAll);
+    changed(&|plan| plan.numeric.hf32 = true);
+    changed(&|plan| plan.layouts.l0a = CubeLayout::Nz { c0: 16 });
+}
+
+#[test]
+fn claimed_sink_survives_real_post_and_emits_same_source() {
+    let claim = claim(&gemm(32, 48, 32));
+    let post = optimize_claimed(&claim.sink);
+    claim.pending.validate_post(&post).expect("real post changed Cube invariants");
+    let launch = claim.pending.launch_for_post(&post).unwrap();
+    assert_eq!(launch.blocks(), 6);
+    let before = claim.pending.emit_source(&claim.sink, "gemm").unwrap();
+    let after = claim.pending.emit_source(&post, "gemm").unwrap();
+    assert_eq!(before, after);
+    assert!(!post.toposort().iter().any(|node| matches!(node.op(), Op::Reduce(..))));
+    let artifact = claim.pending.finalize_execution(post.clone()).expect("finalize Cube artifact");
+    assert!(Arc::ptr_eq(&artifact.program, &post));
+    assert_eq!(artifact.launch.global_size[0].vmax(), &ConstValue::Int(6));
+    let recovered =
+        artifact.physical.as_any().downcast_ref::<crate::ascend::cube::CubePlan>().expect("Cube physical downcast");
+    assert_eq!(svod_ir::PhysicalPlan::identity(recovered), &artifact.identity);
+    assert_eq!(recovered.emit_source(&post, "gemm").unwrap(), after);
+}
+
+#[test]
+fn post_mutations_are_rejected_before_launch_or_source() {
+    let claim = claim(&gemm(32, 48, 32));
+    let first = claim.pending.physical()[0].clone();
+    let Op::Custom(ops::Custom { deps, code }) = first.op() else { unreachable!() };
+    let bad_launch = UOp::const_(DType::Int32, ConstValue::Int(99));
+    let bad_first = UOp::custom(
+        vec![bad_launch, deps[1].clone(), deps[2].clone(), deps[3].clone(), deps[4].clone()].into(),
+        code.clone(),
+        DType::Void,
+    );
+    let changed_launch = replace_node(&claim.sink, &first, bad_first);
+    assert!(claim.pending.launch_for_post(&changed_launch).is_err());
+    assert!(claim.pending.emit_source(&changed_launch, "gemm").is_err());
+
+    let fixpipe = claim.pending.physical()[4].clone();
+    let Op::Custom(ops::Custom { deps, code }) = fixpipe.op() else { unreachable!() };
+    let other_output = element(param(0, 32 * 48, DType::Float32), UOp::index_const(0));
+    let bad_fixpipe = UOp::custom(vec![deps[0].clone(), other_output].into(), code.clone(), DType::Void);
+    let changed_output = replace_node(&claim.sink, &fixpipe, bad_fixpipe);
+    assert!(claim.pending.validate_post(&changed_output).is_err());
+
+    let duplicate = UOp::custom(vec![fixpipe.clone()].into(), "svod.ascend.cube.v1:fixpipe".into(), DType::Void);
+    let Op::Sink(ops::Sink { sources, .. }) = claim.sink.op() else { unreachable!() };
+    let mut sources = sources.to_vec();
+    sources.push(duplicate);
+    let duplicated = UOp::sink(sources);
+    assert!(claim.pending.validate_post(&duplicated).is_err());
+
+    let one = UOp::index_const(1);
+    let value = UOp::const_(DType::Float32, ConstValue::Float(1.0));
+    let reduce = value.reduce(
+        vec![UOp::range_axis_dtype(one, AxisId::Renumbered(100), AxisType::Reduce, DType::Int32)].into(),
+        ReduceOp::Add,
+    );
+    let Op::Sink(ops::Sink { sources, .. }) = claim.sink.op() else { unreachable!() };
+    let mut sources = sources.to_vec();
+    sources.push(reduce);
+    let reintroduced = UOp::sink(sources);
+    assert!(claim.pending.validate_post(&reintroduced).is_err());
+}
+
+#[test]
+fn renderer_finalizes_and_renders_the_real_execution_artifact() {
+    use svod_device::device::Renderer as _;
+
+    let claimed = claim(&gemm(32, 48, 16));
+    let post = optimize_claimed(&claimed.sink);
+    let renderer = crate::ascend::AscendRenderer::new();
+    let plan = renderer.finalize_execution(post, claimed.pending).expect("finalize Cube execution");
+    let program = crate::program_pipeline::program_from_plan(&plan, &renderer).expect("planned PROGRAM");
+    let (_program, spec) = crate::program_pipeline::do_render_planned(&program, &renderer, &plan).expect("render Cube");
+
+    assert!(spec.src.contains("extern \"C\" __global__ __cube__"));
+    assert!(spec.src.contains("AscendC::Mmad"));
+    assert!(spec.src.contains("AscendC::Fixpipe"));
+    assert!(Arc::ptr_eq(spec.plan.as_ref().unwrap(), &plan));
+    assert_eq!(spec.globals, [0, 1, 2]);
+    assert_eq!(spec.var_names, Vec::<String>::new());
+    let launch = spec.launch_dims(&std::collections::HashMap::new()).expect("static launch");
+    assert_eq!(launch.global_size, [6, 1, 1]);
+    assert_eq!(launch.local_size, None);
+}
+
+#[test]
+fn disabled_tensor_core_usage_declines_before_cube_planning() {
+    let renderer = crate::ascend::AscendRenderer::new().with_cube(true);
+    let renderer = svod_schedule::OptimizerRenderer::ascend_910b().with_shared_codegen_renderer(Arc::new(renderer));
+    let config = svod_schedule::HeuristicsConfig::builder().tc_enabled(svod_schedule::TcUsage::Disabled).build();
+    assert!(svod_schedule::optimizer::plan_kernel(&gemm(16, 16, 8), &renderer, &config).unwrap().is_none());
+}

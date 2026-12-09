@@ -1,16 +1,23 @@
 //! Ascend 910B native Ascend C source generation.
 //!
-//! Kernels use CANN's `extern "C" __global__ __vector__` entry point and
-//! `GM_ADDR` storage parameters. Launch geometry is one-dimensional SPMD: the
-//! source reads `AscendC::GetBlockIdx()`/`GetBlockNum()`, and the host passes the
-//! checked [`ascend_num_blocks`] result as `uint32_t numBlocks`.
+//! Legacy kernels use CANN's `extern "C" __global__ __vector__` entry point;
+//! planned Cube kernels use `__cube__`. All use `GM_ADDR` storage parameters.
+//! Launch geometry is one-dimensional SPMD: the source reads
+//! `AscendC::GetBlockIdx()`/`GetBlockNum()`, and the host passes the checked
+//! [`ascend_num_blocks`] result as `uint32_t numBlocks`.
 //!
 //! Kernels render scalar-by-scalar unless the final matcher ([`Self::extra_matcher`])
 //! recognizes a provable contiguous f32 addition and lowers it into a block-tile
 //! loop ([`plan`]); the renderer then emits the UB-based vector dataflow of
 //! [`vector`] for that loop. The scalar rendering of the same IR stays correct,
 //! so it is the fallback for everything the planner cannot prove.
+//!
+//! [`cube`] is the separate pre-post physical planner for one restricted f32
+//! GEMM. Its claimed SINK and `PhysicalProgramPlan` are finalized only after
+//! the ordinary post pipeline has run; legacy scalar/vector rendering does not
+//! discover Cube launch geometry.
 
+pub mod cube;
 pub mod ops;
 pub mod plan;
 mod rounding;
@@ -151,6 +158,13 @@ fn vector_enabled() -> bool {
     vector_enabled_in(|key| std::env::var(key).ok())
 }
 
+fn cube_enabled() -> bool {
+    std::env::var("SVOD_ASCEND_CUBE").is_ok_and(|value| {
+        let value = value.trim();
+        value == "1" || value.eq_ignore_ascii_case("true")
+    })
+}
+
 /// Native Ascend C renderer for the Ascend 910B: scalar code with a
 /// physical-plan vector path for recognized kernels.
 #[derive(Debug, Clone)]
@@ -158,6 +172,7 @@ pub struct AscendRenderer {
     device: DeviceSpec,
     target: plan::AscendTarget,
     vector: bool,
+    cube: bool,
 }
 
 impl Default for AscendRenderer {
@@ -177,6 +192,7 @@ impl AscendRenderer {
             device: DeviceSpec::Ascend { device_id },
             target: plan::AscendTarget::for_arch(AscendArch::Ascend910B),
             vector: vector_enabled(),
+            cube: cube_enabled(),
         }
     }
 
@@ -184,6 +200,11 @@ impl AscendRenderer {
     /// environment; the optimizer profile's identity follows the extra matcher.
     pub fn with_vector(mut self, vector: bool) -> Self {
         self.vector = vector;
+        self
+    }
+
+    pub fn with_cube(mut self, cube: bool) -> Self {
+        self.cube = cube;
         self
     }
 
@@ -220,7 +241,12 @@ impl AscendRenderer {
                 reason: format!("AscendRenderer requires an ASCEND device, got {device:?}"),
             });
         }
-        Ok(Self { device, target: plan::AscendTarget::for_arch(AscendArch::Ascend910B), vector: vector_enabled() })
+        Ok(Self {
+            device,
+            target: plan::AscendTarget::for_arch(AscendArch::Ascend910B),
+            vector: vector_enabled(),
+            cube: cube_enabled(),
+        })
     }
 
     fn render_kernel(&self, uop: &Arc<UOp>, name: Option<&str>) -> Result<RenderedKernel> {
@@ -409,6 +435,87 @@ impl svod_device::device::Renderer for AscendRenderer {
             }
         }
         spec.set_launch_dims([blocks, one.clone(), one], None);
+        Ok(spec)
+    }
+
+    fn plan_kernel(&self, sink: &Arc<UOp>) -> svod_device::Result<Option<svod_device::device::PhysicalKernelClaim>> {
+        if !self.cube {
+            return Ok(None);
+        }
+        let claim = cube::plan_kernel(sink, &cube::CubeTarget::ascend_910b3()).map_err(|error| {
+            svod_device::Error::Runtime { message: format!("Ascend Cube planning failed: {error:?}") }
+        })?;
+        Ok(claim.map(|claim| svod_device::device::PhysicalKernelClaim { sink: claim.sink, pending: claim.pending }))
+    }
+
+    fn finalize_execution(
+        &self,
+        post_sink: Arc<UOp>,
+        pending: Arc<dyn svod_ir::PhysicalPlan>,
+    ) -> svod_device::Result<Arc<svod_ir::PhysicalProgramPlan>> {
+        let cube = pending.as_any().downcast_ref::<cube::CubePlan>().ok_or_else(|| svod_device::Error::Runtime {
+            message: "Ascend finalization received a non-Cube physical plan".into(),
+        })?;
+        cube.finalize_execution(post_sink).map(Arc::new).map_err(|error| svod_device::Error::Runtime {
+            message: format!("Ascend Cube finalization failed: {error}"),
+        })
+    }
+
+    fn physical_planner_identity(&self) -> Option<&'static str> {
+        self.cube.then_some("ascend-cube-v1")
+    }
+
+    fn render_planned(
+        &self,
+        ast: &Arc<UOp>,
+        name: Option<&str>,
+        plan: &Arc<svod_ir::PhysicalProgramPlan>,
+        info: &svod_ir::ProgramInfo,
+    ) -> svod_device::Result<ProgramSpec> {
+        let cube = plan.physical_as::<cube::CubePlan>().ok_or_else(|| svod_device::Error::Runtime {
+            message: "Ascend planned rendering requires a Cube artifact".into(),
+        })?;
+        let kernel_name = name.map(str::to_string).unwrap_or_else(|| info.function_name());
+        let src = cube.emit_source(&plan.program, &kernel_name).map_err(|error| svod_device::Error::Runtime {
+            message: format!("Ascend Cube rendering failed: {error}"),
+        })?;
+        let nodes: Vec<Arc<UOp>> = match ast.op() {
+            Op::Linear(ir_ops::Linear { ops }) => ops.iter().cloned().collect(),
+            other => {
+                return Err(svod_device::Error::Runtime {
+                    message: format!("Ascend planned renderer expects LINEAR input, got {other:?}"),
+                });
+            }
+        };
+        let abi = collect_abi_params(&nodes)
+            .map_err(|error| svod_device::Error::Runtime { message: format!("Ascend Cube ABI failed: {error}") })?
+            .iter()
+            .map(|param| {
+                AbiParamDescriptor::from_param(param)
+                    .map_err(|error| svod_device::Error::Runtime { message: error.to_string() })
+            })
+            .collect::<svod_device::Result<Vec<_>>>()?;
+        let mut spec = ProgramSpec::new(kernel_name, src, self.device.clone(), plan.program.clone());
+        spec.abi = abi;
+        spec.buf_count = info.globals.len();
+        spec.globals = info.globals.clone();
+        spec.outs = info.outs.clone();
+        spec.ins = info.ins.clone();
+        spec.vars = info
+            .vars
+            .iter()
+            .filter_map(|var| match var.op() {
+                Op::Param(ir_ops::Param { arg, .. }) => Some(svod_device::device::Variable::new(
+                    arg.name.clone().unwrap_or_else(|| format!("p{}", arg.slot)),
+                    i64::MIN,
+                    i64::MAX,
+                )),
+                _ => None,
+            })
+            .collect();
+        spec.var_names = spec.vars.iter().map(|var| var.name.clone()).collect();
+        spec.set_launch_dims(info.global_size.clone(), info.local_size.clone());
+        spec.plan = Some(plan.clone());
         Ok(spec)
     }
 

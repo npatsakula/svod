@@ -48,9 +48,20 @@ pub fn create_ascend_codegen_with_soc(
     soc_name: Option<String>,
 ) -> Result<(Arc<dyn Renderer>, Arc<dyn Compiler>)> {
     let device = DeviceSpec::Ascend { device_id };
-    let renderer = Arc::new(AscendRenderer::for_device(device_id));
     let cache = ObjectCache::from_env().map_err(runtime_as_device)?.map(Arc::new);
     let toolchain = AscendToolchain::discover(cache.as_deref()).map_err(runtime_as_device)?;
+    let cube_target = svod_codegen::ascend::cube::CubeTarget::ascend_910b3();
+    let toolchain_identity = toolchain.identity();
+    let driver = std::env::var("SVOD_ASCEND_DRIVER_VERSION").ok();
+    let cube_supported = soc_name.as_deref() == Some(cube_target.soc.as_str())
+        && toolchain_identity.contains("CANN=9.1.0")
+        && toolchain_identity.contains("15.0.5")
+        && driver.as_deref() == Some(cube_target.driver.as_str());
+    let mut renderer = AscendRenderer::for_device(device_id);
+    if !cube_supported {
+        renderer = renderer.with_cube(false);
+    }
+    let renderer = Arc::new(renderer);
     let identity = ascend_compiler_identity(arch, soc_name.as_deref(), &toolchain);
     let cache_key = identity.cache_key();
     let compiler = Arc::new(AscendCompiler { device, cache, toolchain, identity, cache_key, soc_name });
@@ -93,6 +104,19 @@ impl Compiler for AscendCompiler {
     fn compile(&self, spec: &ProgramSpec) -> Result<CompiledSpec> {
         let mut source = spec.src.clone().into_bytes();
         source.extend_from_slice(format!("\0abi={:?}", spec.abi).as_bytes());
+        if let Some(plan) = &spec.plan {
+            let identity = &plan.identity;
+            source.extend_from_slice(b"\0plan-backend=");
+            source.extend_from_slice(identity.backend.as_str().as_bytes());
+            source.extend_from_slice(b"\0plan-schema=");
+            source.extend_from_slice(&identity.schema.to_le_bytes());
+            source.extend_from_slice(b"\0plan-choices=");
+            source.extend_from_slice(&identity.choices.0);
+            source.extend_from_slice(b"\0plan-program=");
+            source.extend_from_slice(&identity.planned_program.0);
+            source.extend_from_slice(b"\0plan-launch=");
+            source.extend_from_slice(&identity.launch.0);
+        }
         let key = ObjectCacheKey::new(&source, self.identity.clone());
         let validate = |bytes: &[u8]| self.toolchain.validate(bytes, &spec.name);
         let produce = || self.toolchain.compile(&spec.src, self.soc_name.as_deref());

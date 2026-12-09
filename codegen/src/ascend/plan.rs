@@ -30,7 +30,7 @@ use crate::{Error, Result};
 /// Version of the generated physical-plan contract. Bump it whenever the
 /// emitted dataflow, tile mapping or synchronization changes: it joins the
 /// Ascend compiler identity so cached fatbins never mix contracts.
-pub const PHYSICAL_PLAN_VERSION: u32 = 1;
+pub const PHYSICAL_PLAN_VERSION: u32 = 2;
 
 /// Elements one ordinary `DataCopy` of f32 moves at least: 32 bytes.
 pub const VECTOR_ALIGN: i64 = 8;
