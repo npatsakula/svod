@@ -239,6 +239,79 @@ not repository dependencies.
 - Benchmarks establish when the vector path is beneficial; keep a measured fallback
   for cases where it is not.
 
+### Validated Add/Mul Region and Production Replay Results
+
+Commits `b1d1088b`, `cf1e6413`, `ca5e3f71` and `2a7d0922` extend the existing
+Ascend benchmarks and lower contiguous f32 Add/Mul regions through the ordinary
+physical-planning/rendering hooks. The planner accepts only ungated,
+identity-indexed global f32 loads and Add/Mul expression nodes. It owns the
+operation sequence, distinct-input count, launch/tile choices and 32-byte-rounded
+UB usage. Non-root results use `TBuf` temporaries; unsupported indexing, dtypes,
+aliasing, operations and over-capacity regions remain scalar. Physical-plan
+version 3 and the operation/input identity are embedded in generated source.
+
+The benchmark realizes inputs and prepares/compiles plans outside timing.
+`execute` replays the prepared `ExecutionPlan` and synchronizes the output
+stream. Changed-input uploads, enqueue-only submission, transfers, readback and
+cached preparation are separate measurements. Criterion used ten samples,
+one-second warm-up and two-second measurement windows on the 910B3 with CANN
+9.1.0. The paired modes below ran in the same fresh process; values are absolute
+medians, not Criterion cross-mode change estimates.
+
+For `(a + b) * c`, the fused plan uses one Vector kernel. The explicit
+`contiguous()` baseline uses separate Vector Add and Mul kernels and writes the
+intermediate to GM. Both execute through prepared-plan replay.
+
+| Elements | Fused kernels / execute | Unfused kernels / execute | Fused / unfused enqueue-only |
+|---:|---:|---:|---:|
+| 1 Ki | 1 / 30.1 us | 2 / 40.5 us | 14.0 / 25.1 us |
+| 64 Ki | 1 / 30.0 us | 2 / 41.8 us | 14.0 / 25.5 us |
+| 163,841 | 1 / 30.5 us | 2 / 40.8 us | 14.3 / 25.1 us |
+
+Before region support, the fused 1 Ki graph was one generic-scalar kernel at
+226.4 us and the boundary version was Vector Add plus scalar Mul at 127.9 us.
+The first hardware run after fusion completed in 28.7 us; the final committed
+full-mode run above confirms the result. At 1 Ki, changed-input replay was
+119.5 us fused versus 136.3 us unfused, and execute-plus-readback was 42.1 us
+versus 55.8 us. Large changed-input runs are upload-dominated (445.5 us versus
+449.1 us at 163,841 elements).
+
+Original and changed inputs passed f64 host-reference checks with sentinel-filled
+outputs. Every physical plan also passed 20 alternating changed-input stress
+replays. Additional hardware runs covered the 1003-element scalar tail and the
+persistent 163,841-element case (40 blocks, 4096-element tiles, 81,920 UB bytes).
+All 506 `svod-codegen` tests passed. Clippy could not run because that component
+is not installed in the Rust toolchain.
+
+The same benchmark measures matmul epilogues at `32x48x16`. `fused` is the current
+single generic-scalar kernel; `sequence` inserts a normal graph materialization
+boundary and uses separate physical kernels. No mixed-engine fusion is hidden in
+either mode.
+
+| Epilogue | Fused generic execute | Prepared sequence | Sequence path | Fused / sequence enqueue-only |
+|---|---:|---:|---|---:|
+| Matmul + full-size bias | 126.9 us | 40.9 us | Cube + Vector Add | 94.9 / 25.8 us |
+| Matmul + SiLU | 181.3 us | 132.1 us | Cube + generic scalar SiLU | 150.2 / 99.6 us |
+
+Changed-input replay was 224.9 us versus 136.4 us for fused/sequence bias and
+243.3 us versus 201.0 us for SiLU. The clean physical-kernel sequences therefore
+outperform the fused generic kernels despite GM exchange. Reduced kernel count
+alone is not evidence for mixed-engine fusion, and none was implemented. SiLU
+itself remains generic scalar at 96.1 us for 1 Ki elements; adding its
+Exp2/Reciprocal/scalar-Mul decomposition to Vector regions is the next
+highest-value elementwise optimization.
+
+The Conformer FFN benchmark now synchronizes every replay and validates original
+and changed inputs plus 20 stress replays. For `BT=16, D=16, FF=32`, heuristic
+mode prepared two kernels (generic matmul+SiLU, then Cube) and completed in
+88.8 us, or 0.369 GFLOP/s. This small synchronized result is not a measurement of
+the default model shape. The optional Beam configuration remained unavailable
+because of a worker renderer-identity mismatch; `FFN_CONFIGS=heuristic` selects
+the validated configuration explicitly.
+
+Raw logs are `/tmp/svod_ascend_chain_fused.log`,
+`/tmp/svod_ascend_epilogues.log` and `/tmp/svod_conformer_ffn_validated.log`.
+
 ## Milestone 3: Explicit Pipelining and Double Buffering
 
 ### Work

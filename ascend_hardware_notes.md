@@ -235,18 +235,18 @@ Public samples cross-checked against the headers:
 ## What This Means for Svod's Current Backend
 
 The implementation now has one validated hardware-aware path for eligible
-contiguous f32 addition. The generic limitations below still apply to other
-operations:
+contiguous f32 Add/Mul regions. The generic limitations below still apply to
+other operations:
 
 - Generic global-loop conversion is disabled for Ascend in
   `schedule/src/optimizer/scheduler.rs:908`, and GPU-dimension injection is
   skipped in `schedule/src/optimizer/mod.rs:359`.
-- Outside the contiguous-f32-addition fast path, ordinary graph kernels launch
-  **one block**. The addition lowering inserts `gidx0` and a tiled block loop
+- Outside the contiguous f32 Add/Mul fast path, ordinary graph kernels launch
+  **one block**. The region lowering inserts `gidx0` and a tiled block loop
   before canonical launch metadata is computed.
 - Scalar-fallback loads and stores are direct GM accesses in
-  `codegen/src/ascend/ops.rs:215`. Eligible addition instead generates
-  GM-to-UB `DataCopy`, Vector `Add`, and UB-to-GM `DataCopy` operations from
+  `codegen/src/ascend/ops.rs:215`. Eligible regions instead generate GM-to-UB
+  `DataCopy`, fused Vector `Add`/`Mul`, and UB-to-GM `DataCopy` operations from
   `codegen/src/ascend/vector.rs`.
 - Shared devectorization scalarizes shaped operations, while
   `codegen/src/ascend/types.rs:48` rejects vector values and LOCAL storage.
