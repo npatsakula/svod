@@ -206,6 +206,15 @@ The public runtime Add sample uses depth-two queues and a
 CopyIn/Compute/CopyOut loop:
 [add_custom.cpp](https://github.com/hicann/runtime/blob/master/example/kernel_func/add_custom.cpp).
 
+### SiLU and exponential APIs
+
+The basic Vector API on `dav-2201` supports f32 `Exp` and `Reciprocal`, but has
+no corresponding basic `Exp2` entry point. The advanced f32 `Silu` primitive is
+available and lowers to `Muls(-1) -> Exp -> Adds(1) -> Div` without a separate
+shared temporary buffer. Svod uses it for the aligned UB body of its exact SiLU
+region. Its scalar tail keeps Svod's existing `xexp2` decomposition so special
+values and sub-32-byte tails do not depend on an unsupported scalar `expf` API.
+
 ### Cube matrix multiplication
 
 The basic Cube pipeline is:
@@ -235,19 +244,19 @@ Public samples cross-checked against the headers:
 ## What This Means for Svod's Current Backend
 
 The implementation now has one validated hardware-aware path for eligible
-contiguous f32 Add/Mul regions. The generic limitations below still apply to
-other operations:
+contiguous f32 Add/Mul regions and exact SiLU graphs. The generic limitations
+below still apply to other operations:
 
 - Generic global-loop conversion is disabled for Ascend in
   `schedule/src/optimizer/scheduler.rs:908`, and GPU-dimension injection is
   skipped in `schedule/src/optimizer/mod.rs:359`.
-- Outside the contiguous f32 Add/Mul fast path, ordinary graph kernels launch
-  **one block**. The region lowering inserts `gidx0` and a tiled block loop
-  before canonical launch metadata is computed.
+- Outside the contiguous f32 Add/Mul/SiLU fast path, ordinary graph kernels
+  launch **one block**. The region lowering inserts `gidx0` and a tiled block
+  loop before canonical launch metadata is computed.
 - Scalar-fallback loads and stores are direct GM accesses in
   `codegen/src/ascend/ops.rs:215`. Eligible regions instead generate GM-to-UB
-  `DataCopy`, fused Vector `Add`/`Mul`, and UB-to-GM `DataCopy` operations from
-  `codegen/src/ascend/vector.rs`.
+  `DataCopy`, fused Vector `Add`/`Mul` or direct `Silu`, and UB-to-GM `DataCopy`
+  operations from `codegen/src/ascend/vector.rs`.
 - Shared devectorization scalarizes shaped operations, while
   `codegen/src/ascend/types.rs:48` rejects vector values and LOCAL storage.
 - Eligible static, aligned, row-major 2-D f32 GEMMs are claimed before generic

@@ -312,6 +312,62 @@ the validated configuration explicitly.
 Raw logs are `/tmp/svod_ascend_chain_fused.log`,
 `/tmp/svod_ascend_epilogues.log` and `/tmp/svod_conformer_ffn_validated.log`.
 
+### Validated Vector SiLU Results
+
+Commit `a07249e0` adds a pre-decomposition physical rewrite for Svod's exact
+`x * reciprocal(1 + Exp2(x * -log2(e)))` graph. This is necessary because the
+ordinary Ascend transcendental pass otherwise expands Exp2 before the Vector
+region matcher runs. The claimed operation is preserved as a typed
+`svod.ascend.vector.silu` custom expression inside the existing tiled IR; Add/Mul
+lowering and unsupported-graph fallback are unchanged. Physical-plan version 4
+records the new choice.
+
+CANN 9.1's advanced f32 `Silu` primitive is supported on `dav-2201` and lowers to
+`Muls(-1) -> Exp -> Adds(1) -> Div`. It needs only input and output UB tiles.
+The scalar tail retains Svod's `xexp2` polynomial, overflow/underflow handling,
+NaN handling and reciprocal formulation rather than introducing an unproven
+`expf` call. The pre-decomposition hook participates in renderer cache identity.
+
+Prepared replay on the 910B3 produced these synchronized results:
+
+| Case | Previous physical result | Vector SiLU result | Vector enqueue-only |
+|---|---:|---:|---:|
+| Standalone SiLU, 1 Ki | 96.1 us generic scalar | 29.3 us | 13.2 us |
+| Standalone SiLU, 1003 elements | not measured | 29.1 us | 13.5 us |
+| Matmul + SiLU, `32x48x16` | 132.1 us Cube + generic scalar | 42.5 us Cube + Vector | 26.4 us |
+
+At 1 Ki, changed-input SiLU replay was 62.9 us and execute plus readback was
+43.5 us. The signed-input matmul+SiLU suite's one generic-scalar kernel took
+187.0 us, so the clean two-kernel physical sequence remained much faster despite
+GM exchange. No mixed-engine fusion was added.
+
+Validation covered positive and negative values, signed zero, small and large
+magnitudes, Exp overflow/underflow, NaN, positive/negative infinity, aligned and
+1003-element tail inputs. NaN and infinities were checked explicitly, and signed
+zero was checked by bit representation. Changed inputs and 20 alternating
+sentinel-filled stress replays passed for every physical plan. The test suites
+passed 1,057 device, 1,891 schedule and 507 codegen tests.
+
+The small Conformer FFN benchmark demonstrates why graph selection matters. Its
+default two-kernel graph remains 89.0 us because the first kernel is generic
+fused matmul+SiLU and never selects Vector SiLU. Setting
+`FFN_MATERIALIZE_SILU=1` inserts ordinary graph boundaries around SiLU and
+selects Cube -> Vector SiLU -> Cube in three kernels:
+
+| FFN `BT=16, D=16, FF=32` | Kernels | Synchronized execute | Completed throughput |
+|---|---:|---:|---:|
+| Default graph | 2 | 89.0 us | 0.368 GFLOP/s |
+| Explicit physical sequence | 3 | 55.7 us | 0.589 GFLOP/s |
+
+Both modes passed original/changed host-reference validation and 20 stress
+replays. The boundary mode is a benchmark control, not an automatic epilogue
+scheduler; production still needs a measured physical-sequence choice for
+matmul+SiLU graphs. This is not AIC/AIV mixed-engine fusion.
+
+Raw logs are `/tmp/svod_ascend_silu_final.log`,
+`/tmp/svod_conformer_ffn_silu.log` and
+`/tmp/svod_conformer_ffn_silu_sequence.log`.
+
 ## Milestone 3: Explicit Pipelining and Double Buffering
 
 ### Work
