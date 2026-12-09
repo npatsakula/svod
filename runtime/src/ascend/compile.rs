@@ -272,7 +272,13 @@ fn version(executable: &Path, flag: &str) -> crate::Result<String> {
 }
 
 fn cann_version(root: &Path) -> String {
-    for name in ["version.cfg", "version.info", "ascend_toolkit_install.info"] {
+    for name in [
+        "version.cfg",
+        "version.info",
+        "ascend_toolkit_install.info",
+        "compiler/version.info",
+        "aarch64-linux/ascend_toolkit_install.info",
+    ] {
         if let Ok(version) = std::fs::read_to_string(root.join(name)) {
             return version;
         }

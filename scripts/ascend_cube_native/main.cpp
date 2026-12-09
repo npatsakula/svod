@@ -514,11 +514,11 @@ bool Launch(const Runtime &runtime)
     void *a = runtime.buffers->a;
     void *b = runtime.buffers->b;
     void *c = runtime.buffers->c;
-    uint32_t m = runtime.shape.m;
-    uint32_t n = runtime.shape.n;
-    uint32_t k = runtime.paddedK;
-    uint32_t lda = runtime.paddedK;
-    uint32_t ldb = runtime.shape.n;
+    uint64_t m = runtime.shape.m;
+    uint64_t n = runtime.shape.n;
+    uint64_t k = runtime.paddedK;
+    uint64_t lda = runtime.paddedK;
+    uint64_t ldb = runtime.shape.n;
     aclrtParamHandle handle = nullptr;
     ACL_CHECK(aclrtKernelArgsAppend(args, &a, sizeof(a), &handle));
     ACL_CHECK(aclrtKernelArgsAppend(args, &b, sizeof(b), &handle));
@@ -574,7 +574,7 @@ bool RunShape(const Runtime &runtime, const Options &options, const std::string 
     std::printf("   GM touched per launch: %llu bytes logical, %llu bytes with the padded operands\n",
         static_cast<unsigned long long>(logicalBytes), static_cast<unsigned long long>(paddedBytes));
 
-    const Inputs inputs[kInputSets] = {
+    Inputs inputs[kInputSets] = {
         { Values(static_cast<size_t>(shape.m) * shape.k, 0.01f), Values(static_cast<size_t>(shape.k) * shape.n, 0.013f) },
         { Values(static_cast<size_t>(shape.m) * shape.k, 0.02f), Values(static_cast<size_t>(shape.k) * shape.n, 0.021f) },
     };

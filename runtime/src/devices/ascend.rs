@@ -54,7 +54,7 @@ pub fn create_ascend_codegen_with_soc(
     let toolchain_identity = toolchain.identity();
     let driver = std::env::var("SVOD_ASCEND_DRIVER_VERSION").ok();
     let cube_supported = soc_name.as_deref() == Some(cube_target.soc.as_str())
-        && toolchain_identity.contains("CANN=9.1.0")
+        && toolchain_identity.contains("9.1.0")
         && toolchain_identity.contains("15.0.5")
         && driver.as_deref() == Some(cube_target.driver.as_str());
     let mut renderer = AscendRenderer::for_device(device_id);

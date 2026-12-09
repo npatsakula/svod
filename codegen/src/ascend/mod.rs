@@ -442,10 +442,15 @@ impl svod_device::device::Renderer for AscendRenderer {
         if !self.cube {
             return Ok(None);
         }
-        let claim = cube::plan_kernel(sink, &cube::CubeTarget::ascend_910b3()).map_err(|error| {
-            svod_device::Error::Runtime { message: format!("Ascend Cube planning failed: {error:?}") }
-        })?;
-        Ok(claim.map(|claim| svod_device::device::PhysicalKernelClaim { sink: claim.sink, pending: claim.pending }))
+        match cube::plan_kernel_detailed(sink, &cube::CubeTarget::ascend_910b3()) {
+            cube::CubePlanDecision::Declined(reason) => {
+                tracing::debug!(?reason, "Ascend Cube planning declined");
+                Ok(None)
+            }
+            cube::CubePlanDecision::Claimed(claim) => {
+                Ok(Some(svod_device::device::PhysicalKernelClaim { sink: claim.sink, pending: claim.pending }))
+            }
+        }
     }
 
     fn finalize_execution(
@@ -479,6 +484,9 @@ impl svod_device::device::Renderer for AscendRenderer {
         let src = cube.emit_source(&plan.program, &kernel_name).map_err(|error| svod_device::Error::Runtime {
             message: format!("Ascend Cube rendering failed: {error}"),
         })?;
+        if let Ok(path) = std::env::var("SVOD_ASCEND_DUMP_CUBE") {
+            let _ = std::fs::write(path, &src);
+        }
         let nodes: Vec<Arc<UOp>> = match ast.op() {
             Op::Linear(ir_ops::Linear { ops }) => ops.iter().cloned().collect(),
             other => {

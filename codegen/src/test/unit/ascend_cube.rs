@@ -67,6 +67,24 @@ fn gemm(m: i64, n: i64, k: i64) -> Arc<UOp> {
     gemm_with(m, n, k, DType::Float32, 0)
 }
 
+fn gemm_split_k(m: i64, n: i64, k_reduce: i64, k_unroll: i64) -> Arc<UOp> {
+    let (m_range, n_range, k_reduce_range, k_unroll_range) = (
+        range(m, 0, AxisType::Global),
+        range(n, 1, AxisType::Global),
+        range(k_reduce, 2, AxisType::Reduce),
+        range(k_unroll, 3, AxisType::Unroll),
+    );
+    let k = k_reduce * k_unroll;
+    let k_index = plus(cast_index(k_reduce_range.clone()), cast_index(k_unroll_range.clone()));
+    let a =
+        load(param(1, (m * k) as usize, DType::Float32), plus(times(cast_index(m_range.clone()), k), k_index.clone()));
+    let b = load(param(2, (k * n) as usize, DType::Float32), plus(times(k_index, n), cast_index(n_range.clone())));
+    let product = a.try_mul(&b).unwrap();
+    let reduce = product.reduce(vec![k_reduce_range, k_unroll_range].into(), ReduceOp::Add);
+    let store = element(param(0, (m * n) as usize, DType::Float32), row_major(&m_range, &n_range, n)).store(reduce);
+    UOp::sink(vec![store.end(vec![m_range, n_range].into())])
+}
+
 fn claim(sink: &Arc<UOp>) -> crate::ascend::cube::CubeClaim {
     let decision = plan_kernel_detailed(sink, &target());
     let CubePlanDecision::Claimed(claim) = decision else {
@@ -125,6 +143,14 @@ fn accepts_aligned_row_major_f32_gemm(m: i64, n: i64, k: i64, blocks: u32) {
     assert!(!claim.sink.toposort().iter().any(|node| matches!(node.op(), Op::Special(..))));
 }
 
+#[test_case::test_case(16, 1, 16; "reduce and unit unroll")]
+#[test_case::test_case(16, 2, 32; "reduce and non-unit unroll")]
+fn accepts_multiple_static_k_ranges(k_reduce: i64, k_unroll: i64, k: u32) {
+    let claim = claim(&gemm_split_k(32, 48, k_reduce, k_unroll));
+    assert_eq!(claim.pending.shape().k, k);
+    claim.pending.validate_post(&claim.sink).expect("multi-K physical invariants");
+}
+
 #[test]
 fn contract_entry_claims_and_deterministically_replans() {
     let first = gemm(32, 48, 32);
@@ -148,44 +174,27 @@ fn source_emits_exact_synchronous_aic_dataflow() {
     let claim = claim(&gemm(32, 48, 32));
     let code = claim.pending.emit_source(&claim.sink, "cube_gemm").unwrap();
     for needle in [
+        "class CubeMatmul",
         "extern \"C\" __global__ __cube__ void cube_gemm(GM_ADDR data0, GM_ADDR data1, GM_ADDR data2)",
         "KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);",
-        "gm_a.SetGlobalBuffer((__gm__ float*)data1, (uint64_t)M * K);",
-        "gm_b.SetGlobalBuffer((__gm__ float*)data2, (uint64_t)K * N);",
-        "gm_c.SetGlobalBuffer((__gm__ float*)data0, (uint64_t)M * N);",
+        "AscendC::InitSocState();",
         "constexpr uint32_t M = 32, N = 48, K = 32;",
-        "constexpr uint32_t BLOCKS = 6, TILES_N = N / 16;",
+        "CubeMatmul op(M, N, K, K, N);",
+        "op.Init(data1, data2, data0);",
+        "op.Process();",
         "AscendC::GetBlockIdx()",
-        "LocalMemAllocator<AscendC::Hardware::L1>",
-        "LocalMemAllocator<AscendC::Hardware::L0A>",
-        "LocalMemAllocator<AscendC::Hardware::L0B>",
-        "LocalMemAllocator<AscendC::Hardware::L0C>",
-        "for (uint32_t k0 = 0; k0 < K; k0 += 8)",
-        "AscendC::DataCopy(a1, gm_a[m0 * K + k0], AscendC::Nd2NzParams{1, 16, k1, 0, K, 16, 1, 0});",
-        "AscendC::DataCopy(b1, gm_b[(uint64_t)k0 * N + n0], AscendC::Nd2NzParams{1, k1, 16, 0, N, k1, 1, 0});",
-        "SetFlag<AscendC::HardEvent::MTE2_MTE1>",
-        "WaitFlag<AscendC::HardEvent::MTE2_MTE1>",
-        "AscendC::LoadData(a2, a1, AscendC::LoadData2DParams{0, 1, 1, 0, 0, false, 0});",
-        "AscendC::LoadData(b2, b1, AscendC::LoadData2DParams{0, 1, 1, 0, 0, true, 0});",
-        "SetFlag<AscendC::HardEvent::MTE1_M>",
-        "WaitFlag<AscendC::HardEvent::MTE1_M>",
-        "AscendC::Mmad(c0, a2, b2, AscendC::MmadParams{16, 16, k1, 0, false, k0 == 0});",
-        "SetFlag<AscendC::HardEvent::M_MTE1>",
-        "WaitFlag<AscendC::HardEvent::M_MTE1>",
-        "SetFlag<AscendC::HardEvent::MTE1_MTE2>",
-        "WaitFlag<AscendC::HardEvent::MTE1_MTE2>",
-        "SetFlag<AscendC::HardEvent::M_FIX>",
-        "WaitFlag<AscendC::HardEvent::M_FIX>",
-        "fixpipe.nSize = 16;",
-        "fixpipe.mSize = 16;",
-        "fixpipe.srcStride = 16;",
-        "fixpipe.dstStride = N;",
-        "fixpipe.quantPre = AscendC::QuantMode_t::NoQuant;",
-        "fixpipe.unitFlag = 0;",
-        "fixpipe.ndNum = 1;",
-        "fixpipe.srcNdStride = 0;",
-        "fixpipe.dstNdStride = 0;",
-        "AscendC::Fixpipe(gm_c[m0 * N + n0], c0, fixpipe);",
+        "AscendC::TQue<AscendC::QuePosition::A1, 1> queueA1_;",
+        "AscendC::TQue<AscendC::QuePosition::A2, 1> queueA2_;",
+        "AscendC::TQue<AscendC::QuePosition::CO1, 1> queueCO1_;",
+        "pipe_.InitBuffer(queueCO1_, 1, kTileM * kTileN * sizeof(float));",
+        "for (uint32_t k0 = 0; k0 < k_; k0 += kTileK)",
+        "const uint32_t k1 = Min(kTileK, k_ - k0);",
+        "AscendC::LoadData3DParamsV2<float> loadA;",
+        "AscendC::LoadData3DParamsV2<float> loadB;",
+        "loadA.enTranspose = false;",
+        "loadB.enTranspose = true;",
+        "AscendC::Mmad(c1[nb * mm * kFractalMn], a2, b2, mmad);",
+        "AscendC::Fixpipe(cGM_[m0 * n_ + n0], c1, fixpipe);",
         "AscendC::PipeBarrier<PIPE_ALL>();",
     ] {
         assert!(code.contains(needle), "missing {needle:?}:\n{code}");
@@ -194,34 +203,33 @@ fn source_emits_exact_synchronous_aic_dataflow() {
     for ordered in [
         "DataCopy(a1",
         "DataCopy(b1",
-        "WaitFlag<AscendC::HardEvent::MTE2_MTE1>",
+        "queueA1_.EnQue",
         "LoadData(a2",
-        "WaitFlag<AscendC::HardEvent::MTE1_M>",
-        "Mmad(c0",
-        "WaitFlag<AscendC::HardEvent::M_MTE1>",
-        "WaitFlag<AscendC::HardEvent::MTE1_MTE2>",
+        "queueA2_.EnQue",
+        "LoadData(b2",
+        "queueB2_.EnQue",
+        "Mmad(c1",
+        "queueCO1_.EnQue",
         "Fixpipe(",
         "PipeBarrier<PIPE_ALL>()",
     ] {
         let at = rest.find(ordered).unwrap_or_else(|| panic!("missing ordered {ordered}:\n{code}"));
         rest = &rest[at + ordered.len()..];
     }
-    assert_eq!(code.matches("FetchEventID(").count(), 5);
-    assert_eq!(code.matches("ReleaseEventID<").count(), 5);
+    assert_eq!(code.matches("TQue<").count(), 5);
+    assert_eq!(code.matches("InitBuffer(").count(), 5);
     assert_eq!(code.matches("AscendC::Mmad(").count(), 1);
     assert_eq!(code.matches("AscendC::Fixpipe(").count(), 1);
-    assert_eq!(code.matches("Alloc<").count(), 5);
+    assert_eq!(code.matches("Alloc<").count(), 0);
     assert_eq!(code.matches('{').count(), code.matches('}').count(), "{code}");
     for forbidden in [
         "__vector__",
         "GetBlockNum",
         "gidx0",
         "VECIN",
-        "TQue",
         "DataCopyPad",
         "SyncAll",
         "AtomicAdd",
-        "SetHF32Mode",
         "aclnn",
         "aclrtLaunch",
         "WMMA",
@@ -238,8 +246,9 @@ fn k1_source_keeps_valid_region_short_and_initializes_once() {
     let claim = claim(&gemm(16, 16, 1));
     let code = claim.pending.emit_source(&claim.sink, "gemm_k1").unwrap();
     assert!(code.contains("constexpr uint32_t M = 16, N = 16, K = 1;"), "{code}");
-    assert!(code.contains("Nd2NzParams{1, 16, k1, 0, K, 16, 1, 0}"), "{code}");
-    assert!(code.contains("MmadParams{16, 16, k1, 0, false, k0 == 0}"), "{code}");
+    assert!(code.contains("const uint32_t k1 = Min(kTileK, k_ - k0);"), "{code}");
+    assert!(code.contains("static_cast<uint16_t>(k1), 0, static_cast<uint16_t>(lda_)"), "{code}");
+    assert!(code.contains("0, false, first};"), "{code}");
 }
 
 #[test]
@@ -480,4 +489,24 @@ fn disabled_tensor_core_usage_declines_before_cube_planning() {
     let renderer = svod_schedule::OptimizerRenderer::ascend_910b().with_shared_codegen_renderer(Arc::new(renderer));
     let config = svod_schedule::HeuristicsConfig::builder().tc_enabled(svod_schedule::TcUsage::Disabled).build();
     assert!(svod_schedule::optimizer::plan_kernel(&gemm(16, 16, 8), &renderer, &config).unwrap().is_none());
+}
+
+#[test]
+fn pre_load_index_operands_are_accepted() {
+    let sink = gemm(16, 16, 8);
+    let analysis = svod_schedule::optimizer::matmul::analyze_matmul(&sink);
+    let spec = &analysis.candidates[0].spec;
+    let sink = replace_node(&sink, &spec.operands.a.value, index_of_value(&spec.operands.a.value));
+    let analysis = svod_schedule::optimizer::matmul::analyze_matmul(&sink);
+    let spec = &analysis.candidates[0].spec;
+    let sink = replace_node(&sink, &spec.operands.b.value, index_of_value(&spec.operands.b.value));
+    assert!(matches!(
+        crate::ascend::cube::plan_kernel_detailed(&sink, &target()),
+        crate::ascend::cube::CubePlanDecision::Claimed(_)
+    ));
+}
+
+fn index_of_value(load: &Arc<UOp>) -> Arc<UOp> {
+    let svod_ir::Op::Load(svod_ir::ops::Load { index, .. }) = load.op() else { panic!("expected LOAD") };
+    index.clone()
 }

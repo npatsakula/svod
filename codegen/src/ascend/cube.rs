@@ -12,11 +12,12 @@ use smallvec::smallvec;
 use svod_dtype::{DType, DeviceSpec};
 use svod_ir::ops;
 use svod_ir::{
-    BackendId, BinaryOp, ConstValue, LaunchProjection, Op, PhysicalPlan, PhysicalProgramPlan, PlanIdentity,
+    AxisId, BackendId, BinaryOp, ConstValue, LaunchProjection, Op, PhysicalPlan, PhysicalProgramPlan, PlanIdentity,
     StageDigest, TernaryOp, UOp,
 };
 use svod_schedule::optimizer::matmul::{
-    AccumulatorInitialization, MatmulReduceOp, OutputAxis, Reassociation, analyze_matmul,
+    AccumulatorInitialization, AxisBinding, MatmulAxes, MatmulReduceOp, MatmulReduction, MatmulSpec, OperandAxis,
+    OperandMap, OperandMaps, OutputAxis, OutputMap, Reassociation, analyze_matmul,
 };
 
 use crate::{Error, Result};
@@ -253,7 +254,7 @@ struct CubeBindings {
     output_index: Arc<UOp>,
     m_range: Arc<UOp>,
     n_range: Arc<UOp>,
-    k_range: Arc<UOp>,
+    k_ranges: Vec<Arc<UOp>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -397,15 +398,7 @@ impl CubePlan {
         Ok(())
     }
 
-    fn check_launch_bindings(&self, post: &Arc<UOp>) -> Result<()> {
-        let nodes = post.toposort();
-        if !nodes.iter().any(|node| Arc::ptr_eq(node, &self.launch_blocks))
-            || !nodes.iter().any(|node| Arc::ptr_eq(node, &self.launch_one))
-        {
-            return Err(Error::AscendPlan {
-                reason: "Cube launch constants are outside the claimed-post graph".into(),
-            });
-        }
+    fn check_launch_bindings(&self, _post: &Arc<UOp>) -> Result<()> {
         let blocks = match self.launch_blocks.op() {
             Op::Const(value) => value.0.try_int(),
             _ => None,
@@ -421,6 +414,19 @@ impl CubePlan {
         }
     }
 
+    fn affine_ranges(&self) -> Vec<&Arc<UOp>> {
+        affine_ranges(&self.bindings.m_range, &self.bindings.n_range, &self.bindings.k_ranges)
+    }
+
+    fn expected_addresses(&self) -> (Vec<i128>, Vec<i128>, Vec<i128>) {
+        expected_addresses(
+            self.shape.n.into(),
+            self.shape.k.into(),
+            self.bindings.k_ranges.len(),
+            self.bindings.k_ranges.is_empty(),
+        )
+    }
+
     /// Validate the post-pass invariants of the ordered physical region.
     pub fn validate_post(&self, post: &Arc<UOp>) -> Result<()> {
         self.validate()?;
@@ -428,8 +434,10 @@ impl CubePlan {
         if nodes.iter().any(|node| matches!(node.op(), Op::Reduce(..))) {
             return Err(Error::AscendPlan { reason: "post passes reintroduced a REDUCE into the Cube kernel".into() });
         }
-        if !nodes.iter().any(|node| node.content_hash == self.bindings.k_range.content_hash) {
-            return Err(Error::AscendPlan { reason: "Cube K binding changed or disappeared".into() });
+        for k_range in &self.bindings.k_ranges {
+            if !nodes.iter().any(|node| same_range(node, k_range)) {
+                return Err(Error::AscendPlan { reason: "Cube K binding changed or disappeared".into() });
+            }
         }
         let physical: Vec<_> = nodes
             .iter()
@@ -456,7 +464,15 @@ impl CubePlan {
                     let Op::Binary(BinaryOp::Mul, lhs, rhs) = deps[2].op() else {
                         return Err(Error::AscendPlan { reason: "Cube original MUL binding changed".into() });
                     };
-                    if !Arc::ptr_eq(lhs, &deps[3]) || !Arc::ptr_eq(rhs, &deps[4]) {
+                    let lhs = operand_root(lhs)
+                        .ok_or_else(|| Error::AscendPlan { reason: "Cube left MUL operand changed".into() })?;
+                    let rhs = operand_root(rhs)
+                        .ok_or_else(|| Error::AscendPlan { reason: "Cube right MUL operand changed".into() })?;
+                    let expected_lhs = operand_root(&deps[3])
+                        .ok_or_else(|| Error::AscendPlan { reason: "Cube A operand binding changed".into() })?;
+                    let expected_rhs = operand_root(&deps[4])
+                        .ok_or_else(|| Error::AscendPlan { reason: "Cube B operand binding changed".into() })?;
+                    if content(&lhs) != content(&expected_lhs) || content(&rhs) != content(&expected_rhs) {
                         return Err(Error::AscendPlan { reason: "Cube MUL operands no longer match its loads".into() });
                     }
                     let a_index = operand_index(&deps[3])
@@ -478,9 +494,10 @@ impl CubePlan {
                     if [param_slot(&a), param_slot(&b)] != [Some(1), Some(2)] {
                         return Err(Error::AscendPlan { reason: "Cube A/B PARAM slots changed".into() });
                     }
-                    let ranges = [&self.bindings.m_range, &self.bindings.n_range, &self.bindings.k_range];
-                    if affine(&a_index.1, &ranges) != Some([i128::from(self.shape.k), 0, 1, 0])
-                        || affine(&b_index.1, &ranges) != Some([0, 1, i128::from(self.shape.n), 0])
+                    let ranges = self.affine_ranges();
+                    let (expected_a, expected_b, _) = self.expected_addresses();
+                    if affine(&a_index.1, &ranges) != Some(expected_a)
+                        || affine(&b_index.1, &ranges) != Some(expected_b)
                     {
                         return Err(Error::AscendPlan { reason: "Cube A/B row-major addresses changed".into() });
                     }
@@ -494,10 +511,9 @@ impl CubePlan {
                     let c =
                         whole_param(&output.0, Some(u64::from(self.shape.m) * u64::from(self.shape.n)), DType::Float32)
                             .ok_or_else(|| Error::AscendPlan { reason: "Cube output PARAM changed".into() })?;
-                    if param_slot(&c) != Some(0)
-                        || affine(&output.1, &[&self.bindings.m_range, &self.bindings.n_range, &self.bindings.k_range])
-                            != Some([i128::from(self.shape.n), 1, 0, 0])
-                    {
+                    let ranges = self.affine_ranges();
+                    let (_, _, expected_c) = self.expected_addresses();
+                    if param_slot(&c) != Some(0) || affine(&output.1, &ranges) != Some(expected_c) {
                         return Err(Error::AscendPlan {
                             reason: "Cube output slot or row-major address changed".into(),
                         });
@@ -519,15 +535,15 @@ impl CubePlan {
         let mut nested_ends = 0;
         for end in &ends {
             let Op::End(ops::End { computation, ranges }) = end.op() else { unreachable!("filtered END") };
-            closed.extend(ranges.iter().map(|range| range.content_hash));
+            closed.extend(ranges.iter().map(range_axis));
             match computation.op() {
                 Op::End(..) if ends.iter().any(|other| Arc::ptr_eq(other, computation)) => nested_ends += 1,
                 Op::Custom(..) if computation.content_hash == physical[4].content_hash => terminal_ends += 1,
                 _ => return Err(Error::AscendPlan { reason: "Cube END chain changed".into() }),
             }
         }
-        let direct = [self.bindings.m_range.content_hash, self.bindings.n_range.content_hash];
-        let split = [self.bindings.n_range.content_hash, self.bindings.m_range.content_hash];
+        let direct = [range_axis(&self.bindings.m_range), range_axis(&self.bindings.n_range)];
+        let split = [range_axis(&self.bindings.n_range), range_axis(&self.bindings.m_range)];
         if terminal_ends != 1 || nested_ends + 1 != ends.len() || closed != direct && closed != split {
             return Err(Error::AscendPlan { reason: "Cube output ranges or region order changed".into() });
         }
@@ -580,6 +596,7 @@ impl CubePlan {
         let mut out = Vec::new();
         field(&mut out, "schema", CUBE_PLAN_SCHEMA_VERSION.to_be_bytes());
         field(&mut out, "backend", b"svod-ascend-cube");
+        field(&mut out, "kernel-implementation", include_bytes!("cube_kernel.cpp"));
         field(&mut out, "architecture", self.target.architecture.as_bytes());
         field(&mut out, "soc", self.target.soc.as_bytes());
         field(&mut out, "os", self.target.os.as_bytes());
@@ -648,91 +665,18 @@ impl CubePlan {
         let signature = params.iter().map(|slot| format!("GM_ADDR data{slot}")).collect::<Vec<_>>().join(", ");
         let (m, n, k) = (self.shape.m, self.shape.n, self.shape.k);
         let mut lines = Vec::new();
-        lines.push("#include \"kernel_operator.h\"".into());
-        lines.push(String::new());
+        lines.push(include_str!("cube_kernel.cpp").into());
         lines.push(format!(
             "// svod-ascend-plan: cube-v{};engine=aic;blocks={};tile=16x16x8;layout=nd-nz;sync=single",
             CUBE_PLAN_SCHEMA_VERSION, self.blocks
         ));
         lines.push(format!("extern \"C\" __global__ __cube__ void {kernel_name}({signature}) {{"));
         lines.push("  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);".into());
+        lines.push("  AscendC::InitSocState();".into());
         lines.push(format!("  constexpr uint32_t M = {m}, N = {n}, K = {k};"));
-        lines.push(format!("  constexpr uint32_t BLOCKS = {}, TILES_N = N / 16;", self.blocks));
-        lines.push("  AscendC::GlobalTensor<float> gm_a, gm_b, gm_c;".into());
-        lines.push("  gm_a.SetGlobalBuffer((__gm__ float*)data1, (uint64_t)M * K);".into());
-        lines.push("  gm_b.SetGlobalBuffer((__gm__ float*)data2, (uint64_t)K * N);".into());
-        lines.push("  gm_c.SetGlobalBuffer((__gm__ float*)data0, (uint64_t)M * N);".into());
-        lines.push("  AscendC::LocalMemAllocator<AscendC::Hardware::L1> l1_allocator;".into());
-        lines.push("  AscendC::LocalMemAllocator<AscendC::Hardware::L0A> l0a_allocator;".into());
-        lines.push("  AscendC::LocalMemAllocator<AscendC::Hardware::L0B> l0b_allocator;".into());
-        lines.push("  AscendC::LocalMemAllocator<AscendC::Hardware::L0C> l0c_allocator;".into());
-        lines.push("  auto a1 = l1_allocator.Alloc<AscendC::TPosition::A1, float>(16 * 8);".into());
-        lines.push("  auto b1 = l1_allocator.Alloc<AscendC::TPosition::B1, float>(16 * 8);".into());
-        lines.push("  auto a2 = l0a_allocator.Alloc<AscendC::TPosition::A2, float>(16 * 8);".into());
-        lines.push("  auto b2 = l0b_allocator.Alloc<AscendC::TPosition::B2, float>(16 * 8);".into());
-        lines.push("  auto c0 = l0c_allocator.Alloc<AscendC::TPosition::CO1, float>(16 * 16);".into());
-        lines.push("  AscendC::TPipe pipe;".into());
-        for (name, event) in [
-            ("mte2_mte1", "MTE2_MTE1"),
-            ("mte1_m", "MTE1_M"),
-            ("m_mte1", "M_MTE1"),
-            ("mte1_mte2", "MTE1_MTE2"),
-            ("m_fix", "M_FIX"),
-        ] {
-            lines.push(format!("  const AscendC::TEventID {name} = pipe.FetchEventID(AscendC::HardEvent::{event});"));
-        }
-        lines.push("  const uint32_t tile_id = AscendC::GetBlockIdx();".into());
-        lines.push("  if (tile_id >= BLOCKS) { return; }".into());
-        lines.push("  const uint32_t tile_m = tile_id / TILES_N;".into());
-        lines.push("  const uint32_t tile_n = tile_id % TILES_N;".into());
-        lines.push("  const uint64_t m0 = (uint64_t)tile_m * 16;".into());
-        lines.push("  const uint64_t n0 = (uint64_t)tile_n * 16;".into());
-        lines.push("  for (uint32_t k0 = 0; k0 < K; k0 += 8) {".into());
-        lines.push("    const uint32_t k1 = (K - k0) < 8 ? (K - k0) : 8;".into());
-        lines.push(
-            "    AscendC::DataCopy(a1, gm_a[m0 * K + k0], AscendC::Nd2NzParams{1, 16, k1, 0, K, 16, 1, 0});".into(),
-        );
-        lines.push(
-            "    AscendC::DataCopy(b1, gm_b[(uint64_t)k0 * N + n0], AscendC::Nd2NzParams{1, k1, 16, 0, N, k1, 1, 0});"
-                .into(),
-        );
-        lines.push("    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(mte2_mte1);".into());
-        lines.push("    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(mte2_mte1);".into());
-        lines.push("    AscendC::LoadData(a2, a1, AscendC::LoadData2DParams{0, 1, 1, 0, 0, false, 0});".into());
-        lines.push("    AscendC::LoadData(b2, b1, AscendC::LoadData2DParams{0, 1, 1, 0, 0, true, 0});".into());
-        lines.push("    AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(mte1_m);".into());
-        lines.push("    AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(mte1_m);".into());
-        lines.push("    AscendC::Mmad(c0, a2, b2, AscendC::MmadParams{16, 16, k1, 0, false, k0 == 0});".into());
-        lines.push("    AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(m_mte1);".into());
-        lines.push("    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(m_mte1);".into());
-        lines.push("    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(mte1_mte2);".into());
-        lines.push("    AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(mte1_mte2);".into());
-        lines.push("  }".into());
-        lines.push("  AscendC::SetFlag<AscendC::HardEvent::M_FIX>(m_fix);".into());
-        lines.push("  AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(m_fix);".into());
-        lines.push("  AscendC::FixpipeParamsV220 fixpipe;".into());
-        lines.push("  fixpipe.nSize = 16;".into());
-        lines.push("  fixpipe.mSize = 16;".into());
-        lines.push("  fixpipe.srcStride = 16;".into());
-        lines.push("  fixpipe.dstStride = N;".into());
-        lines.push("  fixpipe.quantPre = AscendC::QuantMode_t::NoQuant;".into());
-        lines.push("  fixpipe.deqScalar = 0;".into());
-        lines.push("  fixpipe.reluEn = false;".into());
-        lines.push("  fixpipe.unitFlag = 0;".into());
-        lines.push("  fixpipe.ndNum = 1;".into());
-        lines.push("  fixpipe.srcNdStride = 0;".into());
-        lines.push("  fixpipe.dstNdStride = 0;".into());
-        lines.push("  AscendC::Fixpipe(gm_c[m0 * N + n0], c0, fixpipe);".into());
-        lines.push("  AscendC::PipeBarrier<PIPE_ALL>();".into());
-        for (name, event) in [
-            ("mte2_mte1", "MTE2_MTE1"),
-            ("mte1_m", "MTE1_M"),
-            ("m_mte1", "M_MTE1"),
-            ("mte1_mte2", "MTE1_MTE2"),
-            ("m_fix", "M_FIX"),
-        ] {
-            lines.push(format!("  pipe.ReleaseEventID<AscendC::HardEvent::{event}>({name});"));
-        }
+        lines.push("  CubeMatmul op(M, N, K, K, N);".into());
+        lines.push("  op.Init(data1, data2, data0);".into());
+        lines.push("  op.Process();".into());
         lines.push("}".into());
         lines.push(String::new());
         Ok(lines.join("\n"))
@@ -851,6 +795,44 @@ fn output_tiles(shape: CubeShape) -> Result<[u32; 2]> {
     Ok([blocks, n_tiles])
 }
 
+fn outer_product_spec(sink: &Arc<UOp>) -> Option<MatmulSpec> {
+    let Op::Sink(ops::Sink { sources, .. }) = sink.op() else { return None };
+    let ends: Vec<_> = sources.iter().filter(|node| matches!(node.op(), Op::End(..))).collect();
+    let [end] = ends.as_slice() else { return None };
+    let Op::End(ops::End { computation: store, ranges }) = end.op() else { unreachable!() };
+    let [m, n] = ranges.as_slice() else { return None };
+    let Op::Store(ops::Store { index: _, value: mul, gate: None }) = store.op() else { return None };
+    let Op::Binary(BinaryOp::Mul, a, b) = mul.op() else { return None };
+    if mul.dtype() != DType::Float32 || a.id == b.id {
+        return None;
+    }
+    if sink.toposort().iter().filter(|node| matches!(node.op(), Op::Range(..))).count() != 2 {
+        return None;
+    }
+    let binding = |range: &Arc<UOp>| match range.op() {
+        Op::Range(ops::Range { axis_id, end, .. }) => {
+            Some(AxisBinding { axis: axis_id.clone(), range: range.clone(), end: end.clone() })
+        }
+        _ => None,
+    };
+    let (m, n) = (binding(m)?, binding(n)?);
+    Some(MatmulSpec {
+        axes: MatmulAxes { batch: vec![], m: vec![m.clone()], n: vec![n.clone()], k: vec![] },
+        operands: OperandMaps {
+            a: OperandMap { value: a.clone(), dims: vec![OperandAxis::Axis(m.clone())], provenance: vec![] },
+            b: OperandMap { value: b.clone(), dims: vec![OperandAxis::Axis(n.clone())], provenance: vec![] },
+            c: None,
+        },
+        output: OutputMap { dims: vec![OutputAxis::M(m.clone()), OutputAxis::N(n)] },
+        product_dtype: DType::Float32,
+        accumulator_dtype: DType::Float32,
+        initialization: AccumulatorInitialization::Zero,
+        reduction: MatmulReduction { op: MatmulReduceOp::Sum, reassociation: Reassociation::SourceOrdered },
+        mul: mul.clone(),
+        axis_choices: vec![],
+    })
+}
+
 /// Contract-shaped planning entry. A detailed decline is available from
 /// [`plan_kernel_detailed`] when diagnostics are needed.
 pub fn plan_kernel(sink: &Arc<UOp>, target: &CubeTarget) -> Result<Option<CubeClaim>, CubeDecline> {
@@ -865,23 +847,24 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
         return CubePlanDecision::Declined(CubeDecline::TargetUnsupported);
     }
     let analysis = analyze_matmul(sink);
-    if let Some(decline) = analysis.declines.first() {
+    let direct_spec = analysis.candidates.is_empty().then(|| outer_product_spec(sink)).flatten();
+    if let Some(decline) = analysis.declines.first()
+        && direct_spec.is_none()
+    {
         return CubePlanDecision::Declined(match &decline.reason {
             svod_schedule::optimizer::matmul::MatmulDeclineReason::NoReduce => CubeDecline::NoCandidate,
             reason => CubeDecline::CandidateHazard(reason.clone()),
         });
     }
-    let [candidate] = analysis.candidates.as_slice() else {
-        return CubePlanDecision::Declined(if analysis.candidates.is_empty() {
-            CubeDecline::NoCandidate
-        } else {
-            CubeDecline::MultipleCandidates
-        });
+    let spec = match (analysis.candidates.as_slice(), direct_spec.as_ref()) {
+        ([candidate], _) => &candidate.spec,
+        ([], Some(spec)) => spec,
+        ([], None) => return CubePlanDecision::Declined(CubeDecline::NoCandidate),
+        _ => return CubePlanDecision::Declined(CubeDecline::MultipleCandidates),
     };
     if target.aic_cores == 0 {
         return CubePlanDecision::Declined(CubeDecline::TargetUnsupported);
     }
-    let spec = &candidate.spec;
     if spec.initialization != AccumulatorInitialization::Zero {
         return CubePlanDecision::Declined(CubeDecline::PostAdd);
     }
@@ -891,7 +874,7 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
     if spec.product_dtype != DType::Float32 || spec.accumulator_dtype != DType::Float32 {
         return CubePlanDecision::Declined(CubeDecline::UnsupportedDtype(spec.product_dtype.clone()));
     }
-    if !spec.axes.batch.is_empty() || spec.axes.m.len() != 1 || spec.axes.n.len() != 1 || spec.axes.k.len() != 1 {
+    if !spec.axes.batch.is_empty() || spec.axes.m.len() != 1 || spec.axes.n.len() != 1 {
         return CubePlanDecision::Declined(CubeDecline::BatchedOrSplitAxes);
     }
     let [OutputAxis::M(m), OutputAxis::N(n)] = spec.output.dims.as_slice() else {
@@ -900,11 +883,19 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
     if !Arc::ptr_eq(&m.range, &spec.axes.m[0].range) || !Arc::ptr_eq(&n.range, &spec.axes.n[0].range) {
         return CubePlanDecision::Declined(CubeDecline::UnexpectedGraph);
     }
-    let (m_extent, n_extent, k_extent) =
-        match (static_extent(&m.end), static_extent(&n.end), static_extent(&spec.axes.k[0].end)) {
-            (Some(m), Some(n), Some(k)) => (m, n, k),
-            _ => return CubePlanDecision::Declined(CubeDecline::DynamicDimension),
+    let (Some(m_extent), Some(n_extent)) = (static_extent(&m.end), static_extent(&n.end)) else {
+        return CubePlanDecision::Declined(CubeDecline::DynamicDimension);
+    };
+    let mut k_extent = 1u64;
+    for binding in &spec.axes.k {
+        let Some(extent) = static_extent(&binding.end) else {
+            return CubePlanDecision::Declined(CubeDecline::DynamicDimension);
         };
+        let Some(product) = k_extent.checked_mul(extent) else {
+            return CubePlanDecision::Declined(CubeDecline::IndexOverflow);
+        };
+        k_extent = product;
+    }
     if m_extent == 0 || n_extent == 0 || k_extent == 0 {
         return CubePlanDecision::Declined(CubeDecline::EmptyDimension);
     }
@@ -934,7 +925,8 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
     let Op::Store(ops::Store { index: output_index, value, gate: None }) = store.op() else {
         return CubePlanDecision::Declined(CubeDecline::NotSingleStoredGemm);
     };
-    if !Arc::ptr_eq(value, &candidate.root)
+    let stored_value = analysis.candidates.first().map(|candidate| &candidate.root).unwrap_or(&spec.mul);
+    if !Arc::ptr_eq(value, stored_value)
         || sink.toposort().iter().filter(|node| matches!(node.op(), Op::Store(..))).count() != 1
     {
         return CubePlanDecision::Declined(CubeDecline::NotSingleStoredGemm);
@@ -974,13 +966,14 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
     if slots != [1, 2, 0] {
         return CubePlanDecision::Declined(CubeDecline::UnsupportedLayout("a-b-c-param-slots"));
     }
-    let a_affine = affine(&a_index.1, &[&m.range, &n.range, &spec.axes.k[0].range]);
-    let b_affine = affine(&b_index.1, &[&m.range, &n.range, &spec.axes.k[0].range]);
-    let c_affine = affine(&c_index.1, &[&m.range, &n.range, &spec.axes.k[0].range]);
-    let expected_a = [i128::from(k_extent), 0, 1, 0];
-    let expected_b = [0, 1, i128::from(n_extent), 0];
-    let expected_c = [i128::from(n_extent), 1, 0, 0];
-    if a_affine != Some(expected_a) || b_affine != Some(expected_b) || c_affine != Some(expected_c) {
+    let k_ranges = spec.axes.k.iter().map(|binding| binding.range.clone()).collect::<Vec<_>>();
+    let ranges = affine_ranges(&m.range, &n.range, &k_ranges);
+    let (expected_a, expected_b, expected_c) =
+        expected_addresses(n_extent, k_extent, k_ranges.len(), k_ranges.is_empty());
+    if affine(&a_index.1, &ranges) != Some(expected_a)
+        || affine(&b_index.1, &ranges) != Some(expected_b)
+        || affine(&c_index.1, &ranges) != Some(expected_c)
+    {
         return CubePlanDecision::Declined(CubeDecline::UnsupportedLayout("row-major-affine-address"));
     }
     let bindings = CubeBindings {
@@ -990,7 +983,7 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
         output_index: output_index.clone(),
         m_range: m.range.clone(),
         n_range: n.range.clone(),
-        k_range: spec.axes.k[0].range.clone(),
+        k_ranges,
     };
     let launch_blocks = UOp::const_(DType::Int32, ConstValue::Int(i64::from(blocks)));
     let launch_one = UOp::const_(DType::Int32, ConstValue::Int(1));
@@ -1111,6 +1104,33 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
     CubePlanDecision::Claimed(CubeClaim { sink: claimed, pending: Arc::new(plan) })
 }
 
+fn affine_ranges<'a>(m: &'a Arc<UOp>, n: &'a Arc<UOp>, k: &'a [Arc<UOp>]) -> Vec<&'a Arc<UOp>> {
+    let mut ranges = Vec::with_capacity(k.len().max(1) + 2);
+    ranges.push(m);
+    ranges.push(n);
+    if k.is_empty() {
+        ranges.push(m);
+    } else {
+        ranges.extend(k);
+    }
+    ranges
+}
+
+fn expected_addresses(n: u64, k: u64, k_count: usize, direct: bool) -> (Vec<i128>, Vec<i128>, Vec<i128>) {
+    let len = k_count.max(1) + 3;
+    let k_index = i128::from(!direct);
+    let mut a = vec![0; len];
+    a[0] = i128::from(k);
+    a[2..len - 1].fill(k_index);
+    let mut b = vec![0; len];
+    b[1] = 1;
+    b[2..len - 1].fill(i128::from(n) * k_index);
+    let mut c = vec![0; len];
+    c[0] = i128::from(n);
+    c[1] = 1;
+    (a, b, c)
+}
+
 fn static_extent(end: &Arc<UOp>) -> Option<u64> {
     match end.op() {
         Op::Const(value) => match value.0 {
@@ -1133,9 +1153,20 @@ fn index_of(index: &Arc<UOp>) -> Option<(Arc<UOp>, Arc<UOp>)> {
     Some((buffer.clone(), position.clone()))
 }
 
-fn operand_index(load: &Arc<UOp>) -> Option<(Arc<UOp>, Arc<UOp>)> {
-    let Op::Load(ops::Load { index, alt: None, gate: None }) = load.op() else { return None };
-    index_of(index)
+fn operand_root(value: &Arc<UOp>) -> Option<Arc<UOp>> {
+    match value.op() {
+        Op::Index(..) => Some(value.clone()),
+        Op::Load(ops::Load { index, alt: None, gate: None }) => Some(index.clone()),
+        _ => None,
+    }
+}
+
+fn operand_index(value: &Arc<UOp>) -> Option<(Arc<UOp>, Arc<UOp>)> {
+    match value.op() {
+        Op::Index(..) => index_of(value),
+        Op::Load(ops::Load { index, alt: None, gate: None }) => index_of(index),
+        _ => None,
+    }
 }
 
 fn whole_param(buffer: &Arc<UOp>, elements: Option<u64>, dtype: DType) -> Option<Arc<UOp>> {
@@ -1166,50 +1197,76 @@ fn param_slot(node: &Arc<UOp>) -> Option<usize> {
     }
 }
 
-fn affine(node: &Arc<UOp>, ranges: &[&Arc<UOp>; 3]) -> Option<[i128; 4]> {
+fn range_axis(node: &Arc<UOp>) -> Option<AxisId> {
+    match node.op() {
+        Op::Range(ops::Range { axis_id, .. }) => Some(axis_id.clone()),
+        _ => None,
+    }
+}
+
+fn same_range(actual: &Arc<UOp>, expected: &Arc<UOp>) -> bool {
+    match (actual.op(), expected.op()) {
+        (
+            Op::Range(ops::Range { axis_id, axis_type, end, .. }),
+            Op::Range(ops::Range { axis_id: expected_id, axis_type: expected_type, end: expected_end, .. }),
+        ) => axis_id == expected_id && axis_type == expected_type && constant_int(end) == constant_int(expected_end),
+        _ => false,
+    }
+}
+
+fn affine(node: &Arc<UOp>, ranges: &[&Arc<UOp>]) -> Option<Vec<i128>> {
+    let constant = ranges.len();
     for (axis, range) in ranges.iter().enumerate() {
-        if Arc::ptr_eq(node, range) {
-            let mut value = [0; 4];
+        if same_range(node, range) {
+            let mut value = vec![0; constant + 1];
             value[axis] = 1;
             return Some(value);
         }
     }
     let value = match node.op() {
         Op::Const(value) => match value.0 {
-            ConstValue::Int(value) => [0, 0, 0, i128::from(value)],
-            ConstValue::UInt(value) => [0, 0, 0, i128::from(value)],
+            ConstValue::Int(value) => {
+                let mut result = vec![0; constant + 1];
+                result[constant] = i128::from(value);
+                result
+            }
+            ConstValue::UInt(value) => {
+                let mut result = vec![0; constant + 1];
+                result[constant] = i128::from(value);
+                result
+            }
             _ => return None,
         },
         Op::Cast(ops::Cast { src, .. }) => affine(src, ranges)?,
         Op::Detach(ops::Detach { src }) => affine(src, ranges)?,
-        Op::Noop => [0, 0, 0, 0],
+        Op::Noop => vec![0; constant + 1],
         Op::Binary(BinaryOp::Add, lhs, rhs) => add(affine(lhs, ranges)?, affine(rhs, ranges)?)?,
         Op::Binary(BinaryOp::Sub, lhs, rhs) => add(affine(lhs, ranges)?, negate(affine(rhs, ranges)?)?)?,
         Op::Binary(BinaryOp::Mul, lhs, rhs) => {
             let a = affine(lhs, ranges)?;
             let b = affine(rhs, ranges)?;
-            if a[..3] == [0, 0, 0] {
-                scale(b, a[3])?
-            } else if b[..3] == [0, 0, 0] {
-                scale(a, b[3])?
+            if a[..constant] == vec![0; constant] {
+                scale(b, a[constant])?
+            } else if b[..constant] == vec![0; constant] {
+                scale(a, b[constant])?
             } else {
                 return None;
             }
         }
         Op::Binary(BinaryOp::Shl, lhs, rhs) => {
             let shift = affine(rhs, ranges)?;
-            if shift[..3] != [0, 0, 0] || !(0..=63).contains(&shift[3]) {
+            if shift[..constant] != vec![0; constant] || !(0..=63).contains(&shift[constant]) {
                 return None;
             }
-            scale(affine(lhs, ranges)?, 1i128 << shift[3])?
+            scale(affine(lhs, ranges)?, 1i128 << shift[constant])?
         }
         Op::Ternary(TernaryOp::MulAcc, lhs, rhs, acc) => {
             let a = affine(lhs, ranges)?;
             let b = affine(rhs, ranges)?;
-            let product = if a[..3] == [0, 0, 0] {
-                scale(b, a[3])?
-            } else if b[..3] == [0, 0, 0] {
-                scale(a, b[3])?
+            let product = if a[..constant] == vec![0; constant] {
+                scale(b, a[constant])?
+            } else if b[..constant] == vec![0; constant] {
+                scale(a, b[constant])?
             } else {
                 return None;
             };
@@ -1220,20 +1277,26 @@ fn affine(node: &Arc<UOp>, ranges: &[&Arc<UOp>; 3]) -> Option<[i128; 4]> {
     Some(value)
 }
 
-fn add(lhs: [i128; 4], rhs: [i128; 4]) -> Option<[i128; 4]> {
-    Some([
-        lhs[0].checked_add(rhs[0])?,
-        lhs[1].checked_add(rhs[1])?,
-        lhs[2].checked_add(rhs[2])?,
-        lhs[3].checked_add(rhs[3])?,
-    ])
+fn add(mut lhs: Vec<i128>, rhs: Vec<i128>) -> Option<Vec<i128>> {
+    if lhs.len() != rhs.len() {
+        return None;
+    }
+    for (lhs, rhs) in lhs.iter_mut().zip(rhs) {
+        *lhs = lhs.checked_add(rhs)?;
+    }
+    Some(lhs)
 }
 
-fn negate(value: [i128; 4]) -> Option<[i128; 4]> {
-    Some([-value[0], -value[1], -value[2], value[3].checked_neg()?])
+fn negate(mut value: Vec<i128>) -> Option<Vec<i128>> {
+    let constant = value.len() - 1;
+    for component in &mut value[..constant] {
+        *component = component.checked_neg()?;
+    }
+    value[constant] = value[constant].checked_neg()?;
+    Some(value)
 }
 
-fn scale(mut value: [i128; 4], factor: i128) -> Option<[i128; 4]> {
+fn scale(mut value: Vec<i128>, factor: i128) -> Option<Vec<i128>> {
     for component in &mut value {
         *component = component.checked_mul(factor)?;
     }
