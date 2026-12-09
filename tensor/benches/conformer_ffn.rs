@@ -1,5 +1,6 @@
-//! Conformer FFN forward benchmark — measures execution time of the hot
-//! matmul pair that dominates the GigaAM encoder.
+//! Conformer FFN forward benchmark — measures synchronized execution time of
+//! the hot matmul pair that dominates the GigaAM encoder. Inputs are realized
+//! and plans prepared outside timing; every replay waits for output completion.
 //!
 //! Mirrors the slow kernels we observed in `model/examples/gigaam_infer.rs`:
 //!   - FFN expansion:   `[B*T, D] @ [D, FF]    → [B*T, FF]`     (768→3072)
@@ -8,6 +9,8 @@
 //!
 //! Default shapes match GigaAM-V3 fp32 inference (B=5, T=550, D=768, FF=3072).
 //! Override via env vars: `BT=2750 D=768 FF=3072`.
+//! `FFN_CONFIGS=heuristic` selects only that configuration; the default is
+//! `heuristic,beam_w4`.
 //!
 //! Configurations exercised:
 //!   - heuristic   (svod's hand-coded heuristic, default)
@@ -82,6 +85,11 @@ fn make_configs() -> Vec<(&'static str, PrepareConfig)> {
 
     let beam: PrepareConfig = OptimizerConfig::builder().strategy(OptStrategy::Beam { width: 4 }).build().into();
     out.push(("beam_w4", beam));
+    if let Ok(selected) = std::env::var("FFN_CONFIGS") {
+        let selected: Vec<_> = selected.split(',').map(str::trim).collect();
+        out.retain(|(label, _)| selected.contains(label));
+        assert!(!out.is_empty(), "FFN_CONFIGS must select heuristic or beam_w4");
+    }
     out
 }
 
@@ -116,7 +124,10 @@ fn bench_ffn(c: &mut Criterion) {
 
         let label_owned = label.to_string();
         group.bench_with_input(BenchmarkId::new(label_owned, shape.bt), &shape.bt, |bencher, _| {
-            bencher.iter(|| plan.execute().expect("execute should succeed"));
+            bencher.iter(|| {
+                plan.execute().expect("execute should succeed");
+                plan.output_buffer().expect("output buffer").synchronize().expect("synchronize");
+            });
         });
     }
 
