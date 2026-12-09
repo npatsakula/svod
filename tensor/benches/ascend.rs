@@ -1,4 +1,4 @@
-//! Ascend 910B benchmarks for f32 elementwise add, sum reduction and matmul.
+//! Ascend 910B prepared-plan benchmarks for f32 elementwise regions and matmul.
 //!
 //! `SVOD_ASCEND_VECTOR=0` selects the scalar addition baseline.
 //! `SVOD_ASCEND_CUBE=1` opts eligible aligned f32 GEMMs into the AIC Cube
@@ -44,8 +44,13 @@
 //! Run with `SVOD_DEVICE=ASCEND:0 cargo bench -p svod-tensor --bench ascend`.
 //! On any other device the bench is skipped without failing. Element counts and
 //! matmul sizes come from `ASCEND_BENCH_ADD`, `ASCEND_BENCH_SUM` and
-//! `ASCEND_BENCH_MATMUL` (comma-separated `N` or `MxNxK`; `NAME=` drops the
-//! operation, since every case is prepared and validated regardless of filter).
+//! `ASCEND_BENCH_MATMUL`; `ASCEND_BENCH_CHAIN` and `ASCEND_BENCH_SILU` select
+//! element counts, and `ASCEND_BENCH_MATMUL_EPILOGUE` selects the bias/SiLU
+//! shapes. Lists are comma-separated (`N` or `MxNxK`); `NAME=` drops an
+//! operation, since every case is prepared and validated regardless of filter.
+//! Chain and matmul-epilogue pairs run in one process. `contiguous()` creates
+//! the explicit kernel boundary without realizing an intermediate on the hot
+//! path. Read their absolute results rather than Criterion change lines.
 //! The single-block scalar kernels make the large shapes slow, so filter
 //! (`-- 'ascend_add/execute'`) as needed; every timed variant runs at least
 //! `SAMPLES` iterations.
@@ -231,6 +236,11 @@ fn sum_case(n: usize) -> Case {
     .realized()
 }
 
+fn matmul_reference(data: &[Vec<f32>], m: usize, n: usize, k: usize) -> Vec<f64> {
+    let (a, b) = (&data[0], &data[1]);
+    (0..m).flat_map(|i| (0..n).map(move |j| (0..k).map(|l| a[i * k + l] as f64 * b[l * n + j] as f64).sum())).collect()
+}
+
 fn matmul_case([m, n, k]: [usize; 3]) -> Case {
     let data = vec![values(m * k, 0.01), values(k * n, 0.013)];
     let inputs: Vec<Tensor> = data
@@ -240,12 +250,7 @@ fn matmul_case([m, n, k]: [usize; 3]) -> Case {
             Tensor::from_slice(values).try_reshape([rows as isize, cols as isize]).expect("reshape")
         })
         .collect();
-    let reference = move |data: &[Vec<f32>]| {
-        let (a, b) = (&data[0], &data[1]);
-        (0..m)
-            .flat_map(|i| (0..n).map(move |j| (0..k).map(|l| a[i * k + l] as f64 * b[l * n + j] as f64).sum()))
-            .collect::<Vec<f64>>()
-    };
+    let reference = move |data: &[Vec<f32>]| matmul_reference(data, m, n, k);
     Case {
         op: "matmul",
         label: format!("{m}x{n}x{k}"),
@@ -258,6 +263,123 @@ fn matmul_case([m, n, k]: [usize; 3]) -> Case {
         expected: Arc::new(reference),
         scale: Arc::new(move |_| k as f64 * 0.25),
         cube_eligible: m % 16 == 0 && n % 16 == 0 && (k == 1 || k % 8 == 0),
+    }
+    .realized()
+}
+
+fn chain_fused(inputs: &[Tensor]) -> Result<Tensor> {
+    (&inputs[0] + &inputs[1])?.try_mul(&inputs[2])
+}
+
+fn chain_unfused(inputs: &[Tensor]) -> Result<Tensor> {
+    (&inputs[0] + &inputs[1])?.contiguous().try_mul(&inputs[2])
+}
+
+fn chain_case(n: usize, unfused: bool) -> Case {
+    let data = vec![values(n, 0.01), values(n, 0.013), values(n, 0.017)];
+    let inputs: Vec<Tensor> = data.iter().map(Tensor::from_slice).collect();
+    Case {
+        op: "chain",
+        label: format!("{}/{}", if unfused { "unfused" } else { "fused" }, element_label(n)),
+        data,
+        inputs,
+        output_numel: n,
+        gm_bytes: if unfused { 6 } else { 4 } * n as u64 * F32_BYTES,
+        flops: 0,
+        build: if unfused { chain_unfused } else { chain_fused },
+        expected: Arc::new(|data| {
+            data[0].iter().zip(&data[1]).zip(&data[2]).map(|((a, b), c)| (*a as f64 + *b as f64) * *c as f64).collect()
+        }),
+        scale: Arc::new(unit),
+        cube_eligible: false,
+    }
+    .realized()
+}
+
+fn silu_value(x: f64) -> f64 {
+    x / (1.0 + (-x / std::f64::consts::LN_2).exp2())
+}
+
+fn silu_case(n: usize) -> Case {
+    let data = vec![values(n, 0.01)];
+    let inputs: Vec<Tensor> = data.iter().map(Tensor::from_slice).collect();
+    Case {
+        op: "silu",
+        label: element_label(n),
+        data,
+        inputs,
+        output_numel: n,
+        gm_bytes: 2 * n as u64 * F32_BYTES,
+        flops: 0,
+        build: |inputs| inputs[0].silu(),
+        expected: Arc::new(|data| data[0].iter().map(|x| silu_value(*x as f64)).collect()),
+        scale: Arc::new(unit),
+        cube_eligible: false,
+    }
+    .realized()
+}
+
+fn matmul_bias_fused(inputs: &[Tensor]) -> Result<Tensor> {
+    inputs[0].matmul(&inputs[1])? + &inputs[2]
+}
+
+fn matmul_bias_sequence(inputs: &[Tensor]) -> Result<Tensor> {
+    inputs[0].matmul(&inputs[1])?.contiguous() + &inputs[2]
+}
+
+fn matmul_silu_fused(inputs: &[Tensor]) -> Result<Tensor> {
+    inputs[0].matmul(&inputs[1])?.silu()
+}
+
+fn matmul_silu_sequence(inputs: &[Tensor]) -> Result<Tensor> {
+    inputs[0].matmul(&inputs[1])?.contiguous().silu()
+}
+
+fn matmul_epilogue_case([m, n, k]: [usize; 3], silu: bool, sequence: bool) -> Case {
+    let mut data = vec![values(m * k, 0.01), values(k * n, 0.013)];
+    if !silu {
+        data.push(values(m * n, 0.017));
+    }
+    let inputs: Vec<Tensor> = data
+        .iter()
+        .zip([(m, k), (k, n), (m, n)])
+        .map(|(values, (rows, cols))| {
+            Tensor::from_slice(values).try_reshape([rows as isize, cols as isize]).expect("reshape")
+        })
+        .collect();
+    let reference = move |data: &[Vec<f32>]| {
+        let mut output = matmul_reference(data, m, n, k);
+        if silu {
+            output.iter_mut().for_each(|value| *value = silu_value(*value));
+        } else {
+            output.iter_mut().zip(&data[2]).for_each(|(value, bias)| *value += *bias as f64);
+        }
+        output
+    };
+    let build = match (silu, sequence) {
+        (false, false) => matmul_bias_fused,
+        (false, true) => matmul_bias_sequence,
+        (true, false) => matmul_silu_fused,
+        (true, true) => matmul_silu_sequence,
+    };
+    let epilogue_elements = match (silu, sequence) {
+        (false, false) => 2,
+        (false, true) => 4,
+        (true, false) => 1,
+        (true, true) => 3,
+    };
+    Case {
+        op: if silu { "matmul_silu" } else { "matmul_bias" },
+        label: format!("{}/{}x{}x{}", if sequence { "sequence" } else { "fused" }, m, n, k),
+        data,
+        inputs,
+        output_numel: m * n,
+        gm_bytes: (m * k + k * n + epilogue_elements * m * n) as u64 * F32_BYTES,
+        flops: 2 * m as u64 * n as u64 * k as u64,
+        build,
+        expected: Arc::new(reference),
+        scale: Arc::new(move |_| k as f64 * 0.25 + 1.0),
+        cube_eligible: sequence && m % 16 == 0 && n % 16 == 0 && (k == 1 || k % 8 == 0),
     }
     .realized()
 }
@@ -339,29 +461,38 @@ fn prepare<'a>(case: &'a Case, config: &PrepareConfig) -> Prepared<'a> {
     if case.cube_eligible {
         let used_cube = plan.kernels().any(|kernel| kernel.code.contains("__cube__"));
         assert_eq!(used_cube, cube_enabled(), "ascend matmul {}: unexpected physical path", case.label);
-        if used_cube {
-            for iteration in 0..8 {
-                let data = if iteration % 2 == 0 { &case.data } else { &changed };
-                upload(&mut plan, &indices, data);
-                fill_sentinel(&mut plan, case.output_numel);
-                execute_synced(&plan);
-                case.check(&plan, data);
-            }
+    }
+    let physical = plan.kernels().any(|kernel| kernel.code.contains("svod-ascend-plan:"));
+    if physical {
+        for iteration in 0..20 {
+            let data = if iteration % 2 == 0 { &case.data } else { &changed };
+            upload(&mut plan, &indices, data);
+            fill_sentinel(&mut plan, case.output_numel);
+            execute_synced(&plan);
+            case.check(&plan, data);
         }
     }
     upload(&mut plan, &indices, &case.data);
 
     eprintln!(
-        "\n--- ascend_{}/{}: {} bytes/iter, {} FLOP/iter, first_prepare={:.1}ms, first_execute={:.3}ms",
+        "\n--- ascend_{}/{}: kernels={}, {} bytes/iter, {} FLOP/iter, first_prepare={:.1}ms, first_execute={:.3}ms",
         case.op,
         case.label,
+        plan.kernels().count(),
         case.gm_bytes,
         case.flops,
         first_prepare.as_secs_f64() * 1e3,
         first_execute.as_secs_f64() * 1e3
     );
     for (i, kernel) in plan.kernels().enumerate() {
-        eprintln!("  k{i}: {}", kernel.entry_point);
+        let path = if kernel.code.contains("svod-ascend-plan: vector-") {
+            "vector"
+        } else if kernel.code.contains("svod-ascend-plan: cube-") {
+            "cube"
+        } else {
+            "generic-scalar"
+        };
+        eprintln!("  k{i}: {} path={path}", kernel.entry_point);
         for line in kernel.code.lines().filter(|line| line.contains("svod-ascend-plan:")) {
             eprintln!("     {}", line.trim());
         }
@@ -441,8 +572,7 @@ fn configure(group: &mut BenchmarkGroup<'_, WallTime>) {
     group.sample_size(SAMPLES).warm_up_time(Duration::from_secs(1)).measurement_time(Duration::from_secs(2));
 }
 
-fn bench_op<T: Copy>(c: &mut Criterion, op: &'static str, sizes: Vec<T>, make: fn(T) -> Case, config: &PrepareConfig) {
-    let cases: Vec<Case> = sizes.into_iter().map(make).collect();
+fn bench_cases(c: &mut Criterion, op: &'static str, cases: Vec<Case>, config: &PrepareConfig) {
     let mut prepared: Vec<Prepared<'_>> = cases.iter().map(|case| prepare(case, config)).collect();
 
     let mut group = c.benchmark_group(format!("ascend_{op}"));
@@ -471,6 +601,10 @@ fn bench_op<T: Copy>(c: &mut Criterion, op: &'static str, sizes: Vec<T>, make: f
     group.finish();
 }
 
+fn bench_op<T: Copy>(c: &mut Criterion, op: &'static str, sizes: Vec<T>, make: fn(T) -> Case, config: &PrepareConfig) {
+    bench_cases(c, op, sizes.into_iter().map(make).collect(), config);
+}
+
 fn bench_ascend(c: &mut Criterion) {
     if !matches!(svod_dtype::default_device::default_device(), DeviceSpec::Ascend { .. }) {
         eprintln!("ascend bench: skipped, SVOD_DEVICE does not select ASCEND");
@@ -492,6 +626,33 @@ fn bench_ascend(c: &mut Criterion) {
             &[[64, 64, 64], [128, 128, 128], [256, 256, 256], [32, 48, 16], [16, 16, 1]],
         ),
         matmul_case,
+        &config,
+    );
+    let chain_sizes = sizes("ASCEND_BENCH_CHAIN", &[1 << 10, 1 << 16]);
+    bench_cases(
+        c,
+        "chain",
+        chain_sizes.into_iter().flat_map(|n| [chain_case(n, false), chain_case(n, true)]).collect(),
+        &config,
+    );
+    bench_op(c, "silu", sizes("ASCEND_BENCH_SILU", &[1 << 10, 1 << 16]), silu_case, &config);
+    let epilogue_shapes = matmul_sizes("ASCEND_BENCH_MATMUL_EPILOGUE", &[[64, 64, 64]]);
+    bench_cases(
+        c,
+        "matmul_bias",
+        epilogue_shapes
+            .iter()
+            .flat_map(|shape| [matmul_epilogue_case(*shape, false, false), matmul_epilogue_case(*shape, false, true)])
+            .collect(),
+        &config,
+    );
+    bench_cases(
+        c,
+        "matmul_silu",
+        epilogue_shapes
+            .iter()
+            .flat_map(|shape| [matmul_epilogue_case(*shape, true, false), matmul_epilogue_case(*shape, true, true)])
+            .collect(),
         &config,
     );
 }
