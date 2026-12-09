@@ -6,7 +6,7 @@ use std::sync::Arc;
 use svod_device::device::{ProgramSpec, Renderer as DeviceRenderer};
 use svod_dtype::DType;
 use svod_ir::ops;
-use svod_ir::{AxisId, AxisType, ConstValue, Op, UOp};
+use svod_ir::{AxisId, AxisType, BinaryOp, ConstValue, Op, UOp};
 
 use crate::ascend::AscendRenderer;
 use crate::ascend::plan::{self, AscendTarget, TileBase, TileLoop};
@@ -47,6 +47,24 @@ fn add_sink(n: Arc<UOp>, dtype: DType) -> Arc<UOp> {
 
 fn f32_add(n: Arc<UOp>) -> Arc<UOp> {
     add_sink(n, DType::Float32)
+}
+
+fn f32_chain(n: Arc<UOp>) -> Arc<UOp> {
+    let range = UOp::range_axis_dtype(n, AxisId::Renumbered(0), AxisType::Weak, DType::Int32);
+    let load = |slot| UOp::load().index(element(buffer(slot, DType::Float32), range.clone())).call();
+    let value = load(1).try_add(&load(2)).unwrap().try_mul(&load(3)).unwrap();
+    let store = element(buffer(0, DType::Float32), range.clone()).store(value);
+    let info = svod_ir::KernelInfo {
+        opts_to_apply: None,
+        applied_opts: Vec::new(),
+        dont_use_locals: false,
+        name: Some("chain".into()),
+    };
+    UOp::sink_with_info(vec![store.end([range].into_iter().collect())], Box::new(info))
+}
+
+fn vector_plan(length: Option<u64>, target: &AscendTarget) -> crate::Result<plan::VectorPlan> {
+    plan::VectorPlan::for_region(length, 2, vec![BinaryOp::Add], target)
 }
 
 fn vector_renderer() -> AscendRenderer {
@@ -124,7 +142,7 @@ fn ordered(code: &str, needles: &[&str]) {
 #[test_case::test_case(100_000, 2504, 40; "wave sized")]
 #[test_case::test_case(163_840, 4096, 40; "exactly one persistent wave")]
 fn tiling_spreads_a_constant_length_over_at_most_one_wave(n: u64, tile: u32, blocks: u32) {
-    let plan = plan::VectorAddPlan::for_length(Some(n), &TARGET).expect("plan");
+    let plan = vector_plan(Some(n), &TARGET).expect("plan");
     assert_eq!(plan.tile_elements, tile);
     assert_eq!(plan.blocks, blocks);
     assert_eq!(plan.tile_loop, if n <= blocks as u64 * tile as u64 { TileLoop::Single } else { TileLoop::Persistent });
@@ -134,7 +152,7 @@ fn tiling_spreads_a_constant_length_over_at_most_one_wave(n: u64, tile: u32, blo
     assert_eq!(
         plan.identity(),
         format!(
-            "vector-add-v{};engine=vector;loop={:?};blocks={blocks};tile={tile};length=const;ub={};sync=tque-single;tail=scalar-mte3s",
+            "vector-region-v{};engine=vector;loop={:?};blocks={blocks};tile={tile};length=const;inputs=2;ops=Add;ub={};sync=tque-single;tail=scalar-mte3s",
             plan::PHYSICAL_PLAN_VERSION,
             plan.tile_loop,
             plan.ub_bytes
@@ -144,19 +162,19 @@ fn tiling_spreads_a_constant_length_over_at_most_one_wave(n: u64, tile: u32, blo
 
 #[test]
 fn a_dynamic_length_keeps_the_default_tile_and_a_full_wave() {
-    let plan = plan::VectorAddPlan::for_length(None, &TARGET).expect("plan");
+    let plan = vector_plan(None, &TARGET).expect("plan");
     assert_eq!(plan.tile_elements, 4096);
     assert_eq!(plan.blocks, 40);
     assert_eq!(plan.tile_loop, TileLoop::Persistent);
     assert!(plan.dynamic_length);
     assert_eq!(plan.ub_bytes, 49_152);
-    assert_ne!(plan.identity(), plan::VectorAddPlan::for_length(Some(1 << 20), &TARGET).unwrap().identity());
+    assert_ne!(plan.identity(), vector_plan(Some(1 << 20), &TARGET).unwrap().identity());
 }
 
 #[test]
 fn a_tile_beyond_the_ub_capacity_is_rejected() {
     let tiny = AscendTarget { aiv_cores: 40, ub_normal_bytes: 4096 };
-    let error = plan::VectorAddPlan::for_length(Some(1 << 20), &tiny).expect_err("oversized tile");
+    let error = vector_plan(Some(1 << 20), &tiny).expect_err("oversized tile");
     assert!(error.to_string().contains("UB bytes"), "{error}");
 }
 
@@ -174,6 +192,44 @@ fn constant_lengths_lower_into_single_tile_blocks() {
         assert_eq!(spec_blocks(&sink), blocks, "n={n}");
         assert!(source(&sink).contains("AscendC::Add("), "n={n}");
     }
+}
+
+#[test]
+fn add_mul_regions_use_one_ub_expression_and_include_it_in_identity() {
+    let sink = f32_chain(length(1003));
+    let region = lower(&sink);
+    assert_eq!(region.inputs.len(), 3);
+    assert_eq!(region.plan.operations, vec![BinaryOp::Add, BinaryOp::Mul]);
+    assert_eq!(region.plan.ub_bytes, 5 * 512);
+    assert!(region.plan.identity().contains("inputs=3;ops=Add,Mul"));
+    assert_ne!(region.plan.identity(), lower(&f32_add(length(1003))).plan.identity());
+    let code = source(&sink);
+    ordered(
+        &code,
+        &[
+            "AscendC::TBuf<AscendC::TPosition::VECCALC> temp_buffer_0;",
+            "pipe.InitBuffer(temp_buffer_0, 512);",
+            "AscendC::DataCopy(input_0_local, gm_input_0[tile_offset], tile_aligned);",
+            "AscendC::DataCopy(input_1_local, gm_input_1[tile_offset], tile_aligned);",
+            "AscendC::DataCopy(input_2_local, gm_input_2[tile_offset], tile_aligned);",
+            "AscendC::Add(temp_0, input_0, input_1, tile_aligned);",
+            "AscendC::Mul(out_local, temp_0, input_2, tile_aligned);",
+            "out_queue.EnQue(out_local);",
+            "temp_buffer_0.FreeTensor(temp_0);",
+            "AscendC::DataCopy(gm_out[tile_offset], out_in, tile_aligned);",
+            "(*(data1_ptr + (tile_base + tail_i)) + *(data2_ptr + (tile_base + tail_i))) * *(data3_ptr + (tile_base + tail_i))",
+        ],
+    );
+    assert_eq!(code.matches("AscendC::DataCopy(gm_out").count(), 1, "{code}");
+}
+
+#[test]
+fn regions_that_exceed_ub_stay_on_the_scalar_path() {
+    let target = AscendTarget { aiv_cores: 40, ub_normal_bytes: 4 * 512 };
+    let renderer = vector_renderer().with_target(target);
+    let lowered = optimize(f32_chain(length(1000)), &renderer);
+    assert!(gidx_blocks(&lowered).is_none(), "five UB tiles exceed the target");
+    assert!(!scalar_source(lowered).contains("TPipe"));
 }
 
 #[test]
@@ -195,7 +251,7 @@ fn long_lengths_keep_a_persistent_tile_loop_over_a_full_wave() {
 #[test]
 fn a_dynamic_length_binds_the_tile_count_to_the_kernel_scalar() {
     let n = UOp::variable("n".into(), 1, 1 << 20, DType::Int32);
-    let sink = f32_add(n);
+    let sink = f32_add(n.clone());
     let region = lower(&sink);
     assert_eq!(region.plan.tile_loop, TileLoop::Persistent);
     assert!(region.plan.dynamic_length);
@@ -209,6 +265,12 @@ fn a_dynamic_length_binds_the_tile_count_to_the_kernel_scalar() {
     // declared minimum is non-negative; a zero length then runs one tile
     // iteration whose clamped count is zero (see the host mock below).
     assert!(code.contains("for (int32_t ridx0_0 = 0; ridx0_0 < (1 + ((data3 + -1) / 163840)); ridx0_0++) {"), "{code}");
+
+    let chain = f32_chain(n);
+    let region = lower(&chain);
+    assert_eq!(region.plan.tile_loop, TileLoop::Persistent);
+    assert_eq!(region.plan.operations, vec![BinaryOp::Add, BinaryOp::Mul]);
+    assert!(source(&chain).contains("AscendC::Mul(out_local"));
 }
 
 const STRIDE: i64 = 40 * 4096;
@@ -377,14 +439,12 @@ fn re_recognition_keeps_to_the_planner_tile_contract() {
 #[test]
 fn targets_without_cores_or_ub_are_rejected() {
     let error =
-        plan::VectorAddPlan::for_length(Some(1000), &AscendTarget { aiv_cores: 0, ub_normal_bytes: 184 * 1024 })
-            .expect_err("no cores");
+        vector_plan(Some(1000), &AscendTarget { aiv_cores: 0, ub_normal_bytes: 184 * 1024 }).expect_err("no cores");
     assert!(error.to_string().contains("no vector cores"), "{error}");
-    let error = plan::VectorAddPlan::for_length(Some(1000), &AscendTarget { aiv_cores: 40, ub_normal_bytes: 0 })
-        .expect_err("no UB");
+    let error = vector_plan(Some(1000), &AscendTarget { aiv_cores: 40, ub_normal_bytes: 0 }).expect_err("no UB");
     assert!(error.to_string().contains("normal UB bytes"), "{error}");
     let tiny = AscendTarget { aiv_cores: 40, ub_normal_bytes: 3 * 512 };
-    assert!(plan::VectorAddPlan::for_length(Some(1000), &tiny).is_ok());
+    assert!(vector_plan(Some(1000), &tiny).is_ok());
     let renderer =
         AscendRenderer::new().with_vector(true).with_target(AscendTarget { aiv_cores: 0, ub_normal_bytes: 0 });
     assert!(gidx_blocks(&optimize(f32_add(length(1000)), &renderer)).is_none(), "the matcher declines");
@@ -408,7 +468,7 @@ fn spec_blocks(sink: &Arc<UOp>) -> i64 {
 fn vector_source_orders_copy_compute_copy_out_and_the_scalar_tail() {
     let code = source(&f32_add(length(1003)));
     let identity = format!(
-        "// svod-ascend-plan: vector-add-v{};engine=vector;loop=Single;blocks=8;tile=128;length=const;ub=1536;sync=tque-single;tail=scalar-mte3s",
+        "// svod-ascend-plan: vector-region-v{};engine=vector;loop=Single;blocks=8;tile=128;length=const;inputs=2;ops=Add;ub=1536;sync=tque-single;tail=scalar-mte3s",
         plan::PHYSICAL_PLAN_VERSION
     );
     ordered(
@@ -416,24 +476,24 @@ fn vector_source_orders_copy_compute_copy_out_and_the_scalar_tail() {
         &[
             "AscendC::GetBlockIdx()",
             identity.as_str(),
-            "pipe.InitBuffer(in_queue_lhs, 1, 512)",
+            "pipe.InitBuffer(in_queue_0, 1, 512)",
             "pipe.InitBuffer(out_queue, 1, 512)",
             "int32_t gidx0 = (int32_t)block_idx",
             "const int32_t tile_count = ",
             "if (tile_count > 0) {",
-            "gm_lhs.SetGlobalBuffer(data1_ptr + tile_base, tile_count)",
+            "gm_input_0.SetGlobalBuffer(data1_ptr + tile_base, tile_count)",
             "for (int32_t tile_offset = 0; tile_offset < tile_count; tile_offset += 128) {",
             "const int32_t tile_aligned = tile_valid & ~7",
-            "in_queue_lhs.AllocTensor<float>()",
-            "AscendC::DataCopy(lhs_local, gm_lhs[tile_offset], tile_aligned)",
-            "AscendC::DataCopy(rhs_local, gm_rhs[tile_offset], tile_aligned)",
-            "in_queue_rhs.EnQue(rhs_local)",
-            "in_queue_lhs.DeQue<float>()",
-            "in_queue_rhs.DeQue<float>()",
+            "in_queue_0.AllocTensor<float>()",
+            "AscendC::DataCopy(input_0_local, gm_input_0[tile_offset], tile_aligned)",
+            "AscendC::DataCopy(input_1_local, gm_input_1[tile_offset], tile_aligned)",
+            "in_queue_1.EnQue(input_1_local)",
+            "in_queue_0.DeQue<float>()",
+            "in_queue_1.DeQue<float>()",
             "out_queue.AllocTensor<float>()",
-            "AscendC::Add(out_local, lhs_in, rhs_in, tile_aligned)",
+            "AscendC::Add(out_local, input_0, input_1, tile_aligned)",
             "out_queue.EnQue(out_local)",
-            "in_queue_lhs.FreeTensor(lhs_in)",
+            "in_queue_0.FreeTensor(input_0)",
             "out_queue.DeQue<float>()",
             "AscendC::DataCopy(gm_out[tile_offset], out_in, tile_aligned)",
             "out_queue.FreeTensor(out_in)",
@@ -443,7 +503,7 @@ fn vector_source_orders_copy_compute_copy_out_and_the_scalar_tail() {
             "AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(drain_event)",
             "pipe.ReleaseEventID<AscendC::HardEvent::MTE3_S>(drain_event);",
             "for (int32_t tail_i = tile_offset + tile_aligned; tail_i < tile_offset + tile_valid; ++tail_i) {",
-            "*(data0_ptr + (tile_base + tail_i)) = *(data1_ptr + (tile_base + tail_i)) + *(data2_ptr + (tile_base + tail_i))",
+            "*(data0_ptr + (tile_base + tail_i)) = (*(data1_ptr + (tile_base + tail_i)) + *(data2_ptr + (tile_base + tail_i)))",
         ],
     );
     assert_eq!(code.matches('{').count(), code.matches('}').count(), "balanced blocks:\n{code}");
@@ -520,14 +580,14 @@ fn views_broadcasts_gates_aliasing_and_other_kernels_stay_scalar() {
     };
     assert_scalar(UOp::sink(vec![loop_for(0, 0), loop_for(1, 3)]));
 
-    // A fused subtraction is not the addition pattern.
+    // Subtraction remains outside the Add/Mul region contract.
     let range = UOp::range_axis_dtype(length(1000), AxisId::Renumbered(0), AxisType::Weak, DType::Int32);
     let lhs = UOp::load().index(element(buffer(1, DType::Float32), range.clone())).call();
     let rhs = UOp::load().index(element(buffer(2, DType::Float32), range.clone())).call();
     let product = lhs.try_mul(&rhs).unwrap();
     assert_scalar(UOp::sink(vec![
         element(buffer(0, DType::Float32), range.clone())
-            .store(product.try_add(&lhs).unwrap())
+            .store(product.try_sub(&lhs).unwrap())
             .end([range].into_iter().collect()),
     ]));
 
@@ -545,7 +605,7 @@ fn views_broadcasts_gates_aliasing_and_other_kernels_stay_scalar() {
 fn assert_scalar(sink: Arc<UOp>) {
     let lowered = optimize(sink.clone(), &vector_renderer());
     assert!(gidx_blocks(&lowered).is_none(), "no block axis must be injected:\n{}", lowered.tree());
-    assert!(plan::recognize_contiguous_add(&lowered).is_none(), "re-recognized after lowering:\n{}", lowered.tree());
+    assert!(plan::recognize_contiguous_region(&lowered).is_none(), "re-recognized after lowering:\n{}", lowered.tree());
     let code = scalar_source(lowered.clone());
     assert!(!code.contains("TPipe"), "scalar fallback expected:\n{code}");
     assert!(code.contains(" = "), "scalar arithmetic expected:\n{code}");
@@ -554,10 +614,10 @@ fn assert_scalar(sink: Arc<UOp>) {
 #[test]
 fn the_matcher_is_idempotent() {
     let input = optimize(f32_add(length(1000)), &AscendRenderer::new().with_vector(false));
-    let lowered = plan::lower_contiguous_add(&input, &TARGET).expect("first lowering");
-    assert!(plan::recognize_contiguous_add(&input).is_some());
-    assert!(plan::lower_contiguous_add(&lowered, &TARGET).is_none(), "a lowered kernel is not lowered twice");
-    assert!(plan::recognize_contiguous_add(&lowered).is_none());
+    let lowered = plan::lower_contiguous_region(&input, &TARGET).expect("first lowering");
+    assert!(plan::recognize_contiguous_region(&input).is_some());
+    assert!(plan::lower_contiguous_region(&lowered, &TARGET).is_none(), "a lowered kernel is not lowered twice");
+    assert!(plan::recognize_contiguous_region(&lowered).is_none());
 }
 
 #[test]
@@ -606,6 +666,7 @@ inline uint32_t g_block_idx = 0;
 inline uint32_t GetBlockIdx() { return g_block_idx; }
 inline uint32_t GetBlockNum() { return 0; }
 enum class QuePosition { VECIN, VECOUT };
+enum class TPosition { VECCALC };
 enum class HardEvent { MTE3_S };
 using TEventID = int8_t;
 struct Slot { std::vector<float> data; bool live = false; };
@@ -616,6 +677,14 @@ template <QuePosition P, int N> struct TQue {
   template <typename T> LocalTensor<T> DeQue();
   template <typename T> void EnQue(LocalTensor<T>);
   template <typename T> void FreeTensor(LocalTensor<T>);
+};
+template <TPosition P> struct TBuf {
+  Slot* slot = nullptr;
+  template <typename T> LocalTensor<T> AllocTensor() {
+    if (slot->live) { std::fprintf(stderr, "AllocTensor on a live TBuf slot\n"); std::abort(); }
+    slot->live = true; return LocalTensor<T>{slot->data.data(), slot->data.size(), slot};
+  }
+  template <typename T> void FreeTensor(LocalTensor<T> t) { t.slot->live = false; }
 };
 template <typename T> struct GlobalTensor {
   T* base = nullptr; uint32_t len = 0;
@@ -647,6 +716,12 @@ struct TPipe {
     if (ub > 184 * 1024) { std::fprintf(stderr, "UB overcommitted %zu\n", ub); std::abort(); }
     q.slot = new Slot{std::vector<float>(bytes / 4)};
   }
+  template <TPosition P> void InitBuffer(TBuf<P>& q, int bytes) {
+    if (bytes % 32 != 0 || bytes % 4 != 0) { std::fprintf(stderr, "bad TBuf InitBuffer\n"); std::abort(); }
+    ub += bytes;
+    if (ub > 184 * 1024) { std::fprintf(stderr, "UB overcommitted %zu\n", ub); std::abort(); }
+    q.slot = new Slot{std::vector<float>(bytes / 4)};
+  }
   TEventID FetchEventID(HardEvent) { return 0; }
   template <HardEvent E> void ReleaseEventID(TEventID) {}
 };
@@ -669,22 +744,22 @@ template <typename T> void DataCopy(GlobalTensor<T> dst, LocalTensor<T> src, int
 template <typename T> void Add(LocalTensor<T> dst, LocalTensor<T> a, LocalTensor<T> b, int count) {
   for (int i = 0; i < count; ++i) dst.ptr[i] = a.ptr[i] + b.ptr[i];
 }
+template <typename T> void Mul(LocalTensor<T> dst, LocalTensor<T> a, LocalTensor<T> b, int count) {
+  for (int i = 0; i < count; ++i) dst.ptr[i] = a.ptr[i] * b.ptr[i];
+}
 }  // namespace AscendC
 "#;
 
-fn host_kernel(code: &str, call: &str, n: usize, capacity: usize, blocks: u32) {
+fn run_host_kernel(code: &str, harness: String, label: &str) {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let mock = ASCENDC_MOCK;
     let kernel = code
-        .replace("#include \"kernel_operator.h\"", mock)
+        .replace("#include \"kernel_operator.h\"", ASCENDC_MOCK)
         .replace("__global__ __vector__ ", "")
         .replace("__gm__ ", "");
-    let source = format!(
-        "{kernel}\nalignas(64) static float a[{capacity}];\nalignas(64) static float b[{capacity}];\nalignas(64) static float c[{capacity}];\nint main() {{\n  int32_t n = {n};\n  for (size_t i = 0; i < {capacity}; ++i) {{ a[i] = 0.5f * i - 3.0f; b[i] = 2.0f - 0.25f * i; c[i] = -1.0f; }}\n  for (uint32_t blk = 0; blk < {blocks}; ++blk) {{ AscendC::g_block_idx = blk; {call}; }}\n  int bad = 0;\n  for (size_t i = 0; i < {capacity}; ++i) {{ float want = i < static_cast<size_t>(n) ? a[i] + b[i] : -1.0f; if (c[i] != want && bad++ < 5) std::fprintf(stderr, \"c[%zu]=%g want %g\\n\", i, c[i], want); }}\n  return bad != 0;\n}}\n"
-    );
-    let executable = std::env::temp_dir().join(format!("svod-ascend-vector-{}-{}", std::process::id(), n));
+    let source = format!("{kernel}\n{harness}\n");
+    let executable = std::env::temp_dir().join(format!("svod-ascend-vector-{}-{label}", std::process::id()));
     let Ok(mut child) = Command::new("clang++")
         .args(["-std=c++17", "-O0", "-x", "c++", "-", "-o"])
         .arg(&executable)
@@ -704,8 +779,22 @@ fn host_kernel(code: &str, call: &str, n: usize, capacity: usize, blocks: u32) {
     let result = Command::new(&executable).output().expect("run host Ascend harness");
     let _ = std::fs::remove_file(&executable);
     if !result.status.success() {
-        panic!("host Ascend harness failed for n={n} blocks={blocks}:\n{}", String::from_utf8_lossy(&result.stderr));
+        panic!("host Ascend harness failed for {label}:\n{}", String::from_utf8_lossy(&result.stderr));
     }
+}
+
+fn host_kernel(code: &str, call: &str, n: usize, capacity: usize, blocks: u32) {
+    let harness = format!(
+        "alignas(64) static float a[{capacity}];\nalignas(64) static float b[{capacity}];\nalignas(64) static float c[{capacity}];\nint main() {{\n  int32_t n = {n};\n  for (size_t i = 0; i < {capacity}; ++i) {{ a[i] = 0.5f * i - 3.0f; b[i] = 2.0f - 0.25f * i; c[i] = -1.0f; }}\n  for (uint32_t blk = 0; blk < {blocks}; ++blk) {{ AscendC::g_block_idx = blk; {call}; }}\n  int bad = 0;\n  for (size_t i = 0; i < {capacity}; ++i) {{ float want = i < static_cast<size_t>(n) ? a[i] + b[i] : -1.0f; if (c[i] != want && bad++ < 5) std::fprintf(stderr, \"c[%zu]=%g want %g\\n\", i, c[i], want); }}\n  return bad != 0;\n}}\n"
+    );
+    run_host_kernel(code, harness, &format!("add-{n}"));
+}
+
+fn host_chain_kernel(code: &str, n: usize, capacity: usize, blocks: u32) {
+    let harness = format!(
+        "alignas(64) static float a[{capacity}];\nalignas(64) static float b[{capacity}];\nalignas(64) static float d[{capacity}];\nalignas(64) static float c[{capacity}];\nint main() {{\n  for (size_t i = 0; i < {capacity}; ++i) {{ a[i] = 0.5f * i - 3.0f; b[i] = 2.0f - 0.25f * i; d[i] = 0.01f * i + 0.5f; c[i] = -1.0f; }}\n  for (uint32_t blk = 0; blk < {blocks}; ++blk) {{ AscendC::g_block_idx = blk; chain(c, a, b, d); }}\n  int bad = 0;\n  for (size_t i = 0; i < {capacity}; ++i) {{ float want = i < static_cast<size_t>({n}) ? (a[i] + b[i]) * d[i] : -1.0f; if (c[i] != want && bad++ < 5) std::fprintf(stderr, \"c[%zu]=%g want %g\\n\", i, c[i], want); }}\n  return bad != 0;\n}}\n"
+    );
+    run_host_kernel(code, harness, &format!("chain-{n}"));
 }
 
 #[test]
@@ -717,6 +806,12 @@ fn generated_kernels_execute_correctly_on_the_host_mock() {
         assert_eq!(spec_blocks(&sink), i64::from(blocks), "n={n}");
         let capacity = (n.div_ceil(64) + 1) * 64;
         host_kernel(&source(&sink), "add(c, a, b)", n, capacity, blocks);
+    }
+    for n in [1usize, 3, 8, 127, 128, 129, 1003, 4096, 163_841] {
+        let sink = f32_chain(length(n as i64));
+        let blocks = u32::try_from(spec_blocks(&sink)).unwrap();
+        let capacity = (n.div_ceil(64) + 1) * 64;
+        host_chain_kernel(&source(&sink), n, capacity, blocks);
     }
     let n = UOp::variable("n".into(), 1, 1 << 20, DType::Int32);
     let sink = f32_add(n);

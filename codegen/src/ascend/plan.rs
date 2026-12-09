@@ -5,12 +5,12 @@
 //! geometry and the UB tile, and the Ascend C emitter renders exactly what it
 //! describes. Plans never change the kernel argument ABI.
 //!
-//! The first plan covers one flattened contiguous f32 region
-//! `out[i] = a[i] + b[i]`:
+//! Plans cover flattened contiguous f32 Add/Mul regions such as
+//! `out[i] = (a[i] + b[i]) * c[i]`:
 //!
 //! ```text
 //! block b owns tile(s) with first element base = (tile * B + b) * T
-//! for each tile: GM -> UB inputs -> vector Add -> UB output -> GM
+//! for each tile: GM -> UB inputs -> fused Vector expression -> UB output -> GM
 //! ```
 //!
 //! The final renderer matcher lowers an eligible kernel into a block-tile loop
@@ -18,25 +18,25 @@
 //! vector emitter is an instruction selection over that loop: anything it
 //! cannot prove falls back to the scalar rendering of the same IR.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use svod_dtype::{AddrSpace, AscendArch, DType, ScalarDType};
 use svod_ir::ops;
-use svod_ir::{AxisId, AxisType, BinaryOp, ConstValue, KernelInfo, Op, UOp};
+use svod_ir::{AxisId, AxisType, BinaryOp, ConstValue, KernelInfo, Op, UOp, UOpKey};
 
 use crate::{Error, Result};
 
 /// Version of the generated physical-plan contract. Bump it whenever the
 /// emitted dataflow, tile mapping or synchronization changes: it joins the
 /// Ascend compiler identity so cached fatbins never mix contracts.
-pub const PHYSICAL_PLAN_VERSION: u32 = 2;
+pub const PHYSICAL_PLAN_VERSION: u32 = 3;
 
 /// Elements one ordinary `DataCopy` of f32 moves at least: 32 bytes.
 pub const VECTOR_ALIGN: i64 = 8;
 const MIN_TILE: i64 = 128;
 const MAX_TILE: i64 = 4096;
-const UB_BUFFERS: usize = 3;
+const MIN_UB_BUFFERS: usize = 3;
 const BLOCK_INDEX: &str = "gidx0";
 /// Every index the lowered kernel computes is int32: tile bases, the clamped
 /// count and `base + T - n` must all stay within `i32::MAX`.
@@ -65,12 +65,12 @@ impl AscendTarget {
         if self.aiv_cores == 0 {
             return Err(Error::AscendPlan { reason: "the target has no vector cores".into() });
         }
-        if self.ub_normal_bytes < ub_bytes(MIN_TILE as u32) {
+        if self.ub_normal_bytes < ub_bytes(MIN_TILE as u32, MIN_UB_BUFFERS - 1, 1) {
             return Err(Error::AscendPlan {
                 reason: format!(
                     "the target has {} normal UB bytes, below the {} one tile needs",
                     self.ub_normal_bytes,
-                    ub_bytes(MIN_TILE as u32)
+                    ub_bytes(MIN_TILE as u32, MIN_UB_BUFFERS - 1, 1)
                 ),
             });
         }
@@ -93,14 +93,14 @@ pub enum TileLoop {
     Persistent,
 }
 
-/// GM -> UB -> vector Add -> UB -> GM over one contiguous f32 region.
+/// GM -> UB -> fused f32 Add/Mul expression -> UB -> GM over one contiguous region.
 ///
-/// Single-buffered: one UB tile per operand, every tile ordered
-/// CopyIn (MTE2) -> Add (V) -> CopyOut (MTE3) through `TQue` events, and the
-/// sub-32-byte tail of a tile done by scalar GM accesses ordered after the
-/// tile's MTE3 drain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct VectorAddPlan {
+/// Single-buffered: one UB tile per distinct input, one per expression result,
+/// and every tile ordered CopyIn (MTE2) -> Vector -> CopyOut (MTE3). Non-root
+/// expression results use `TBuf`; input and output transitions use `TQue`.
+/// The sub-32-byte tail is scalar and ordered after the tile's MTE3 drain.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct VectorPlan {
     pub engine: Engine,
     pub tile_loop: TileLoop,
     /// Launch `numBlocks`, the extent of `gidx0`.
@@ -109,16 +109,23 @@ pub struct VectorAddPlan {
     pub tile_elements: u32,
     /// The element count is a kernel scalar rather than a constant.
     pub dynamic_length: bool,
-    /// UB bytes for one input/output tile each, 32-byte rounded.
+    pub input_buffers: usize,
+    /// Expression operations in topological order, including the root.
+    pub operations: Vec<BinaryOp>,
+    /// 32-byte-rounded UB tiles for inputs, temporaries and the output.
     pub ub_bytes: usize,
 }
 
-impl VectorAddPlan {
-    /// Plan `out[0..n] = a[0..n] + b[0..n]` for `n` elements, or for a runtime
-    /// length when `None`. A constant length is spread over one wave when its
-    /// tiles allow; a runtime length keeps the default tile and a persistent
-    /// loop because the tile count is unknown at compile time.
-    pub fn for_length(length: Option<u64>, target: &AscendTarget) -> Result<Self> {
+impl VectorPlan {
+    /// Plan an Add/Mul region for `n` elements, or for a runtime length when
+    /// `None`. A constant length is spread over one wave when its tiles allow;
+    /// a runtime length keeps the default tile and a persistent loop.
+    pub fn for_region(
+        length: Option<u64>,
+        input_buffers: usize,
+        operations: Vec<BinaryOp>,
+        target: &AscendTarget,
+    ) -> Result<Self> {
         target.validate()?;
         let tile_elements = tile_elements(length, target);
         let blocks = block_count(length, tile_elements, target);
@@ -132,15 +139,16 @@ impl VectorAddPlan {
             blocks,
             tile_elements,
             dynamic_length: length.is_none(),
-            ub_bytes: ub_bytes(tile_elements),
+            ub_bytes: ub_bytes(tile_elements, input_buffers, operations.len()),
+            input_buffers,
+            operations,
         };
         plan.validate(target)?;
         Ok(plan)
     }
 
-    /// The plan is one this target can execute: a tile the planner could pick
-    /// (so the emitter's single-buffered UB dataflow covers it), one block per
-    /// AIV at most, and UB within the normal region.
+    /// The plan is one this target can execute: a tile the planner could pick,
+    /// one block per AIV at most, supported operations, and UB within normal capacity.
     pub fn validate(&self, target: &AscendTarget) -> Result<()> {
         target.validate()?;
         if planner_tile(self.tile_elements as i64) != Some(self.tile_elements) {
@@ -151,11 +159,21 @@ impl VectorAddPlan {
         if self.blocks == 0 || self.blocks > target.aiv_cores {
             return Err(Error::AscendPlan { reason: format!("{} blocks exceed the target's wave", self.blocks) });
         }
-        if self.ub_bytes > target.ub_normal_bytes {
+        if self.input_buffers == 0
+            || self.operations.is_empty()
+            || !self.operations.iter().all(|op| matches!(op, BinaryOp::Add | BinaryOp::Mul))
+        {
+            return Err(Error::AscendPlan { reason: "Vector regions need inputs and only Add/Mul operations".into() });
+        }
+        let required = ub_bytes(self.tile_elements, self.input_buffers, self.operations.len());
+        if self.ub_bytes != required || self.ub_bytes > target.ub_normal_bytes {
             return Err(Error::AscendPlan {
                 reason: format!(
-                    "a {}-element f32 tile needs {} UB bytes, above the {} normal bytes",
-                    self.tile_elements, self.ub_bytes, target.ub_normal_bytes
+                    "a {}-element f32 region with {} inputs and {} operations needs {required} UB bytes, above the {} normal bytes or inconsistent with the plan",
+                    self.tile_elements,
+                    self.input_buffers,
+                    self.operations.len(),
+                    target.ub_normal_bytes
                 ),
             });
         }
@@ -172,12 +190,14 @@ impl VectorAddPlan {
 
     /// Deterministic text identity of every plan choice that shapes the binary.
     pub fn identity(&self) -> String {
+        let operations = self.operations.iter().map(|op| op.as_ref()).collect::<Vec<_>>().join(",");
         format!(
-            "vector-add-v{PHYSICAL_PLAN_VERSION};engine=vector;loop={:?};blocks={};tile={};length={};ub={};sync=tque-single;tail=scalar-mte3s",
+            "vector-region-v{PHYSICAL_PLAN_VERSION};engine=vector;loop={:?};blocks={};tile={};length={};inputs={};ops={operations};ub={};sync=tque-single;tail=scalar-mte3s",
             self.tile_loop,
             self.blocks,
             self.tile_elements,
             if self.dynamic_length { "dynamic" } else { "const" },
+            self.input_buffers,
             self.ub_bytes,
         )
     }
@@ -205,22 +225,23 @@ fn planner_tile(tile: i64) -> Option<u32> {
     (MIN_TILE..=MAX_TILE).contains(&tile).then(|| u32::try_from(tile).ok()).flatten()
 }
 
-/// UB bytes for one tile per operand, each rounded to 32 bytes.
-pub fn ub_bytes(tile: u32) -> usize {
-    UB_BUFFERS * round_up(tile as usize * std::mem::size_of::<f32>(), 32)
+/// UB bytes for distinct input tiles and one result tile per operation.
+pub fn ub_bytes(tile: u32, inputs: usize, operations: usize) -> usize {
+    (inputs + operations) * round_up(tile as usize * std::mem::size_of::<f32>(), 32)
 }
 
 pub(crate) fn round_up(value: usize, alignment: usize) -> usize {
     value.div_ceil(alignment) * alignment
 }
 
-/// The provable contiguous f32 addition a [`VectorAddPlan`] lowers.
+/// The provable contiguous f32 Add/Mul region a [`VectorPlan`] lowers.
 #[derive(Debug, Clone)]
-pub struct ContiguousAdd {
-    /// Output, left and right input global PARAMs.
+pub struct ContiguousRegion {
     pub out: Arc<UOp>,
-    pub lhs: Arc<UOp>,
-    pub rhs: Arc<UOp>,
+    /// Distinct global input PARAMs in topological order.
+    pub inputs: Vec<Arc<UOp>>,
+    pub value: Arc<UOp>,
+    pub operations: Vec<BinaryOp>,
     /// Element count: the single RANGE's end, a constant or a kernel scalar.
     pub length: Arc<UOp>,
     pub axis: AxisId,
@@ -249,29 +270,65 @@ fn index_arithmetic_fits(lower: i64, upper: i64, stride: i64) -> bool {
     lower >= 0 && upper <= INDEX_LIMIT - stride
 }
 
-/// The operands a vector tile may move through UB: three distinct global f32
-/// PARAMs (the output never aliases an input).
-fn eligible_operands(out: &Arc<UOp>, lhs: &Arc<UOp>, rhs: &Arc<UOp>) -> bool {
-    let slot = |param: &Arc<UOp>| match param.op() {
-        Op::Param(ops::Param { arg, .. }) => (arg.addrspace == Some(AddrSpace::Global)
-            && arg.tensor_map.is_none()
-            && !arg.volatile
-            && arg.dtype == DType::Float32
-            && param.dtype() == DType::Float32)
-            .then_some(arg.slot),
-        _ => None,
-    };
-    match (slot(out), slot(lhs), slot(rhs)) {
-        (Some(out), Some(lhs), Some(rhs)) => out != lhs && out != rhs,
-        _ => false,
-    }
+fn global_f32_slot(param: &Arc<UOp>) -> Option<usize> {
+    let Op::Param(ops::Param { arg, .. }) = param.op() else { return None };
+    (arg.addrspace == Some(AddrSpace::Global)
+        && arg.tensor_map.is_none()
+        && !arg.volatile
+        && arg.dtype == DType::Float32
+        && param.dtype() == DType::Float32)
+        .then_some(arg.slot)
 }
 
-/// Whether `sink` is exactly `out[i] = a[i] + b[i]` over one flattened range
-/// with identity element indexing of three global f32 PARAMs. Views, strides,
-/// broadcasts, gates, other dtypes, reductions and any control flow do not
-/// match, and neither does a kernel that already carries a hardware index.
-pub fn recognize_contiguous_add(sink: &Arc<UOp>) -> Option<ContiguousAdd> {
+/// The output and every input are global f32 PARAMs; output aliases are refused.
+fn eligible_operands(out: &Arc<UOp>, inputs: &[Arc<UOp>]) -> bool {
+    let Some(out) = global_f32_slot(out) else { return false };
+    !inputs.is_empty() && inputs.iter().all(|input| global_f32_slot(input).is_some_and(|slot| slot != out))
+}
+
+#[derive(Debug, Clone)]
+struct ElementwiseExpression {
+    inputs: Vec<Arc<UOp>>,
+    operations: Vec<BinaryOp>,
+    index_count: usize,
+}
+
+/// Only loads at the region index and f32 Add/Mul nodes belong to the expression.
+/// Constants/PARAMs/RANGEs are permitted only as infrastructure of those exact
+/// indices; arithmetic in an index or any other value operation declines.
+fn elementwise_expression(value: &Arc<UOp>, range: &Arc<UOp>) -> Option<ElementwiseExpression> {
+    if !matches!(value.op(), Op::Binary(BinaryOp::Add | BinaryOp::Mul, ..)) || value.dtype() != DType::Float32 {
+        return None;
+    }
+    let topo = value.toposort();
+    let mut inputs: Vec<Arc<UOp>> = Vec::new();
+    let mut operations = Vec::new();
+    let mut index_count = 0;
+    for node in &topo {
+        match node.op() {
+            Op::Load(ops::Load { alt: None, gate: None, .. }) => {
+                let input = load_of(node, range)?;
+                index_count += 1;
+                let slot = global_f32_slot(&input)?;
+                if !inputs.iter().any(|existing| global_f32_slot(existing) == Some(slot)) {
+                    inputs.push(input);
+                }
+            }
+            Op::Binary(op @ (BinaryOp::Add | BinaryOp::Mul), ..) if node.dtype() == DType::Float32 => {
+                operations.push(*op);
+            }
+            Op::Index(..) | Op::Param(..) | Op::Const(_) | Op::Range(..) | Op::Stack(..) => {}
+            _ => return None,
+        }
+    }
+    inputs.sort_by_key(|input| global_f32_slot(input).expect("validated input slot"));
+    (!operations.is_empty() && !inputs.is_empty()).then_some(ElementwiseExpression { inputs, operations, index_count })
+}
+
+/// Whether `sink` is one flattened f32 Add/Mul region with identity indexing.
+/// Views, strides, broadcasts, gates, other dtypes, reductions, hardware indices
+/// and control flow do not match.
+pub fn recognize_contiguous_region(sink: &Arc<UOp>) -> Option<ContiguousRegion> {
     let Op::Sink(ops::Sink { sources, .. }) = sink.op() else { return None };
     let [end] = sources.as_slice() else { return None };
     let Op::End(ops::End { computation: store, ranges }) = end.op() else { return None };
@@ -281,36 +338,41 @@ pub fn recognize_contiguous_add(sink: &Arc<UOp>) -> Option<ContiguousAdd> {
         return None;
     }
     let Op::Store(ops::Store { index: out_index, value, gate: None }) = store.op() else { return None };
-    let (lhs_load, rhs_load) = add_operands(value)?;
     let out = element_of(out_index, range)?;
-    let lhs = load_of(&lhs_load, range)?;
-    let rhs = load_of(&rhs_load, range)?;
-    if !eligible_operands(&out, &lhs, &rhs) {
+    let expression = elementwise_expression(value, range)?;
+    if !eligible_operands(&out, &expression.inputs) {
         return None;
     }
     let topo = sink.toposort();
     if topo.iter().any(|node| matches!(node.op(), Op::Special(..) | Op::If(..) | Op::EndIf(..))) {
         return None;
     }
-    // The range feeds the END and the three INDEX nodes, nothing else.
+    // The range feeds the END, output INDEX and exactly the expression's loads.
     let range_users =
         topo.iter().filter(|node| node.op().sources().iter().any(|source| Arc::ptr_eq(source, range))).count();
-    (range_users == 4).then_some(ContiguousAdd { out, lhs, rhs, length: length.clone(), axis: axis_id.clone() })
+    (range_users == expression.index_count + 2).then_some(ContiguousRegion {
+        out,
+        inputs: expression.inputs,
+        value: value.clone(),
+        operations: expression.operations,
+        length: length.clone(),
+        axis: axis_id.clone(),
+    })
 }
 
-/// The final-matcher entry: plan `sink` as a block-tile loop when it is a
-/// provable contiguous f32 addition, otherwise leave it to the scalar path.
-pub fn lower_contiguous_add(sink: &Arc<UOp>, target: &AscendTarget) -> Option<Arc<UOp>> {
-    let add = recognize_contiguous_add(sink)?;
-    let (lower, upper) = length_bounds(&add.length)?;
-    let length = match add.length.op() {
+/// The final-matcher entry: plan a provable contiguous f32 Add/Mul region as
+/// a block-tile loop, otherwise leave it to the scalar path.
+pub fn lower_contiguous_region(sink: &Arc<UOp>, target: &AscendTarget) -> Option<Arc<UOp>> {
+    let region = recognize_contiguous_region(sink)?;
+    let (lower, upper) = length_bounds(&region.length)?;
+    let length = match region.length.op() {
         Op::Const(value) => Some(u64::try_from(value.0.try_int()?).ok()?),
         _ => None,
     };
-    let plan = match VectorAddPlan::for_length(length, target) {
+    let plan = match VectorPlan::for_region(length, region.inputs.len(), region.operations.clone(), target) {
         Ok(plan) => plan,
         Err(error) => {
-            tracing::warn!(%error, "Ascend vector addition plan rejected; keeping the scalar path");
+            tracing::warn!(%error, "Ascend vector region plan rejected; keeping the scalar path");
             return None;
         }
     };
@@ -319,7 +381,7 @@ pub fn lower_contiguous_add(sink: &Arc<UOp>, target: &AscendTarget) -> Option<Ar
             lower,
             upper,
             stride = plan.stride(),
-            "Ascend vector addition index arithmetic is not exact in int32 over the length's range; keeping the scalar path"
+            "Ascend vector region index arithmetic is not exact in int32 over the length's range; keeping the scalar path"
         );
         return None;
     }
@@ -327,11 +389,11 @@ pub fn lower_contiguous_add(sink: &Arc<UOp>, target: &AscendTarget) -> Option<Ar
         Op::Sink(ops::Sink { info, .. }) => info.clone(),
         _ => unreachable!("recognized SINK"),
     };
-    Some(tiled_loop(&add, &plan, info))
+    Some(tiled_loop(&region, &plan, info))
 }
 
-/// Rewrite `out[r] = a[r] + b[r]` for `r in [0, N)` into the per-block tile
-/// loop the plan describes:
+/// Rewrite the recognized expression for `r in [0, N)` into the per-block tile
+/// loop the plan describes, preserving its operation graph:
 ///
 /// ```text
 /// gidx0 = block index; base = (tile * B + gidx0) * T   (or gidx0 * T)
@@ -343,13 +405,13 @@ pub fn lower_contiguous_add(sink: &Arc<UOp>, target: &AscendTarget) -> Option<Ar
 /// last tile is exact. All index arithmetic is int32; the caller proved it
 /// exact over the length's declared range ([`index_arithmetic_fits`]), and a
 /// zero length runs one tile iteration whose count is zero.
-fn tiled_loop(add: &ContiguousAdd, plan: &VectorAddPlan, info: Option<Box<KernelInfo>>) -> Arc<UOp> {
+fn tiled_loop(region: &ContiguousRegion, plan: &VectorPlan, info: Option<Box<KernelInfo>>) -> Arc<UOp> {
     let dtype = DType::Int32;
     let constant = |value: i64| UOp::const_(dtype.clone(), ConstValue::Int(value));
     let tile = constant(plan.tile_elements as i64);
     let zero = constant(0);
     let blocks = constant(plan.blocks as i64);
-    let length = add.length.cast(dtype.clone());
+    let length = region.length.cast(dtype.clone());
     let gidx = UOp::special_dtype(blocks.clone(), BLOCK_INDEX.into(), dtype.clone());
 
     let (outer, block) = match plan.tile_loop {
@@ -362,19 +424,26 @@ fn tiled_loop(add: &ContiguousAdd, plan: &VectorAddPlan, info: Option<Box<Kernel
             let tiles =
                 UOp::try_where(positive, constant(1).add(&length.sub(&constant(1)).cdiv(&stride)), zero.clone())
                     .expect("int32 tile count");
-            let outer = UOp::range_axis_dtype(tiles, add.axis.child(0), AxisType::Loop, dtype.clone());
+            let outer = UOp::range_axis_dtype(tiles, region.axis.child(0), AxisType::Loop, dtype.clone());
             let block = outer.mul(&blocks).add(&gidx);
             (Some(outer), block)
         }
     };
     let base = block.mul(&tile);
     let count = zero.max(&tile.sub(&zero.max(&base.add(&tile).sub(&length))));
-    let inner = UOp::range_axis_dtype(count, add.axis.child(1), AxisType::Loop, dtype.clone());
+    let inner = UOp::range_axis_dtype(count, region.axis.child(1), AxisType::Loop, dtype.clone());
     let index = base.add(&inner);
     let element =
         |param: &Arc<UOp>| UOp::index().buffer(param.clone()).indices(vec![index.clone()]).call().expect("INDEX");
-    let value = UOp::load().index(element(&add.lhs)).call().add(&UOp::load().index(element(&add.rhs)).call());
-    let store = element(&add.out).store(value);
+    let mut replacements = HashMap::new();
+    for node in region.value.toposort() {
+        let Op::Load(ops::Load { index: load_index, .. }) = node.op() else { continue };
+        let Op::Index(ops::Index { buffer, .. }) = load_index.op() else { unreachable!("recognized load INDEX") };
+        let load = UOp::load().index(element(buffer)).call();
+        replacements.insert(UOpKey(node), load);
+    }
+    let value = region.value.substitute(&replacements);
+    let store = element(&region.out).store(value);
     // One END listing both ranges: the final `pm_split_ends` nests them with
     // the element loop (axis `0_1`) innermost.
     let computation = store.end([Some(inner), outer].into_iter().flatten().collect());
@@ -397,7 +466,7 @@ pub enum TileBase {
 /// A lowered tile loop found in a LINEAR list, ready for the vector emitter.
 #[derive(Debug, Clone)]
 pub struct TiledRegion {
-    pub plan: VectorAddPlan,
+    pub plan: VectorPlan,
     /// The element RANGE; the emitter replaces it and every node in `skip`.
     pub trigger: Arc<UOp>,
     /// The optional tile RANGE, rendered as a scalar loop around the region.
@@ -405,10 +474,10 @@ pub struct TiledRegion {
     /// Nodes the emitter owns instead of the scalar renderer: the loop body,
     /// the element RANGE and the END closing it (and the outer END, if any).
     pub skip: HashSet<u64>,
-    /// Output, left and right input global PARAMs.
     pub out: Arc<UOp>,
-    pub lhs: Arc<UOp>,
-    pub rhs: Arc<UOp>,
+    /// Distinct global input PARAMs and the expression over their local tiles.
+    pub inputs: Vec<Arc<UOp>>,
+    pub value: Arc<UOp>,
     /// First element of the block's tile, a multiple of [`VECTOR_ALIGN`];
     /// `None` is element zero.
     pub base: Option<TileBase>,
@@ -416,7 +485,7 @@ pub struct TiledRegion {
     pub count: Arc<UOp>,
 }
 
-/// Find the single tile loop [`lower_contiguous_add`] produces in a LINEAR
+/// Find the single tile loop [`lower_contiguous_region`] produces in a LINEAR
 /// list, after the final symbolic rewrites. The scalar arithmetic around the
 /// loop (`gidx0`, tile strides, the clamped count) stays opaque: the emitter
 /// reuses the scalar renderer's expressions for `base` and `count`. Only the
@@ -441,7 +510,7 @@ fn tiled_region_at(nodes: &[Arc<UOp>], inner: &Arc<UOp>, target: &AscendTarget) 
         return None;
     }
     let body = &nodes[start + 1..start + end_offset];
-    let TileBody { out, lhs, rhs, base } = tile_body(store, body, inner)?;
+    let TileBody { out, inputs, value, operations, base } = tile_body(store, body, inner)?;
     // A loop straight over its own index is the one-block tile loop (block
     // index folded away, or no block split at all): base zero, default tile.
     let tile_elements = match &base {
@@ -476,14 +545,16 @@ fn tiled_region_at(nodes: &[Arc<UOp>], inner: &Arc<UOp>, target: &AscendTarget) 
             .unwrap_or(1),
         None => 1,
     };
-    let plan = VectorAddPlan {
+    let plan = VectorPlan {
         engine: Engine::Vector,
         tile_loop,
         blocks: u32::try_from(blocks).ok().filter(|blocks| (1..=target.aiv_cores).contains(blocks))?,
         tile_elements,
         // A runtime length is whatever scalar the clamped count reads.
         dynamic_length: length_scalars(count).next().is_some(),
-        ub_bytes: ub_bytes(tile_elements),
+        input_buffers: inputs.len(),
+        ub_bytes: ub_bytes(tile_elements, inputs.len(), operations.len()),
+        operations,
     };
     plan.validate(target).ok()?;
     // Every index the loop computes must be exact int32 over the lengths the
@@ -502,7 +573,7 @@ fn tiled_region_at(nodes: &[Arc<UOp>], inner: &Arc<UOp>, target: &AscendTarget) 
     skip.insert(inner.id);
     skip.insert(end.id);
     skip.extend(outer_end.iter().map(|node| node.id));
-    Some(TiledRegion { plan, trigger: inner.clone(), outer, skip, out, lhs, rhs, base, count: count.clone() })
+    Some(TiledRegion { plan, trigger: inner.clone(), outer, skip, out, inputs, value, base, count: count.clone() })
 }
 
 /// The declared `[min, max]` of every kernel scalar the clamped count reads.
@@ -513,60 +584,76 @@ fn length_scalars(count: &Arc<UOp>) -> impl Iterator<Item = (i64, i64)> + '_ {
     })
 }
 
-/// The operands and block base of a recognized loop body.
+/// The operands, expression and block base of a recognized loop body.
 #[derive(Debug, Clone)]
 struct TileBody {
     out: Arc<UOp>,
-    lhs: Arc<UOp>,
-    rhs: Arc<UOp>,
+    inputs: Vec<Arc<UOp>>,
+    value: Arc<UOp>,
+    operations: Vec<BinaryOp>,
     base: Option<TileBase>,
 }
 
-/// The loop body must be exactly `out[I] = a[I] + b[I]` with `I = base + r`
-/// for the same int32 `base` in all three places and the loop variable `r`
-/// at unit stride.
+/// The loop body is one f32 Add/Mul expression at `I = base + r`, with the
+/// same int32 base for output and every input and unit stride in `r`.
 fn tile_body(store: &Arc<UOp>, body: &[Arc<UOp>], inner: &Arc<UOp>) -> Option<TileBody> {
     let code: Vec<&Arc<UOp>> = body.iter().filter(|node| !matches!(node.op(), Op::Const(_) | Op::Param(..))).collect();
     let Op::Store(ops::Store { index: out_index, value, gate: None }) = store.op() else { return None };
-    let (lhs_load, rhs_load) = add_operands(value)?;
-    let Op::Load(ops::Load { index: lhs_index, alt: None, gate: None }) = lhs_load.op() else { return None };
-    let Op::Load(ops::Load { index: rhs_index, alt: None, gate: None }) = rhs_load.op() else { return None };
-    let mut base: Option<Option<TileBase>> = None;
-    let mut buffers = Vec::with_capacity(3);
-    for index in [out_index, lhs_index, rhs_index] {
-        let Op::Index(ops::Index { buffer, indices }) = index.op() else { return None };
-        let [position] = indices.as_slice() else { return None };
-        if position.dtype() != INDEX_DTYPE {
-            return None;
-        }
-        let index_base = split_index(position, inner)?;
-        match &base {
-            None => base = Some(index_base),
-            Some(base) if base == &index_base => {}
-            Some(_) => return None,
-        }
-        buffers.push(buffer.clone());
+    if !matches!(value.op(), Op::Binary(BinaryOp::Add | BinaryOp::Mul, ..)) || value.dtype() != DType::Float32 {
+        return None;
     }
-    // The body is exactly the loop's own code: the seven load/add/store nodes
-    // plus whatever the element index computes from the loop variable.
-    let members = [store, value, &lhs_load, &rhs_load, out_index, lhs_index, rhs_index];
-    let index_code: HashSet<u64> = [out_index, lhs_index, rhs_index]
-        .iter()
-        .flat_map(|index| match index.op() {
-            Op::Index(ops::Index { indices, .. }) => indices[0].toposort(),
-            _ => Vec::new(),
+    let Op::Index(ops::Index { buffer: out, indices }) = out_index.op() else { return None };
+    let [out_position] = indices.as_slice() else { return None };
+    let base = split_index(out_position, inner)?;
+
+    let mut inputs: Vec<Arc<UOp>> = Vec::new();
+    let mut expression_nodes = HashSet::new();
+    let mut stack = vec![value.clone()];
+    while let Some(node) = stack.pop() {
+        if !expression_nodes.insert(node.id) {
+            continue;
+        }
+        match node.op() {
+            Op::Binary(BinaryOp::Add | BinaryOp::Mul, lhs, rhs) if node.dtype() == DType::Float32 => {
+                stack.push(lhs.clone());
+                stack.push(rhs.clone());
+            }
+            Op::Load(ops::Load { index, alt: None, gate: None }) => {
+                let Op::Index(ops::Index { buffer, indices }) = index.op() else { return None };
+                let [position] = indices.as_slice() else { return None };
+                if position.dtype() != INDEX_DTYPE || split_index(position, inner)? != base {
+                    return None;
+                }
+                let slot = global_f32_slot(buffer)?;
+                if !inputs.iter().any(|existing| global_f32_slot(existing) == Some(slot)) {
+                    inputs.push(buffer.clone());
+                }
+            }
+            _ => return None,
+        }
+    }
+    inputs.sort_by_key(|input| global_f32_slot(input).expect("validated input slot"));
+    let operations = value
+        .toposort()
+        .into_iter()
+        .filter_map(|node| match node.op() {
+            Op::Binary(op @ (BinaryOp::Add | BinaryOp::Mul), ..) if expression_nodes.contains(&node.id) => Some(*op),
+            _ => None,
         })
-        .map(|node| node.id)
-        .chain(members.iter().map(|node| node.id))
-        .collect();
-    let exact = members.iter().all(|node| code.contains(node)) && code.iter().all(|node| index_code.contains(&node.id));
-    let [out, lhs, rhs, ..] = buffers.as_slice() else { return None };
-    (exact && eligible_operands(out, lhs, rhs)).then(|| TileBody {
-        out: out.clone(),
-        lhs: lhs.clone(),
-        rhs: rhs.clone(),
-        base: base.expect("set"),
-    })
+        .collect::<Vec<_>>();
+    if operations.is_empty() || !eligible_operands(out, &inputs) {
+        return None;
+    }
+
+    // Every non-constant body node is part of the store, expression or its indices.
+    let mut allowed = value.toposort().into_iter().map(|node| node.id).collect::<HashSet<_>>();
+    allowed.extend(out_index.toposort().into_iter().map(|node| node.id));
+    allowed.insert(store.id);
+    let exact = expression_nodes.iter().all(|id| code.iter().any(|node| node.id == *id))
+        && code.contains(&out_index)
+        && code.contains(&store)
+        && code.iter().all(|node| allowed.contains(&node.id));
+    exact.then(|| TileBody { out: out.clone(), inputs, value: value.clone(), operations, base })
 }
 
 /// `I = base + r` with `base` independent of the loop variable `r`: the operand
@@ -629,13 +716,6 @@ fn constant(node: &Arc<UOp>) -> Option<i64> {
         Op::Cast(ops::Cast { src, .. }) if matches!(src.dtype().base(), ScalarDType::Int32 | ScalarDType::Index) => {
             constant(src)
         }
-        _ => None,
-    }
-}
-
-fn add_operands(value: &Arc<UOp>) -> Option<(Arc<UOp>, Arc<UOp>)> {
-    match value.op() {
-        Op::Binary(BinaryOp::Add, lhs, rhs) => Some((lhs.clone(), rhs.clone())),
         _ => None,
     }
 }

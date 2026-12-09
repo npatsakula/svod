@@ -7,7 +7,7 @@
 //! [`ascend_num_blocks`] result as `uint32_t numBlocks`.
 //!
 //! Kernels render scalar-by-scalar unless the final matcher ([`Self::extra_matcher`])
-//! recognizes a provable contiguous f32 addition and lowers it into a block-tile
+//! recognizes provable contiguous f32 Add/Mul regions and lowers them into a block-tile
 //! loop ([`plan`]); the renderer then emits the UB-based vector dataflow of
 //! [`vector`] for that loop. The scalar rendering of the same IR stays correct,
 //! so it is the fallback for everything the planner cannot prove.
@@ -219,8 +219,8 @@ impl AscendRenderer {
         self
     }
 
-    /// The final matcher: lowers a provable contiguous f32 addition into the
-    /// block-tile loop of its [`plan::VectorAddPlan`]. Kernels that already
+    /// The final matcher: lowers a provable contiguous f32 Add/Mul region into the
+    /// block-tile loop of its [`plan::VectorPlan`]. Kernels that already
     /// carry a hardware index, or that fail to prove the pattern, are left
     /// untouched, so the matcher is idempotent under rewrites.
     pub fn extra_matcher(&self) -> Option<TypedPatternMatcher<()>> {
@@ -230,7 +230,7 @@ impl AscendRenderer {
         let mut matcher = TypedPatternMatcher::new();
         let target = self.target;
         matcher.add(&[OpKey::Sink], move |sink, _| {
-            plan::lower_contiguous_add(sink, &target).map_or(RewriteResult::NoMatch, RewriteResult::Rewritten)
+            plan::lower_contiguous_region(sink, &target).map_or(RewriteResult::NoMatch, RewriteResult::Rewritten)
         });
         Some(matcher)
     }
