@@ -153,6 +153,9 @@ pub struct PreparedKernel {
     /// Indices of input buffers within `buffer_indices`.
     pub input_indices: Vec<usize>,
 
+    /// Private physical-sequence temporaries, appended after the external ABI.
+    pub temporary_indices: Vec<usize>,
+
     /// Variable values in positional order (matches `var_names` in CachedKernel).
     pub vals: Vec<i64>,
 
@@ -528,6 +531,12 @@ impl ExecutionPlan {
         use svod_device::device::{CopyEndpoint, NativeReplayDecline, NativeReplayOutcome};
 
         let semantic = &self.hcq_linked.get().expect("HCQ plan linked by builder").semantic;
+        if let Some(kernel) = self.ops.iter().find_map(|op| match op {
+            PreparedOp::CompiledProgram(kernel) if kernel.kernel.sequence.is_some() => Some(kernel),
+            _ => None,
+        }) {
+            return Ok(NativeReplayOutcome::Declined(NativeReplayDecline::PhysicalSequence { operation: kernel.id }));
+        }
         if let Some(operation) = semantic.staged_copy() {
             return Ok(NativeReplayOutcome::Declined(NativeReplayDecline::StagedCopy { operation }));
         }
@@ -758,8 +767,12 @@ impl ExecutionPlan {
             let (device, queue, read_indices, write_indices, is_copy) = match &self.ops[operation] {
                 PreparedOp::CompiledProgram(kernel) => {
                     let reads = kernel.read_positions().map(|position| kernel.buffer_indices[position]).collect();
-                    let writes =
-                        kernel.output_indices.iter().map(|&position| kernel.buffer_indices[position]).collect();
+                    let mut writes = kernel
+                        .output_indices
+                        .iter()
+                        .map(|&position| kernel.buffer_indices[position])
+                        .collect::<Vec<_>>();
+                    writes.extend(&kernel.temporary_indices);
                     (kernel.device.clone(), QueueKind::Compute(0), reads, writes, false)
                 }
                 PreparedOp::BufferCopy(copy) => {
@@ -853,7 +866,7 @@ impl ExecutionPlan {
     pub(crate) fn all_static_kernels(&self) -> bool {
         self.ops
             .iter()
-            .all(|op| matches!(op, PreparedOp::CompiledProgram(k) if k.device == self.device && !k.has_unbound_vars()))
+            .all(|op| matches!(op, PreparedOp::CompiledProgram(k) if k.device == self.device && k.kernel.sequence.is_none() && !k.has_unbound_vars()))
     }
 
     fn build_graph(&self) -> Result<Option<Box<dyn svod_device::Graph>>> {
@@ -1827,8 +1840,12 @@ impl ExecutionPlan {
         let mut written: Vec<usize> = outputs.to_vec();
         for op in ops {
             match op {
-                PreparedOp::CompiledProgram(kernel) => written
-                    .extend(kernel.output_indices.iter().filter_map(|&position| kernel.buffer_indices.get(position))),
+                PreparedOp::CompiledProgram(kernel) => {
+                    written.extend(
+                        kernel.output_indices.iter().filter_map(|&position| kernel.buffer_indices.get(position)),
+                    );
+                    written.extend(&kernel.temporary_indices);
+                }
                 PreparedOp::BufferCopy(copy) => written.extend(copy.buffer_indices.first()),
                 PreparedOp::CustomFunction(custom) => written.extend(&custom.buffer_indices),
             }
@@ -2034,6 +2051,13 @@ impl ExecutionPlanBuilder {
         idx
     }
 
+    /// Add plan-owned physical scratch without exposing it as a graph output.
+    pub fn add_private_buffer(&mut self, buffer: Buffer) -> usize {
+        let idx = self.buffers.len();
+        self.buffers.push(buffer);
+        idx
+    }
+
     /// Map an additional AST/buffer UOp ID to an existing buffer index.
     pub fn map_buffer(&mut self, ast_id: u64, idx: usize) {
         self.ast_to_buffer.insert(ast_id, idx);
@@ -2123,6 +2147,42 @@ impl ExecutionPlanBuilder {
                             kernel.buffer_indices.len()
                         ),
                     });
+                }
+            }
+
+            match &kernel.kernel.sequence {
+                Some(sequence) if kernel.temporary_indices.len() != sequence.temporaries.len() => {
+                    return Err(crate::error::Error::Execution {
+                        reason: format!("CompiledProgram {} has the wrong physical temporary count", kernel.id),
+                    });
+                }
+                None if !kernel.temporary_indices.is_empty() => {
+                    return Err(crate::error::Error::Execution {
+                        reason: format!("CompiledProgram {} has temporaries without a physical sequence", kernel.id),
+                    });
+                }
+                _ => {}
+            }
+            if let Some(sequence) = &kernel.kernel.sequence {
+                for (position, (&index, temporary)) in
+                    kernel.temporary_indices.iter().zip(&sequence.temporaries).enumerate()
+                {
+                    let buffer = self.buffers.get(index).ok_or_else(|| crate::error::Error::Execution {
+                        reason: format!("CompiledProgram {} temporary {position} is out of range", kernel.id),
+                    })?;
+                    if buffer.dtype() != temporary.dtype
+                        || buffer.size()
+                            != temporary.elements.checked_mul(temporary.dtype.bytes()).ok_or_else(|| {
+                                crate::error::Error::Execution { reason: "physical temporary size overflow".into() }
+                            })?
+                    {
+                        return Err(crate::error::Error::Execution {
+                            reason: format!(
+                                "CompiledProgram {} temporary {position} has the wrong dtype or size",
+                                kernel.id
+                            ),
+                        });
+                    }
                 }
             }
 

@@ -336,6 +336,7 @@ fn cached_kernel(name: &'static str) -> Arc<CachedKernel> {
         global_size: unit(),
         local_size: Some(unit()),
         plan: None,
+        sequence: None,
     })
 }
 

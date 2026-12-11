@@ -48,6 +48,7 @@ fn cached(program: Box<dyn Program>, buffers: usize) -> CachedKernel {
         global_size: unit_launch_size(),
         local_size: Some(unit_launch_size()),
         plan: None,
+        sequence: None,
     }
 }
 
@@ -62,6 +63,7 @@ fn prepared(id: u64, kernel: CachedKernel, buffer_indices: Vec<usize>) -> Prepar
         device: DeviceSpec::Cpu,
         buffer_indices,
         input_indices: Vec::new(),
+        temporary_indices: Vec::new(),
         vals: Vec::new(),
         fixedvars: HashMap::new(),
         dependencies: Vec::new(),

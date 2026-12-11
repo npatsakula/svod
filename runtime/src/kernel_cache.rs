@@ -21,7 +21,7 @@ use std::sync::{Arc, OnceLock};
 
 use papaya::HashMap;
 use svod_device::device::Program;
-use svod_ir::{PhysicalProgramPlan, PlanIdentity, UOp};
+use svod_ir::{PhysicalProgramPlan, PhysicalProgramSequence, PlanIdentity, UOp};
 
 /// Cached kernel that can be reused across tensors.
 ///
@@ -54,6 +54,20 @@ pub struct CachedKernel {
     pub local_size: Option<[Arc<UOp>; 3]>,
     /// Target execution artifact retained for backends with hidden launch state.
     pub plan: Option<Arc<PhysicalProgramPlan>>,
+    /// Ordered child artifacts when this logical kernel is a physical sequence.
+    /// The `program` above is the aggregate asynchronous launcher.
+    pub sequence: Option<Arc<PhysicalProgramSequence>>,
+}
+
+impl CachedKernel {
+    pub fn execution_identity(&self) -> Option<&PlanIdentity> {
+        match (&self.plan, &self.sequence) {
+            (Some(plan), None) => Some(&plan.identity),
+            (None, Some(sequence)) => Some(&sequence.identity),
+            (None, None) => None,
+            (Some(_), Some(_)) => unreachable!("cached execution cannot be both single and sequence"),
+        }
+    }
 }
 
 /// Cache key: (program content hash, compiler cache key, complete plan identity).
@@ -116,7 +130,7 @@ where
 
     // Fast path: kernel already cached
     if let Some(cached) = map.get(&key, &guard)
-        && cached.plan.as_ref().map(|plan| &plan.identity) == key.2.as_ref()
+        && cached.execution_identity() == key.2.as_ref()
     {
         return Ok(Arc::clone(cached));
     }
@@ -124,7 +138,7 @@ where
     // Slow path: compile kernel (expensive)
     let compiled = compile_fn()?;
     let cached = Arc::new(compiled);
-    if cached.plan.as_ref().map(|plan| &plan.identity) != key.2.as_ref() {
+    if cached.execution_identity() != key.2.as_ref() {
         return Ok(cached);
     }
 
@@ -153,7 +167,7 @@ pub fn cached_kernel_planned(
     let map = kernels();
     let guard = map.guard();
     let key = (program_hash, compiler_key.to_string(), plan.cloned());
-    map.get(&key, &guard).filter(|cached| cached.plan.as_ref().map(|plan| &plan.identity) == key.2.as_ref()).cloned()
+    map.get(&key, &guard).filter(|cached| cached.execution_identity() == key.2.as_ref()).cloned()
 }
 
 // No `clear_all` / `gc_unused_kernels`: the cache is intentionally

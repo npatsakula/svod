@@ -124,6 +124,10 @@ pub enum Error {
     #[snafu(display("shape inference failed for {operation}: source has no inferable shape"))]
     MissingShape { operation: &'static str },
 
+    /// A physical sequence violates its ordered producer/consumer or ABI contract.
+    #[snafu(display("invalid physical sequence: {reason}"))]
+    InvalidPhysicalSequence { reason: String },
+
     /// A canonical parity document cannot represent this graph without losing semantics.
     #[snafu(display("canonical serialization failed: {detail}"))]
     CanonicalSerialization { detail: String },

@@ -52,9 +52,11 @@ pub use tensor_map::{TensorMap, TensorMapSwizzle};
 pub use types::{
     AddrSpace, AxisId, AxisType, BINARY_STAGE_IDENTITY_VERSION, BackendId, BarrierFence, BinaryOp, BinaryStageIdentity,
     BufferizeOpts, CallInfo, ConstValue, ConstValueHash, ContiguousHint, CustomFunctionKind, InsArg, KernelInfo,
-    LaunchProjection, ParamArg, PhysicalPlan, PhysicalProgramPlan, PlanIdentity, ProgramInfo, ReduceOp, RendererDevice,
-    RendererOps, SOURCE_STAGE_IDENTITY_VERSION, SourceStageIdentity, StageAbiParam, StageAbiParamKind, StageDigest,
-    TernaryOp, UnaryOp, WmmaMetadata, WmmaUpcastAxes, canonical_graph_digest, to_function_name,
+    LaunchProjection, ParamArg, PhysicalBufferBinding, PhysicalExecution, PhysicalPlan, PhysicalProgramPlan,
+    PhysicalProgramSequence, PhysicalSequenceStep, PhysicalTemporary, PhysicalTemporaryAccess, PlanIdentity,
+    ProgramInfo, ReduceOp, RendererDevice, RendererOps, SOURCE_STAGE_IDENTITY_VERSION, SourceStageIdentity,
+    StageAbiParam, StageAbiParamKind, StageDigest, TernaryOp, UnaryOp, WmmaMetadata, WmmaUpcastAxes,
+    canonical_graph_digest, to_function_name,
 };
 pub use uop::{
     CanonicalArg, CanonicalAxis, CanonicalConst, CanonicalDType, CanonicalGraph, CanonicalNode, CanonicalProgramValue,

@@ -17,6 +17,7 @@
 //! the ordinary post pipeline has run; legacy scalar/vector rendering does not
 //! discover Cube launch geometry.
 
+pub mod composite;
 pub mod cube;
 pub mod ops;
 pub mod plan;
@@ -30,7 +31,7 @@ use svod_device::device::{AbiParamDescriptor, AbiParamKind, ProgramSpec};
 use svod_dtype::{AscendArch, DeviceSpec, GpuArch};
 use svod_ir::op::pattern_derived::OpKey;
 use svod_ir::pattern::{RewriteResult, TypedPatternMatcher};
-use svod_ir::{Op, RendererOps, UOp, ops as ir_ops};
+use svod_ir::{Op, PhysicalExecution, RendererOps, UOp, ops as ir_ops};
 
 use crate::c::find_scope_escaping_vars;
 use crate::c::ops::count_references;
@@ -263,6 +264,24 @@ impl AscendRenderer {
     }
 
     fn render_kernel(&self, uop: &Arc<UOp>, name: Option<&str>) -> Result<RenderedKernel> {
+        self.render_kernel_impl(uop, name, None)
+    }
+
+    fn render_vector_kernel(
+        &self,
+        uop: &Arc<UOp>,
+        name: Option<&str>,
+        expected: &plan::VectorPlan,
+    ) -> Result<RenderedKernel> {
+        self.render_kernel_impl(uop, name, Some(expected))
+    }
+
+    fn render_kernel_impl(
+        &self,
+        uop: &Arc<UOp>,
+        name: Option<&str>,
+        required_vector: Option<&plan::VectorPlan>,
+    ) -> Result<RenderedKernel> {
         let kernel_name = name.unwrap_or("kernel");
         let nodes: Vec<Arc<UOp>> = match uop.op() {
             Op::Linear(ir_ops::Linear { ops }) => ops.iter().cloned().collect(),
@@ -304,6 +323,13 @@ impl AscendRenderer {
         let ref_counts = count_references(&nodes);
         let scope_escaping = find_scope_escaping_vars(&nodes, &ref_counts);
         let tiled = if self.vector { plan::recognize_tiled_region(&nodes, &self.target) } else { None };
+        if let Some(expected) = required_vector
+            && tiled.as_ref().is_none_or(|region| &region.plan != expected)
+        {
+            return Err(Error::AscendPlan {
+                reason: "an accepted Vector child no longer has its claimed tiled region".into(),
+            });
+        }
         let mut ctx = AscendContext::new(ref_counts, scope_escaping);
         let mut params = Vec::new();
         let mut aliases = Vec::new();
@@ -455,6 +481,12 @@ impl svod_device::device::Renderer for AscendRenderer {
         if !self.cube {
             return Ok(None);
         }
+        if self.vector
+            && let Some((claimed, pending)) =
+                composite::CompositePlan::plan(sink, &self.target, &cube::CubeTarget::ascend_910b3())
+        {
+            return Ok(Some(svod_device::device::PhysicalKernelClaim { sink: claimed, pending }));
+        }
         match cube::plan_kernel_detailed(sink, &cube::CubeTarget::ascend_910b3()) {
             cube::CubePlanDecision::Declined(reason) => {
                 tracing::debug!(?reason, "Ascend Cube planning declined");
@@ -470,17 +502,28 @@ impl svod_device::device::Renderer for AscendRenderer {
         &self,
         post_sink: Arc<UOp>,
         pending: Arc<dyn svod_ir::PhysicalPlan>,
-    ) -> svod_device::Result<Arc<svod_ir::PhysicalProgramPlan>> {
+    ) -> svod_device::Result<PhysicalExecution> {
+        if let Some(composite) = pending.as_any().downcast_ref::<composite::CompositePlan>() {
+            return composite.finalize_execution(post_sink).map(Arc::new).map(PhysicalExecution::Sequence).map_err(
+                |error| svod_device::Error::Runtime {
+                    message: format!("Ascend composite finalization failed: {error}"),
+                },
+            );
+        }
         let cube = pending.as_any().downcast_ref::<cube::CubePlan>().ok_or_else(|| svod_device::Error::Runtime {
-            message: "Ascend finalization received a non-Cube physical plan".into(),
+            message: "Ascend finalization received an unknown physical plan".into(),
         })?;
-        cube.finalize_execution(post_sink).map(Arc::new).map_err(|error| svod_device::Error::Runtime {
-            message: format!("Ascend Cube finalization failed: {error}"),
+        cube.finalize_execution(post_sink).map(Arc::new).map(PhysicalExecution::Program).map_err(|error| {
+            svod_device::Error::Runtime { message: format!("Ascend Cube finalization failed: {error}") }
         })
     }
 
     fn physical_planner_identity(&self) -> Option<&'static str> {
-        self.cube.then_some("ascend-cube-v1")
+        match (self.cube, self.vector) {
+            (true, true) => Some("ascend-cube-vector-sequence-v1"),
+            (true, false) => Some("ascend-cube-v1"),
+            (false, _) => None,
+        }
     }
 
     fn render_planned(
@@ -490,10 +533,25 @@ impl svod_device::device::Renderer for AscendRenderer {
         plan: &Arc<svod_ir::PhysicalProgramPlan>,
         info: &svod_ir::ProgramInfo,
     ) -> svod_device::Result<ProgramSpec> {
-        let cube = plan.physical_as::<cube::CubePlan>().ok_or_else(|| svod_device::Error::Runtime {
-            message: "Ascend planned rendering requires a Cube artifact".into(),
-        })?;
         let kernel_name = name.map(str::to_string).unwrap_or_else(|| info.function_name());
+        if let Some(vector) = plan.physical_as::<composite::VectorExecutionPlan>() {
+            let rendered = self.render_vector_kernel(ast, Some(&kernel_name), &vector.plan).map_err(|error| {
+                svod_device::Error::Runtime { message: format!("Ascend planned Vector rendering failed: {error}") }
+            })?;
+            let mut spec = ProgramSpec::new(kernel_name, rendered.code, self.device.clone(), plan.program.clone());
+            spec.set_var_names(rendered.var_names);
+            spec.abi = rendered.abi;
+            spec.buf_count = rendered.buffer_args.len();
+            spec.globals = rendered.buffer_args.iter().map(|arg| arg.index).collect();
+            spec.outs = rendered.buffer_args.iter().filter(|arg| arg.is_output).map(|arg| arg.index).collect();
+            spec.ins = rendered.buffer_args.iter().filter(|arg| !arg.is_output).map(|arg| arg.index).collect();
+            spec.set_launch_dims(info.global_size.clone(), info.local_size.clone());
+            spec.plan = Some(plan.clone());
+            return Ok(spec);
+        }
+        let cube = plan.physical_as::<cube::CubePlan>().ok_or_else(|| svod_device::Error::Runtime {
+            message: "Ascend planned rendering requires a Cube or Vector sequence child".into(),
+        })?;
         let src = cube.emit_source(&plan.program, &kernel_name).map_err(|error| svod_device::Error::Runtime {
             message: format!("Ascend Cube rendering failed: {error}"),
         })?;

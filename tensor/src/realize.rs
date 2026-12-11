@@ -1326,10 +1326,18 @@ impl KernelSite {
         let svod_schedule::OptimizedKernel { sink, pending } = optimized;
         let (program, execution_plan) = match pending {
             Some(pending) => {
-                let plan = self.device.renderer.finalize_execution(sink, pending).context(RenderKernelSnafu)?;
-                let program = svod_codegen::program_pipeline::program_from_plan(&plan, self.device.renderer.as_ref())
-                    .context(RenderKernelSnafu)?;
-                (program, Some(plan))
+                let execution = self.device.renderer.finalize_execution(sink, pending).context(RenderKernelSnafu)?;
+                match execution {
+                    svod_ir::PhysicalExecution::Program(plan) => {
+                        let program =
+                            svod_codegen::program_pipeline::program_from_plan(&plan, self.device.renderer.as_ref())
+                                .context(RenderKernelSnafu)?;
+                        (program, Some(plan))
+                    }
+                    svod_ir::PhysicalExecution::Sequence(sequence) => {
+                        return self.compile_sequence(sequence, ephemeral);
+                    }
+                }
             }
             None => (
                 svod_codegen::program_pipeline::program_from_sink_with_renderer(sink, self.device.renderer.as_ref())
@@ -1383,6 +1391,7 @@ impl KernelSite {
                 global_size: spec.global_size,
                 local_size: spec.local_size,
                 plan: spec.plan,
+                sequence: None,
             })
         };
         if ephemeral {
@@ -1392,6 +1401,83 @@ impl KernelSite {
             };
         }
         let result = svod_runtime::kernel_cache::get_or_compile_kernel_planned(hash, codegen, plan.as_ref(), compile)?;
+        opt_cache().insert(self.key.clone(), Arc::clone(&result));
+        Ok(result)
+    }
+
+    fn compile_sequence(
+        &self,
+        sequence: Arc<svod_ir::PhysicalProgramSequence>,
+        ephemeral: bool,
+    ) -> Result<Arc<CachedKernel>> {
+        let codegen = self.codegen();
+        let hash =
+            UOp::tuple(sequence.steps.iter().map(|step| step.program.program.clone()).collect::<Vec<_>>().into())
+                .content_hash;
+        let compile = || -> Result<CachedKernel> {
+            let mut loaded = Vec::with_capacity(sequence.steps.len());
+            let mut launches = Vec::with_capacity(sequence.steps.len());
+            let mut sources = Vec::with_capacity(sequence.steps.len());
+            let mut final_spec = None;
+            for (index, step) in sequence.steps.iter().enumerate() {
+                let program =
+                    svod_codegen::program_pipeline::program_from_plan(&step.program, self.device.renderer.as_ref())
+                        .context(RenderKernelSnafu)?;
+                let (rendered, spec) = svod_codegen::program_pipeline::do_render_planned(
+                    &program,
+                    self.device.renderer.as_ref(),
+                    &step.program,
+                )
+                .context(RenderKernelSnafu)?;
+                if spec.globals.len() != step.buffers.len() || spec.var_names.len() != step.variables.len() {
+                    return IrConstructionSnafu {
+                        details: format!("physical sequence child {index} changed its ABI during compilation"),
+                    }
+                    .fail()
+                    .map_err(Into::into);
+                }
+                let dims = spec.launch_dims(&HashMap::new()).context(RenderKernelSnafu)?;
+                let (_, compiled) = svod_codegen::program_pipeline::do_compile_planned(
+                    &rendered,
+                    self.device.compiler.as_ref(),
+                    &step.program,
+                )
+                .context(CompileKernelSnafu)?;
+                sources.push(format!("// physical sequence child {index}\n{}", spec.src));
+                launches.push((dims.global_size, dims.local_size));
+                final_spec = Some(spec);
+                loaded.push((self.device.runtime)(&compiled).context(CreateProgramSnafu)?);
+            }
+            let final_spec = final_spec.expect("validated nonempty physical sequence");
+            let aggregate = svod_runtime::sequence::SequenceProgram::new(&sequence, loaded, launches)
+                .context(CreateProgramSnafu)?;
+            Ok::<_, Error>(CachedKernel {
+                program: Box::new(aggregate),
+                device: codegen.to_string(),
+                code: sources.join("\n"),
+                entry_point: "physical_sequence".into(),
+                var_names: sequence.var_names.clone(),
+                globals: sequence.globals.clone(),
+                outs: sequence.outs.clone(),
+                ins: sequence.ins.clone(),
+                global_size: final_spec.global_size,
+                local_size: final_spec.local_size,
+                plan: None,
+                sequence: Some(sequence.clone()),
+            })
+        };
+        if ephemeral {
+            return match svod_runtime::kernel_cache::cached_kernel_planned(hash, codegen, Some(&sequence.identity)) {
+                Some(kernel) => Ok(kernel),
+                None => compile().map(Arc::new),
+            };
+        }
+        let result = svod_runtime::kernel_cache::get_or_compile_kernel_planned(
+            hash,
+            codegen,
+            Some(&sequence.identity),
+            compile,
+        )?;
         opt_cache().insert(self.key.clone(), Arc::clone(&result));
         Ok(result)
     }
@@ -1710,7 +1796,22 @@ fn prepare_execution_plan(
         };
 
         // Build buffer indices in compiled ABI order (`ProgramSpec.globals`), not necessarily CALL arg order.
-        let buffer_indices = resolve_compiled_kernel_buffer_indices(item, &uop_id_to_idx, &cached.globals)?;
+        let mut buffer_indices = resolve_compiled_kernel_buffer_indices(item, &uop_id_to_idx, &cached.globals)?;
+        let mut temporary_indices = Vec::new();
+        if let Some(sequence) = &cached.sequence {
+            for temporary in &sequence.temporaries {
+                let buffer = Buffer::allocate(
+                    site.device.allocator.clone(),
+                    temporary.dtype.clone(),
+                    vec![temporary.elements],
+                    svod_device::allocator::BufferSpec { cpu_access: false, ..Default::default() },
+                )
+                .context(DeviceSnafu)?;
+                let index = builder.add_private_buffer(buffer);
+                temporary_indices.push(index);
+                buffer_indices.push(index);
+            }
+        }
 
         trace!(
             kernel.ast_id = item.ast.id,
@@ -1741,6 +1842,7 @@ fn prepare_execution_plan(
             buffer_indices,
             output_indices,
             input_indices,
+            temporary_indices,
             vals,
             fixedvars: non_overridable_fixedvars,
             dependencies: item.dependencies.clone(),

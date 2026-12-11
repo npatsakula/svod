@@ -16,9 +16,9 @@ use sha2::{Digest, Sha256};
 use svod_dtype::{AddrSpace, DType, DeviceSpec, ScalarDType};
 use svod_ir::ops;
 use svod_ir::{
-    BINARY_STAGE_IDENTITY_VERSION, BinaryOp, BinaryStageIdentity, ConstValue, Op, PhysicalPlan, PhysicalProgramPlan,
-    SOURCE_STAGE_IDENTITY_VERSION, SourceStageIdentity, StageAbiParam, StageAbiParamKind, StageDigest, TernaryOp, UOp,
-    UOpKey, UnaryOp,
+    BINARY_STAGE_IDENTITY_VERSION, BinaryOp, BinaryStageIdentity, ConstValue, Op, PhysicalExecution, PhysicalPlan,
+    PhysicalProgramPlan, SOURCE_STAGE_IDENTITY_VERSION, SourceStageIdentity, StageAbiParam, StageAbiParamKind,
+    StageDigest, TernaryOp, UOp, UOpKey, UnaryOp,
 };
 
 use crate::allocator::Allocator;
@@ -285,6 +285,7 @@ pub enum NativeReplayDecline {
     StagedCopy { operation: usize },
     EmptyLaunch { operation: u64 },
     BackendUnsupported,
+    PhysicalSequence { operation: u64 },
 }
 
 /// Result of attempting backend-native linked replay.
@@ -1243,11 +1244,7 @@ pub trait Renderer: Send + Sync {
         Ok(None)
     }
 
-    fn finalize_execution(
-        &self,
-        _post_sink: Arc<UOp>,
-        _pending: Arc<dyn PhysicalPlan>,
-    ) -> Result<Arc<PhysicalProgramPlan>> {
+    fn finalize_execution(&self, _post_sink: Arc<UOp>, _pending: Arc<dyn PhysicalPlan>) -> Result<PhysicalExecution> {
         Err(Error::Runtime { message: "renderer does not support physical execution plans".into() })
     }
 
@@ -1634,18 +1631,19 @@ impl ProgramSpec {
             let members =
                 sink.toposort_call_aware(false).into_iter().map(UOpKey).collect::<std::collections::HashSet<_>>();
             for dim in info.global_size.iter().chain(info.local_size.iter().flatten()) {
-                if !members.contains(&UOpKey(dim.clone())) {
+                let constant = match dim.op() {
+                    Op::Const(value) => Some(const_value_to_i64(value.0)?),
+                    _ => None,
+                };
+                if !members.contains(&UOpKey(dim.clone())) && constant != Some(1) {
                     return Err(Error::ProgramAbiMismatch {
                         reason: "planned launch UOp is not a member of the executable program".into(),
                     });
                 }
-                if let Op::Const(value) = dim.op() {
-                    let size = const_value_to_i64(value.0)?;
-                    if size <= 0 {
-                        return Err(Error::ProgramAbiMismatch {
-                            reason: format!("planned launch dimension must be positive, got {size}"),
-                        });
-                    }
+                if constant.is_some_and(|size| size <= 0) {
+                    return Err(Error::ProgramAbiMismatch {
+                        reason: format!("planned launch dimension must be positive, got {}", constant.unwrap()),
+                    });
                 }
             }
         } else {

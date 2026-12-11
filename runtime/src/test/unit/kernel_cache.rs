@@ -67,6 +67,7 @@ fn cached(plan: Arc<svod_ir::PhysicalProgramPlan>) -> CachedKernel {
         global_size: plan.launch.global_size.clone(),
         local_size: None,
         plan: Some(plan.clone()),
+        sequence: None,
     }
 }
 
@@ -110,6 +111,7 @@ fn kernel_cache_key_contains_the_complete_plan_identity() {
             global_size: [UOp::index_const(1), UOp::index_const(1), UOp::index_const(1)],
             local_size: None,
             plan: None,
+            sequence: None,
         })
     })
     .unwrap();

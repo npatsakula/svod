@@ -214,6 +214,9 @@ fn validate_planned_program_info(
 fn validate_launch_membership(program: &Arc<UOp>, launch: &LaunchProjection) -> Result<()> {
     let members = program.toposort_call_aware(false).into_iter().map(UOpKey).collect::<HashSet<_>>();
     for dim in launch.global_size.iter().chain(launch.local_size.iter().flatten()) {
+        if matches!(dim.op(), Op::Const(value) if value.0.try_int() == Some(1)) {
+            continue;
+        }
         if !members.contains(&UOpKey(dim.clone())) {
             return Err(Error::ProgramAbiMismatch {
                 reason: "physical-plan launch UOp is outside the claimed-post program".into(),

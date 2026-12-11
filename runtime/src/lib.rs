@@ -40,6 +40,7 @@ pub mod llvm;
 mod llvm_inprocess;
 pub mod object_cache;
 pub mod profiler;
+pub mod sequence;
 pub mod sqtt;
 
 #[cfg(test)]

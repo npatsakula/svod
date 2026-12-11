@@ -164,6 +164,178 @@ impl PhysicalProgramPlan {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PhysicalTemporaryAccess {
+    Write,
+    Read,
+}
+
+/// One child storage argument. External positions index the parent ABI; temporary
+/// indices are private allocations owned by each prepared execution plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PhysicalBufferBinding {
+    External(usize),
+    Temporary { index: usize, access: PhysicalTemporaryAccess },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PhysicalTemporary {
+    pub dtype: DType,
+    pub elements: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct PhysicalSequenceStep {
+    pub program: Arc<PhysicalProgramPlan>,
+    pub buffers: Vec<PhysicalBufferBinding>,
+    /// Child scalar positions mapped to the parent's positional scalar ABI.
+    pub variables: Vec<usize>,
+}
+
+/// An ordered collection of independent physical programs. The initial contract
+/// is deliberately linear: every temporary has one producer preceding all reads.
+#[derive(Debug, Clone)]
+pub struct PhysicalProgramSequence {
+    pub identity: PlanIdentity,
+    pub steps: Vec<PhysicalSequenceStep>,
+    pub temporaries: Vec<PhysicalTemporary>,
+    pub globals: Vec<usize>,
+    pub outs: Vec<usize>,
+    pub ins: Vec<usize>,
+    pub var_names: Vec<String>,
+}
+
+impl PhysicalProgramSequence {
+    pub fn new(
+        program: &Arc<crate::UOp>,
+        launch: &LaunchProjection,
+        backend: BackendId,
+        schema: u32,
+        choices: StageDigest,
+        steps: Vec<PhysicalSequenceStep>,
+        temporaries: Vec<PhysicalTemporary>,
+        globals: Vec<usize>,
+        outs: Vec<usize>,
+        ins: Vec<usize>,
+        var_names: Vec<String>,
+    ) -> crate::Result<Self> {
+        if steps.is_empty() {
+            return Err(crate::Error::InvalidPhysicalSequence {
+                reason: "a physical sequence needs at least one child program".into(),
+            });
+        }
+        for step in &steps {
+            for binding in &step.buffers {
+                match binding {
+                    PhysicalBufferBinding::External(position) if *position >= globals.len() => {
+                        return Err(crate::Error::InvalidPhysicalSequence {
+                            reason: format!("external binding {position} exceeds the parent ABI"),
+                        });
+                    }
+                    PhysicalBufferBinding::Temporary { index, .. } if *index >= temporaries.len() => {
+                        return Err(crate::Error::InvalidPhysicalSequence {
+                            reason: format!("temporary binding {index} exceeds the sequence storage"),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(position) = step.variables.iter().find(|position| **position >= var_names.len()) {
+                return Err(crate::Error::InvalidPhysicalSequence {
+                    reason: format!("scalar binding {position} exceeds the parent ABI"),
+                });
+            }
+        }
+        for (temporary, _) in temporaries.iter().enumerate() {
+            let mut produced = false;
+            for step in &steps {
+                for binding in &step.buffers {
+                    match binding {
+                        PhysicalBufferBinding::Temporary { index, access: PhysicalTemporaryAccess::Write }
+                            if *index == temporary && produced =>
+                        {
+                            return Err(crate::Error::InvalidPhysicalSequence {
+                                reason: format!("temporary {temporary} has multiple producers"),
+                            });
+                        }
+                        PhysicalBufferBinding::Temporary { index, access: PhysicalTemporaryAccess::Write }
+                            if *index == temporary =>
+                        {
+                            produced = true;
+                        }
+                        PhysicalBufferBinding::Temporary { index, access: PhysicalTemporaryAccess::Read }
+                            if *index == temporary && !produced =>
+                        {
+                            return Err(crate::Error::InvalidPhysicalSequence {
+                                reason: format!("temporary {temporary} is read before its producer"),
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !produced {
+                return Err(crate::Error::InvalidPhysicalSequence {
+                    reason: format!("temporary {temporary} has no producer"),
+                });
+            }
+        }
+        let mut sequence_choices = choices.0.to_vec();
+        for (index, step) in steps.iter().enumerate() {
+            sequence_choices.extend_from_slice(&(index as u64).to_be_bytes());
+            sequence_choices.extend_from_slice(step.program.identity.backend.as_str().as_bytes());
+            sequence_choices.extend_from_slice(&step.program.identity.schema.to_be_bytes());
+            sequence_choices.extend_from_slice(&step.program.identity.choices.0);
+            sequence_choices.extend_from_slice(&step.program.identity.planned_program.0);
+            sequence_choices.extend_from_slice(&step.program.identity.launch.0);
+            for binding in &step.buffers {
+                match binding {
+                    PhysicalBufferBinding::External(position) => {
+                        sequence_choices.extend_from_slice(b"external");
+                        sequence_choices.extend_from_slice(&position.to_be_bytes());
+                    }
+                    PhysicalBufferBinding::Temporary { index, access } => {
+                        sequence_choices.extend_from_slice(match access {
+                            PhysicalTemporaryAccess::Read => b"temporary-read",
+                            PhysicalTemporaryAccess::Write => b"temporary-write",
+                        });
+                        sequence_choices.extend_from_slice(&index.to_be_bytes());
+                    }
+                }
+            }
+            for variable in &step.variables {
+                sequence_choices.extend_from_slice(&variable.to_be_bytes());
+            }
+        }
+        for temporary in &temporaries {
+            sequence_choices.extend_from_slice(format!("{:?}:{}", temporary.dtype, temporary.elements).as_bytes());
+        }
+        for slot in globals.iter().chain(&outs).chain(&ins) {
+            sequence_choices.extend_from_slice(&slot.to_be_bytes());
+        }
+        let identity =
+            PlanIdentity::for_program(program, launch, backend, schema, StageDigest::sha256(&sequence_choices))?;
+        Ok(Self { identity, steps, temporaries, globals, outs, ins, var_names })
+    }
+}
+
+/// Finalized target execution is either the established single artifact or an
+/// ordered sequence of such artifacts.
+#[derive(Clone)]
+pub enum PhysicalExecution {
+    Program(Arc<PhysicalProgramPlan>),
+    Sequence(Arc<PhysicalProgramSequence>),
+}
+
+impl PhysicalExecution {
+    pub fn identity(&self) -> &PlanIdentity {
+        match self {
+            Self::Program(plan) => &plan.identity,
+            Self::Sequence(sequence) => &sequence.identity,
+        }
+    }
+}
+
 /// ABI argument class in an executable SOURCE identity.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum StageAbiParamKind {

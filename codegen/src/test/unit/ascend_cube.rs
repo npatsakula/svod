@@ -468,7 +468,11 @@ fn renderer_finalizes_and_renders_the_real_execution_artifact() {
     let claimed = claim(&gemm(32, 48, 16));
     let post = optimize_claimed(&claimed.sink);
     let renderer = crate::ascend::AscendRenderer::new();
-    let plan = renderer.finalize_execution(post, claimed.pending).expect("finalize Cube execution");
+    let svod_ir::PhysicalExecution::Program(plan) =
+        renderer.finalize_execution(post, claimed.pending).expect("finalize Cube execution")
+    else {
+        panic!("single Cube claim finalized as a sequence");
+    };
     let program = crate::program_pipeline::program_from_plan(&plan, &renderer).expect("planned PROGRAM");
     let (_program, spec) = crate::program_pipeline::do_render_planned(&program, &renderer, &plan).expect("render Cube");
 

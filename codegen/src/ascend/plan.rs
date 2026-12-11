@@ -321,8 +321,8 @@ fn float_constant(node: &Arc<UOp>) -> Option<f64> {
     value.0.try_float()
 }
 
-/// The two reads of x in Svod's exact SiLU decomposition.
-fn silu_operands(value: &Arc<UOp>) -> Option<[Arc<UOp>; 2]> {
+/// The two occurrences of x in Svod's exact SiLU decomposition.
+fn silu_sources(value: &Arc<UOp>) -> Option<[Arc<UOp>; 2]> {
     let Op::Binary(BinaryOp::Mul, lhs, rhs) = value.op() else { return None };
     let (x, reciprocal) = match (lhs.op(), rhs.op()) {
         (_, Op::Unary(UnaryOp::Reciprocal, ..)) => (lhs, rhs),
@@ -348,13 +348,25 @@ fn silu_operands(value: &Arc<UOp>) -> Option<[Arc<UOp>; 2]> {
     } else {
         return None;
     };
-    if !matches!(x.op(), Op::Load(..))
-        || !matches!(scaled_x.op(), Op::Load(..))
-        || [value, reciprocal, denominator, exp2, scaled].iter().any(|node| node.dtype() != DType::Float32)
-    {
+    if [value, reciprocal, denominator, exp2, scaled].iter().any(|node| node.dtype() != DType::Float32) {
         return None;
     }
     Some([x.clone(), scaled_x.clone()])
+}
+
+/// The single shared value feeding both sides of exact SiLU.
+pub(crate) fn silu_input(value: &Arc<UOp>) -> Option<Arc<UOp>> {
+    let [x, scaled_x] = silu_sources(value)?;
+    Arc::ptr_eq(&x, &scaled_x).then_some(x)
+}
+
+/// The two reads of x in Svod's exact SiLU decomposition.
+fn silu_operands(value: &Arc<UOp>) -> Option<[Arc<UOp>; 2]> {
+    let [x, scaled_x] = silu_sources(value)?;
+    if !matches!(x.op(), Op::Load(..)) || !matches!(scaled_x.op(), Op::Load(..)) {
+        return None;
+    }
+    Some([x, scaled_x])
 }
 
 fn silu_expression(value: &Arc<UOp>, range: &Arc<UOp>) -> Option<ElementwiseExpression> {
@@ -465,7 +477,7 @@ pub fn lower_contiguous_region(sink: &Arc<UOp>, target: &AscendTarget) -> Option
     lower_region(recognize_contiguous_region(sink)?, target)
 }
 
-fn lower_region(region: ContiguousRegion, target: &AscendTarget) -> Option<Arc<UOp>> {
+fn plan_region(region: &ContiguousRegion, target: &AscendTarget) -> Option<VectorPlan> {
     let (lower, upper) = length_bounds(&region.length)?;
     let length = match region.length.op() {
         Op::Const(value) => Some(u64::try_from(value.0.try_int()?).ok()?),
@@ -487,6 +499,19 @@ fn lower_region(region: ContiguousRegion, target: &AscendTarget) -> Option<Arc<U
         );
         return None;
     }
+    Some(plan)
+}
+
+pub(crate) fn plan_contiguous_silu(sink: &Arc<UOp>, target: &AscendTarget) -> Option<VectorPlan> {
+    let region = recognize_contiguous_region(sink)?;
+    if region.operations.as_slice() != [VectorOperation::Silu] {
+        return None;
+    }
+    plan_region(&region, target)
+}
+
+fn lower_region(region: ContiguousRegion, target: &AscendTarget) -> Option<Arc<UOp>> {
+    let plan = plan_region(&region, target)?;
     Some(tiled_loop(&region, &plan, region.info.clone()))
 }
 
