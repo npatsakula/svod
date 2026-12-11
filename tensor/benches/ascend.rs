@@ -276,7 +276,8 @@ fn matmul_case([m, n, k]: [usize; 3]) -> Case {
         build: |inputs| inputs[0].matmul(&inputs[1]),
         expected: Arc::new(reference),
         scale: Arc::new(move |_| k as f64 * 0.25),
-        cube_eligible: m % 16 == 0 && n % 16 == 0 && (k == 1 || k % 8 == 0),
+        // Unit-M graphs need not retain a direct 2-D GEMM after rangeification.
+        cube_eligible: m > 1 && n % 16 == 0 && (k == 1 || k % 8 == 0),
     }
     .realized()
 }
@@ -438,7 +439,7 @@ fn matmul_epilogue_case([m, n, k]: [usize; 3], silu: bool, sequence: bool) -> Ca
         build,
         expected: Arc::new(reference),
         scale: Arc::new(move |_| k as f64 * 0.25 + 1.0),
-        cube_eligible: (sequence || silu) && m % 16 == 0 && n % 16 == 0 && (k == 1 || k % 8 == 0),
+        cube_eligible: (sequence || silu) && m > 1 && n % 16 == 0 && (k == 1 || k % 8 == 0),
     }
     .realized()
 }

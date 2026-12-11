@@ -10,10 +10,8 @@
 // result, writes the raw f32/f32 outputs for numeric analysis, and times replay
 // (launch + stream sync, no copy), enqueue-only, and every copy separately.
 // K is padded on the host to CUBE_TILE_K with zeros; the padding work and the
-// padded byte counts are reported, not hidden.
-//
-// NOT YET COMPILED OR RUN: no CANN installation or Ascend hardware was
-// available when this was written.
+// padded byte counts are reported, not hidden. M tails use each tile's valid
+// row count directly; neither the logical shape nor the GM allocation is padded.
 
 #include <acl/acl.h>
 
@@ -193,7 +191,7 @@ void PrintHelp(const char *argv0)
 {
     std::printf(
         "usage: %s [options] [MxNxK ...]\n"
-        "  MxNxK        f32 C[M,N] = A[M,K] @ B[K,N]; M and N multiples of 16, K >= 1.\n"
+        "  MxNxK        f32 C[M,N] = A[M,K] @ B[K,N]; M >= 1, N a multiple of 16, K >= 1.\n"
         "               Default suite when no shape is given:\n"
         "                 128x128x16 256x256x1 256x256x32 256x512x256 272x400x336 1024x768x512\n"
         "  -b FILE      fatbin (default: <runner dir>/../fatbin/cube_matmul/cube_matmul.o)\n"
@@ -689,8 +687,8 @@ int main(int argc, char **argv)
         return 2;
     }
     for (const Shape &shape : options.shapes) {
-        if (shape.m == 0 || shape.n == 0 || shape.k == 0 || shape.m % kFractalMn != 0 || shape.n % kFractalMn != 0) {
-            std::fprintf(stderr, "%s is outside this reference: M and N must be positive multiples of 16, K >= 1\n",
+        if (shape.m == 0 || shape.n == 0 || shape.k == 0 || shape.n % kFractalMn != 0) {
+            std::fprintf(stderr, "%s is outside this reference: M >= 1, N must be a positive multiple of 16, K >= 1\n",
                 Tag(shape).c_str());
             return 2;
         }

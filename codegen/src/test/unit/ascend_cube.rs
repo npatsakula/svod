@@ -8,8 +8,8 @@ use svod_ir::ops;
 use svod_ir::{AxisId, AxisType, ConstValue, Op, ReduceOp, UOp, UOpKey};
 
 use crate::ascend::cube::{
-    CUBE_F32_C0, CubeBlockMapping, CubeDecline, CubeLayout, CubePlanDecision, CubeSyncStep, CubeTarget, plan_kernel,
-    plan_kernel_detailed,
+    CUBE_F32_C0, CubeBlockMapping, CubeDecline, CubeLayout, CubePlanDecision, CubeSyncStep, CubeTailPolicy, CubeTarget,
+    plan_kernel, plan_kernel_detailed,
 };
 
 fn target() -> CubeTarget {
@@ -109,12 +109,22 @@ fn replace_node(root: &Arc<UOp>, old: &Arc<UOp>, new: Arc<UOp>) -> Arc<UOp> {
     root.substitute(&map)
 }
 
+#[test_case::test_case(1, 16, 8, 1; "one valid row")]
+#[test_case::test_case(15, 16, 8, 1; "one partial tile")]
+#[test_case::test_case(15, 16, 1, 1; "partial tile k1")]
 #[test_case::test_case(16, 16, 1, 1; "single tile k1")]
 #[test_case::test_case(16, 16, 8, 1; "single tile k8")]
 #[test_case::test_case(16, 16, 16, 1; "single tile k16")]
+#[test_case::test_case(17, 16, 8, 2; "full and partial tiles")]
+#[test_case::test_case(31, 32, 16, 4; "partial rectangular tiles")]
+#[test_case::test_case(32, 32, 16, 4; "aligned rectangular regression")]
 #[test_case::test_case(32, 48, 32, 6; "rectangular multiple k tiles")]
+#[test_case::test_case(33, 48, 16, 9; "multiple blocks and rectangular output")]
 #[test_case::test_case(48, 32, 1, 6; "rectangular k1")]
-fn accepts_aligned_row_major_f32_gemm(m: i64, n: i64, k: i64, blocks: u32) {
+#[test_case::test_case(2750, 32, 16, 344; "default ffn row tail")]
+#[test_case::test_case(2750, 3072, 768, 33_024; "default ffn expansion")]
+#[test_case::test_case(2750, 768, 3072, 8_256; "default ffn contraction")]
+fn accepts_supported_row_major_f32_gemm(m: i64, n: i64, k: i64, blocks: u32) {
     let sink = gemm(m, n, k);
     let original_hash = sink.content_hash;
     let claim = claim(&sink);
@@ -123,6 +133,7 @@ fn accepts_aligned_row_major_f32_gemm(m: i64, n: i64, k: i64, blocks: u32) {
     assert_eq!(plan.shape(), crate::ascend::cube::CubeShape { m: m as u32, n: n as u32, k: k as u32 });
     assert_eq!(plan.tile(), crate::ascend::cube::CubeTile { m: 16, n: 16, k: 8 });
     assert_eq!(plan.blocks(), blocks);
+    assert_eq!(plan.tail_policy(), CubeTailPolicy::ValidMRows);
     assert_eq!(plan.block_mapping, CubeBlockMapping::OneBlockPerOutputTileNFastest);
     assert_eq!(plan.layouts().l0a, CubeLayout::Zz { c0: CUBE_F32_C0 });
     assert_eq!(plan.layouts().l0b, CubeLayout::Zn { c0: CUBE_F32_C0 });
@@ -252,6 +263,48 @@ fn k1_source_keeps_valid_region_short_and_initializes_once() {
 }
 
 #[test]
+fn m_tail_source_uses_valid_rows_and_logical_output_extents() {
+    let tail = claim(&gemm(17, 16, 8));
+    let aligned = claim(&gemm(16, 16, 8));
+    assert_ne!(tail.pending.choices_encoding(), aligned.pending.choices_encoding());
+    let code = tail.pending.emit_source(&tail.sink, "gemm_m17").unwrap();
+    for needle in [
+        "constexpr uint32_t M = 17, N = 16, K = 8;",
+        "const uint16_t mm = static_cast<uint16_t>(Min(kTileM, m_ - m0));",
+        "AscendC::Nd2NzParams{1, mm,",
+        "loadA.l1W = mm;",
+        "loadA.mExtension = mm;",
+        "AscendC::MmadParams mmad{mm,",
+        "fixpipe.mSize = mm;",
+        "fixpipe.srcStride = mm;",
+        "AscendC::Fixpipe(cGM_[m0 * n_ + n0], c1, fixpipe);",
+        "tail=valid-m-rows",
+    ] {
+        assert!(code.contains(needle), "missing {needle:?}:\n{code}");
+    }
+    assert_eq!(tail.pending.blocks(), 2);
+    tail.pending.validate_post(&tail.sink).expect("logical 17x16 output and two-tile launch");
+    let post = optimize_claimed(&tail.sink);
+    tail.pending.validate_post(&post).expect("M-tail post passes");
+    assert_eq!(tail.pending.emit_source(&post, "gemm_m17").unwrap(), code);
+
+    let first = tail.pending.physical()[0].clone();
+    let Op::Custom(ops::Custom { deps, code }) = first.op() else { unreachable!() };
+    let bad_first = UOp::custom(
+        vec![UOp::index_const(1), deps[1].clone(), deps[2].clone(), deps[3].clone(), deps[4].clone()].into(),
+        code.clone(),
+        DType::Void,
+    );
+    assert!(tail.pending.validate_post(&replace_node(&tail.sink, &first, bad_first)).is_err());
+
+    let fixpipe = tail.pending.physical()[4].clone();
+    let Op::Custom(ops::Custom { deps, code }) = fixpipe.op() else { unreachable!() };
+    let padded_output = element(param(0, 18 * 16, DType::Float32), UOp::index_const(0));
+    let bad_fixpipe = UOp::custom(vec![deps[0].clone(), padded_output].into(), code.clone(), DType::Void);
+    assert!(tail.pending.validate_post(&replace_node(&tail.sink, &fixpipe, bad_fixpipe)).is_err());
+}
+
+#[test]
 fn all_preclaim_decline_classes_preserve_the_input() {
     let no_reduce = UOp::sink(vec![param(0, 1, DType::Float32)]);
     declined(&no_reduce, CubeDecline::NoCandidate);
@@ -264,7 +317,6 @@ fn all_preclaim_decline_classes_preserve_the_input() {
 
     declined(&gemm_with(16, 16, 16, DType::Float16, 0), CubeDecline::UnsupportedDtype(DType::Float16));
     declined(&gemm(16, 16, 0), CubeDecline::EmptyDimension);
-    declined(&gemm(17, 16, 16), CubeDecline::Tail);
     declined(&gemm(16, 17, 16), CubeDecline::Tail);
     declined(&gemm(16, 16, 17), CubeDecline::Tail);
 
@@ -373,6 +425,8 @@ fn resource_limit_and_overflow_decline() {
     declined(&gemm(2_147_483_648, 16, 16), CubeDecline::IndexOverflow);
     declined(&gemm(4_294_967_296, 16, 16), CubeDecline::IndexOverflow);
     declined(&gemm(65_536, 1024, 16), CubeDecline::TooManyBlocks);
+    declined(&gemm(1_048_561, 16, 16), CubeDecline::TooManyBlocks);
+    assert_eq!(claim(&gemm(1_048_559, 16, 16)).pending.blocks(), 65_535);
 }
 
 #[test]
@@ -485,6 +539,16 @@ fn renderer_finalizes_and_renders_the_real_execution_artifact() {
     let launch = spec.launch_dims(&std::collections::HashMap::new()).expect("static launch");
     assert_eq!(launch.global_size, [6, 1, 1]);
     assert_eq!(launch.local_size, None);
+}
+
+#[test]
+fn scheduler_planner_identity_tracks_the_m_tail_contract() {
+    use svod_device::device::Renderer as _;
+
+    let cube = crate::ascend::AscendRenderer::new().with_vector(false).with_cube(true);
+    assert_eq!(cube.physical_planner_identity(), Some("ascend-cube-v2"));
+    let composite = crate::ascend::AscendRenderer::new().with_vector(true).with_cube(true);
+    assert_eq!(composite.physical_planner_identity(), Some("ascend-cube-vector-sequence-v2"));
 }
 
 #[test]

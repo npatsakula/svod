@@ -259,10 +259,11 @@ below still apply to other operations:
   operations from `codegen/src/ascend/vector.rs`.
 - Shared devectorization scalarizes shaped operations, while
   `codegen/src/ascend/types.rs:48` rejects vector values and LOCAL storage.
-- Eligible static, aligned, row-major 2-D f32 GEMMs are claimed before generic
-  reduction lowering and use the restricted AIC Cube path in
-  `codegen/src/ascend/cube.rs` when explicitly enabled on the validated target.
-  Other matmuls retain the generic scalar path.
+- Eligible static, row-major 2-D f32 GEMMs are claimed before generic reduction
+  lowering and use the restricted AIC Cube path in `codegen/src/ascend/cube.rs`
+  when explicitly enabled on the validated target. M-only tails are supported;
+  N must be 16-aligned and K must be one or 8-aligned. Other matmuls retain the
+  generic scalar path.
 - Generic `LOCAL` means SIMT workgroup-shared memory and activates matching
   barrier inference. It must not be treated as synonymous with block-private UB.
 - The existing direct fatbin loader, managed argument handles, prepared-plan
@@ -278,6 +279,33 @@ Narrower synchronization experiments and their timings are recorded in
 because the correct narrower barriers did not show a repeatable across-shape
 win, and an explicit `MTE2_MTE1` event hung during stress replay.
 
+### Valid-row Cube M tails
+
+Cube schema v2 launches `ceil(M/16) * (N/16)` AIC blocks, with checked arithmetic
+and the existing 65,535-block limit. For each tile,
+`mm = min(16, M - m0)`. The shared kernel passes that same extent to the
+GM-to-L1 `Nd2NzParams::nValue`, L1-to-L0A `LoadData3DParamsV2::mExtension`,
+`MmadParams::m`, and Fixpipe `mSize`/`srcStride`. Thus only logical A rows are
+read, Mmad consumes no padded rows, and Fixpipe writes no padded C rows. L1/L0
+buffers retain their full-tile capacities, but no padding initialization is
+needed because those rows are outside every operation extent. The logical M and
+output allocation are unchanged; N and K tails still decline.
+
+The tail policy, logical shape and launch geometry are included in plan identity
+and post validation. Post validation also requires the original whole-parameter
+`M*K`, `K*N`, and `M*N` extents and row-major affine addresses. No shared-kernel
+instruction or synchronization edge changed for this enablement.
+
+Native validation passed for M=1/15/16/17/31/32/33/2750, including rectangular,
+multi-block, K=1 and aligned regressions. Prepared production replay selected
+Cube for M=15/16/17/31/32/33/2750 and passed original/changed references,
+full-output sentinel checks and 20 alternating bit-exact replays. M=1 passed the
+native contract but its production unit-row graph used the ordinary path.
+Standalone N=47 and K=7 cases, and fused matmul+SiLU with those tails, retained
+ordinary execution and passed original/changed validation. Fused M=17 and
+M=2750 SiLU graphs selected automatic Cube->Vector sequences with logical-sized
+temporaries and passed all sentinel and stress checks.
+
 ### Ordered Cube and Vector programs
 
 Eligible fused matmul+SiLU logical kernels now lower to separate AIC Cube and
@@ -292,17 +320,27 @@ The Cube child writes an f32 device temporary and Vector SiLU consumes it. The
 allocation is owned by each prepared `ExecutionPlan`, not by either loaded
 program or the process-global kernel cache, so replay does no allocation and
 replicated plans receive independent scratch. Producer/consumer order is part of
-the sequence identity. The initial composite remains restricted to static,
-aligned, row-major f32 Cube geometries and the existing exact Vector SiLU region;
-unsupported graphs retain ordinary execution.
+the sequence identity. The composite remains restricted to static, row-major f32
+Cube geometries with 16-aligned N, K equal to one or 8-aligned, and valid-row M
+tails, together with the existing exact Vector SiLU region. Its temporary always
+has the logical `M*N` extent. Unsupported graphs retain ordinary execution.
 
 Hardware validation included automatic matmul+SiLU and the default small
 Conformer FFN graph, changed inputs, sentinel-filled outputs and 20 alternating
 bit-exact replays. Measured synchronized times were 36.8 us for
 `32x48x16` matmul+SiLU and 50.1 us for `BT=16 D=16 FF=32` FFN. These are ordered
 separate-engine programs, not evidence for intra-kernel AIC/AIV synchronization
-or general matmul support. The default FFN's `BT=2750` remains outside the
-current Cube M-alignment contract.
+or general matmul support.
+
+The default `BT=2750 D=768 FF=3072` FFN also passed full original/changed f64
+host-reference checks and 20 alternating bit-exact replays. Its two logical
+kernels contain three physical programs: Cube with 33,024 blocks, persistent
+Vector SiLU, then Cube with 8,256 blocks. Synchronized prepared replay measured
+132.46 ms and 195.9 GFLOP/s. The intermediate allocation remains exactly
+2750*3072 f32 elements. An aligned BT=2752 fresh-process comparison used the
+same 33,024/8,256-block paths, passed the same validation, and measured 131.71 ms
+and 197.2 GFLOP/s; the M=2750 tail therefore cost about 0.6% throughput in this
+pair.
 
 ## Reusable Prior Art
 

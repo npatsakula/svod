@@ -1,7 +1,8 @@
 //! Restricted f32 Cube planning and Ascend C emission for Atlas A2.
 //!
-//! The supported computation is one static, aligned, row-major
-//! `C[M,N] = A[M,K] * B[K,N]` with Zero initialization. Planning is pure: an
+//! The supported computation is one static, row-major `C[M,N] = A[M,K] * B[K,N]`
+//! with Zero initialization, N aligned to 16, K equal to 1 or aligned to 8, and
+//! M tails bounded to their valid rows. Planning is pure: an
 //! unsupported graph is returned unchanged to the ordinary optimizer. A claim
 //! carries the intermediate SINK and the physical choices through post passes;
 //! [`CubePlan::validate_post`] must succeed before launch or source emission.
@@ -22,7 +23,7 @@ use svod_schedule::optimizer::matmul::{
 
 use crate::{Error, Result};
 
-pub const CUBE_PLAN_SCHEMA_VERSION: u32 = 1;
+pub const CUBE_PLAN_SCHEMA_VERSION: u32 = 2;
 pub const CUBE_BLOCK: usize = 16;
 pub const CUBE_TILE_K: usize = 8;
 pub const CUBE_F32_C0: usize = 8;
@@ -186,6 +187,11 @@ pub struct CubeNumericPolicy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CubeTailPolicy {
+    ValidMRows,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CubeBlockMapping {
     OneBlockPerOutputTileNFastest,
 }
@@ -263,6 +269,7 @@ pub struct CubePlan {
     pub(crate) shape: CubeShape,
     pub(crate) tile: CubeTile,
     pub(crate) blocks: u32,
+    pub(crate) tail: CubeTailPolicy,
     pub(crate) block_mapping: CubeBlockMapping,
     pub(crate) k_order: CubeKOrder,
     pub(crate) layouts: CubeLayouts,
@@ -293,6 +300,10 @@ impl CubePlan {
 
     pub fn blocks(&self) -> u32 {
         self.blocks
+    }
+
+    pub fn tail_policy(&self) -> CubeTailPolicy {
+        self.tail
     }
 
     pub fn memory(&self) -> CubeMemory {
@@ -331,7 +342,18 @@ impl CubePlan {
         if self.tile != (CubeTile { m: CUBE_BLOCK as u32, n: CUBE_BLOCK as u32, k: CUBE_TILE_K as u32 }) {
             return Err(Error::AscendPlan { reason: "the f32 Cube slice requires a 16x16x8 physical tile".into() });
         }
-        let expected_blocks = output_tiles(self.shape)?[0];
+        if self.tail != CubeTailPolicy::ValidMRows
+            || self.shape.k == 0
+            || self.shape.k != 1 && !self.shape.k.is_multiple_of(CUBE_TILE_K as u32)
+        {
+            return Err(Error::AscendPlan { reason: "Cube tail policy requires valid M rows and aligned N/K".into() });
+        }
+        let [expected_blocks, n_tiles] = output_tiles(self.shape)?;
+        let m_tiles = self.shape.m.div_ceil(CUBE_BLOCK as u32);
+        let valid_m = self.shape.m - (m_tiles - 1) * CUBE_BLOCK as u32;
+        if !(1..=CUBE_BLOCK as u32).contains(&valid_m) || expected_blocks / n_tiles != m_tiles {
+            return Err(Error::AscendPlan { reason: "Cube M-tail launch geometry changed".into() });
+        }
         if self.blocks != expected_blocks || self.blocks == 0 || self.blocks > MAX_AIC_BLOCKS {
             return Err(Error::AscendPlan { reason: "AIC blocks do not equal the output tile count".into() });
         }
@@ -612,6 +634,7 @@ impl CubePlan {
         field(&mut out, "shape", [self.shape.m, self.shape.n, self.shape.k].map(u32::to_be_bytes).concat());
         field(&mut out, "tile", [self.tile.m, self.tile.n, self.tile.k].map(u32::to_be_bytes).concat());
         field(&mut out, "blocks", self.blocks.to_be_bytes());
+        field(&mut out, "tail-policy", "valid-m-rows;n-aligned;k-one-or-aligned");
         field(&mut out, "block-mapping", [0]);
         field(&mut out, "k-order", [0]);
         encode_layouts(&mut out, &self.layouts);
@@ -667,7 +690,7 @@ impl CubePlan {
         let mut lines = Vec::new();
         lines.push(include_str!("cube_kernel.cpp").into());
         lines.push(format!(
-            "// svod-ascend-plan: cube-v{};engine=aic;blocks={};tile=16x16x8;layout=nd-nz;sync=single",
+            "// svod-ascend-plan: cube-v{};engine=aic;blocks={};tile=16x16x8;layout=nd-nz;sync=single;tail=valid-m-rows",
             CUBE_PLAN_SCHEMA_VERSION, self.blocks
         ));
         lines.push(format!("extern \"C\" __global__ __cube__ void {kernel_name}({signature}) {{"));
@@ -783,11 +806,13 @@ fn field(out: &mut Vec<u8>, name: &str, bytes: impl AsRef<[u8]>) {
 }
 
 fn output_tiles(shape: CubeShape) -> Result<[u32; 2]> {
-    if shape.m == 0 || shape.n == 0 || !shape.m.is_multiple_of(16) || !shape.n.is_multiple_of(16) {
-        return Err(Error::AscendPlan { reason: "Cube output shape is not positive and 16-aligned".into() });
+    if shape.m == 0 || shape.n == 0 || !shape.n.is_multiple_of(CUBE_BLOCK as u32) {
+        return Err(Error::AscendPlan {
+            reason: "Cube output shape requires positive M and positive 16-aligned N".into(),
+        });
     }
-    let m_tiles = shape.m / 16;
-    let n_tiles = shape.n / 16;
+    let m_tiles = shape.m.div_ceil(CUBE_BLOCK as u32);
+    let n_tiles = shape.n / CUBE_BLOCK as u32;
     let blocks = m_tiles
         .checked_mul(n_tiles)
         .filter(|blocks| *blocks > 0 && *blocks <= MAX_AIC_BLOCKS)
@@ -899,7 +924,7 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
     if m_extent == 0 || n_extent == 0 || k_extent == 0 {
         return CubePlanDecision::Declined(CubeDecline::EmptyDimension);
     }
-    if m_extent % 16 != 0 || n_extent % 16 != 0 || (k_extent != 1 && k_extent % CUBE_TILE_K as u64 != 0) {
+    if n_extent % CUBE_BLOCK as u64 != 0 || (k_extent != 1 && k_extent % CUBE_TILE_K as u64 != 0) {
         return CubePlanDecision::Declined(CubeDecline::Tail);
     }
     if [m_extent, n_extent, k_extent].into_iter().any(|extent| extent > i32::MAX as u64) {
@@ -1033,6 +1058,7 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
         shape,
         tile: CubeTile { m: 16, n: 16, k: 8 },
         blocks,
+        tail: CubeTailPolicy::ValidMRows,
         block_mapping: CubeBlockMapping::OneBlockPerOutputTileNFastest,
         k_order: CubeKOrder::AscendingFromZero,
         layouts: CubeLayouts {

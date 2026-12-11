@@ -520,8 +520,8 @@ impl svod_device::device::Renderer for AscendRenderer {
 
     fn physical_planner_identity(&self) -> Option<&'static str> {
         match (self.cube, self.vector) {
-            (true, true) => Some("ascend-cube-vector-sequence-v1"),
-            (true, false) => Some("ascend-cube-v1"),
+            (true, true) => Some("ascend-cube-vector-sequence-v2"),
+            (true, false) => Some("ascend-cube-v2"),
             (false, _) => None,
         }
     }

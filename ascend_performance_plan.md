@@ -391,13 +391,15 @@ runtime's `SequenceProgram` submits child programs in order with `wait=false`;
 only a synchronous aggregate request waits for the final child. No host
 synchronization, vendor graph execution or mixed AIC/AIV entry is involved.
 
-The initial slice accepts one static, aligned, row-major f32 Cube GEMM followed
-by Svod's exact SiLU expression when both Cube and Vector planning succeed. It
-uses one f32 temporary of `M*N` elements. Cube writes it as child slot 0 and the
-flattened contiguous Vector SiLU reads it as child slot 1; the parent ABI still
-contains only output, A and B. Unsupported dtypes, layouts, dynamic scalars,
-Cube tails, failed UB/resource checks and disabled physical planners decline
-without a partial claim. Child launches are currently static. Sequence-aware
+The slice accepts one static, row-major f32 Cube GEMM followed by Svod's exact
+SiLU expression when both Cube and Vector planning succeed. N must be 16-aligned
+and K must be one or 8-aligned; M may end in a partial 16-row tile. It uses one
+f32 temporary of the logical `M*N` elements, never a padded `ceil(M/16)*16*N`
+allocation. Cube writes it as child slot 0 and the flattened contiguous Vector
+SiLU reads it as child slot 1; the parent ABI still contains only output, A and
+B. Unsupported dtypes, layouts, dynamic scalars, N/K tails, failed UB/resource
+checks and disabled physical planners decline without a partial claim. Child
+launches are currently static. Sequence-aware
 backend graph capture and native linked replay decline to ordinary direct
 prepared-plan dispatch.
 
@@ -425,21 +427,55 @@ fewer programs execute.
 Original and changed inputs passed host-reference checks, sentinel-filled final
 outputs had no unwritten elements, and every case passed 20 alternating replays
 with bit-exact output for the same input set. Eligible `32x48x16` and the small
-FFN selected the expected paths. `15x48x16`, `32x47x16` and `32x48x7` correctly
-retained ordinary fused execution and also passed the same checks. Standalone
+FFN selected the expected paths. Before M-tail enablement, `15x48x16` correctly
+retained ordinary fused execution; `32x47x16` and `32x48x7` still retain it.
+All three passed the same checks in that validation run. Standalone
 Cube (`16x16x1`, `32x48x16`, `64x64x64`), Vector SiLU (1024 and 1003 elements),
 and fused/unfused Add-Mul retained their paths and passed validation.
 
-The full host suites passed 510 codegen, 1,891 schedule and 1,057 device tests.
-The runtime sequence tests passed; a full runtime run had 353 passes and 19
-failures requiring unavailable Clang/LLVM command-line tools. Focused tensor
-runs passed 67 matmul and 27 schedule-cache tests, with one BEAM test requiring
-the missing Clang. An unrestricted tensor run also encountered an unrelated
-LLVM bf16 selection abort. Clippy and the Clang host mock remain unavailable.
-The default `BT=2750 D=768 FF=3072` FFN was not benchmarked: its M dimension is
-not 16-aligned, so this restricted Cube/composite slice cannot claim it. The
-next highest-value enablement work is a separately validated Cube M-tail or
-padding plan; replay dispatch profiling remains the main small-shape cost.
+The final M-tail change passed 524 codegen, 1,891 schedule and 1,057 device
+tests. Focused runtime runs passed 56 execution-plan, three physical-sequence
+and two kernel-cache tests. All 27 tensor schedule-cache tests passed. The
+tensor matmul module had 125 passes and 17 failures, all explicitly caused by
+the unavailable Clang JIT (16 Clang backend cases and one BEAM candidate); a
+broad matmul-name run likewise had 192 passes and 30 missing-Clang failures.
+An earlier full runtime run had 353 passes and 19 failures requiring unavailable
+Clang/LLVM command-line tools, and an unrestricted tensor run encountered an
+unrelated LLVM bf16 selection abort. Clippy and the external clang++ host mock
+remain unavailable.
+
+Cube schema v2 adds valid-row M-only tails without padding logical tensors. The
+planner launches `ceil(M/16) * (N/16)` blocks with checked arithmetic and the
+existing 65,535-block limit. The shared kernel's existing per-tile `mm` already
+bounds the GM-to-L1 copy, L1-to-L0A transfer, Mmad and Fixpipe, so padded rows
+need no initialization and are never consumed or written. N and K requirements
+are unchanged. The logical shape, padded launch geometry and tail policy are in
+plan identity; post validation still requires exact logical `M*K`, `K*N`, and
+`M*N` whole-parameter extents and affine addresses. Composite temporaries remain
+exactly `M*N` f32 elements.
+
+Native and generated prepared-plan validation passed partial, aligned,
+rectangular, multi-block and K=1 cases through M=2750, with two input sets,
+sentinel-filled outputs and 20 alternating bit-exact replays. Automatic fused
+matmul+SiLU selected Cube->Vector for `17x16x8` (38.2 us) and `2750x32x16`
+(85.4 us); their explicit two-kernel references measured 42.9 and 81.1 us.
+N=47 and K=7 fused graphs correctly remained on ordinary execution. Unit-M
+native execution was correct, while the simplified production unit-row graph
+remained generic.
+
+The default `BT=2750 D=768 FF=3072` FFN now automatically selects two logical
+kernels and three physical children: Cube (33,024 blocks) -> persistent Vector
+SiLU -> Cube (8,256 blocks). Prepared, synchronized replay measured **132.46 ms
+and 195.9 GFLOP/s**. A separate fresh-process aligned M=2752 run used the same
+physical paths and block counts and measured **131.71 ms and 197.2 GFLOP/s**.
+Thus the 14-row tail cost about 0.6% throughput here; aligned execution is not
+being used as tail correctness evidence. Both shapes passed their full original
+and changed f64 host references, final output sentinels and 20 alternating
+bit-exact replays. No large-shape generic-scalar performance run was attempted.
+The next highest-value work is
+large-shape Cube tiling/data-reuse evaluation using this production benchmark,
+not more logical-kernel launch fusion. Replay dispatch profiling remains the
+main small-shape cost.
 
 ## Milestone 3: Explicit Pipelining and Double Buffering
 

@@ -787,13 +787,13 @@ CUDA validation used an NVIDIA GeForce RTX 3060 (SM 8.6), driver 620.85.02. The 
 **Exit criteria:**
 
 - hardware parity with generic matmul and native Ascend C over supported K = 1/many cases and aligned rectangular shapes, using sentinel outputs, repeated changed-input replay, and stress iterations within the declared numeric policy;
-- K = 0 and unsupported dynamic, partial-tile/tail, layout, or aliased-output cases decline before claim and preserve the original IR, with K = 0 correctness checked through the canonical generic path;
+- K = 0 and unsupported dynamic, N/K-tail, layout, or aliased-output cases decline before claim and preserve the original IR, with K = 0 correctness checked through the canonical generic path;
 - source, plan, launch, ABI, object cache, and prepared replay agree;
 - no `Op::Matmul` appears in the single-kernel slice's IR, artifacts, or PROGRAM;
 - TFLOP/s and end-to-end time are reported against generic and native Cube with layout/copy costs identified;
 - `msobjdump` ELF/section/resource inspection succeeds where supported, and any instruction-disassembly limitation is stated rather than inferred away.
 
-**Implementation status:** the optional artifact, planned PROGRAM/SOURCE/BINARY/cache path, and restricted Ascend Cube planner/emitter are implemented with host-side coverage. The accepted domain is direct row-major f32 with zero initialization, 16-aligned M/N, and K=1 or a multiple of eight. Native 16x16x8 reference and rectangular replay/stress harnesses are prepared. CANN compilation, f32 `Mmad` numerics, hardware correctness, artifact inspection, and performance remain unverified; no hardware or performance claim is made yet. Cube is opt-in with `SVOD_ASCEND_CUBE=1`, requires the exact opened SoC/CANN/BiSheng snapshot and `SVOD_ASCEND_DRIVER_VERSION=25.5.0`, and remains disabled by default.
+**Implementation status:** the optional artifact, planned PROGRAM/SOURCE/BINARY/cache path, and restricted Ascend Cube planner/emitter are implemented and hardware-validated. The accepted domain is direct row-major f32 with zero initialization, positive M with valid-row 16-tile tails, 16-aligned N, and K=1 or a multiple of eight. Native and generated prepared-plan replay have passed changed-input, sentinel and alternating bit-exact stress checks on Ascend910B3/CANN 9.1.0, including aligned rectangular and M-tail shapes. Cube is opt-in with `SVOD_ASCEND_CUBE=1`, requires the exact opened SoC/CANN/BiSheng snapshot and `SVOD_ASCEND_DRIVER_VERSION=25.5.0`, and remains disabled by default. This remains a restricted physical planner, not general matmul support.
 
 ### Milestone 4 — Prove real out-of-tree operation
 
