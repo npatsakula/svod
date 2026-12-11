@@ -72,9 +72,28 @@ fn build_ffn(shape: FfnShape, data: &InputData, materialize_silu: bool) -> (Tens
     (h.matmul(&w2).expect("matmul w2"), inputs)
 }
 
+fn par_rows_f64(rows: usize, cols: usize, values: &mut [f64], body: impl Fn(usize, &mut [f64]) + Sync) {
+    if rows == 0 {
+        return;
+    }
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(16).min(rows);
+    let rows_per_worker = rows.div_ceil(workers);
+    std::thread::scope(|scope| {
+        let body = &body;
+        for (chunk, values) in values.chunks_mut(rows_per_worker * cols).enumerate() {
+            let first_row = chunk * rows_per_worker;
+            scope.spawn(move || {
+                for (offset, row) in values.chunks_exact_mut(cols).enumerate() {
+                    body(first_row + offset, row);
+                }
+            });
+        }
+    });
+}
+
 fn reference(shape: FfnShape, data: &InputData) -> Vec<f64> {
     let mut hidden = vec![0.0f64; shape.bt * shape.ff];
-    for (row, hidden) in hidden.chunks_mut(shape.ff).enumerate() {
+    par_rows_f64(shape.bt, shape.ff, &mut hidden, |row, hidden| {
         for reduction in 0..shape.d {
             let a = data[0][row * shape.d + reduction] as f64;
             for (col, value) in hidden.iter_mut().enumerate() {
@@ -84,16 +103,16 @@ fn reference(shape: FfnShape, data: &InputData) -> Vec<f64> {
         for value in hidden {
             *value = *value / (1.0 + (-*value / std::f64::consts::LN_2).exp2());
         }
-    }
+    });
     let mut output = vec![0.0f64; shape.bt * shape.d];
-    for (row, output) in output.chunks_mut(shape.d).enumerate() {
+    par_rows_f64(shape.bt, shape.d, &mut output, |row, output| {
         for reduction in 0..shape.ff {
             let hidden = hidden[row * shape.ff + reduction];
             for (col, value) in output.iter_mut().enumerate() {
                 *value += hidden * data[2][reduction * shape.d + col] as f64;
             }
         }
-    }
+    });
     output
 }
 

@@ -282,7 +282,8 @@ win, and an explicit `MTE2_MTE1` event hung during stress replay.
 ### Valid-row Cube M tails
 
 Cube schema v3 selects 16x16x8, 32x32x8, 64x32x8, 32x64x8 or 64x64x8 through
-`SVOD_ASCEND_CUBE_TILE`; the default remains 16x16x8 during evaluation. It
+`SVOD_ASCEND_CUBE_TILE`; the default remains 16x16x8 because an automatic
+small/large-shape policy has not been established. It
 launches `ceil(M/tileM) * (N/tileN)` AIC blocks, with checked arithmetic and the
 existing 65,535-block limit. N must be aligned to the selected tile. For each
 tile, `mm = min(tileM, M - m0)`. The shared kernel passes that valid extent to
@@ -301,6 +302,24 @@ sizes are included in plan and scheduler/cache identity. Post validation also
 requires the original whole-parameter `M*K`, `K*N`, and `M*N` extents and
 row-major affine addresses. Conservative synchronization remains unchanged.
 
+Single-buffered resource requirements are derived from the selected geometry:
+L0B holds one 16x8 f32 B fractal at a time regardless of tile N, while L1 holds
+both full input tiles and L0C holds the full output tile.
+
+| Tile | L1 A+B | L0A | L0B | L0C |
+|---|---:|---:|---:|---:|
+| 16x16x8 | 1,024 B | 512 B | 512 B | 1,024 B |
+| 32x32x8 | 2,048 B | 1,024 B | 512 B | 4,096 B |
+| 64x32x8 | 3,072 B | 2,048 B | 512 B | 8,192 B |
+| 32x64x8 | 3,072 B | 1,024 B | 512 B | 8,192 B |
+| 64x64x8 | 4,096 B | 2,048 B | 512 B | 16,384 B |
+
+All fit the validated target. The native sweep passed 41 variant/shape
+combinations and generated prepared replay passed every exposed tile, including
+M tails, K=1, rectangular outputs and composition. The partial-M 32x32 ACL
+507015 failure was fixed before any claim of support; no requested variant was
+rejected after the stride correction.
+
 Native validation passed for M=1/15/16/17/31/32/33/2750, including rectangular,
 multi-block, K=1 and aligned regressions. Prepared production replay selected
 Cube for M=15/16/17/31/32/33/2750 and passed original/changed references,
@@ -310,6 +329,24 @@ Standalone N=47 and K=7 cases, and fused matmul+SiLU with those tails, retained
 ordinary execution and passed original/changed validation. Fused M=17 and
 M=2750 SiLU graphs selected automatic Cube->Vector sequences with logical-sized
 temporaries and passed all sentinel and stress checks.
+
+Prepared, synchronized real-FFN matmul results (all passed original/changed f64
+references and 20 bit-exact stress replays) were:
+
+| Tile | Expansion `2750x3072x768` | Contraction `2750x768x3072` |
+|---|---:|---:|
+| 16x16x8 | 67.548 ms, 192.1 GFLOP/s | 64.098 ms, 202.4 GFLOP/s |
+| 32x32x8 | 19.645 ms, 660.5 GFLOP/s | 18.523 ms, 700.5 GFLOP/s |
+| 64x32x8 | 11.191 ms, 1,159.5 GFLOP/s | 10.951 ms, 1,184.9 GFLOP/s |
+| 32x64x8 | 12.444 ms, 1,042.7 GFLOP/s | 12.271 ms, 1,057.5 GFLOP/s |
+| 64x64x8 | **7.000 ms, 1,853.7 GFLOP/s** | **6.938 ms, 1,870.3 GFLOP/s** |
+
+Fresh 64x64 repeats were 7.009/6.942 ms. Complete FFN times were 131.70, 38.133,
+22.130, 24.690 and **13.922 ms** in the same tile order; 64x64 repeated at
+13.946 ms. Full-size standalone Vector SiLU was 61.4 us. Detailed block counts,
+analytic rereads and composition comparisons are in
+[ascend_performance_plan.md](ascend_performance_plan.md). A 64x64 double-buffered
+comparison is a justified follow-up, but was not part of this validation.
 
 ### Ordered Cube and Vector programs
 
@@ -327,8 +364,8 @@ program or the process-global kernel cache, so replay does no allocation and
 replicated plans receive independent scratch. Producer/consumer order is part of
 the sequence identity. The composite remains restricted to static, row-major f32
 Cube geometries with N aligned to the selected tile, K equal to one or 8-aligned,
-and valid-row M tails, together with the existing exact Vector SiLU region. Its temporary always
-has the logical `M*N` extent. Unsupported graphs retain ordinary execution.
+and valid-row M tails, together with the existing exact Vector SiLU region. Its
+temporary always has the logical `M*N` extent. Unsupported graphs retain ordinary execution.
 
 Hardware validation included automatic matmul+SiLU and the default small
 Conformer FFN graph, changed inputs, sentinel-filled outputs and 20 alternating

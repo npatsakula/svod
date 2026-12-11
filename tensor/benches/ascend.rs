@@ -250,17 +250,36 @@ fn sum_case(n: usize) -> Case {
     .realized()
 }
 
+fn par_rows_f64(rows: usize, cols: usize, values: &mut [f64], body: impl Fn(usize, &mut [f64]) + Sync) {
+    if rows == 0 {
+        return;
+    }
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(16).min(rows);
+    let rows_per_worker = rows.div_ceil(workers);
+    std::thread::scope(|scope| {
+        let body = &body;
+        for (chunk, values) in values.chunks_mut(rows_per_worker * cols).enumerate() {
+            let first_row = chunk * rows_per_worker;
+            scope.spawn(move || {
+                for (offset, row) in values.chunks_exact_mut(cols).enumerate() {
+                    body(first_row + offset, row);
+                }
+            });
+        }
+    });
+}
+
 fn matmul_reference(data: &[Vec<f32>], m: usize, n: usize, k: usize) -> Vec<f64> {
     let (a, b) = (&data[0], &data[1]);
     let mut output = vec![0.0f64; m * n];
-    for row in 0..m {
+    par_rows_f64(m, n, &mut output, |row, output| {
         for reduction in 0..k {
             let a = a[row * k + reduction] as f64;
-            for col in 0..n {
-                output[row * n + col] += a * b[reduction * n + col] as f64;
+            for (col, value) in output.iter_mut().enumerate() {
+                *value += a * b[reduction * n + col] as f64;
             }
         }
-    }
+    });
     output
 }
 

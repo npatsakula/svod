@@ -480,10 +480,99 @@ Thus the 14-row tail cost about 0.6% throughput here; aligned execution is not
 being used as tail correctness evidence. Both shapes passed their full original
 and changed f64 host references, final output sentinels and 20 alternating
 bit-exact replays. No large-shape generic-scalar performance run was attempted.
-The next highest-value work is
-large-shape Cube tiling/data-reuse evaluation using this production benchmark,
-not more logical-kernel launch fusion. Replay dispatch profiling remains the
-main small-shape cost.
+Those measurements motivated the following larger-tile sweep. Replay dispatch
+profiling remains the main small-shape cost.
+
+### Measured Single-Buffered Cube Tile Sweep
+
+All five variants were compiled and screened through the native shared kernel;
+41 variant/shape combinations passed original/changed references, sentinels and
+20 bit-exact alternating replays. The first partial-M 32x32 attempt failed stream
+synchronization with ACL 507015 because the second B-fractal Mmad destination
+used an `mm`-dependent, unaligned L0C offset. Fixed `tileM` L0C spacing and
+Fixpipe source stride corrected it. No requested variant was omitted after that
+fix.
+
+Every variant also passed generated prepared-plan replay with selected-tile M
+tails, single/multi-tile and rectangular outputs, K=1, multiple K iterations and
+Cube->Vector composition. Selected-tile N tails and K tails continued to execute
+correctly through ordinary paths. All five real-FFN per-stage and complete-graph
+runs passed original/changed f64 references, full-output sentinels and 20
+bit-exact alternating replays. Host reference rows use up to 16 scoped workers;
+this is outside preparation and timed replay and preserves each output's K order.
+
+The matmul labels below are MxNxK. Both have 12.976 G logical FLOP and 51.677 MB
+of unique logical A+B+C GM traffic. Estimated physical GM traffic counts valid
+logical-element rereads as `4*(M*K*(N/tileN) + K*N*ceil(M/tileM) + M*N)`; it is
+not a hardware counter and includes neither cache hits nor padded GM traffic,
+because no GM padding exists.
+
+Expansion, `2750x3072x768`:
+
+| Tile | AIC blocks | Synchronized execute | Completed GFLOP/s | Estimated GM traffic |
+|---|---:|---:|---:|---:|
+| 16x16x8 | 33,024 | 67.548 ms | 192.1 | 3.279 GB |
+| 32x32x8 | 8,256 | 19.645 ms | 660.5 | 1.656 GB |
+| 64x32x8 | 4,128 | 11.191 ms | 1,159.5 | 1.251 GB |
+| 32x64x8 | 4,128 | 12.444 ms | 1,042.7 | 1.251 GB |
+| 64x64x8 | 2,064 | **7.000 ms** | **1,853.7** | 0.845 GB |
+
+Contraction, `2750x768x3072`:
+
+| Tile | AIC blocks | Synchronized execute | Completed GFLOP/s | Estimated GM traffic |
+|---|---:|---:|---:|---:|
+| 16x16x8 | 8,256 | 64.098 ms | 202.4 | 3.254 GB |
+| 32x32x8 | 2,064 | 18.523 ms | 700.5 | 1.631 GB |
+| 64x32x8 | 1,032 | 10.951 ms | 1,184.9 | 1.225 GB |
+| 32x64x8 | 1,032 | 12.271 ms | 1,057.5 | 1.226 GB |
+| 64x64x8 | 516 | **6.938 ms** | **1,870.3** | 0.820 GB |
+
+A fresh 64x64 repeat measured 7.009/6.942 ms for expansion/contraction, within
+0.2% of the first run. Thus 64x64 wins on both stages, not only through reduced
+block count. The 64x32 tile is second fastest on both; 32x64 is slower than
+64x32 despite the same block count and nearly identical analytic traffic.
+
+Complete default FFN, `BT=2750 D=768 FF=3072`, always retains two logical
+kernels and three physical programs (Cube -> persistent Vector SiLU -> Cube):
+
+| Cube tile | First/second AIC blocks | Synchronized execute | Completed GFLOP/s |
+|---|---:|---:|---:|
+| 16x16x8 | 33,024 / 8,256 | 131.70 ms | 197.1 |
+| 32x32x8 | 8,256 / 2,064 | 38.133 ms | 680.6 |
+| 64x32x8 | 4,128 / 1,032 | 22.130 ms | 1,172.7 |
+| 32x64x8 | 4,128 / 1,032 | 24.690 ms | 1,051.1 |
+| 64x64x8 | 2,064 / 516 | **13.922 ms** | **1,864.2** |
+
+The fresh 64x64 FFN repeat measured 13.946 ms, within 0.2%. This is a repeatable
+9.46x speedup over the refreshed 16x16 baseline. The logical f32 sequence
+temporary remains 2750*3072 elements (33.792 MB), with 67.584 MB of write+read
+GM traffic. Standalone Vector SiLU over the same 8,448,000 elements measured
+61.4 us (about 1.10 TB/s), approximately 0.44% of the 64x64 FFN; per-child stream
+timestamps were not available.
+
+For `matmul->SiLU 2750x32x16`, current automatic-composite/explicit-sequence
+times were 79.7/82.6 us at 16x16, 41.5/44.0 us at 32x32 and 38.2/41.4 us at
+64x32. Larger tiles did not reverse the ordering in this sweep, but the earlier
+16x16 run measured 85.4/81.1 us. Composition therefore still has no universal
+performance ordering and no new cost model was added. N=32 is not eligible for
+the 64-wide tiles.
+
+The default remains 16x16x8: 64x64 is the explicit measured winner for the real
+FFN, but small-shape benefits and an automatic shape threshold were not
+established. Use `SVOD_ASCEND_CUBE_TILE=64x64x8` to select it. A targeted 64x64
+single- versus double-buffered experiment is now justified because the winning
+single-buffered path still performs conservative full drains per K=8 step. No
+double buffering or synchronization change was made in this sweep. These results
+do not claim the FP16/BF16 peak or general matmul performance; the path is f32
+with HF32 disabled and remains restricted to the validated target.
+
+The tile-work host regressions passed 535 codegen, 1,891 schedule and 1,057
+device tests, plus 56 execution-plan, three physical-sequence, two kernel-cache
+and 27 tensor schedule-cache tests. The tensor matmul module again had 125
+passes and 17 failures, all explicitly the unavailable Clang JIT/BEAM dependency.
+Clippy and the external clang++ host mock remain unavailable; full runtime and
+unrestricted tensor suites retain their previously documented environment
+limitations.
 
 ## Milestone 3: Explicit Pipelining and Double Buffering
 
