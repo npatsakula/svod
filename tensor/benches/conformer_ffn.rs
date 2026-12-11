@@ -10,9 +10,8 @@
 //! Default shapes match GigaAM-V3 fp32 inference (B=5, T=550, D=768, FF=3072).
 //! Override via env vars: `BT=2750 D=768 FF=3072`.
 //! `FFN_CONFIGS=heuristic` selects only that configuration; the default is
-//! `heuristic,beam_w4`. `FFN_MATERIALIZE_SILU=1` inserts graph boundaries around
-//! SiLU to measure the clean Cube/Vector/Cube sequence instead of the default
-//! fused first kernel.
+//! `heuristic,beam_w4`. `FFN_MATERIALIZE_SILU=1` retains explicit graph boundaries
+//! as a reference for the default composite physical sequence.
 //!
 //! Run with:
 //!   `cargo bench -p svod-tensor --bench conformer_ffn`
@@ -133,7 +132,7 @@ fn fill_sentinel(plan: &mut ExecutionPlan, outputs: usize) {
     plan.buffer_at_mut(index).expect("output buffer").copyin_at(0, &bytes).expect("sentinel output");
 }
 
-fn check(plan: &ExecutionPlan, expected: &[f64], label: &str) {
+fn check(plan: &ExecutionPlan, expected: &[f64], label: &str) -> Vec<f32> {
     let mut got = vec![0.0f32; expected.len()];
     plan.output_buffer().expect("output buffer").copyout_prefix(as_bytes_mut(&mut got)).expect("readback");
     assert_eq!(got.iter().filter(|value| value.to_bits() == 0xcdcd_cdcd).count(), 0, "{label}: unwritten output");
@@ -141,6 +140,7 @@ fn check(plan: &ExecutionPlan, expected: &[f64], label: &str) {
         let tolerance = 1e-3 * want.abs().max(1.0) + 1e-6;
         assert!((*got as f64 - *want).abs() <= tolerance, "{label}: got {got}, want {want} at {index}");
     }
+    got
 }
 
 fn parse_env(name: &str, default: usize) -> usize {
@@ -196,28 +196,41 @@ fn bench_ffn(c: &mut Criterion) {
 
         fill_sentinel(&mut plan, shape.bt * shape.d);
         execute_synced(&plan);
-        check(&plan, &original_expected, "original inputs");
+        let original_bits = check(&plan, &original_expected, "original inputs");
         upload(&mut plan, &indices, &changed);
         fill_sentinel(&mut plan, shape.bt * shape.d);
         execute_synced(&plan);
-        check(&plan, &changed_expected, "changed inputs");
+        let changed_bits = check(&plan, &changed_expected, "changed inputs");
         for iteration in 0..STRESS_REPLAYS {
             let (data, expected) =
                 if iteration % 2 == 0 { (&original, &original_expected) } else { (&changed, &changed_expected) };
             upload(&mut plan, &indices, data);
             fill_sentinel(&mut plan, shape.bt * shape.d);
             execute_synced(&plan);
-            check(&plan, expected, "stress replay");
+            let got = check(&plan, expected, "stress replay");
+            let stable = if iteration % 2 == 0 { &original_bits } else { &changed_bits };
+            assert!(
+                got.iter().zip(stable).all(|(got, stable)| got.to_bits() == stable.to_bits()),
+                "non-bit-exact stress replay"
+            );
         }
         upload(&mut plan, &indices, &original);
 
+        let physical = plan
+            .prepared_kernels()
+            .into_iter()
+            .map(|kernel| kernel.kernel.sequence.as_ref().map_or(1, |sequence| sequence.steps.len()))
+            .sum::<usize>();
         eprintln!(
-            "\n--- {label} ---  prepare={prepare_ms:.1}ms  kernels={}  validation=changed+{STRESS_REPLAYS} stress",
-            plan.kernels().count()
+            "\n--- {label} ---  prepare={prepare_ms:.1}ms  logical_kernels={} physical_children={}  validation=changed+{STRESS_REPLAYS} bit-exact stress",
+            plan.kernels().count(),
+            physical
         );
         for (i, prepared) in plan.prepared_kernels().into_iter().enumerate() {
             let code = &prepared.kernel.code;
-            let path = if code.contains("svod-ascend-plan: vector-") {
+            let path = if prepared.kernel.sequence.is_some() {
+                "cube+vector-sequence"
+            } else if code.contains("svod-ascend-plan: vector-") {
                 "vector"
             } else if code.contains("svod-ascend-plan: cube-") {
                 "cube"

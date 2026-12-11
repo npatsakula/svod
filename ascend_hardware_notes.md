@@ -278,6 +278,32 @@ Narrower synchronization experiments and their timings are recorded in
 because the correct narrower barriers did not show a repeatable across-shape
 win, and an explicit `MTE2_MTE1` event hung during stress replay.
 
+### Ordered Cube and Vector programs
+
+Eligible fused matmul+SiLU logical kernels now lower to separate AIC Cube and
+AIV Vector programs through one composite physical claim. This is not a mixed
+`__cube__`/`__vector__` entry: each child has its own fatbin, function handle,
+launch geometry and ABI. The prepared runtime submits both on the existing
+in-order ACL stream without a host wait between them. Completion means the final
+child completes. Backend graph capture is not required and currently declines
+sequence aggregates.
+
+The Cube child writes an f32 device temporary and Vector SiLU consumes it. The
+allocation is owned by each prepared `ExecutionPlan`, not by either loaded
+program or the process-global kernel cache, so replay does no allocation and
+replicated plans receive independent scratch. Producer/consumer order is part of
+the sequence identity. The initial composite remains restricted to static,
+aligned, row-major f32 Cube geometries and the existing exact Vector SiLU region;
+unsupported graphs retain ordinary execution.
+
+Hardware validation included automatic matmul+SiLU and the default small
+Conformer FFN graph, changed inputs, sentinel-filled outputs and 20 alternating
+bit-exact replays. Measured synchronized times were 36.8 us for
+`32x48x16` matmul+SiLU and 50.1 us for `BT=16 D=16 FF=32` FFN. These are ordered
+separate-engine programs, not evidence for intra-kernel AIC/AIV synchronization
+or general matmul support. The default FFN's `BT=2750` remains outside the
+current Cube M-alignment contract.
+
 ## Reusable Prior Art
 
 - [AscendNPU IR / HIVM](https://github.com/Ascend/AscendNPU-IR): explicit GM/UB/L1/L0

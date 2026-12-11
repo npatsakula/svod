@@ -61,11 +61,13 @@ table entry, or tuning the current one-block launch count cannot solve this.
 4. **Correct synchronous dataflow before overlap.** Start with one UB tile per
    input/output and explicit CopyIn/Compute/CopyOut ordering. Add double buffering
    only after slot lifetimes and event dependencies are correct.
-5. **Normal graph storage for global workspaces.** GM partials and multi-kernel
-   dependencies must be introduced before `try_get_kernel_graph` and
-   `create_pre_schedule`, then participate in rangeify, schedule instantiation,
-   liveness and prepared-plan rebinding. Do not hide mutable workspace state in
-   `AscendProgram`.
+5. **Explicit workspace ownership.** GM partials and multi-kernel dependencies
+   introduced by graph restructuring must be introduced before
+   `try_get_kernel_graph` and `create_pre_schedule`. A physical sequence instead
+   declares its private temporaries in the finalized sequence contract; each
+   prepared `ExecutionPlan` allocates and owns them through the ordinary device
+   allocator. Do not hide mutable workspace state in `AscendProgram` or share it
+   through the global kernel cache.
 6. **Measure every stage.** Compare generated kernels with equivalent native
    Ascend C kernels on the same 910B3. Preserve numerical correctness and include
    tails, dynamic shapes and replay in every milestone.
@@ -367,6 +369,77 @@ matmul+SiLU graphs. This is not AIC/AIV mixed-engine fusion.
 Raw logs are `/tmp/svod_ascend_silu_final.log`,
 `/tmp/svod_conformer_ffn_silu.log` and
 `/tmp/svod_conformer_ffn_silu_sequence.log`.
+
+### Validated Automatic Cube/Vector Physical Sequences
+
+The production planner now composes eligible fused matmul+SiLU kernels without
+changing generic graph fusion or adding an Ascend scheduler. The logical kernel
+receives one composite claim. Its claimed sink contains two target-owned custom
+markers around the projected Cube and Vector child sinks; the ordinary post
+pipeline traverses that parent once, so each child receives the required passes
+once. Finalization unwraps both children and propagates any validation or
+rendering error. Neither child can fall back to generic scalar rendering after
+acceptance.
+
+The target-neutral contract is `PhysicalExecution::{Program, Sequence}` with
+`PhysicalProgramSequence`, ordered child `PhysicalProgramPlan`s, scalar/storage
+bindings and fixed-size temporaries. Sequence identity covers the schema,
+ordered child identities, program order, temporary dtype/size and access order,
+bindings and outer ABI. Every child retains its own PROGRAM, source, binary,
+launch and ABI through the existing staged compiler and object cache. The
+runtime's `SequenceProgram` submits child programs in order with `wait=false`;
+only a synchronous aggregate request waits for the final child. No host
+synchronization, vendor graph execution or mixed AIC/AIV entry is involved.
+
+The initial slice accepts one static, aligned, row-major f32 Cube GEMM followed
+by Svod's exact SiLU expression when both Cube and Vector planning succeed. It
+uses one f32 temporary of `M*N` elements. Cube writes it as child slot 0 and the
+flattened contiguous Vector SiLU reads it as child slot 1; the parent ABI still
+contains only output, A and B. Unsupported dtypes, layouts, dynamic scalars,
+Cube tails, failed UB/resource checks and disabled physical planners decline
+without a partial claim. Child launches are currently static. Sequence-aware
+backend graph capture and native linked replay decline to ordinary direct
+prepared-plan dispatch.
+
+Each prepared occurrence allocates its temporary through the normal device
+allocator with `cpu_access=false`, after the external CALL-to-ABI projection.
+The temporary is not host-visible and is never uploaded or read back. It remains
+in `ExecutionPlan::buffers` for the plan's lifetime, is rebound on every replay,
+and is included in written storage so plan replication forks it instead of
+sharing scratch across concurrent replicas.
+
+Prepared, synchronized hardware results on the same 910B3 are:
+
+| Production graph | Previous result | Automatic physical result | Explicit reference |
+|---|---:|---:|---:|
+| Matmul+SiLU `32x48x16` | 132.1 us Cube + generic scalar | **36.8 us**, one logical kernel / Cube+Vector children | 42.3 us, two logical kernels |
+| FFN `BT=16 D=16 FF=32` | 89.0 us, 0.368 GFLOP/s | **50.1 us, 0.654 GFLOP/s**, two logical / three physical | 52.1 us, 0.629 GFLOP/s, three logical / three physical |
+
+An earlier automatic run measured 39.8 us for matmul+SiLU and 53.2 us for the
+FFN, so the improvement is repeatable and not based on Criterion's comparison
+between differently named modes. The automatic sequence exchanges the same
+`2*M*N` temporary GM traffic as the explicit sequence. Its advantage here comes
+from physical operator quality and prepared dispatch, not from claiming that
+fewer programs execute.
+
+Original and changed inputs passed host-reference checks, sentinel-filled final
+outputs had no unwritten elements, and every case passed 20 alternating replays
+with bit-exact output for the same input set. Eligible `32x48x16` and the small
+FFN selected the expected paths. `15x48x16`, `32x47x16` and `32x48x7` correctly
+retained ordinary fused execution and also passed the same checks. Standalone
+Cube (`16x16x1`, `32x48x16`, `64x64x64`), Vector SiLU (1024 and 1003 elements),
+and fused/unfused Add-Mul retained their paths and passed validation.
+
+The full host suites passed 510 codegen, 1,891 schedule and 1,057 device tests.
+The runtime sequence tests passed; a full runtime run had 353 passes and 19
+failures requiring unavailable Clang/LLVM command-line tools. Focused tensor
+runs passed 67 matmul and 27 schedule-cache tests, with one BEAM test requiring
+the missing Clang. An unrestricted tensor run also encountered an unrelated
+LLVM bf16 selection abort. Clippy and the Clang host mock remain unavailable.
+The default `BT=2750 D=768 FF=3072` FFN was not benchmarked: its M dimension is
+not 16-aligned, so this restricted Cube/composite slice cannot claim it. The
+next highest-value enablement work is a separately validated Cube M-tail or
+padding plan; replay dispatch profiling remains the main small-shape cost.
 
 ## Milestone 3: Explicit Pipelining and Double Buffering
 

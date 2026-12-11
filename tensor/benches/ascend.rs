@@ -438,7 +438,7 @@ fn matmul_epilogue_case([m, n, k]: [usize; 3], silu: bool, sequence: bool) -> Ca
         build,
         expected: Arc::new(reference),
         scale: Arc::new(move |_| k as f64 * 0.25 + 1.0),
-        cube_eligible: sequence && m % 16 == 0 && n % 16 == 0 && (k == 1 || k % 8 == 0),
+        cube_eligible: (sequence || silu) && m % 16 == 0 && n % 16 == 0 && (k == 1 || k % 8 == 0),
     }
     .realized()
 }
@@ -509,6 +509,8 @@ fn prepare<'a>(case: &'a Case, config: &PrepareConfig) -> Prepared<'a> {
     execute_synced(&plan);
     let first_execute = started.elapsed();
     case.check(&plan, &case.data);
+    let mut original_bits = vec![0.0f32; case.output_numel];
+    readback(&plan, &mut original_bits);
 
     let changed: Vec<Vec<f32>> =
         case.data.iter().enumerate().map(|(i, data)| values(data.len(), 0.02 + i as f32 * 0.001)).collect();
@@ -516,6 +518,8 @@ fn prepare<'a>(case: &'a Case, config: &PrepareConfig) -> Prepared<'a> {
     fill_sentinel(&mut plan, case.output_numel);
     execute_synced(&plan);
     case.check(&plan, &changed);
+    let mut changed_bits = vec![0.0f32; case.output_numel];
+    readback(&plan, &mut changed_bits);
 
     if case.cube_eligible {
         let used_cube = plan.kernels().any(|kernel| kernel.code.contains("__cube__"));
@@ -529,22 +533,47 @@ fn prepare<'a>(case: &'a Case, config: &PrepareConfig) -> Prepared<'a> {
             fill_sentinel(&mut plan, case.output_numel);
             execute_synced(&plan);
             case.check(&plan, data);
+            let mut got = vec![0.0f32; case.output_numel];
+            readback(&plan, &mut got);
+            let stable = if iteration % 2 == 0 { &original_bits } else { &changed_bits };
+            assert!(
+                got.iter().zip(stable).all(|(got, stable)| got.to_bits() == stable.to_bits()),
+                "non-bit-exact stress replay"
+            );
         }
     }
     upload(&mut plan, &indices, &case.data);
 
+    let physical_children =
+        plan.kernels().map(|kernel| kernel.sequence.as_ref().map_or(1, |sequence| sequence.steps.len())).sum::<usize>();
+    let temporary_traffic = plan
+        .kernels()
+        .filter_map(|kernel| kernel.sequence.as_ref())
+        .flat_map(|sequence| {
+            sequence.steps.iter().flat_map(|step| step.buffers.iter()).map(|binding| match binding {
+                svod_ir::PhysicalBufferBinding::Temporary { index, .. } => {
+                    sequence.temporaries[*index].elements * sequence.temporaries[*index].dtype.bytes()
+                }
+                svod_ir::PhysicalBufferBinding::External(_) => 0,
+            })
+        })
+        .sum::<usize>() as u64;
+    let gm_bytes = case.gm_bytes + temporary_traffic;
     eprintln!(
-        "\n--- ascend_{}/{}: kernels={}, {} bytes/iter, {} FLOP/iter, first_prepare={:.1}ms, first_execute={:.3}ms",
+        "\n--- ascend_{}/{}: logical_kernels={}, physical_children={}, {} bytes/iter, {} FLOP/iter, first_prepare={:.1}ms, first_execute={:.3}ms",
         case.op,
         case.label,
         plan.kernels().count(),
-        case.gm_bytes,
+        physical_children,
+        gm_bytes,
         case.flops,
         first_prepare.as_secs_f64() * 1e3,
         first_execute.as_secs_f64() * 1e3
     );
     for (i, kernel) in plan.kernels().enumerate() {
-        let path = if kernel.code.contains("svod-ascend-plan: vector-") {
+        let path = if kernel.sequence.is_some() {
+            "cube+vector-sequence"
+        } else if kernel.code.contains("svod-ascend-plan: vector-") {
             "vector"
         } else if kernel.code.contains("svod-ascend-plan: cube-") {
             "cube"
@@ -566,7 +595,7 @@ fn prepare<'a>(case: &'a Case, config: &PrepareConfig) -> Prepared<'a> {
         kernel_throughput: if case.flops > 0 {
             Throughput::Elements(case.flops)
         } else {
-            Throughput::BytesDecimal(case.gm_bytes)
+            Throughput::BytesDecimal(gm_bytes)
         },
         input_bytes: case.data.iter().map(|values| values.len() as u64 * F32_BYTES).sum(),
         output_bytes: case.output_numel as u64 * F32_BYTES,
