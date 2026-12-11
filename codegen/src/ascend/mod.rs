@@ -166,6 +166,13 @@ fn cube_enabled() -> bool {
     })
 }
 
+fn cube_tile_from_env() -> std::result::Result<cube::CubeTile, String> {
+    match std::env::var("SVOD_ASCEND_CUBE_TILE") {
+        Ok(value) if !value.trim().is_empty() => value.trim().parse(),
+        _ => Ok(cube::CubeTile::BASELINE),
+    }
+}
+
 /// Native Ascend C renderer for the Ascend 910B: scalar code with a
 /// physical-plan vector path for recognized kernels.
 #[derive(Debug, Clone)]
@@ -174,6 +181,7 @@ pub struct AscendRenderer {
     target: plan::AscendTarget,
     vector: bool,
     cube: bool,
+    cube_tile: std::result::Result<cube::CubeTile, String>,
 }
 
 impl Default for AscendRenderer {
@@ -194,6 +202,7 @@ impl AscendRenderer {
             target: plan::AscendTarget::for_arch(AscendArch::Ascend910B),
             vector: vector_enabled(),
             cube: cube_enabled(),
+            cube_tile: cube_tile_from_env(),
         }
     }
 
@@ -207,6 +216,17 @@ impl AscendRenderer {
     pub fn with_cube(mut self, cube: bool) -> Self {
         self.cube = cube;
         self
+    }
+
+    /// Select an explicitly supported single-buffered Cube output tile.
+    pub fn with_cube_tile(mut self, tile: cube::CubeTile) -> Self {
+        self.cube_tile = Ok(tile);
+        self
+    }
+
+    fn cube_target(&self) -> svod_device::Result<cube::CubeTarget> {
+        let tile = self.cube_tile.clone().map_err(|message| svod_device::Error::Runtime { message })?;
+        Ok(cube::CubeTarget::ascend_910b3().with_tile(tile))
     }
 
     /// The target the physical plans are calibrated against.
@@ -260,6 +280,7 @@ impl AscendRenderer {
             target: plan::AscendTarget::for_arch(AscendArch::Ascend910B),
             vector: vector_enabled(),
             cube: cube_enabled(),
+            cube_tile: cube_tile_from_env(),
         })
     }
 
@@ -481,13 +502,13 @@ impl svod_device::device::Renderer for AscendRenderer {
         if !self.cube {
             return Ok(None);
         }
+        let cube_target = self.cube_target()?;
         if self.vector
-            && let Some((claimed, pending)) =
-                composite::CompositePlan::plan(sink, &self.target, &cube::CubeTarget::ascend_910b3())
+            && let Some((claimed, pending)) = composite::CompositePlan::plan(sink, &self.target, &cube_target)
         {
             return Ok(Some(svod_device::device::PhysicalKernelClaim { sink: claimed, pending }));
         }
-        match cube::plan_kernel_detailed(sink, &cube::CubeTarget::ascend_910b3()) {
+        match cube::plan_kernel_detailed(sink, &cube_target) {
             cube::CubePlanDecision::Declined(reason) => {
                 tracing::debug!(?reason, "Ascend Cube planning declined");
                 Ok(None)
@@ -518,12 +539,17 @@ impl svod_device::device::Renderer for AscendRenderer {
         })
     }
 
-    fn physical_planner_identity(&self) -> Option<&'static str> {
-        match (self.cube, self.vector) {
-            (true, true) => Some("ascend-cube-vector-sequence-v2"),
-            (true, false) => Some("ascend-cube-v2"),
-            (false, _) => None,
+    fn physical_planner_identity(&self) -> Option<String> {
+        if !self.cube {
+            return None;
         }
+        let engine = if self.vector { "cube-vector-sequence" } else { "cube" };
+        let tile = self
+            .cube_tile
+            .as_ref()
+            .map(|tile| format!("{}x{}x{}", tile.m, tile.n, tile.k))
+            .unwrap_or_else(|_| "invalid".into());
+        Some(format!("ascend-{engine}-v3;tile={tile}"))
     }
 
     fn render_planned(

@@ -262,8 +262,8 @@ below still apply to other operations:
 - Eligible static, row-major 2-D f32 GEMMs are claimed before generic reduction
   lowering and use the restricted AIC Cube path in `codegen/src/ascend/cube.rs`
   when explicitly enabled on the validated target. M-only tails are supported;
-  N must be 16-aligned and K must be one or 8-aligned. Other matmuls retain the
-  generic scalar path.
+  N must be aligned to the selected 16-multiple tile and K must be one or
+  8-aligned. Other matmuls retain the generic scalar path.
 - Generic `LOCAL` means SIMT workgroup-shared memory and activates matching
   barrier inference. It must not be treated as synonymous with block-private UB.
 - The existing direct fatbin loader, managed argument handles, prepared-plan
@@ -281,20 +281,25 @@ win, and an explicit `MTE2_MTE1` event hung during stress replay.
 
 ### Valid-row Cube M tails
 
-Cube schema v2 launches `ceil(M/16) * (N/16)` AIC blocks, with checked arithmetic
-and the existing 65,535-block limit. For each tile,
-`mm = min(16, M - m0)`. The shared kernel passes that same extent to the
-GM-to-L1 `Nd2NzParams::nValue`, L1-to-L0A `LoadData3DParamsV2::mExtension`,
-`MmadParams::m`, and Fixpipe `mSize`/`srcStride`. Thus only logical A rows are
-read, Mmad consumes no padded rows, and Fixpipe writes no padded C rows. L1/L0
-buffers retain their full-tile capacities, but no padding initialization is
-needed because those rows are outside every operation extent. The logical M and
-output allocation are unchanged; N and K tails still decline.
+Cube schema v3 selects 16x16x8, 32x32x8, 64x32x8, 32x64x8 or 64x64x8 through
+`SVOD_ASCEND_CUBE_TILE`; the default remains 16x16x8 during evaluation. It
+launches `ceil(M/tileM) * (N/tileN)` AIC blocks, with checked arithmetic and the
+existing 65,535-block limit. N must be aligned to the selected tile. For each
+tile, `mm = min(tileM, M - m0)`. The shared kernel passes that valid extent to
+the GM-to-L1 `Nd2NzParams::nValue`, L1-to-L0A `LoadData3DParamsV2::mExtension`,
+`MmadParams::m`, and Fixpipe `mSize`. Thus only logical A rows are read, Mmad
+consumes no padded rows, and Fixpipe writes no padded C rows.
 
-The tail policy, logical shape and launch geometry are included in plan identity
-and post validation. Post validation also requires the original whole-parameter
-`M*K`, `K*N`, and `M*N` extents and row-major affine addresses. No shared-kernel
-instruction or synchronization edge changed for this enablement.
+L0C fractal outputs use a fixed `tileM` row stride, and Fixpipe receives that
+same `srcStride`. The previous `mm`-based multi-fractal offset caused ACL 507015
+on partial-M 32x32 tiles; fixed tile-M spacing corrected it. L1/L0 buffers retain
+their selected full-tile capacities, but no GM padding or logical-shape change is
+needed. N tails and K tails other than K=1 still decline.
+
+The tail policy, logical shape, selected tile, launch geometry and derived memory
+sizes are included in plan and scheduler/cache identity. Post validation also
+requires the original whole-parameter `M*K`, `K*N`, and `M*N` extents and
+row-major affine addresses. Conservative synchronization remains unchanged.
 
 Native validation passed for M=1/15/16/17/31/32/33/2750, including rectangular,
 multi-block, K=1 and aligned regressions. Prepared production replay selected
@@ -321,8 +326,8 @@ allocation is owned by each prepared `ExecutionPlan`, not by either loaded
 program or the process-global kernel cache, so replay does no allocation and
 replicated plans receive independent scratch. Producer/consumer order is part of
 the sequence identity. The composite remains restricted to static, row-major f32
-Cube geometries with 16-aligned N, K equal to one or 8-aligned, and valid-row M
-tails, together with the existing exact Vector SiLU region. Its temporary always
+Cube geometries with N aligned to the selected tile, K equal to one or 8-aligned,
+and valid-row M tails, together with the existing exact Vector SiLU region. Its temporary always
 has the logical `M*N` extent. Unsupported graphs retain ordinary execution.
 
 Hardware validation included automatic matmul+SiLU and the default small

@@ -1,8 +1,8 @@
 //! Restricted f32 Cube planning and Ascend C emission for Atlas A2.
 //!
 //! The supported computation is one static, row-major `C[M,N] = A[M,K] * B[K,N]`
-//! with Zero initialization, N aligned to 16, K equal to 1 or aligned to 8, and
-//! M tails bounded to their valid rows. Planning is pure: an
+//! with Zero initialization, N aligned to the selected 16-multiple tile, K equal
+//! to 1 or aligned to 8, and M tails bounded to their valid rows. Planning is pure: an
 //! unsupported graph is returned unchanged to the ordinary optimizer. A claim
 //! carries the intermediate SINK and the physical choices through post passes;
 //! [`CubePlan::validate_post`] must succeed before launch or source emission.
@@ -23,7 +23,7 @@ use svod_schedule::optimizer::matmul::{
 
 use crate::{Error, Result};
 
-pub const CUBE_PLAN_SCHEMA_VERSION: u32 = 2;
+pub const CUBE_PLAN_SCHEMA_VERSION: u32 = 3;
 pub const CUBE_BLOCK: usize = 16;
 pub const CUBE_TILE_K: usize = 8;
 pub const CUBE_F32_C0: usize = 8;
@@ -36,7 +36,69 @@ const STAGES: [&str; 5] = [
     "svod.ascend.cube.v1:fixpipe",
 ];
 
-/// Exact target and resources required by the initial Cube slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CubeShape {
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CubeTile {
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+}
+
+impl CubeTile {
+    pub const BASELINE: Self = Self { m: 16, n: 16, k: CUBE_TILE_K as u32 };
+    pub const SUPPORTED: [Self; 5] = [
+        Self::BASELINE,
+        Self { m: 32, n: 32, k: CUBE_TILE_K as u32 },
+        Self { m: 64, n: 32, k: CUBE_TILE_K as u32 },
+        Self { m: 32, n: 64, k: CUBE_TILE_K as u32 },
+        Self { m: 64, n: 64, k: CUBE_TILE_K as u32 },
+    ];
+
+    fn validate(self) -> Result<()> {
+        if Self::SUPPORTED.contains(&self) {
+            Ok(())
+        } else {
+            Err(Error::AscendPlan {
+                reason: format!(
+                    "unvalidated Cube tile {}x{}x{}; supported: 16x16x8, 32x32x8, 64x32x8, 32x64x8, 64x64x8",
+                    self.m, self.n, self.k
+                ),
+            })
+        }
+    }
+}
+
+impl Default for CubeTile {
+    fn default() -> Self {
+        Self::BASELINE
+    }
+}
+
+impl std::str::FromStr for CubeTile {
+    type Err = String;
+
+    fn from_str(text: &str) -> std::result::Result<Self, Self::Err> {
+        let dims = text
+            .split('x')
+            .map(str::parse::<u32>)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| format!("SVOD_ASCEND_CUBE_TILE expects MxNx8, got {text:?}"))?;
+        let [m, n, k] = dims.as_slice() else {
+            return Err(format!("SVOD_ASCEND_CUBE_TILE expects MxNx8, got {text:?}"));
+        };
+        let tile = Self { m: *m, n: *n, k: *k };
+        tile.validate().map_err(|error| error.to_string())?;
+        Ok(tile)
+    }
+}
+
+/// Exact target, tile and resources required by the restricted Cube slice.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CubeTarget {
     pub architecture: String,
@@ -45,6 +107,7 @@ pub struct CubeTarget {
     pub cann: String,
     pub compiler: String,
     pub driver: String,
+    pub tile: CubeTile,
     pub aic_cores: u32,
     pub l1_effective_bytes: usize,
     pub l0a_bytes: usize,
@@ -61,6 +124,7 @@ impl CubeTarget {
             cann: "9.1.0".into(),
             compiler: "BiSheng/Clang 15.0.5".into(),
             driver: "25.5.0".into(),
+            tile: CubeTile::BASELINE,
             aic_cores: 20,
             l1_effective_bytes: 512 * 1024 - 128,
             l0a_bytes: 64 * 1024,
@@ -69,7 +133,13 @@ impl CubeTarget {
         }
     }
 
+    pub fn with_tile(mut self, tile: CubeTile) -> Self {
+        self.tile = tile;
+        self
+    }
+
     fn validate(&self) -> Result<()> {
+        self.tile.validate()?;
         let supported = self.architecture == "dav-2201"
             && self.soc == "Ascend910B3"
             && self.os == "aarch64 Ubuntu 20.04"
@@ -82,12 +152,15 @@ impl CubeTarget {
         if self.aic_cores == 0 {
             return Err(Error::AscendPlan { reason: "the target has no AIC cores".into() });
         }
-        let input_tile_bytes = CUBE_BLOCK * CUBE_TILE_K * std::mem::size_of::<f32>();
-        let output_tile_bytes = CUBE_BLOCK * CUBE_BLOCK * std::mem::size_of::<f32>();
+        let f32_bytes = std::mem::size_of::<f32>();
+        let a_bytes = self.tile.m as usize * self.tile.k as usize * f32_bytes;
+        let b_bytes = self.tile.n as usize * self.tile.k as usize * f32_bytes;
+        let l0b_bytes = CUBE_BLOCK * self.tile.k as usize * f32_bytes;
+        let output_tile_bytes = self.tile.m as usize * self.tile.n as usize * f32_bytes;
         for (resource, available, required) in [
-            ("L1", self.l1_effective_bytes, 2 * input_tile_bytes),
-            ("L0A", self.l0a_bytes, input_tile_bytes),
-            ("L0B", self.l0b_bytes, input_tile_bytes),
+            ("L1", self.l1_effective_bytes, a_bytes + b_bytes),
+            ("L0A", self.l0a_bytes, a_bytes),
+            ("L0B", self.l0b_bytes, l0b_bytes),
             ("L0C", self.l0c_bytes, output_tile_bytes),
         ] {
             if available < required {
@@ -98,20 +171,6 @@ impl CubeTarget {
         }
         Ok(())
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CubeShape {
-    pub m: u32,
-    pub n: u32,
-    pub k: u32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CubeTile {
-    pub m: u32,
-    pub n: u32,
-    pub k: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -339,34 +398,39 @@ impl CubePlan {
         if self.identity.schema != CUBE_PLAN_SCHEMA_VERSION || self.identity.backend.as_str() != "ascend" {
             return Err(Error::AscendPlan { reason: "Cube plan identity schema or backend changed".into() });
         }
-        if self.tile != (CubeTile { m: CUBE_BLOCK as u32, n: CUBE_BLOCK as u32, k: CUBE_TILE_K as u32 }) {
-            return Err(Error::AscendPlan { reason: "the f32 Cube slice requires a 16x16x8 physical tile".into() });
+        if self.tile != self.target.tile {
+            return Err(Error::AscendPlan {
+                reason: "the Cube plan and target selected different physical tiles".into(),
+            });
         }
         if self.tail != CubeTailPolicy::ValidMRows
             || self.shape.k == 0
-            || self.shape.k != 1 && !self.shape.k.is_multiple_of(CUBE_TILE_K as u32)
+            || self.shape.k != 1 && !self.shape.k.is_multiple_of(self.tile.k)
         {
             return Err(Error::AscendPlan { reason: "Cube tail policy requires valid M rows and aligned N/K".into() });
         }
-        let [expected_blocks, n_tiles] = output_tiles(self.shape)?;
-        let m_tiles = self.shape.m.div_ceil(CUBE_BLOCK as u32);
-        let valid_m = self.shape.m - (m_tiles - 1) * CUBE_BLOCK as u32;
-        if !(1..=CUBE_BLOCK as u32).contains(&valid_m) || expected_blocks / n_tiles != m_tiles {
+        let [expected_blocks, n_tiles] = output_tiles(self.shape, self.tile)?;
+        let m_tiles = self.shape.m.div_ceil(self.tile.m);
+        let valid_m = self.shape.m - (m_tiles - 1) * self.tile.m;
+        if !(1..=self.tile.m).contains(&valid_m) || expected_blocks / n_tiles != m_tiles {
             return Err(Error::AscendPlan { reason: "Cube M-tail launch geometry changed".into() });
         }
         if self.blocks != expected_blocks || self.blocks == 0 || self.blocks > MAX_AIC_BLOCKS {
             return Err(Error::AscendPlan { reason: "AIC blocks do not equal the output tile count".into() });
         }
-        let input_bytes = CUBE_BLOCK * CUBE_TILE_K * std::mem::size_of::<f32>();
-        let output_bytes = CUBE_BLOCK * CUBE_BLOCK * std::mem::size_of::<f32>();
+        let f32_bytes = std::mem::size_of::<f32>();
+        let a_bytes = self.tile.m as usize * self.tile.k as usize * f32_bytes;
+        let b_bytes = self.tile.n as usize * self.tile.k as usize * f32_bytes;
+        let l0b_bytes = CUBE_BLOCK * self.tile.k as usize * f32_bytes;
+        let output_bytes = self.tile.m as usize * self.tile.n as usize * f32_bytes;
         let memory = self.memory;
         if memory.l1_a_offset != 0
-            || memory.l1_b_offset != input_bytes
+            || memory.l1_b_offset != a_bytes
             || memory.l0a_offset != 0
             || memory.l0b_offset != 0
             || memory.l0c_offset != 0
             || [memory.l1_a_bytes, memory.l1_b_bytes, memory.l0a_bytes, memory.l0b_bytes, memory.l0c_bytes]
-                != [input_bytes, input_bytes, input_bytes, input_bytes, output_bytes]
+                != [a_bytes, b_bytes, a_bytes, l0b_bytes, output_bytes]
             || memory.lifetime != CubeBufferLifetime::OneOutputTileWholeKernel
             || memory.pipeline_depth != 1
             || memory.double_buffering
@@ -687,11 +751,13 @@ impl CubePlan {
         }
         let signature = params.iter().map(|slot| format!("GM_ADDR data{slot}")).collect::<Vec<_>>().join(", ");
         let (m, n, k) = (self.shape.m, self.shape.n, self.shape.k);
+        let (tile_m, tile_n, tile_k) = (self.tile.m, self.tile.n, self.tile.k);
         let mut lines = Vec::new();
+        lines.push(format!("#define CUBE_TILE_M {tile_m}\n#define CUBE_TILE_N {tile_n}\n#define CUBE_TILE_K {tile_k}"));
         lines.push(include_str!("cube_kernel.cpp").into());
         lines.push(format!(
-            "// svod-ascend-plan: cube-v{};engine=aic;blocks={};tile=16x16x8;layout=nd-nz;sync=single;tail=valid-m-rows",
-            CUBE_PLAN_SCHEMA_VERSION, self.blocks
+            "// svod-ascend-plan: cube-v{};engine=aic;blocks={};tile={}x{}x{};layout=nd-nz;sync=single;tail=valid-m-rows",
+            CUBE_PLAN_SCHEMA_VERSION, self.blocks, tile_m, tile_n, tile_k
         ));
         lines.push(format!("extern \"C\" __global__ __cube__ void {kernel_name}({signature}) {{"));
         lines.push("  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);".into());
@@ -805,14 +871,15 @@ fn field(out: &mut Vec<u8>, name: &str, bytes: impl AsRef<[u8]>) {
     out.extend_from_slice(bytes.as_ref());
 }
 
-fn output_tiles(shape: CubeShape) -> Result<[u32; 2]> {
-    if shape.m == 0 || shape.n == 0 || !shape.n.is_multiple_of(CUBE_BLOCK as u32) {
+fn output_tiles(shape: CubeShape, tile: CubeTile) -> Result<[u32; 2]> {
+    tile.validate()?;
+    if shape.m == 0 || shape.n == 0 || !shape.n.is_multiple_of(tile.n) {
         return Err(Error::AscendPlan {
-            reason: "Cube output shape requires positive M and positive 16-aligned N".into(),
+            reason: format!("Cube output shape requires positive M and positive {}-aligned N", tile.n),
         });
     }
-    let m_tiles = shape.m.div_ceil(CUBE_BLOCK as u32);
-    let n_tiles = shape.n / CUBE_BLOCK as u32;
+    let m_tiles = shape.m.div_ceil(tile.m);
+    let n_tiles = shape.n / tile.n;
     let blocks = m_tiles
         .checked_mul(n_tiles)
         .filter(|blocks| *blocks > 0 && *blocks <= MAX_AIC_BLOCKS)
@@ -924,7 +991,7 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
     if m_extent == 0 || n_extent == 0 || k_extent == 0 {
         return CubePlanDecision::Declined(CubeDecline::EmptyDimension);
     }
-    if n_extent % CUBE_BLOCK as u64 != 0 || (k_extent != 1 && k_extent % CUBE_TILE_K as u64 != 0) {
+    if n_extent % u64::from(target.tile.n) != 0 || (k_extent != 1 && k_extent % u64::from(target.tile.k) != 0) {
         return CubePlanDecision::Declined(CubeDecline::Tail);
     }
     if [m_extent, n_extent, k_extent].into_iter().any(|extent| extent > i32::MAX as u64) {
@@ -933,7 +1000,7 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
     let Some(shape) = u32_shape(m_extent, n_extent, k_extent) else {
         return CubePlanDecision::Declined(CubeDecline::IndexOverflow);
     };
-    let Ok([blocks, _]) = output_tiles(shape) else {
+    let Ok([blocks, _]) = output_tiles(shape, target.tile) else {
         return CubePlanDecision::Declined(CubeDecline::TooManyBlocks);
     };
     let Op::Sink(ops::Sink { sources, info }) = sink.op() else {
@@ -1051,12 +1118,15 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
         Some(info) => UOp::sink_with_info(claimed_sources, info.clone()),
         None => UOp::sink(claimed_sources),
     };
-    let input_bytes = CUBE_BLOCK * CUBE_TILE_K * std::mem::size_of::<f32>();
-    let output_bytes = CUBE_BLOCK * CUBE_BLOCK * std::mem::size_of::<f32>();
+    let f32_bytes = std::mem::size_of::<f32>();
+    let a_bytes = target.tile.m as usize * target.tile.k as usize * f32_bytes;
+    let b_bytes = target.tile.n as usize * target.tile.k as usize * f32_bytes;
+    let l0b_bytes = CUBE_BLOCK * target.tile.k as usize * f32_bytes;
+    let output_bytes = target.tile.m as usize * target.tile.n as usize * f32_bytes;
     let mut plan = CubePlan {
         target: target.clone(),
         shape,
-        tile: CubeTile { m: 16, n: 16, k: 8 },
+        tile: target.tile,
         blocks,
         tail: CubeTailPolicy::ValidMRows,
         block_mapping: CubeBlockMapping::OneBlockPerOutputTileNFastest,
@@ -1074,14 +1144,14 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
         },
         memory: CubeMemory {
             l1_a_offset: 0,
-            l1_b_offset: input_bytes,
+            l1_b_offset: a_bytes,
             l0a_offset: 0,
             l0b_offset: 0,
             l0c_offset: 0,
-            l1_a_bytes: input_bytes,
-            l1_b_bytes: input_bytes,
-            l0a_bytes: input_bytes,
-            l0b_bytes: input_bytes,
+            l1_a_bytes: a_bytes,
+            l1_b_bytes: b_bytes,
+            l0a_bytes: a_bytes,
+            l0b_bytes: l0b_bytes,
             l0c_bytes: output_bytes,
             lifetime: CubeBufferLifetime::OneOutputTileWholeKernel,
             pipeline_depth: 1,

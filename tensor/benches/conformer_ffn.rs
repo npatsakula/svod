@@ -75,17 +75,23 @@ fn build_ffn(shape: FfnShape, data: &InputData, materialize_silu: bool) -> (Tens
 fn reference(shape: FfnShape, data: &InputData) -> Vec<f64> {
     let mut hidden = vec![0.0f64; shape.bt * shape.ff];
     for (row, hidden) in hidden.chunks_mut(shape.ff).enumerate() {
-        for (col, value) in hidden.iter_mut().enumerate() {
-            let sum = (0..shape.d)
-                .map(|k| data[0][row * shape.d + k] as f64 * data[1][k * shape.ff + col] as f64)
-                .sum::<f64>();
-            *value = sum / (1.0 + (-sum / std::f64::consts::LN_2).exp2());
+        for reduction in 0..shape.d {
+            let a = data[0][row * shape.d + reduction] as f64;
+            for (col, value) in hidden.iter_mut().enumerate() {
+                *value += a * data[1][reduction * shape.ff + col] as f64;
+            }
+        }
+        for value in hidden {
+            *value = *value / (1.0 + (-*value / std::f64::consts::LN_2).exp2());
         }
     }
     let mut output = vec![0.0f64; shape.bt * shape.d];
     for (row, output) in output.chunks_mut(shape.d).enumerate() {
-        for (col, value) in output.iter_mut().enumerate() {
-            *value = (0..shape.ff).map(|k| hidden[row * shape.ff + k] * data[2][k * shape.d + col] as f64).sum();
+        for reduction in 0..shape.ff {
+            let hidden = hidden[row * shape.ff + reduction];
+            for (col, value) in output.iter_mut().enumerate() {
+                *value += hidden * data[2][reduction * shape.d + col] as f64;
+            }
         }
     }
     output

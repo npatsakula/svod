@@ -252,7 +252,16 @@ fn sum_case(n: usize) -> Case {
 
 fn matmul_reference(data: &[Vec<f32>], m: usize, n: usize, k: usize) -> Vec<f64> {
     let (a, b) = (&data[0], &data[1]);
-    (0..m).flat_map(|i| (0..n).map(move |j| (0..k).map(|l| a[i * k + l] as f64 * b[l * n + j] as f64).sum())).collect()
+    let mut output = vec![0.0f64; m * n];
+    for row in 0..m {
+        for reduction in 0..k {
+            let a = a[row * k + reduction] as f64;
+            for col in 0..n {
+                output[row * n + col] += a * b[reduction * n + col] as f64;
+            }
+        }
+    }
+    output
 }
 
 fn matmul_case([m, n, k]: [usize; 3]) -> Case {
@@ -277,7 +286,7 @@ fn matmul_case([m, n, k]: [usize; 3]) -> Case {
         expected: Arc::new(reference),
         scale: Arc::new(move |_| k as f64 * 0.25),
         // Unit-M graphs need not retain a direct 2-D GEMM after rangeification.
-        cube_eligible: m > 1 && n % 16 == 0 && (k == 1 || k % 8 == 0),
+        cube_eligible: cube_shape_eligible(m, n, k),
     }
     .realized()
 }
@@ -439,7 +448,7 @@ fn matmul_epilogue_case([m, n, k]: [usize; 3], silu: bool, sequence: bool) -> Ca
         build,
         expected: Arc::new(reference),
         scale: Arc::new(move |_| k as f64 * 0.25 + 1.0),
-        cube_eligible: (sequence || silu) && m > 1 && n % 16 == 0 && (k == 1 || k % 8 == 0),
+        cube_eligible: (sequence || silu) && cube_shape_eligible(m, n, k),
     }
     .realized()
 }
@@ -496,6 +505,19 @@ fn cube_enabled() -> bool {
         let value = value.trim();
         value == "1" || value.eq_ignore_ascii_case("true")
     })
+}
+
+fn cube_tile() -> svod_codegen::ascend::cube::CubeTile {
+    std::env::var("SVOD_ASCEND_CUBE_TILE")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map_or(Ok(svod_codegen::ascend::cube::CubeTile::BASELINE), |value| value.trim().parse())
+        .expect("valid SVOD_ASCEND_CUBE_TILE")
+}
+
+fn cube_shape_eligible(m: usize, n: usize, k: usize) -> bool {
+    let tile = cube_tile();
+    m > 1 && n % tile.n as usize == 0 && (k == 1 || k % tile.k as usize == 0)
 }
 
 /// Prepare the plan, validate both replays, and print the one-time costs.
@@ -699,7 +721,15 @@ fn bench_ascend(c: &mut Criterion) {
         eprintln!("ascend bench: skipped, SVOD_DEVICE does not select ASCEND");
         return;
     }
-    eprintln!("ascend bench: {}; SVOD_ASCEND_CUBE enabled={}", vector_mode(), cube_enabled());
+    let tile = cube_tile();
+    eprintln!(
+        "ascend bench: {}; SVOD_ASCEND_CUBE enabled={}, tile={}x{}x{}",
+        vector_mode(),
+        cube_enabled(),
+        tile.m,
+        tile.n,
+        tile.k
+    );
     let config = PrepareConfig::from_env();
     // 1Ki elements (4 KiB) is dispatch-bound; 1Mi (4 MiB) is one Ascend staging
     // chunk per copy; 4Mi (16 MiB per tensor) is the large end a vector kernel

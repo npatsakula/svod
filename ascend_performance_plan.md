@@ -392,10 +392,11 @@ only a synchronous aggregate request waits for the final child. No host
 synchronization, vendor graph execution or mixed AIC/AIV entry is involved.
 
 The slice accepts one static, row-major f32 Cube GEMM followed by Svod's exact
-SiLU expression when both Cube and Vector planning succeed. N must be 16-aligned
-and K must be one or 8-aligned; M may end in a partial 16-row tile. It uses one
-f32 temporary of the logical `M*N` elements, never a padded `ceil(M/16)*16*N`
-allocation. Cube writes it as child slot 0 and the flattened contiguous Vector
+SiLU expression when both Cube and Vector planning succeed. N must be aligned to
+the selected 16-multiple tile and K must be one or 8-aligned; M may end in a
+partial tile. It uses one
+f32 temporary of the logical `M*N` elements, never a padded
+`ceil(M/tileM)*tileM*N` allocation. Cube writes it as child slot 0 and the flattened contiguous Vector
 SiLU reads it as child slot 1; the parent ABI still contains only output, A and
 B. Unsupported dtypes, layouts, dynamic scalars, N/K tails, failed UB/resource
 checks and disabled physical planners decline without a partial claim. Child
@@ -444,15 +445,22 @@ Clang/LLVM command-line tools, and an unrestricted tensor run encountered an
 unrelated LLVM bf16 selection abort. Clippy and the external clang++ host mock
 remain unavailable.
 
-Cube schema v2 adds valid-row M-only tails without padding logical tensors. The
-planner launches `ceil(M/16) * (N/16)` blocks with checked arithmetic and the
-existing 65,535-block limit. The shared kernel's existing per-tile `mm` already
-bounds the GM-to-L1 copy, L1-to-L0A transfer, Mmad and Fixpipe, so padded rows
-need no initialization and are never consumed or written. N and K requirements
-are unchanged. The logical shape, padded launch geometry and tail policy are in
-plan identity; post validation still requires exact logical `M*K`, `K*N`, and
-`M*N` whole-parameter extents and affine addresses. Composite temporaries remain
-exactly `M*N` f32 elements.
+Cube schema v3 makes the single-buffered output tile an explicit target-owned
+choice. The supported experimental choices are 16x16x8 (the default), 32x32x8,
+64x32x8, 32x64x8 and 64x64x8, selected with `SVOD_ASCEND_CUBE_TILE=MxNx8`.
+Invalid or unvalidated geometry is an error rather than a fallback. The planner
+launches `ceil(M/tileM) * (N/tileN)` blocks with checked arithmetic and the
+existing 65,535-block limit. N must be aligned to the selected tile; K remains
+one or 8-aligned. Logical shapes are never padded.
+
+The shared kernel's per-tile `mm` bounds the GM-to-L1 copy, L1-to-L0A transfer,
+Mmad and Fixpipe output rows. L0C uses a fixed `tileM` stride between 16-column
+fractals, and Fixpipe uses that same source stride. This avoids unaligned Mmad
+destinations on partial-M multi-fractal tiles without reading or writing padded
+GM rows. The logical shape, selected tile, launch geometry, derived L1/L0 memory
+sizes and tail policy are in plan and scheduler/cache identity; post validation
+still requires exact logical `M*K`, `K*N`, and `M*N` whole-parameter extents and
+affine addresses. Composite temporaries remain exactly `M*N` f32 elements.
 
 Native and generated prepared-plan validation passed partial, aligned,
 rectangular, multi-block and K=1 cases through M=2750, with two input sets,

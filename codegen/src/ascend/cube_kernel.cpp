@@ -28,8 +28,10 @@ constexpr int32_t kTileN = CUBE_TILE_N;
 constexpr int32_t kTileK = CUBE_TILE_K;
 constexpr uint32_t kLdStrideUnitBytes = CUBE_LD_STRIDE_UNIT_BLOCKS ? 1024 : 512;
 
+static_assert(kTileM > 0 && kTileN > 0 && kTileK > 0, "Cube tiles are nonempty");
 static_assert(kTileM % kFractalMn == 0 && kTileN % kFractalMn == 0, "M/N tiles are fractal aligned");
 static_assert((kTileK / kFractalK) % CUBE_B_BLOCKS_PER_REPEAT == 0, "K tile covers whole B load repeats");
+static_assert((kTileM + kTileN) * kTileK * sizeof(float) <= 512u * 1024u - 128u, "L1 input tiles fit");
 static_assert(kTileM * kTileN * sizeof(float) <= 128u * 1024u, "L0C is 128 KiB per AIC");
 static_assert(kTileM * kTileK * sizeof(float) <= 64u * 1024u, "L0A is 64 KiB per AIC");
 static_assert(kTileK * kFractalMn * sizeof(float) <= 64u * 1024u, "L0B is 64 KiB per AIC");
@@ -168,7 +170,7 @@ private:
                 AscendC::LocalTensor<float> b2 = queueB2_.DeQue<float>();
                 AscendC::MmadParams mmad{mm, kFractalMn, static_cast<uint16_t>(kTileK / CUBE_MMAD_K_DIV),
                     0, false, first};
-                AscendC::Mmad(c1[nb * mm * kFractalMn], a2, b2, mmad);
+                AscendC::Mmad(c1[nb * kTileM * kFractalMn], a2, b2, mmad);
                 AscendC::PipeBarrier<PIPE_M>();
                 queueB2_.FreeTensor(b2);
             }
@@ -188,7 +190,7 @@ private:
         AscendC::FixpipeParamsV220 fixpipe;
         fixpipe.nSize = nn;
         fixpipe.mSize = mm;
-        fixpipe.srcStride = mm;
+        fixpipe.srcStride = kTileM;
         fixpipe.dstStride = n_;
         fixpipe.quantPre = QuantMode_t::NoQuant;
         fixpipe.deqScalar = 0;

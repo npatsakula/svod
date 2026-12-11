@@ -7,7 +7,7 @@ use svod_ir::{
     AxisId, AxisType, ConstValue, Op, PhysicalBufferBinding, PhysicalExecution, PhysicalTemporaryAccess, ReduceOp, UOp,
 };
 
-use crate::ascend::AscendRenderer;
+use crate::ascend::{AscendRenderer, cube::CubeTile};
 
 fn param(slot: usize, elements: usize) -> Arc<UOp> {
     UOp::param(slot, elements, DType::Float32, Some(DeviceSpec::Ascend { device_id: 0 }))
@@ -40,7 +40,11 @@ fn fused_gemm_silu(m: i64, n: i64, k: i64) -> Arc<UOp> {
 }
 
 fn renderer() -> AscendRenderer {
-    AscendRenderer::new().with_vector(true).with_cube(true)
+    renderer_with_tile(CubeTile::BASELINE)
+}
+
+fn renderer_with_tile(tile: CubeTile) -> AscendRenderer {
+    AscendRenderer::new().with_vector(true).with_cube(true).with_cube_tile(tile)
 }
 
 fn claim(sink: &Arc<UOp>) -> svod_device::device::PhysicalKernelClaim {
@@ -110,6 +114,27 @@ fn m_tail_composition_keeps_a_logical_sized_temporary(m: i64, n: i64, k: i64, bl
     let PhysicalExecution::Sequence(sequence) = finalized else { panic!("expected a physical sequence") };
     assert_eq!(sequence.steps.len(), 2);
     assert_eq!(sequence.temporaries[0].elements, (m * n) as usize);
+    assert_eq!(sequence.steps[0].program.launch.global_size[0].vmax(), &ConstValue::Int(blocks));
+}
+
+#[test_case::test_case(16, 16, 20; "baseline")]
+#[test_case::test_case(32, 32, 6; "32 square")]
+#[test_case::test_case(64, 32, 4; "64 rows")]
+#[test_case::test_case(32, 64, 3; "64 columns")]
+#[test_case::test_case(64, 64, 2; "64 square")]
+fn selected_tiles_compose_with_logical_sized_temporaries(m: u32, n: u32, blocks: i64) {
+    let tile = CubeTile { m, n, k: 8 };
+    let renderer = renderer_with_tile(tile);
+    let sink = fused_gemm_silu(65, 64, 64);
+    let claimed = renderer.plan_kernel(&sink).expect("planning").expect("selected-tile composite claim");
+    let post = {
+        let optimizer = svod_schedule::OptimizerRenderer::ascend_910b().with_codegen_renderer(&renderer);
+        svod_schedule::apply_post_optimization_with_renderer(claimed.sink, &optimizer).expect("composite post passes")
+    };
+    let finalized = renderer.finalize_execution(post, claimed.pending).expect("finalize selected-tile sequence");
+    let PhysicalExecution::Sequence(sequence) = finalized else { panic!("expected a physical sequence") };
+    assert_eq!(sequence.steps.len(), 2);
+    assert_eq!(sequence.temporaries[0].elements, 65 * 64);
     assert_eq!(sequence.steps[0].program.launch.global_size[0].vmax(), &ConstValue::Int(blocks));
 }
 

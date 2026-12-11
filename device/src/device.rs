@@ -1275,7 +1275,7 @@ pub trait Renderer: Send + Sync {
 
     /// Stable identity of the target's physical planner, included in optimizer
     /// and schedule-cache fingerprints. Legacy renderers have no physical planner.
-    fn physical_planner_identity(&self) -> Option<&'static str> {
+    fn physical_planner_identity(&self) -> Option<String> {
         None
     }
 

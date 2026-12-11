@@ -191,7 +191,7 @@ void PrintHelp(const char *argv0)
 {
     std::printf(
         "usage: %s [options] [MxNxK ...]\n"
-        "  MxNxK        f32 C[M,N] = A[M,K] @ B[K,N]; M >= 1, N a multiple of 16, K >= 1.\n"
+        "  MxNxK        f32 C[M,N] = A[M,K] @ B[K,N]; M >= 1, N aligned to tile N, K >= 1.\n"
         "               Default suite when no shape is given:\n"
         "                 128x128x16 256x256x1 256x256x32 256x512x256 272x400x336 1024x768x512\n"
         "  -b FILE      fatbin (default: <runner dir>/../fatbin/cube_matmul/cube_matmul.o)\n"
@@ -542,7 +542,15 @@ bool Readback(const Runtime &runtime)
 
 bool LaunchSynced(const Runtime &runtime)
 {
-    return Launch(runtime) && aclrtSynchronizeStream(runtime.session->stream) == ACL_SUCCESS;
+    if (!Launch(runtime)) {
+        return false;
+    }
+    const aclError error = aclrtSynchronizeStream(runtime.session->stream);
+    if (error != ACL_SUCCESS) {
+        std::fprintf(stderr, "%s: stream synchronization failed with ACL error %d\n", Tag(runtime.shape).c_str(), error);
+        return false;
+    }
+    return true;
 }
 
 std::string Gflops(const Shape &shape, uint32_t paddedK, double micros)
@@ -687,9 +695,9 @@ int main(int argc, char **argv)
         return 2;
     }
     for (const Shape &shape : options.shapes) {
-        if (shape.m == 0 || shape.n == 0 || shape.k == 0 || shape.n % kFractalMn != 0) {
-            std::fprintf(stderr, "%s is outside this reference: M >= 1, N must be a positive multiple of 16, K >= 1\n",
-                Tag(shape).c_str());
+        if (shape.m == 0 || shape.n == 0 || shape.k == 0 || shape.n % kTileN != 0) {
+            std::fprintf(stderr, "%s is outside this reference: M >= 1, N must be a positive multiple of tile N=%u, K >= 1\n",
+                Tag(shape).c_str(), kTileN);
             return 2;
         }
     }
