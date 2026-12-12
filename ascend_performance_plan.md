@@ -445,13 +445,15 @@ Clang/LLVM command-line tools, and an unrestricted tensor run encountered an
 unrelated LLVM bf16 selection abort. Clippy and the external clang++ host mock
 remain unavailable.
 
-Cube schema v3 makes the single-buffered output tile an explicit target-owned
-choice. The supported experimental choices are 16x16x8 (the default), 32x32x8,
-64x32x8, 32x64x8 and 64x64x8, selected with `SVOD_ASCEND_CUBE_TILE=MxNx8`.
-Invalid or unvalidated geometry is an error rather than a fallback. The planner
-launches `ceil(M/tileM) * (N/tileN)` blocks with checked arithmetic and the
-existing 65,535-block limit. N must be aligned to the selected tile; K remains
-one or 8-aligned. Logical shapes are never padded.
+Cube schema v5 supports explicit single-buffered 16x16x8, 32x32x8, 64x32x8,
+32x64x8, 64x64x8, 64x64x16 and 64x64x32 plans through
+`SVOD_ASCEND_CUBE_TILE=MxNxK`. With that variable unset, a versioned automatic
+shape policy selects the concrete tile. Invalid or unvalidated geometry is an
+error rather than a fallback. The planner launches
+`ceil(M/tileM) * (N/tileN)` blocks with checked arithmetic and the existing
+65,535-block limit. N must be aligned to the selected tile; K must be one or
+aligned to the selected tile, subject to the larger-K restrictions below.
+Logical shapes are never padded.
 
 The shared kernel's per-tile `mm` bounds the GM-to-L1 copy, L1-to-L0A transfer,
 Mmad and Fixpipe output rows. L0C uses a fixed `tileM` stride between 16-column
@@ -557,14 +559,12 @@ times were 79.7/82.6 us at 16x16, 41.5/44.0 us at 32x32 and 38.2/41.4 us at
 performance ordering and no new cost model was added. N=32 is not eligible for
 the 64-wide tiles.
 
-The default remains 16x16x8: 64x64 is the explicit measured winner for the real
-FFN, but small-shape benefits and an automatic shape threshold were not
-established. Use `SVOD_ASCEND_CUBE_TILE=64x64x8` to select it. A targeted 64x64
-single- versus double-buffered experiment is now justified because the winning
-single-buffered path still performs conservative full drains per K=8 step. No
-double buffering or synchronization change was made in this sweep. These results
-do not claim the FP16/BF16 peak or general matmul performance; the path is f32
-with HF32 disabled and remains restricted to the validated target.
+At the end of this K=8 sweep the default still remained 16x16x8 because the
+small/medium crossover had not been measured. The next section establishes that
+policy and then evaluates larger K tiles without changing buffering or
+synchronization. These results do not claim the FP16/BF16 peak or general
+matmul performance; the path is f32 with HF32 disabled and remains restricted
+to the validated target.
 
 The tile-work host regressions passed 535 codegen, 1,891 schedule and 1,057
 device tests, plus 56 execution-plan, three physical-sequence, two kernel-cache
@@ -573,6 +573,122 @@ passes and 17 failures, all explicitly the unavailable Clang JIT/BEAM dependency
 Clippy and the external clang++ host mock remain unavailable; full runtime and
 unrestricted tensor suites retain their previously documented environment
 limitations.
+
+### Automatic Shape Policy and Larger K Tiles
+
+Explicit-tile prepared-replay crossover measurements are below. Every entry is
+synchronized completed execution in microseconds, not enqueue-only submission.
+Every eligible variant passed original/changed references, sentinels and 20
+alternating bit-exact replays. A dash means the selected N tile is ineligible;
+the graph was not padded to make it eligible.
+
+| MxNxK | 16x16x8 | 32x32x8 | 64x32x8 | 32x64x8 | 64x64x8 |
+|---|---:|---:|---:|---:|---:|
+| 64x64x1 | 39.162 | 33.393 | 34.875 | **30.555** | 31.395 |
+| 64x64x8 | 32.383 | 30.351 | 30.144 | **29.614** | 29.973 |
+| 64x64x64 | 35.614 | **34.178** | 36.110 | 35.560 | 35.283 |
+| 128x128x128 | 59.644 | **36.945** | 38.148 | 39.164 | 40.458 |
+| 192x192x192 | 118.15 | 53.844 | **44.805** | 45.770 | 47.357 |
+| 256x128x128 | 82.840 | 47.324 | **39.148** | 39.628 | 40.198 |
+| 256x256x256 | 243.51 | 95.461 | 71.987 | 74.661 | **52.497** |
+| 64x256x64 | 56.931 | 35.612 | 36.463 | **35.467** | 36.326 |
+| 65x64x64 | 36.060 | **34.757** | 35.305 | 35.205 | 35.792 |
+| 129x64x64 | 39.308 | 34.702 | 36.207 | **34.636** | 35.609 |
+| 256x64x16 | 38.741 | 31.948 | 31.852 | 30.148 | **29.890** |
+| 2750x64x16 | 127.89 | 50.055 | 41.578 | 41.139 | **36.683** |
+
+The N=32 and N-only-16 cases establish the other side of the policy:
+
+| MxNxK | 16x16x8 | 32x32x8 | 64x32x8 |
+|---|---:|---:|---:|
+| 64x32x16 | 39.651 | **29.107** | 30.726 |
+| 256x32x16 | 35.008 | **30.322** | 31.183 |
+| 2750x32x16 | 77.927 | 39.184 | **36.513** |
+
+Only 16x16x8 is eligible for 16x16x1 (31.256 us) and 32x48x16 (32.205 us).
+The tiny differences among some small 64-wide shapes are not treated as broad
+wins; the large crossovers are at 128->192->256 output work and at many output
+tiles for long-M rectangles.
+
+Automatic policy v1 therefore used these deterministic K=8 tiers, where
+`work=M*N*K` and all arithmetic is checked or widened:
+
+1. N aligned to 64: choose 64x64 if `ceil(M/64)*(N/64)>=16` or work is at least
+   8,388,608; otherwise choose 32x64 for K<=16 with work<=262,144, 64x32 for
+   work>2,097,152, and 32x32 for the remaining small cases.
+2. Otherwise N aligned to 32: choose 64x32 when
+   `ceil(M/64)*(N/32)>=16`, otherwise 32x32.
+3. Other N aligned to 16: retain 16x16x8. N/K tails otherwise decline.
+
+Automatic mode records `automatic-v1` or `automatic-v2` plus the concrete tile
+in plan, scheduler and cache identity. Post validation recomputes the policy.
+Generated hardware replay confirmed every tier, including M tails and ordinary
+N/K-tail fallbacks. The small FFN selected 32x32 for expansion and 16x16 for
+contraction and passed at 49.24 us. Explicit environment selection remains
+available for every validated candidate.
+
+The larger-K experiment changed only tile K. L1/L0A/L0B requirements grew to
+8/4/1 KiB for 64x64x16 and 16/8/2 KiB for 64x64x32; L0C remained 16 KiB. All
+fit the target. Mmad and LoadData3D K=16/32 worked on aligned and validated tail
+shapes, but compilation was not treated as correctness evidence.
+
+Two hardware restrictions were found and encoded in both planning and post
+validation:
+
+- For either K>8 candidate, `M mod 64 == 1 && K != 1` produces 64 wrong outputs
+  on the one-row tail (M=1/65 failed; M=2/17/66/67/80/2750 passed). Such plans
+  decline. K=1 remains legal for K16 and passed direct generated replay.
+- K32 with K=1 passed the native host only because that harness zero-pads GM K;
+  direct generated K=1 read uninitialized local padding and failed. K32/K=1
+  therefore declines rather than adding a new initialization/sync variant.
+
+Common-shape results for the 64x64 output tile were:
+
+| MxNxK | K=8 | K=16 | K=32 |
+|---|---:|---:|---:|
+| 64x64x64 | 35.283 us | 30.320 us | **29.567 us** |
+| 128x128x128 | 40.458 us | 35.970 us | **31.607 us** |
+| 192x192x192 | 47.357 us | 37.516 us | **35.755 us** |
+| 256x128x128 | 40.198 us | 42.101 us | **31.772 us** |
+| 256x256x256 | 52.497 us | 41.293 us | **37.146 us** |
+| 64x256x64 | 36.326 us | 31.187 us | **30.010 us** |
+| 2750x64x16 | **36.683 us** | 43.594 us | ineligible |
+
+K16 is consequently explicit-only: it helps several shapes but regresses the
+last two K8-preferred cases. K32 wins every tested eligible N=64 case, including
+small, medium, rectangular and real-FFN shapes. Automatic policy v2 therefore
+adds only a narrow override: when N%64=0, K!=1, K%32=0 and M%64!=1, select
+64x64x32 before the v1 tiers. M=65 avoids that override and remains on the
+correct 32x32x8 plan. K16-only and K=1 shapes retain the v1 policy.
+
+Real-FFN results, all with the same AIC block counts and full correctness/stress
+validation, are:
+
+| 64x64 tile | Expansion `2750x3072x768` | Contraction `2750x768x3072` | Full FFN |
+|---|---:|---:|---:|
+| K=8 | 7.000 ms, 1.854 TFLOP/s | 6.938 ms, 1.870 TFLOP/s | 13.922 ms, 1.864 TFLOP/s |
+| K=16 | 3.678 ms, 3.528 TFLOP/s | 3.620 ms, 3.584 TFLOP/s | 7.274 ms, 3.568 TFLOP/s |
+| K=32 | **1.974 ms, 6.574 TFLOP/s** | **1.913 ms, 6.784 TFLOP/s** | **3.870 ms, 6.705 TFLOP/s** |
+
+Fresh K32 full-FFN repeats measured 3.8704, 3.8701 and automatic-v2 3.8675 ms;
+the automatic result is 6.710 TFLOP/s and about 34x faster than the original
+131.70 ms 16x16 baseline. Automatic per-stage replays measured 1.974/1.917 ms.
+The Vector SiLU plan and logical temporary are unchanged.
+
+No double-buffered variant was implemented. The task allowed this scope exit
+when larger K already supplied a useful win, and K32 supplied a stable ~1.9x
+additional improvement over K16 and ~3.6x over K8. There is therefore no claim
+of pipeline overlap or double-buffered performance. Conservative PIPE_ALL drains
+and single buffering remain unchanged. The next highest-value experiment is a
+separately validated single-buffered 64x64x64 K-extent legality/performance
+probe; device pipe profiling should precede any more complex synchronization
+work.
+
+Final host regressions passed 553 codegen, 1,891 schedule, 1,057 device, 56
+execution-plan, three physical-sequence, two kernel-cache and 27 tensor
+schedule-cache tests. Tensor matmul again passed 125 tests with the same 17
+missing-Clang/BEAM failures. Clippy and the external clang++ host mock remain
+unavailable; no new failure was hidden by those environment limitations.
 
 ## Milestone 3: Explicit Pipelining and Double Buffering
 

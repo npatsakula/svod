@@ -281,11 +281,16 @@ win, and an explicit `MTE2_MTE1` event hung during stress replay.
 
 ### Valid-row Cube M tails
 
-Cube schema v3 selects 16x16x8, 32x32x8, 64x32x8, 32x64x8 or 64x64x8 through
-`SVOD_ASCEND_CUBE_TILE`; the default remains 16x16x8 because an automatic
-small/large-shape policy has not been established. It
-launches `ceil(M/tileM) * (N/tileN)` AIC blocks, with checked arithmetic and the
-existing 65,535-block limit. N must be aligned to the selected tile. For each
+Cube schema v5 supports explicit 16x16x8, 32x32x8, 64x32x8, 32x64x8,
+64x64x8, 64x64x16 and 64x64x32 through `SVOD_ASCEND_CUBE_TILE`. With no
+explicit selection, automatic policy v2 deterministically chooses geometry from
+logical M/N/K, output tile count and measured work thresholds. It prefers
+64x64x32 whenever N%64=0, K!=1, K%32=0 and M%64!=1; smaller and incompatible
+shapes use the measured K=8 M/N tiers. The policy and concrete selected tile
+are in plan, scheduler and cache identity, and post validation recomputes it.
+
+The launch is `ceil(M/tileM) * (N/tileN)` AIC blocks, with checked arithmetic
+and the existing 65,535-block limit. N must be aligned to the selected tile. For each
 tile, `mm = min(tileM, M - m0)`. The shared kernel passes that valid extent to
 the GM-to-L1 `Nd2NzParams::nValue`, L1-to-L0A `LoadData3DParamsV2::mExtension`,
 `MmadParams::m`, and Fixpipe `mSize`. Thus only logical A rows are read, Mmad
@@ -295,7 +300,10 @@ L0C fractal outputs use a fixed `tileM` row stride, and Fixpipe receives that
 same `srcStride`. The previous `mm`-based multi-fractal offset caused ACL 507015
 on partial-M 32x32 tiles; fixed tile-M spacing corrected it. L1/L0 buffers retain
 their selected full-tile capacities, but no GM padding or logical-shape change is
-needed. N tails and K tails other than K=1 still decline.
+needed. N tails and non-unit K not aligned to the selected tile decline. K16/K32
+also decline M%64=1 with K!=1 because the hardware produced a wrong one-row
+tail; K32/K=1 declines because direct generated replay exposed uninitialized
+local K padding that the native host's zero-padded GM inputs had hidden.
 
 The tail policy, logical shape, selected tile, launch geometry and derived memory
 sizes are included in plan and scheduler/cache identity. Post validation also
@@ -313,6 +321,8 @@ both full input tiles and L0C holds the full output tile.
 | 64x32x8 | 3,072 B | 2,048 B | 512 B | 8,192 B |
 | 32x64x8 | 3,072 B | 1,024 B | 512 B | 8,192 B |
 | 64x64x8 | 4,096 B | 2,048 B | 512 B | 16,384 B |
+| 64x64x16 | 8,192 B | 4,096 B | 1,024 B | 16,384 B |
+| 64x64x32 | 16,384 B | 8,192 B | 2,048 B | 16,384 B |
 
 All fit the validated target. The native sweep passed 41 variant/shape
 combinations and generated prepared replay passed every exposed tile, including
@@ -339,14 +349,20 @@ references and 20 bit-exact stress replays) were:
 | 32x32x8 | 19.645 ms, 660.5 GFLOP/s | 18.523 ms, 700.5 GFLOP/s |
 | 64x32x8 | 11.191 ms, 1,159.5 GFLOP/s | 10.951 ms, 1,184.9 GFLOP/s |
 | 32x64x8 | 12.444 ms, 1,042.7 GFLOP/s | 12.271 ms, 1,057.5 GFLOP/s |
-| 64x64x8 | **7.000 ms, 1,853.7 GFLOP/s** | **6.938 ms, 1,870.3 GFLOP/s** |
+| 64x64x8 | 7.000 ms, 1,853.7 GFLOP/s | 6.938 ms, 1,870.3 GFLOP/s |
+| 64x64x16 | 3.678 ms, 3,528.3 GFLOP/s | 3.620 ms, 3,584.3 GFLOP/s |
+| 64x64x32 | **1.974 ms, 6,574.3 GFLOP/s** | **1.913 ms, 6,783.6 GFLOP/s** |
 
-Fresh 64x64 repeats were 7.009/6.942 ms. Complete FFN times were 131.70, 38.133,
-22.130, 24.690 and **13.922 ms** in the same tile order; 64x64 repeated at
-13.946 ms. Full-size standalone Vector SiLU was 61.4 us. Detailed block counts,
-analytic rereads and composition comparisons are in
-[ascend_performance_plan.md](ascend_performance_plan.md). A 64x64 double-buffered
-comparison is a justified follow-up, but was not part of this validation.
+Fresh 64x64x8 repeats were 7.009/6.942 ms. Complete FFN times for the five K=8
+M/N variants were 131.70, 38.133, 22.130, 24.690 and 13.922 ms. K16 measured
+7.274 ms and K32 measured 3.8704/3.8701 ms in fresh explicit runs. Automatic-v2
+selected K32 and measured **3.8675 ms, 6.710 TFLOP/s**. Full-size standalone
+Vector SiLU was 61.4 us. Detailed crossover tables, block counts, analytic
+rereads and composition comparisons are in
+[ascend_performance_plan.md](ascend_performance_plan.md). Double buffering was
+not implemented: the permitted scope exit was taken after the simpler K32
+single-buffered variant delivered a large stable win, so no overlap is claimed.
+A separate 64x64x64 K-extent probe is the next simple performance experiment.
 
 ### Ordered Cube and Vector programs
 
@@ -363,9 +379,10 @@ allocation is owned by each prepared `ExecutionPlan`, not by either loaded
 program or the process-global kernel cache, so replay does no allocation and
 replicated plans receive independent scratch. Producer/consumer order is part of
 the sequence identity. The composite remains restricted to static, row-major f32
-Cube geometries with N aligned to the selected tile, K equal to one or 8-aligned,
-and valid-row M tails, together with the existing exact Vector SiLU region. Its
-temporary always has the logical `M*N` extent. Unsupported graphs retain ordinary execution.
+Cube geometries with N aligned to the selected tile, K aligned to that tile with
+the larger-K exceptions above, and valid-row M tails, together with the existing
+exact Vector SiLU region. Its temporary always has the logical `M*N` extent.
+Unsupported graphs retain ordinary execution.
 
 Hardware validation included automatic matmul+SiLU and the default small
 Conformer FFN graph, changed inputs, sentinel-filled outputs and 20 alternating
@@ -374,8 +391,8 @@ bit-exact replays. Measured synchronized times were 36.8 us for
 separate-engine programs, not evidence for intra-kernel AIC/AIV synchronization
 or general matmul support.
 
-The default `BT=2750 D=768 FF=3072` FFN also passed full original/changed f64
-host-reference checks and 20 alternating bit-exact replays. Its two logical
+The original 16x16x8 default FFN at `BT=2750 D=768 FF=3072` also passed full
+original/changed f64 host-reference checks and 20 alternating bit-exact replays. Its two logical
 kernels contain three physical programs: Cube with 33,024 blocks, persistent
 Vector SiLU, then Cube with 8,256 blocks. Synchronized prepared replay measured
 132.46 ms and 195.9 GFLOP/s. The intermediate allocation remains exactly

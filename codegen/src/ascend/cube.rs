@@ -1,8 +1,8 @@
 //! Restricted f32 Cube planning and Ascend C emission for Atlas A2.
 //!
 //! The supported computation is one static, row-major `C[M,N] = A[M,K] * B[K,N]`
-//! with Zero initialization, N aligned to the selected 16-multiple tile, K equal
-//! to 1 or aligned to 8, and M tails bounded to their valid rows. Planning is pure: an
+//! with Zero initialization, selected-tile N alignment, and explicitly validated
+//! K/M-tail restrictions. Planning is pure: an
 //! unsupported graph is returned unchanged to the ordinary optimizer. A claim
 //! carries the intermediate SINK and the physical choices through post passes;
 //! [`CubePlan::validate_post`] must succeed before launch or source emission.
