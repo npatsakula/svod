@@ -23,7 +23,7 @@ use svod_schedule::optimizer::matmul::{
 
 use crate::{Error, Result};
 
-pub const CUBE_PLAN_SCHEMA_VERSION: u32 = 4;
+pub const CUBE_PLAN_SCHEMA_VERSION: u32 = 5;
 pub const CUBE_BLOCK: usize = 16;
 pub const CUBE_TILE_K: usize = 8;
 pub const CUBE_F32_C0: usize = 8;
@@ -52,12 +52,14 @@ pub struct CubeTile {
 
 impl CubeTile {
     pub const BASELINE: Self = Self { m: 16, n: 16, k: CUBE_TILE_K as u32 };
-    pub const SUPPORTED: [Self; 5] = [
+    pub const SUPPORTED: [Self; 7] = [
         Self::BASELINE,
         Self { m: 32, n: 32, k: CUBE_TILE_K as u32 },
         Self { m: 64, n: 32, k: CUBE_TILE_K as u32 },
         Self { m: 32, n: 64, k: CUBE_TILE_K as u32 },
         Self { m: 64, n: 64, k: CUBE_TILE_K as u32 },
+        Self { m: 64, n: 64, k: 16 },
+        Self { m: 64, n: 64, k: 32 },
     ];
 
     fn validate(self) -> Result<()> {
@@ -66,7 +68,7 @@ impl CubeTile {
         } else {
             Err(Error::AscendPlan {
                 reason: format!(
-                    "unvalidated Cube tile {}x{}x{}; supported: 16x16x8, 32x32x8, 64x32x8, 32x64x8, 64x64x8",
+                    "unvalidated Cube tile {}x{}x{}; supported: 16x16x8, 32x32x8, 64x32x8, 32x64x8, 64x64x8, 64x64x16, 64x64x32",
                     self.m, self.n, self.k
                 ),
             })
@@ -113,9 +115,9 @@ impl std::str::FromStr for CubeTile {
             .split('x')
             .map(str::parse::<u32>)
             .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|_| format!("SVOD_ASCEND_CUBE_TILE expects MxNx8, got {text:?}"))?;
+            .map_err(|_| format!("SVOD_ASCEND_CUBE_TILE expects MxNxK, got {text:?}"))?;
         let [m, n, k] = dims.as_slice() else {
-            return Err(format!("SVOD_ASCEND_CUBE_TILE expects MxNx8, got {text:?}"));
+            return Err(format!("SVOD_ASCEND_CUBE_TILE expects MxNxK, got {text:?}"));
         };
         let tile = Self { m: *m, n: *n, k: *k };
         tile.validate().map_err(|error| error.to_string())?;
@@ -445,8 +447,13 @@ impl CubePlan {
         if self.tail != CubeTailPolicy::ValidMRows
             || self.shape.k == 0
             || self.shape.k != 1 && !self.shape.k.is_multiple_of(self.tile.k)
+            || self.tile.k > 8 && self.shape.k != 1 && self.shape.m % self.tile.m == 1
+            || self.tile.k == 32 && self.shape.k == 1
         {
-            return Err(Error::AscendPlan { reason: "Cube tail policy requires valid M rows and aligned N/K".into() });
+            return Err(Error::AscendPlan {
+                reason: "Cube tail policy requires aligned N/K, no non-unit-K one-row tail for K>8, and no K=1 for K32"
+                    .into(),
+            });
         }
         let [expected_blocks, n_tiles] = output_tiles(self.shape, self.tile)?;
         let m_tiles = self.shape.m.div_ceil(self.tile.m);
@@ -1049,6 +1056,12 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
         return CubePlanDecision::Declined(CubeDecline::TargetUnsupported);
     }
     if n_extent % u64::from(target.tile.n) != 0 || (k_extent != 1 && k_extent % u64::from(target.tile.k) != 0) {
+        return CubePlanDecision::Declined(CubeDecline::Tail);
+    }
+    if target.tile.k > 8 && k_extent != 1 && m_extent % u64::from(target.tile.m) == 1 {
+        return CubePlanDecision::Declined(CubeDecline::Tail);
+    }
+    if target.tile.k == 32 && k_extent == 1 {
         return CubePlanDecision::Declined(CubeDecline::Tail);
     }
     let Ok([blocks, _]) = output_tiles(shape, target.tile) else {

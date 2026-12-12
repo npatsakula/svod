@@ -274,6 +274,40 @@ fn automatic_and_explicit_identities_remain_distinct() {
     assert_ne!(automatic.pending.choices_encoding(), explicit.pending.choices_encoding());
 }
 
+#[test]
+fn larger_k_tiles_validate_resources_and_one_row_legality() {
+    for tile_k in [16, 32] {
+        let tile = CubeTile { m: 64, n: 64, k: tile_k };
+        for (m, n, k, blocks) in
+            [(64, 64, 1, 1), (32, 64, 32, 1), (66, 64, 64, 2), (2750, 3072, 768, 2_064), (2750, 768, 3072, 516)]
+        {
+            if tile_k == 32 && k == 1 {
+                assert_eq!(
+                    plan_kernel_detailed(&gemm(m, n, k), &target().with_tile(tile)),
+                    CubePlanDecision::Declined(CubeDecline::Tail)
+                );
+                continue;
+            }
+            let claim = claim_with_tile(&gemm(m, n, k), tile);
+            assert_eq!(claim.pending.tile(), tile);
+            assert_eq!(claim.pending.blocks(), blocks);
+            assert_eq!(claim.pending.memory().l1_a_bytes, 64 * tile_k as usize * 4);
+            assert_eq!(claim.pending.memory().l1_b_bytes, 64 * tile_k as usize * 4);
+            assert_eq!(claim.pending.memory().l0a_bytes, 64 * tile_k as usize * 4);
+            assert_eq!(claim.pending.memory().l0b_bytes, 16 * tile_k as usize * 4);
+            assert_eq!(claim.pending.memory().l0c_bytes, 64 * 64 * 4);
+            let code = claim.pending.emit_source(&claim.sink, "larger_k").unwrap();
+            assert!(code.contains(&format!("#define CUBE_TILE_K {tile_k}")));
+            claim.pending.validate_post(&claim.sink).expect("larger-K post invariants");
+        }
+        let target = target().with_tile(tile);
+        for sink in [gemm(1, 64, 64), gemm(65, 64, 64), gemm(64, 64, 8), gemm(64, 64, 24)] {
+            assert_eq!(plan_kernel_detailed(&sink, &target), CubePlanDecision::Declined(CubeDecline::Tail));
+        }
+        assert_eq!(format!("64x64x{tile_k}").parse::<CubeTile>().unwrap(), tile);
+    }
+}
+
 #[test_case::test_case(16, 1, 16; "reduce and unit unroll")]
 #[test_case::test_case(16, 2, 32; "reduce and non-unit unroll")]
 fn accepts_multiple_static_k_ranges(k_reduce: i64, k_unroll: i64, k: u32) {
@@ -668,18 +702,18 @@ fn scheduler_planner_identity_tracks_the_tile_selection_contract() {
     use svod_device::device::Renderer as _;
 
     let cube = crate::ascend::AscendRenderer::new().with_vector(false).with_cube(true).with_automatic_cube_tile();
-    assert_eq!(cube.physical_planner_identity().as_deref(), Some("ascend-cube-v4;tile-selection=automatic-v1"));
+    assert_eq!(cube.physical_planner_identity().as_deref(), Some("ascend-cube-v5;tile-selection=automatic-v1"));
     let composite = crate::ascend::AscendRenderer::new().with_vector(true).with_cube(true).with_automatic_cube_tile();
     assert_eq!(
         composite.physical_planner_identity().as_deref(),
-        Some("ascend-cube-vector-sequence-v4;tile-selection=automatic-v1")
+        Some("ascend-cube-vector-sequence-v5;tile-selection=automatic-v1")
     );
     let larger = crate::ascend::AscendRenderer::new().with_vector(false).with_cube(true).with_cube_tile(CubeTile {
         m: 64,
         n: 32,
         k: 8,
     });
-    assert_eq!(larger.physical_planner_identity().as_deref(), Some("ascend-cube-v4;tile-selection=explicit-64x32x8"));
+    assert_eq!(larger.physical_planner_identity().as_deref(), Some("ascend-cube-v5;tile-selection=explicit-64x32x8"));
 }
 
 #[test]

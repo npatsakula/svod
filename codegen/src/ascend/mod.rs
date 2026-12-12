@@ -561,7 +561,7 @@ impl svod_device::device::Renderer for AscendRenderer {
                 None => "automatic-v1".into(),
             })
             .unwrap_or_else(|_| "invalid".into());
-        Some(format!("ascend-{engine}-v4;tile-selection={tile}"))
+        Some(format!("ascend-{engine}-v5;tile-selection={tile}"))
     }
 
     fn render_planned(

@@ -534,8 +534,14 @@ fn cube_tile() -> Option<svod_codegen::ascend::cube::CubeTile> {
 }
 
 fn cube_shape_eligible(m: usize, n: usize, k: usize) -> bool {
-    let (tile_n, tile_k) = cube_tile().map_or((16, 8), |tile| (tile.n as usize, tile.k as usize));
-    m > 1 && n % tile_n == 0 && (k == 1 || k % tile_k == 0)
+    let Some(tile) = cube_tile() else {
+        return m > 1 && n % 16 == 0 && (k == 1 || k % 8 == 0);
+    };
+    m > 1
+        && n % tile.n as usize == 0
+        && (k == 1 || k % tile.k as usize == 0)
+        && !(tile.k > 8 && k != 1 && m % tile.m as usize == 1)
+        && !(tile.k == 32 && k == 1)
 }
 
 /// Prepare the plan, validate both replays, and print the one-time costs.
