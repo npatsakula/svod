@@ -229,23 +229,31 @@ fn selected_tiles_reject_unvalidated_geometry_and_n_k_tails() {
     assert_eq!("64x32x8".parse::<CubeTile>().unwrap(), CubeTile { m: 64, n: 32, k: 8 });
 }
 
-#[test_case::test_case(16, 16, 1, 16, 16, 1; "tiny baseline")]
-#[test_case::test_case(32, 48, 16, 16, 16, 6; "rectangular baseline")]
-#[test_case::test_case(64, 32, 16, 32, 32, 2; "small n32")]
-#[test_case::test_case(64, 64, 1, 32, 64, 2; "tiny k wide")]
-#[test_case::test_case(64, 64, 8, 32, 64, 2; "short k wide")]
-#[test_case::test_case(64, 64, 64, 32, 32, 4; "small square")]
-#[test_case::test_case(128, 128, 128, 32, 32, 16; "small medium square")]
-#[test_case::test_case(192, 192, 192, 64, 32, 18; "medium square")]
-#[test_case::test_case(256, 128, 128, 64, 32, 16; "medium rectangle")]
-#[test_case::test_case(256, 256, 256, 64, 64, 16; "large medium square")]
-#[test_case::test_case(2750, 64, 16, 64, 64, 43; "many wide tiles")]
-#[test_case::test_case(2750, 32, 16, 64, 32, 43; "many n32 tiles")]
-#[test_case::test_case(65, 64, 64, 32, 32, 6; "m tail small work")]
-#[test_case::test_case(64, 256, 64, 32, 32, 16; "short wide rectangle")]
-#[test_case::test_case(2750, 3072, 768, 64, 64, 2_064; "ffn expansion")]
-#[test_case::test_case(2750, 768, 3072, 64, 64, 516; "ffn contraction")]
-fn automatic_policy_selects_the_measured_geometry(m: i64, n: i64, k: i64, tile_m: u32, tile_n: u32, blocks: u32) {
+#[test_case::test_case(16, 16, 1, 16, 16, 8, 1; "tiny baseline")]
+#[test_case::test_case(32, 48, 16, 16, 16, 8, 6; "rectangular baseline")]
+#[test_case::test_case(64, 32, 16, 32, 32, 8, 2; "small n32")]
+#[test_case::test_case(64, 64, 1, 32, 64, 8, 2; "tiny k wide")]
+#[test_case::test_case(64, 64, 8, 32, 64, 8, 2; "short k wide")]
+#[test_case::test_case(64, 64, 64, 64, 64, 32, 1; "small square k32")]
+#[test_case::test_case(128, 128, 128, 64, 64, 32, 4; "small medium square k32")]
+#[test_case::test_case(192, 192, 192, 64, 64, 32, 9; "medium square k32")]
+#[test_case::test_case(256, 128, 128, 64, 64, 32, 8; "medium rectangle k32")]
+#[test_case::test_case(256, 256, 256, 64, 64, 32, 16; "large medium square k32")]
+#[test_case::test_case(2750, 64, 16, 64, 64, 8, 43; "many wide tiles k16")]
+#[test_case::test_case(2750, 32, 16, 64, 32, 8, 43; "many n32 tiles")]
+#[test_case::test_case(65, 64, 64, 32, 32, 8, 6; "m tail avoids k32")]
+#[test_case::test_case(64, 256, 64, 64, 64, 32, 4; "short wide rectangle k32")]
+#[test_case::test_case(2750, 3072, 768, 64, 64, 32, 2_064; "ffn expansion k32")]
+#[test_case::test_case(2750, 768, 3072, 64, 64, 32, 516; "ffn contraction k32")]
+fn automatic_policy_selects_the_measured_geometry(
+    m: i64,
+    n: i64,
+    k: i64,
+    tile_m: u32,
+    tile_n: u32,
+    tile_k: u32,
+    blocks: u32,
+) {
     let sink = gemm(m, n, k);
     let CubePlanDecision::Claimed(claim) =
         plan_kernel_detailed(&sink, &CubeTarget::ascend_910b3().with_automatic_tile())
@@ -253,12 +261,12 @@ fn automatic_policy_selects_the_measured_geometry(m: i64, n: i64, k: i64, tile_m
         panic!("automatic policy declined {m}x{n}x{k}");
     };
     assert!(claim.pending.target.automatic);
-    assert_eq!(claim.pending.tile(), CubeTile { m: tile_m, n: tile_n, k: 8 });
+    assert_eq!(claim.pending.tile(), CubeTile { m: tile_m, n: tile_n, k: tile_k });
     assert_eq!(claim.pending.blocks(), blocks);
     claim.pending.validate_post(&claim.sink).expect("automatic selected geometry");
     let code = claim.pending.emit_source(&claim.sink, "automatic_tile").unwrap();
-    assert!(code.contains(&format!("tile={tile_m}x{tile_n}x8")));
-    assert!(code.contains("selection=auto-v1"));
+    assert!(code.contains(&format!("tile={tile_m}x{tile_n}x{tile_k}")));
+    assert!(code.contains("selection=auto-v2"));
 }
 
 #[test]
@@ -269,7 +277,7 @@ fn automatic_and_explicit_identities_remain_distinct() {
     else {
         panic!("automatic claim")
     };
-    let explicit = claim_with_tile(&sink, CubeTile { m: 64, n: 64, k: 8 });
+    let explicit = claim_with_tile(&sink, automatic.pending.tile());
     assert_eq!(automatic.pending.tile(), explicit.pending.tile());
     assert_ne!(automatic.pending.choices_encoding(), explicit.pending.choices_encoding());
 }
@@ -702,11 +710,11 @@ fn scheduler_planner_identity_tracks_the_tile_selection_contract() {
     use svod_device::device::Renderer as _;
 
     let cube = crate::ascend::AscendRenderer::new().with_vector(false).with_cube(true).with_automatic_cube_tile();
-    assert_eq!(cube.physical_planner_identity().as_deref(), Some("ascend-cube-v5;tile-selection=automatic-v1"));
+    assert_eq!(cube.physical_planner_identity().as_deref(), Some("ascend-cube-v5;tile-selection=automatic-v2"));
     let composite = crate::ascend::AscendRenderer::new().with_vector(true).with_cube(true).with_automatic_cube_tile();
     assert_eq!(
         composite.physical_planner_identity().as_deref(),
-        Some("ascend-cube-vector-sequence-v5;tile-selection=automatic-v1")
+        Some("ascend-cube-vector-sequence-v5;tile-selection=automatic-v2")
     );
     let larger = crate::ascend::AscendRenderer::new().with_vector(false).with_cube(true).with_cube_tile(CubeTile {
         m: 64,

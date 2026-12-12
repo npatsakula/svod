@@ -558,7 +558,7 @@ impl svod_device::device::Renderer for AscendRenderer {
             .as_ref()
             .map(|selection| match selection {
                 Some(tile) => format!("explicit-{}x{}x{}", tile.m, tile.n, tile.k),
-                None => "automatic-v1".into(),
+                None => "automatic-v2".into(),
             })
             .unwrap_or_else(|_| "invalid".into());
         Some(format!("ascend-{engine}-v5;tile-selection={tile}"))

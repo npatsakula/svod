@@ -84,6 +84,9 @@ impl Default for CubeTile {
 
 fn automatic_tile(shape: CubeShape) -> CubeTile {
     let work = u64::from(shape.m) * u64::from(shape.n) * u64::from(shape.k);
+    if shape.n.is_multiple_of(64) && shape.k != 1 && shape.k.is_multiple_of(32) && shape.m % 64 != 1 {
+        return CubeTile { m: 64, n: 64, k: 32 };
+    }
     if shape.n.is_multiple_of(64) {
         let large_blocks = u64::from(shape.m.div_ceil(64)) * u64::from(shape.n / 64);
         if large_blocks >= 16 || work >= 8_388_608 {
@@ -746,7 +749,7 @@ impl CubePlan {
         field(
             &mut out,
             "tile-selection",
-            if self.target.automatic { b"automatic-v1".as_slice() } else { b"explicit".as_slice() },
+            if self.target.automatic { b"automatic-v2".as_slice() } else { b"explicit".as_slice() },
         );
         field(&mut out, "blocks", self.blocks.to_be_bytes());
         field(&mut out, "tail-policy", "valid-m-rows;n-aligned;k-one-or-aligned");
@@ -806,7 +809,7 @@ impl CubePlan {
         let mut lines = Vec::new();
         lines.push(format!("#define CUBE_TILE_M {tile_m}\n#define CUBE_TILE_N {tile_n}\n#define CUBE_TILE_K {tile_k}"));
         lines.push(include_str!("cube_kernel.cpp").into());
-        let selection = if self.target.automatic { "auto-v1" } else { "explicit" };
+        let selection = if self.target.automatic { "auto-v2" } else { "explicit" };
         lines.push(format!(
             "// svod-ascend-plan: cube-v{};engine=aic;blocks={};tile={}x{}x{};layout=nd-nz;sync=single;tail=valid-m-rows;selection={selection}",
             CUBE_PLAN_SCHEMA_VERSION, self.blocks, tile_m, tile_n, tile_k
