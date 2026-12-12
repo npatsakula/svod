@@ -166,10 +166,10 @@ fn cube_enabled() -> bool {
     })
 }
 
-fn cube_tile_from_env() -> std::result::Result<cube::CubeTile, String> {
+fn cube_tile_from_env() -> std::result::Result<Option<cube::CubeTile>, String> {
     match std::env::var("SVOD_ASCEND_CUBE_TILE") {
-        Ok(value) if !value.trim().is_empty() => value.trim().parse(),
-        _ => Ok(cube::CubeTile::BASELINE),
+        Ok(value) if !value.trim().is_empty() => value.trim().parse().map(Some),
+        _ => Ok(None),
     }
 }
 
@@ -181,7 +181,7 @@ pub struct AscendRenderer {
     target: plan::AscendTarget,
     vector: bool,
     cube: bool,
-    cube_tile: std::result::Result<cube::CubeTile, String>,
+    cube_tile: std::result::Result<Option<cube::CubeTile>, String>,
 }
 
 impl Default for AscendRenderer {
@@ -220,13 +220,22 @@ impl AscendRenderer {
 
     /// Select an explicitly supported single-buffered Cube output tile.
     pub fn with_cube_tile(mut self, tile: cube::CubeTile) -> Self {
-        self.cube_tile = Ok(tile);
+        self.cube_tile = Ok(Some(tile));
+        self
+    }
+
+    pub fn with_automatic_cube_tile(mut self) -> Self {
+        self.cube_tile = Ok(None);
         self
     }
 
     fn cube_target(&self) -> svod_device::Result<cube::CubeTarget> {
         let tile = self.cube_tile.clone().map_err(|message| svod_device::Error::Runtime { message })?;
-        Ok(cube::CubeTarget::ascend_910b3().with_tile(tile))
+        let target = cube::CubeTarget::ascend_910b3();
+        Ok(match tile {
+            Some(tile) => target.with_tile(tile),
+            None => target.with_automatic_tile(),
+        })
     }
 
     /// The target the physical plans are calibrated against.
@@ -547,9 +556,12 @@ impl svod_device::device::Renderer for AscendRenderer {
         let tile = self
             .cube_tile
             .as_ref()
-            .map(|tile| format!("{}x{}x{}", tile.m, tile.n, tile.k))
+            .map(|selection| match selection {
+                Some(tile) => format!("explicit-{}x{}x{}", tile.m, tile.n, tile.k),
+                None => "automatic-v1".into(),
+            })
             .unwrap_or_else(|_| "invalid".into());
-        Some(format!("ascend-{engine}-v3;tile={tile}"))
+        Some(format!("ascend-{engine}-v4;tile-selection={tile}"))
     }
 
     fn render_planned(

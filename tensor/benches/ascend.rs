@@ -526,17 +526,16 @@ fn cube_enabled() -> bool {
     })
 }
 
-fn cube_tile() -> svod_codegen::ascend::cube::CubeTile {
+fn cube_tile() -> Option<svod_codegen::ascend::cube::CubeTile> {
     std::env::var("SVOD_ASCEND_CUBE_TILE")
         .ok()
         .filter(|value| !value.trim().is_empty())
-        .map_or(Ok(svod_codegen::ascend::cube::CubeTile::BASELINE), |value| value.trim().parse())
-        .expect("valid SVOD_ASCEND_CUBE_TILE")
+        .map(|value| value.trim().parse().expect("valid SVOD_ASCEND_CUBE_TILE"))
 }
 
 fn cube_shape_eligible(m: usize, n: usize, k: usize) -> bool {
-    let tile = cube_tile();
-    m > 1 && n % tile.n as usize == 0 && (k == 1 || k % tile.k as usize == 0)
+    let (tile_n, tile_k) = cube_tile().map_or((16, 8), |tile| (tile.n as usize, tile.k as usize));
+    m > 1 && n % tile_n == 0 && (k == 1 || k % tile_k == 0)
 }
 
 /// Prepare the plan, validate both replays, and print the one-time costs.
@@ -740,15 +739,8 @@ fn bench_ascend(c: &mut Criterion) {
         eprintln!("ascend bench: skipped, SVOD_DEVICE does not select ASCEND");
         return;
     }
-    let tile = cube_tile();
-    eprintln!(
-        "ascend bench: {}; SVOD_ASCEND_CUBE enabled={}, tile={}x{}x{}",
-        vector_mode(),
-        cube_enabled(),
-        tile.m,
-        tile.n,
-        tile.k
-    );
+    let tile = cube_tile().map_or_else(|| "automatic-v1".into(), |tile| format!("{}x{}x{}", tile.m, tile.n, tile.k));
+    eprintln!("ascend bench: {}; SVOD_ASCEND_CUBE enabled={}, tile={tile}", vector_mode(), cube_enabled());
     let config = PrepareConfig::from_env();
     // 1Ki elements (4 KiB) is dispatch-bound; 1Mi (4 MiB) is one Ascend staging
     // chunk per copy; 4Mi (16 MiB per tensor) is the large end a vector kernel

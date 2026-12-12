@@ -23,7 +23,7 @@ use svod_schedule::optimizer::matmul::{
 
 use crate::{Error, Result};
 
-pub const CUBE_PLAN_SCHEMA_VERSION: u32 = 3;
+pub const CUBE_PLAN_SCHEMA_VERSION: u32 = 4;
 pub const CUBE_BLOCK: usize = 16;
 pub const CUBE_TILE_K: usize = 8;
 pub const CUBE_F32_C0: usize = 8;
@@ -80,6 +80,31 @@ impl Default for CubeTile {
     }
 }
 
+fn automatic_tile(shape: CubeShape) -> CubeTile {
+    let work = u64::from(shape.m) * u64::from(shape.n) * u64::from(shape.k);
+    if shape.n.is_multiple_of(64) {
+        let large_blocks = u64::from(shape.m.div_ceil(64)) * u64::from(shape.n / 64);
+        if large_blocks >= 16 || work >= 8_388_608 {
+            return CubeTile { m: 64, n: 64, k: 8 };
+        }
+        if shape.k <= 16 && work <= 262_144 {
+            return CubeTile { m: 32, n: 64, k: 8 };
+        }
+        if work > 2_097_152 {
+            return CubeTile { m: 64, n: 32, k: 8 };
+        }
+        return CubeTile { m: 32, n: 32, k: 8 };
+    }
+    if shape.n.is_multiple_of(32) {
+        let large_blocks = u64::from(shape.m.div_ceil(64)) * u64::from(shape.n / 32);
+        if large_blocks >= 16 {
+            return CubeTile { m: 64, n: 32, k: 8 };
+        }
+        return CubeTile { m: 32, n: 32, k: 8 };
+    }
+    CubeTile::BASELINE
+}
+
 impl std::str::FromStr for CubeTile {
     type Err = String;
 
@@ -108,6 +133,7 @@ pub struct CubeTarget {
     pub compiler: String,
     pub driver: String,
     pub tile: CubeTile,
+    pub automatic: bool,
     pub aic_cores: u32,
     pub l1_effective_bytes: usize,
     pub l0a_bytes: usize,
@@ -125,6 +151,7 @@ impl CubeTarget {
             compiler: "BiSheng/Clang 15.0.5".into(),
             driver: "25.5.0".into(),
             tile: CubeTile::BASELINE,
+            automatic: true,
             aic_cores: 20,
             l1_effective_bytes: 512 * 1024 - 128,
             l0a_bytes: 64 * 1024,
@@ -134,6 +161,18 @@ impl CubeTarget {
     }
 
     pub fn with_tile(mut self, tile: CubeTile) -> Self {
+        self.tile = tile;
+        self.automatic = false;
+        self
+    }
+
+    pub fn with_automatic_tile(mut self) -> Self {
+        self.tile = CubeTile::BASELINE;
+        self.automatic = true;
+        self
+    }
+
+    fn with_selected_tile(mut self, tile: CubeTile) -> Self {
         self.tile = tile;
         self
     }
@@ -398,7 +437,7 @@ impl CubePlan {
         if self.identity.schema != CUBE_PLAN_SCHEMA_VERSION || self.identity.backend.as_str() != "ascend" {
             return Err(Error::AscendPlan { reason: "Cube plan identity schema or backend changed".into() });
         }
-        if self.tile != self.target.tile {
+        if self.tile != self.target.tile || self.target.automatic && self.tile != automatic_tile(self.shape) {
             return Err(Error::AscendPlan {
                 reason: "the Cube plan and target selected different physical tiles".into(),
             });
@@ -697,6 +736,11 @@ impl CubePlan {
         field(&mut out, "semantic-content", self.original.content_hash.to_be_bytes());
         field(&mut out, "shape", [self.shape.m, self.shape.n, self.shape.k].map(u32::to_be_bytes).concat());
         field(&mut out, "tile", [self.tile.m, self.tile.n, self.tile.k].map(u32::to_be_bytes).concat());
+        field(
+            &mut out,
+            "tile-selection",
+            if self.target.automatic { b"automatic-v1".as_slice() } else { b"explicit".as_slice() },
+        );
         field(&mut out, "blocks", self.blocks.to_be_bytes());
         field(&mut out, "tail-policy", "valid-m-rows;n-aligned;k-one-or-aligned");
         field(&mut out, "block-mapping", [0]);
@@ -755,8 +799,9 @@ impl CubePlan {
         let mut lines = Vec::new();
         lines.push(format!("#define CUBE_TILE_M {tile_m}\n#define CUBE_TILE_N {tile_n}\n#define CUBE_TILE_K {tile_k}"));
         lines.push(include_str!("cube_kernel.cpp").into());
+        let selection = if self.target.automatic { "auto-v1" } else { "explicit" };
         lines.push(format!(
-            "// svod-ascend-plan: cube-v{};engine=aic;blocks={};tile={}x{}x{};layout=nd-nz;sync=single;tail=valid-m-rows",
+            "// svod-ascend-plan: cube-v{};engine=aic;blocks={};tile={}x{}x{};layout=nd-nz;sync=single;tail=valid-m-rows;selection={selection}",
             CUBE_PLAN_SCHEMA_VERSION, self.blocks, tile_m, tile_n, tile_k
         ));
         lines.push(format!("extern \"C\" __global__ __cube__ void {kernel_name}({signature}) {{"));
@@ -991,15 +1036,21 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
     if m_extent == 0 || n_extent == 0 || k_extent == 0 {
         return CubePlanDecision::Declined(CubeDecline::EmptyDimension);
     }
-    if n_extent % u64::from(target.tile.n) != 0 || (k_extent != 1 && k_extent % u64::from(target.tile.k) != 0) {
-        return CubePlanDecision::Declined(CubeDecline::Tail);
-    }
     if [m_extent, n_extent, k_extent].into_iter().any(|extent| extent > i32::MAX as u64) {
         return CubePlanDecision::Declined(CubeDecline::IndexOverflow);
     }
     let Some(shape) = u32_shape(m_extent, n_extent, k_extent) else {
         return CubePlanDecision::Declined(CubeDecline::IndexOverflow);
     };
+    let selected_target =
+        target.clone().with_selected_tile(if target.automatic { automatic_tile(shape) } else { target.tile });
+    let target = &selected_target;
+    if target.validate().is_err() {
+        return CubePlanDecision::Declined(CubeDecline::TargetUnsupported);
+    }
+    if n_extent % u64::from(target.tile.n) != 0 || (k_extent != 1 && k_extent % u64::from(target.tile.k) != 0) {
+        return CubePlanDecision::Declined(CubeDecline::Tail);
+    }
     let Ok([blocks, _]) = output_tiles(shape, target.tile) else {
         return CubePlanDecision::Declined(CubeDecline::TooManyBlocks);
     };
