@@ -7,7 +7,7 @@
 # Environment:
 #   ASCEND_TOOLKIT_HOME (or ASCEND_HOME_PATH)  CANN root; default below
 #   SOC_VERSION                              default Ascend910B3
-#   CUBE_TILE_M, CUBE_TILE_N, CUBE_TILE_K    tile sizes (16-aligned; K is the pad step)
+#   CUBE_TILE_M, CUBE_TILE_N, CUBE_TILE_K    physical tile sizes (M/N 16-aligned)
 #   CUBE_MMAD_K_DIV, CUBE_B_BLOCKS_PER_REPEAT, CUBE_LD_STRIDE_UNIT_BLOCKS
 #                                            f32 Cube knobs to verify on hardware
 set -euo pipefail

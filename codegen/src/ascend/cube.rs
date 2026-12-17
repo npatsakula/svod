@@ -1,8 +1,8 @@
 //! Restricted f32 Cube planning and Ascend C emission for Atlas A2.
 //!
 //! The supported computation is one static, row-major `C[M,N] = A[M,K] * B[K,N]`
-//! with Zero initialization, selected-tile N alignment, and explicitly validated
-//! K/M-tail restrictions. Planning is pure: an
+//! with Zero initialization and explicitly validated logical/physical extent
+//! and padding restrictions. Planning is pure: an
 //! unsupported graph is returned unchanged to the ordinary optimizer. A claim
 //! carries the intermediate SINK and the physical choices through post passes;
 //! [`CubePlan::validate_post`] must succeed before launch or source emission.
@@ -23,7 +23,7 @@ use svod_schedule::optimizer::matmul::{
 
 use crate::{Error, Result};
 
-pub const CUBE_PLAN_SCHEMA_VERSION: u32 = 5;
+pub const CUBE_PLAN_SCHEMA_VERSION: u32 = 6;
 pub const CUBE_BLOCK: usize = 16;
 pub const CUBE_TILE_K: usize = 8;
 pub const CUBE_F32_C0: usize = 8;
@@ -83,6 +83,9 @@ impl Default for CubeTile {
 }
 
 fn automatic_tile(shape: CubeShape) -> CubeTile {
+    if !shape.n.is_multiple_of(CUBE_BLOCK as u32) || shape.k != 1 && !shape.k.is_multiple_of(CUBE_TILE_K as u32) {
+        return CubeTile::BASELINE;
+    }
     let work = u64::from(shape.m) * u64::from(shape.n) * u64::from(shape.k);
     if shape.n.is_multiple_of(64) && shape.k != 1 && shape.k.is_multiple_of(32) && shape.m % 64 != 1 {
         return CubeTile { m: 64, n: 64, k: 32 };
@@ -291,7 +294,7 @@ pub struct CubeNumericPolicy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CubeTailPolicy {
-    ValidMRows,
+    ValidMnExtentsZeroL1Padding,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -447,22 +450,27 @@ impl CubePlan {
                 reason: "the Cube plan and target selected different physical tiles".into(),
             });
         }
-        if self.tail != CubeTailPolicy::ValidMRows
+        if self.tail != CubeTailPolicy::ValidMnExtentsZeroL1Padding
             || self.shape.k == 0
-            || self.shape.k != 1 && !self.shape.k.is_multiple_of(self.tile.k)
-            || self.tile.k > 8 && self.shape.k != 1 && self.shape.m % self.tile.m == 1
-            || self.tile.k == 32 && self.shape.k == 1
+            || self.tile.k > 8
+                && (self.shape.k == 1
+                    || !self.shape.n.is_multiple_of(self.tile.n)
+                    || !self.shape.k.is_multiple_of(self.tile.k)
+                    || self.shape.m % self.tile.m == 1)
         {
             return Err(Error::AscendPlan {
-                reason: "Cube tail policy requires aligned N/K, no non-unit-K one-row tail for K>8, and no K=1 for K32"
-                    .into(),
+                reason: "Cube logical extents or validated tail/padding policy changed".into(),
             });
         }
         let [expected_blocks, n_tiles] = output_tiles(self.shape, self.tile)?;
         let m_tiles = self.shape.m.div_ceil(self.tile.m);
         let valid_m = self.shape.m - (m_tiles - 1) * self.tile.m;
-        if !(1..=self.tile.m).contains(&valid_m) || expected_blocks / n_tiles != m_tiles {
-            return Err(Error::AscendPlan { reason: "Cube M-tail launch geometry changed".into() });
+        let valid_n = self.shape.n - (n_tiles - 1) * self.tile.n;
+        if !(1..=self.tile.m).contains(&valid_m)
+            || !(1..=self.tile.n).contains(&valid_n)
+            || expected_blocks / n_tiles != m_tiles
+        {
+            return Err(Error::AscendPlan { reason: "Cube M/N-tail launch geometry changed".into() });
         }
         if self.blocks != expected_blocks || self.blocks == 0 || self.blocks > MAX_AIC_BLOCKS {
             return Err(Error::AscendPlan { reason: "AIC blocks do not equal the output tile count".into() });
@@ -749,10 +757,10 @@ impl CubePlan {
         field(
             &mut out,
             "tile-selection",
-            if self.target.automatic { b"automatic-v2".as_slice() } else { b"explicit".as_slice() },
+            if self.target.automatic { b"automatic-v3".as_slice() } else { b"explicit".as_slice() },
         );
         field(&mut out, "blocks", self.blocks.to_be_bytes());
-        field(&mut out, "tail-policy", "valid-m-rows;n-aligned;k-one-or-aligned");
+        field(&mut out, "tail-policy", "valid-mn-extents;zero-l1-k-tail-and-n-tail;aligned-path-unchanged");
         field(&mut out, "block-mapping", [0]);
         field(&mut out, "k-order", [0]);
         encode_layouts(&mut out, &self.layouts);
@@ -806,12 +814,14 @@ impl CubePlan {
         let signature = params.iter().map(|slot| format!("GM_ADDR data{slot}")).collect::<Vec<_>>().join(", ");
         let (m, n, k) = (self.shape.m, self.shape.n, self.shape.k);
         let (tile_m, tile_n, tile_k) = (self.tile.m, self.tile.n, self.tile.k);
+        let aligned_nk = n.is_multiple_of(tile_n) && k.is_multiple_of(tile_k);
         let mut lines = Vec::new();
         lines.push(format!("#define CUBE_TILE_M {tile_m}\n#define CUBE_TILE_N {tile_n}\n#define CUBE_TILE_K {tile_k}"));
+        lines.push(format!("#define CUBE_ALIGNED_NK {}", u8::from(aligned_nk)));
         lines.push(include_str!("cube_kernel.cpp").into());
-        let selection = if self.target.automatic { "auto-v2" } else { "explicit" };
+        let selection = if self.target.automatic { "auto-v3" } else { "explicit" };
         lines.push(format!(
-            "// svod-ascend-plan: cube-v{};engine=aic;blocks={};tile={}x{}x{};layout=nd-nz;sync=single;tail=valid-m-rows;selection={selection}",
+            "// svod-ascend-plan: cube-v{};engine=aic;blocks={};tile={}x{}x{};layout=nd-nz;sync=single;tail=valid-mn-zero-l1-padding;selection={selection}",
             CUBE_PLAN_SCHEMA_VERSION, self.blocks, tile_m, tile_n, tile_k
         ));
         lines.push(format!("extern \"C\" __global__ __cube__ void {kernel_name}({signature}) {{"));
@@ -928,13 +938,11 @@ fn field(out: &mut Vec<u8>, name: &str, bytes: impl AsRef<[u8]>) {
 
 fn output_tiles(shape: CubeShape, tile: CubeTile) -> Result<[u32; 2]> {
     tile.validate()?;
-    if shape.m == 0 || shape.n == 0 || !shape.n.is_multiple_of(tile.n) {
-        return Err(Error::AscendPlan {
-            reason: format!("Cube output shape requires positive M and positive {}-aligned N", tile.n),
-        });
+    if shape.m == 0 || shape.n == 0 {
+        return Err(Error::AscendPlan { reason: "Cube output shape requires positive M/N".into() });
     }
     let m_tiles = shape.m.div_ceil(tile.m);
-    let n_tiles = shape.n / tile.n;
+    let n_tiles = shape.n.div_ceil(tile.n);
     let blocks = m_tiles
         .checked_mul(n_tiles)
         .filter(|blocks| *blocks > 0 && *blocks <= MAX_AIC_BLOCKS)
@@ -1058,13 +1066,12 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
     if target.validate().is_err() {
         return CubePlanDecision::Declined(CubeDecline::TargetUnsupported);
     }
-    if n_extent % u64::from(target.tile.n) != 0 || (k_extent != 1 && k_extent % u64::from(target.tile.k) != 0) {
-        return CubePlanDecision::Declined(CubeDecline::Tail);
-    }
-    if target.tile.k > 8 && k_extent != 1 && m_extent % u64::from(target.tile.m) == 1 {
-        return CubePlanDecision::Declined(CubeDecline::Tail);
-    }
-    if target.tile.k == 32 && k_extent == 1 {
+    if target.tile.k > 8
+        && (k_extent == 1
+            || n_extent % u64::from(target.tile.n) != 0
+            || k_extent % u64::from(target.tile.k) != 0
+            || m_extent % u64::from(target.tile.m) == 1)
+    {
         return CubePlanDecision::Declined(CubeDecline::Tail);
     }
     let Ok([blocks, _]) = output_tiles(shape, target.tile) else {
@@ -1195,7 +1202,7 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
         shape,
         tile: target.tile,
         blocks,
-        tail: CubeTailPolicy::ValidMRows,
+        tail: CubeTailPolicy::ValidMnExtentsZeroL1Padding,
         block_mapping: CubeBlockMapping::OneBlockPerOutputTileNFastest,
         k_order: CubeKOrder::AscendingFromZero,
         layouts: CubeLayouts {

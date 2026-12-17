@@ -18,6 +18,9 @@
 #ifndef CUBE_LD_STRIDE_UNIT_BLOCKS
 #define CUBE_LD_STRIDE_UNIT_BLOCKS 0
 #endif
+#ifndef CUBE_ALIGNED_NK
+#define CUBE_ALIGNED_NK 0
+#endif
 
 namespace {
 
@@ -35,6 +38,8 @@ static_assert((kTileM + kTileN) * kTileK * sizeof(float) <= 512u * 1024u - 128u,
 static_assert(kTileM * kTileN * sizeof(float) <= 128u * 1024u, "L0C is 128 KiB per AIC");
 static_assert(kTileM * kTileK * sizeof(float) <= 64u * 1024u, "L0A is 64 KiB per AIC");
 static_assert(kTileK * kFractalMn * sizeof(float) <= 64u * 1024u, "L0B is 64 KiB per AIC");
+static_assert(kTileM * kTileK * sizeof(float) % 512u == 0 && kTileN * kTileK * sizeof(float) % 512u == 0,
+    "L1 tail initialization covers whole 512-byte blocks");
 
 __aicore__ inline uint32_t LdStride(uint32_t elements)
 {
@@ -83,12 +88,26 @@ public:
     }
 
 private:
+    __aicore__ inline void ZeroL1(const AscendC::LocalTensor<float> &dst, uint32_t elements)
+    {
+        AscendC::InitConstValue(dst,
+            {1, static_cast<uint16_t>(elements * sizeof(float) / 512u), 0, 0.0f});
+    }
+
     __aicore__ inline void CopyIn(uint32_t m0, uint32_t n0, uint32_t k0, uint16_t mm, uint16_t nn)
     {
         AscendC::LocalTensor<float> a1 = queueA1_.AllocTensor<float>();
         AscendC::LocalTensor<float> b1 = queueB1_.AllocTensor<float>();
         const uint32_t k1 = Min(kTileK, k_ - k0);
 
+        if (!CUBE_ALIGNED_NK && k1 != kTileK) {
+            ZeroL1(a1, kTileM * kTileK);
+            ZeroL1(b1, kTileN * kTileK);
+            AscendC::PipeBarrier<PIPE_MTE2>();
+        } else if (!CUBE_ALIGNED_NK && nn != kTileN) {
+            ZeroL1(b1, kTileN * kTileK);
+            AscendC::PipeBarrier<PIPE_MTE2>();
+        }
         AscendC::DataCopy(a1, aGM_[m0 * lda_ + k0],
             AscendC::Nd2NzParams{1, mm, static_cast<uint16_t>(k1), 0, static_cast<uint16_t>(lda_),
                 static_cast<uint16_t>(mm), 1, 0});
@@ -165,7 +184,7 @@ private:
             SplitA(mm);
             AscendC::LocalTensor<float> a2 = queueA2_.DeQue<float>();
             AscendC::LocalTensor<float> b1 = queueB1_.DeQue<float>();
-            for (uint32_t nb = 0; nb < nn / kFractalMn; ++nb) {
+            for (uint32_t nb = 0; nb < CeilDiv(nn, kFractalMn); ++nb) {
                 SplitB(b1, nb);
                 AscendC::LocalTensor<float> b2 = queueB2_.DeQue<float>();
                 AscendC::MmadParams mmad{mm, kFractalMn, static_cast<uint16_t>(kTileK / CUBE_MMAD_K_DIV),

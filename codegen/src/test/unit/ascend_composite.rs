@@ -106,11 +106,13 @@ fn matmul_silu_claims_two_strict_physical_children() {
 }
 
 #[test_case::test_case(17, 16, 8, 2; "full and partial cube tiles")]
+#[test_case::test_case(32, 47, 16, 6; "partial n fractal")]
+#[test_case::test_case(32, 48, 7, 6; "partial k tile")]
+#[test_case::test_case(17, 47, 7, 6; "combined logical tails")]
 #[test_case::test_case(2750, 32, 16, 344; "default ffn row count")]
-fn m_tail_composition_keeps_a_logical_sized_temporary(m: i64, n: i64, k: i64, blocks: i64) {
+fn tail_composition_keeps_a_logical_sized_temporary(m: i64, n: i64, k: i64, blocks: i64) {
     let claimed = claim(&fused_gemm_silu(m, n, k));
-    let finalized =
-        renderer().finalize_execution(post(claimed.sink), claimed.pending).expect("finalize M-tail sequence");
+    let finalized = renderer().finalize_execution(post(claimed.sink), claimed.pending).expect("finalize tail sequence");
     let PhysicalExecution::Sequence(sequence) = finalized else { panic!("expected a physical sequence") };
     assert_eq!(sequence.steps.len(), 2);
     assert_eq!(sequence.temporaries[0].elements, (m * n) as usize);
@@ -140,9 +142,7 @@ fn selected_tiles_compose_with_logical_sized_temporaries(m: u32, n: u32, blocks:
 
 #[test]
 fn non_eligible_regions_do_not_partially_claim() {
-    for sink in [fused_gemm_silu(32, 47, 16), fused_gemm_silu(32, 48, 7)] {
-        assert!(renderer().plan_kernel(&sink).expect("planning").is_none());
-    }
+    assert!(renderer().plan_kernel(&fused_gemm_silu(32, 48, 0)).expect("planning").is_none());
     let sink = fused_gemm_silu(32, 48, 16);
     let no_vector = AscendRenderer::new().with_vector(false).with_cube(true);
     assert!(no_vector.plan_kernel(&sink).expect("planning").is_none());

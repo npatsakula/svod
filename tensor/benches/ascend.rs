@@ -1,7 +1,7 @@
 //! Ascend 910B prepared-plan benchmarks for f32 elementwise regions and matmul.
 //!
 //! `SVOD_ASCEND_VECTOR=0` selects the scalar addition baseline.
-//! `SVOD_ASCEND_CUBE=1` opts eligible aligned f32 GEMMs into the AIC Cube
+//! `SVOD_ASCEND_CUBE=1` opts eligible static f32 GEMMs into the AIC Cube
 //! planner; the default is the generic matmul baseline. Production validation
 //! also requires the matching `SVOD_ASCEND_DRIVER_VERSION` snapshot. Each case's
 //! header prints the plan identity embedded in the generated source.
@@ -535,13 +535,13 @@ fn cube_tile() -> Option<svod_codegen::ascend::cube::CubeTile> {
 
 fn cube_shape_eligible(m: usize, n: usize, k: usize) -> bool {
     let Some(tile) = cube_tile() else {
-        return m > 1 && n % 16 == 0 && (k == 1 || k % 8 == 0);
+        return m > 1 && n > 1 && k > 0;
     };
     m > 1
-        && n % tile.n as usize == 0
-        && (k == 1 || k % tile.k as usize == 0)
-        && !(tile.k > 8 && k != 1 && m % tile.m as usize == 1)
-        && !(tile.k == 32 && k == 1)
+        && n > 1
+        && k > 0
+        && (tile.k <= 8 || n % tile.n as usize == 0 && k > 1 && k % tile.k as usize == 0)
+        && !(tile.k > 8 && m % tile.m as usize == 1)
 }
 
 /// Prepare the plan, validate both replays, and print the one-time costs.
@@ -745,7 +745,7 @@ fn bench_ascend(c: &mut Criterion) {
         eprintln!("ascend bench: skipped, SVOD_DEVICE does not select ASCEND");
         return;
     }
-    let tile = cube_tile().map_or_else(|| "automatic-v2".into(), |tile| format!("{}x{}x{}", tile.m, tile.n, tile.k));
+    let tile = cube_tile().map_or_else(|| "automatic-v3".into(), |tile| format!("{}x{}x{}", tile.m, tile.n, tile.k));
     eprintln!("ascend bench: {}; SVOD_ASCEND_CUBE enabled={}, tile={tile}", vector_mode(), cube_enabled());
     let config = PrepareConfig::from_env();
     // 1Ki elements (4 KiB) is dispatch-bound; 1Mi (4 MiB) is one Ascend staging

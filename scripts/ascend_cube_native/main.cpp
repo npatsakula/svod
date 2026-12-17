@@ -9,9 +9,10 @@
 // sentinel-filled output, replays them under stress against the first native
 // result, writes the raw f32/f32 outputs for numeric analysis, and times replay
 // (launch + stream sync, no copy), enqueue-only, and every copy separately.
-// K is padded on the host to CUBE_TILE_K with zeros; the padding work and the
-// padded byte counts are reported, not hidden. M tails use each tile's valid
-// row count directly; neither the logical shape nor the GM allocation is padded.
+// By default GM has exactly the logical M/N/K extents and device-local padding
+// is exercised. --host-pad-k retains the old host-zero-padded comparison mode.
+// M/N tails use each tile's valid extents directly; neither the logical shape
+// nor the GM output allocation is padded.
 
 #include <acl/acl.h>
 
@@ -84,6 +85,7 @@ struct Options {
     int warmup = 5;
     int iters = 50;
     int stress = 20;
+    bool hostPadK = false;
 };
 
 struct Stats {
@@ -191,7 +193,7 @@ void PrintHelp(const char *argv0)
 {
     std::printf(
         "usage: %s [options] [MxNxK ...]\n"
-        "  MxNxK        f32 C[M,N] = A[M,K] @ B[K,N]; M >= 1, N aligned to tile N, K >= 1.\n"
+        "  MxNxK        f32 C[M,N] = A[M,K] @ B[K,N]; positive M/N/K.\n"
         "               Default suite when no shape is given:\n"
         "                 128x128x16 256x256x1 256x256x32 256x512x256 272x400x336 1024x768x512\n"
         "  -b FILE      fatbin (default: <runner dir>/../fatbin/cube_matmul/cube_matmul.o)\n"
@@ -200,6 +202,7 @@ void PrintHelp(const char *argv0)
         "  -w N         warm-up launches before timing (default 5)\n"
         "  -i N         timed iterations per measurement (default 50)\n"
         "  -s N         stress replays per shape (default 20)\n"
+        "  --host-pad-k zero-pad K in GM instead of exercising device-local padding\n"
         "  -h           this help\n",
         argv0);
 }
@@ -222,7 +225,9 @@ bool ParseOptions(int argc, char **argv, Options *options)
             return true;
         };
         std::string text;
-        if (arg == "-b") {
+        if (arg == "--host-pad-k") {
+            options->hostPadK = true;
+        } else if (arg == "-b") {
             if (!value(&options->fatbin)) return false;
         } else if (arg == "-o") {
             if (!value(&options->outDir)) return false;
@@ -417,8 +422,8 @@ struct Buffers {
     void *a = nullptr;
     void *b = nullptr;
     void *c = nullptr;
-    float *aPad = nullptr;
-    float *bPad = nullptr;
+    float *aHost = nullptr;
+    float *bHost = nullptr;
     float *cHost = nullptr;
     size_t aBytes = 0;
     size_t bBytes = 0;
@@ -426,16 +431,16 @@ struct Buffers {
     bool ok = false;
 };
 
-bool Allocate(Buffers *buffers, const Shape &shape, uint32_t paddedK)
+bool Allocate(Buffers *buffers, const Shape &shape, uint32_t launchK)
 {
-    buffers->aBytes = static_cast<size_t>(shape.m) * paddedK * sizeof(float);
-    buffers->bBytes = static_cast<size_t>(paddedK) * shape.n * sizeof(float);
+    buffers->aBytes = static_cast<size_t>(shape.m) * launchK * sizeof(float);
+    buffers->bBytes = static_cast<size_t>(launchK) * shape.n * sizeof(float);
     buffers->cBytes = static_cast<size_t>(shape.m) * shape.n * sizeof(float);
     ACL_CHECK(aclrtMalloc(&buffers->a, buffers->aBytes, ACL_MEM_MALLOC_HUGE_FIRST));
     ACL_CHECK(aclrtMalloc(&buffers->b, buffers->bBytes, ACL_MEM_MALLOC_HUGE_FIRST));
     ACL_CHECK(aclrtMalloc(&buffers->c, buffers->cBytes, ACL_MEM_MALLOC_HUGE_FIRST));
-    ACL_CHECK(aclrtMallocHost(reinterpret_cast<void **>(&buffers->aPad), buffers->aBytes));
-    ACL_CHECK(aclrtMallocHost(reinterpret_cast<void **>(&buffers->bPad), buffers->bBytes));
+    ACL_CHECK(aclrtMallocHost(reinterpret_cast<void **>(&buffers->aHost), buffers->aBytes));
+    ACL_CHECK(aclrtMallocHost(reinterpret_cast<void **>(&buffers->bHost), buffers->bBytes));
     ACL_CHECK(aclrtMallocHost(reinterpret_cast<void **>(&buffers->cHost), buffers->cBytes));
     buffers->ok = true;
     return true;
@@ -446,11 +451,11 @@ void Release(Buffers *buffers)
     if (buffers->cHost != nullptr) {
         (void)aclrtFreeHost(buffers->cHost);
     }
-    if (buffers->bPad != nullptr) {
-        (void)aclrtFreeHost(buffers->bPad);
+    if (buffers->bHost != nullptr) {
+        (void)aclrtFreeHost(buffers->bHost);
     }
-    if (buffers->aPad != nullptr) {
-        (void)aclrtFreeHost(buffers->aPad);
+    if (buffers->aHost != nullptr) {
+        (void)aclrtFreeHost(buffers->aHost);
     }
     if (buffers->c != nullptr) {
         (void)aclrtFree(buffers->c);
@@ -464,18 +469,18 @@ void Release(Buffers *buffers)
     *buffers = Buffers{};
 }
 
-// Zero the padded K region, then copy the logical rows in. This is the
-// layout-conversion cost of the reference; it is reported separately.
-double FillPadded(Buffers *buffers, const Shape &shape, uint32_t paddedK, const Inputs &inputs)
+// Stage the logical rows, zeroing only the optional host-padded K region.
+// Device-local padding is never initialized here.
+double StageInputs(Buffers *buffers, const Shape &shape, uint32_t launchK, const Inputs &inputs)
 {
     const Clock::time_point start = Clock::now();
-    std::memset(buffers->aPad, 0, buffers->aBytes);
-    std::memset(buffers->bPad, 0, buffers->bBytes);
+    std::memset(buffers->aHost, 0, buffers->aBytes);
+    std::memset(buffers->bHost, 0, buffers->bBytes);
     for (uint32_t i = 0; i < shape.m; ++i) {
-        std::memcpy(buffers->aPad + static_cast<size_t>(i) * paddedK, inputs.a.data() + static_cast<size_t>(i) * shape.k,
+        std::memcpy(buffers->aHost + static_cast<size_t>(i) * launchK, inputs.a.data() + static_cast<size_t>(i) * shape.k,
             static_cast<size_t>(shape.k) * sizeof(float));
     }
-    std::memcpy(buffers->bPad, inputs.b.data(), static_cast<size_t>(shape.k) * shape.n * sizeof(float));
+    std::memcpy(buffers->bHost, inputs.b.data(), static_cast<size_t>(shape.k) * shape.n * sizeof(float));
     return Micros(start);
 }
 
@@ -483,15 +488,15 @@ struct Runtime {
     Session *session = nullptr;
     Buffers *buffers = nullptr;
     Shape shape{};
-    uint32_t paddedK = 0;
+    uint32_t launchK = 0;
     uint32_t blocks = 1;
 };
 
 bool Upload(const Runtime &runtime)
 {
-    ACL_CHECK(aclrtMemcpyAsync(runtime.buffers->a, runtime.buffers->aBytes, runtime.buffers->aPad,
+    ACL_CHECK(aclrtMemcpyAsync(runtime.buffers->a, runtime.buffers->aBytes, runtime.buffers->aHost,
         runtime.buffers->aBytes, ACL_MEMCPY_HOST_TO_DEVICE, runtime.session->stream));
-    ACL_CHECK(aclrtMemcpyAsync(runtime.buffers->b, runtime.buffers->bBytes, runtime.buffers->bPad,
+    ACL_CHECK(aclrtMemcpyAsync(runtime.buffers->b, runtime.buffers->bBytes, runtime.buffers->bHost,
         runtime.buffers->bBytes, ACL_MEMCPY_HOST_TO_DEVICE, runtime.session->stream));
     ACL_CHECK(aclrtSynchronizeStream(runtime.session->stream));
     return true;
@@ -514,8 +519,8 @@ bool Launch(const Runtime &runtime)
     void *c = runtime.buffers->c;
     uint64_t m = runtime.shape.m;
     uint64_t n = runtime.shape.n;
-    uint64_t k = runtime.paddedK;
-    uint64_t lda = runtime.paddedK;
+    uint64_t k = runtime.launchK;
+    uint64_t lda = runtime.launchK;
     uint64_t ldb = runtime.shape.n;
     aclrtParamHandle handle = nullptr;
     ACL_CHECK(aclrtKernelArgsAppend(args, &a, sizeof(a), &handle));
@@ -553,13 +558,13 @@ bool LaunchSynced(const Runtime &runtime)
     return true;
 }
 
-std::string Gflops(const Shape &shape, uint32_t paddedK, double micros)
+std::string Gflops(const Shape &shape, uint32_t launchK, double micros)
 {
     const double logical = 2.0 * shape.m * shape.n * shape.k / (micros * 1e3);
-    const double padded = 2.0 * shape.m * shape.n * paddedK / (micros * 1e3);
+    const double launched = 2.0 * shape.m * shape.n * launchK / (micros * 1e3);
     std::ostringstream out;
     out.precision(2);
-    out << logical << " GFLOP/s logical (" << padded << " on the padded K)";
+    out << logical << " GFLOP/s logical (" << launched << " on launch K)";
     return out.str();
 }
 
@@ -573,12 +578,13 @@ bool RunShape(const Runtime &runtime, const Options &options, const std::string 
     const double tolerance = 1e-3 * shape.k * 0.25 + 1e-6;
     const uint64_t logicalBytes =
         (static_cast<uint64_t>(shape.m) * shape.k + static_cast<uint64_t>(shape.k) * shape.n + outputs) * 4;
-    const uint64_t paddedBytes = (runtime.buffers->aBytes + runtime.buffers->bBytes + runtime.buffers->cBytes);
+    const uint64_t launchBytes = (runtime.buffers->aBytes + runtime.buffers->bBytes + runtime.buffers->cBytes);
 
-    std::printf("== %s: K padded %u -> %u, tiles %ux%u, blocks %u, tolerance %.3g\n", tag.c_str(), shape.k,
-        runtime.paddedK, (shape.m + kTileM - 1) / kTileM, (shape.n + kTileN - 1) / kTileN, runtime.blocks, tolerance);
-    std::printf("   GM touched per launch: %llu bytes logical, %llu bytes with the padded operands\n",
-        static_cast<unsigned long long>(logicalBytes), static_cast<unsigned long long>(paddedBytes));
+    std::printf("== %s: launch K %u (host padding %s), tiles %ux%u, blocks %u, tolerance %.3g\n", tag.c_str(),
+        runtime.launchK, options.hostPadK ? "enabled" : "disabled", (shape.m + kTileM - 1) / kTileM,
+        (shape.n + kTileN - 1) / kTileN, runtime.blocks, tolerance);
+    std::printf("   GM touched per launch: %llu bytes logical, %llu bytes with launch-layout operands\n",
+        static_cast<unsigned long long>(logicalBytes), static_cast<unsigned long long>(launchBytes));
 
     Inputs inputs[kInputSets] = {
         { Values(static_cast<size_t>(shape.m) * shape.k, 0.01f), Values(static_cast<size_t>(shape.k) * shape.n, 0.013f) },
@@ -586,13 +592,13 @@ bool RunShape(const Runtime &runtime, const Options &options, const std::string 
     };
     std::vector<float> native[kInputSets];
     Numeric numeric[kInputSets];
-    double padMicros = 0.0;
+    double stagingMicros = 0.0;
     bool ok = true;
     for (uint32_t set = 0; set < kInputSets && ok; ++set) {
         const Clock::time_point refStart = Clock::now();
         const std::vector<double> reference = Reference(shape, inputs[set]);
         const double refMicros = Micros(refStart);
-        padMicros += FillPadded(runtime.buffers, shape, runtime.paddedK, inputs[set]);
+        stagingMicros += StageInputs(runtime.buffers, shape, runtime.launchK, inputs[set]);
         ok = Upload(runtime) && FillSentinel(runtime) && LaunchSynced(runtime) && Readback(runtime);
         if (!ok) {
             break;
@@ -627,7 +633,7 @@ bool RunShape(const Runtime &runtime, const Options &options, const std::string 
     size_t stressFailures = 0;
     for (int i = 0; i < options.stress; ++i) {
         const uint32_t set = static_cast<uint32_t>(i) % kInputSets;
-        FillPadded(runtime.buffers, shape, runtime.paddedK, inputs[set]);
+        StageInputs(runtime.buffers, shape, runtime.launchK, inputs[set]);
         if (!Upload(runtime) || !FillSentinel(runtime) || !LaunchSynced(runtime) || !Readback(runtime)) {
             return false;
         }
@@ -663,22 +669,22 @@ bool RunShape(const Runtime &runtime, const Options &options, const std::string 
         return false;
     }
 
-    std::printf("   host pad (layout conversion, both sets): %.0f us\n", padMicros);
+    std::printf("   host input staging (both sets): %.0f us\n", stagingMicros);
     std::printf("   replay, launch + sync:      %s  ->  %s\n", StatsLine(replay).c_str(),
-        Gflops(shape, runtime.paddedK, replay.median).c_str());
+        Gflops(shape, runtime.launchK, replay.median).c_str());
     std::printf("   enqueue only, no sync:      %s\n", StatsLine(enqueue).c_str());
-    std::printf("   h2d upload (padded inputs): %s  (%llu bytes)\n", StatsLine(upload).c_str(),
+    std::printf("   h2d upload (launch inputs): %s  (%llu bytes)\n", StatsLine(upload).c_str(),
         static_cast<unsigned long long>(runtime.buffers->aBytes + runtime.buffers->bBytes));
     std::printf("   output sentinel fill:       %s  (%llu bytes)\n", StatsLine(fill).c_str(),
         static_cast<unsigned long long>(runtime.buffers->cBytes));
     std::printf("   d2h readback:               %s\n", StatsLine(readback).c_str());
     std::printf("   end to end, upload + fill + launch + readback: %s\n", StatsLine(endToEnd).c_str());
 
-    *csv << tag << ',' << shape.k << ',' << runtime.paddedK << ',' << runtime.blocks << ',' << numeric[0].mismatches
+    *csv << tag << ',' << shape.k << ',' << runtime.launchK << ',' << runtime.blocks << ',' << numeric[0].mismatches
          << ',' << numeric[1].mismatches << ',' << numeric[0].maxUlp << ',' << numeric[1].maxUlp << ','
          << stressFailures << ',' << replay.min << ',' << replay.median << ',' << replay.mean << ',' << replay.max
          << ',' << upload.median << ',' << fill.median << ',' << readback.median << ',' << endToEnd.median << ','
-         << padMicros << ',' << logicalBytes << ',' << paddedBytes << '\n';
+         << stagingMicros << ',' << logicalBytes << ',' << launchBytes << '\n';
     return true;
 }
 
@@ -695,9 +701,8 @@ int main(int argc, char **argv)
         return 2;
     }
     for (const Shape &shape : options.shapes) {
-        if (shape.m == 0 || shape.n == 0 || shape.k == 0 || shape.n % kTileN != 0) {
-            std::fprintf(stderr, "%s is outside this reference: M >= 1, N must be a positive multiple of tile N=%u, K >= 1\n",
-                Tag(shape).c_str(), kTileN);
+        if (shape.m == 0 || shape.n == 0 || shape.k == 0) {
+            std::fprintf(stderr, "%s is outside this reference: M/N/K must be positive\n", Tag(shape).c_str());
             return 2;
         }
     }
@@ -726,9 +731,9 @@ int main(int argc, char **argv)
         return 1;
     }
     if (csvNew) {
-        csvFile << "shape,k,k_padded,blocks,set0_mismatches,set1_mismatches,set0_max_ulp,set1_max_ulp,stress_"
+        csvFile << "shape,k,k_launch,blocks,set0_mismatches,set1_mismatches,set0_max_ulp,set1_max_ulp,stress_"
                    "failures,replay_min_us,replay_median_us,replay_mean_us,replay_max_us,upload_median_us,fill_"
-                   "median_us,readback_median_us,end_to_end_median_us,host_pad_us,gm_logical_bytes,gm_padded_bytes\n";
+                   "median_us,readback_median_us,end_to_end_median_us,host_staging_us,gm_logical_bytes,gm_launch_bytes\n";
     }
 
     int failures = 0;
@@ -738,7 +743,7 @@ int main(int argc, char **argv)
         runtime.session = &session;
         runtime.buffers = &buffers;
         runtime.shape = shape;
-        runtime.paddedK = ((shape.k + kTileK - 1) / kTileK) * kTileK;
+        runtime.launchK = options.hostPadK ? ((shape.k + kTileK - 1) / kTileK) * kTileK : shape.k;
         const uint32_t tiles = ((shape.m + kTileM - 1) / kTileM) * ((shape.n + kTileN - 1) / kTileN);
         if (tiles == 0 || tiles > 65535) {
             std::fprintf(stderr, "%s needs %u one-tile blocks, outside 1..=65535\n", Tag(shape).c_str(), tiles);
@@ -746,7 +751,7 @@ int main(int argc, char **argv)
             continue;
         }
         runtime.blocks = tiles;
-        if (Allocate(&buffers, shape, runtime.paddedK)) {
+        if (Allocate(&buffers, shape, runtime.launchK)) {
             std::ostringstream row;
             if (RunShape(runtime, options, options.outDir, &row)) {
                 csvFile << row.str() << std::flush;
