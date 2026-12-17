@@ -83,6 +83,9 @@ impl Default for CubeTile {
 }
 
 fn automatic_tile(shape: CubeShape) -> CubeTile {
+    if shape.m == 1 || shape.n == 1 || shape.k == 1 {
+        return CubeTile::BASELINE;
+    }
     if !shape.n.is_multiple_of(CUBE_BLOCK as u32) || shape.k != 1 && !shape.k.is_multiple_of(CUBE_TILE_K as u32) {
         return CubeTile::BASELINE;
     }
@@ -578,7 +581,10 @@ impl CubePlan {
             return Err(Error::AscendPlan { reason: "post passes reintroduced a REDUCE into the Cube kernel".into() });
         }
         for k_range in &self.bindings.k_ranges {
-            if !nodes.iter().any(|node| same_range(node, k_range)) {
+            let Op::Range(ops::Range { end, .. }) = k_range.op() else {
+                return Err(Error::AscendPlan { reason: "Cube K binding is not a RANGE".into() });
+            };
+            if static_extent(end) != Some(1) && !nodes.iter().any(|node| same_range(node, k_range)) {
                 return Err(Error::AscendPlan { reason: "Cube K binding changed or disappeared".into() });
             }
         }
@@ -639,8 +645,8 @@ impl CubePlan {
                     }
                     let ranges = self.affine_ranges();
                     let (expected_a, expected_b, _) = self.expected_addresses();
-                    if affine(&a_index.1, &ranges) != Some(expected_a)
-                        || affine(&b_index.1, &ranges) != Some(expected_b)
+                    if !affine_matches(&a_index.1, &ranges, expected_a)
+                        || !affine_matches(&b_index.1, &ranges, expected_b)
                     {
                         return Err(Error::AscendPlan { reason: "Cube A/B row-major addresses changed".into() });
                     }
@@ -656,7 +662,7 @@ impl CubePlan {
                             .ok_or_else(|| Error::AscendPlan { reason: "Cube output PARAM changed".into() })?;
                     let ranges = self.affine_ranges();
                     let (_, _, expected_c) = self.expected_addresses();
-                    if param_slot(&c) != Some(0) || affine(&output.1, &ranges) != Some(expected_c) {
+                    if param_slot(&c) != Some(0) || !affine_matches(&output.1, &ranges, expected_c) {
                         return Err(Error::AscendPlan {
                             reason: "Cube output slot or row-major address changed".into(),
                         });
@@ -757,7 +763,7 @@ impl CubePlan {
         field(
             &mut out,
             "tile-selection",
-            if self.target.automatic { b"automatic-v3".as_slice() } else { b"explicit".as_slice() },
+            if self.target.automatic { b"automatic-v4".as_slice() } else { b"explicit".as_slice() },
         );
         field(&mut out, "blocks", self.blocks.to_be_bytes());
         field(&mut out, "tail-policy", "valid-mn-extents;zero-l1-k-tail-and-n-tail;aligned-path-unchanged");
@@ -819,7 +825,7 @@ impl CubePlan {
         lines.push(format!("#define CUBE_TILE_M {tile_m}\n#define CUBE_TILE_N {tile_n}\n#define CUBE_TILE_K {tile_k}"));
         lines.push(format!("#define CUBE_ALIGNED_NK {}", u8::from(aligned_nk)));
         lines.push(include_str!("cube_kernel.cpp").into());
-        let selection = if self.target.automatic { "auto-v3" } else { "explicit" };
+        let selection = if self.target.automatic { "auto-v4" } else { "explicit" };
         lines.push(format!(
             "// svod-ascend-plan: cube-v{};engine=aic;blocks={};tile={}x{}x{};layout=nd-nz;sync=single;tail=valid-mn-zero-l1-padding;selection={selection}",
             CUBE_PLAN_SCHEMA_VERSION, self.blocks, tile_m, tile_n, tile_k
@@ -1136,9 +1142,9 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
     let ranges = affine_ranges(&m.range, &n.range, &k_ranges);
     let (expected_a, expected_b, expected_c) =
         expected_addresses(n_extent, k_extent, k_ranges.len(), k_ranges.is_empty());
-    if affine(&a_index.1, &ranges) != Some(expected_a)
-        || affine(&b_index.1, &ranges) != Some(expected_b)
-        || affine(&c_index.1, &ranges) != Some(expected_c)
+    if !affine_matches(&a_index.1, &ranges, expected_a)
+        || !affine_matches(&b_index.1, &ranges, expected_b)
+        || !affine_matches(&c_index.1, &ranges, expected_c)
     {
         return CubePlanDecision::Declined(CubeDecline::UnsupportedLayout("row-major-affine-address"));
     }
@@ -1382,6 +1388,17 @@ fn same_range(actual: &Arc<UOp>, expected: &Arc<UOp>) -> bool {
         ) => axis_id == expected_id && axis_type == expected_type && constant_int(end) == constant_int(expected_end),
         _ => false,
     }
+}
+
+fn affine_matches(node: &Arc<UOp>, ranges: &[&Arc<UOp>], mut expected: Vec<i128>) -> bool {
+    let Some(actual) = affine(node, ranges) else { return false };
+    for (axis, range) in ranges.iter().enumerate() {
+        let Op::Range(ops::Range { end, .. }) = range.op() else { return false };
+        if static_extent(end) == Some(1) && actual[axis] == 0 {
+            expected[axis] = 0;
+        }
+    }
+    actual == expected
 }
 
 fn affine(node: &Arc<UOp>, ranges: &[&Arc<UOp>]) -> Option<Vec<i128>> {

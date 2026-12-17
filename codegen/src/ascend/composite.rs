@@ -133,6 +133,7 @@ impl CompositePlan {
             AxisType::Weak,
             DType::Int32,
         );
+        let flat = if elements == 1 { flat.with_tag(smallvec![svod_ir::uop::canonical::TAG_UNIT_AXIS]) } else { flat };
         let element = |buffer: &Arc<UOp>| UOp::index().buffer(buffer.clone()).indices(vec![flat.clone()]).call().ok();
         let x = UOp::load().index(element(&vector_input)?).call();
         let scale = UOp::const_(DType::Float32, ConstValue::Float(-1.0 / std::f64::consts::LN_2));

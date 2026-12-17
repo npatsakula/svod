@@ -558,7 +558,7 @@ impl svod_device::device::Renderer for AscendRenderer {
             .as_ref()
             .map(|selection| match selection {
                 Some(tile) => format!("explicit-{}x{}x{}", tile.m, tile.n, tile.k),
-                None => "automatic-v3".into(),
+                None => "automatic-v4".into(),
             })
             .unwrap_or_else(|_| "invalid".into());
         Some(format!("ascend-{engine}-v{};tile-selection={tile}", cube::CUBE_PLAN_SCHEMA_VERSION))

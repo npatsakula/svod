@@ -304,7 +304,6 @@ fn matmul_case([m, n, k]: [usize; 3]) -> Case {
         build: |inputs| inputs[0].matmul(&inputs[1]),
         expected: Arc::new(reference),
         scale: Arc::new(move |_| k as f64 * 0.25),
-        // Unit-M graphs need not retain a direct 2-D GEMM after rangeification.
         cube_eligible: cube_shape_eligible(m, n, k),
     }
     .realized()
@@ -535,10 +534,10 @@ fn cube_tile() -> Option<svod_codegen::ascend::cube::CubeTile> {
 
 fn cube_shape_eligible(m: usize, n: usize, k: usize) -> bool {
     let Some(tile) = cube_tile() else {
-        return m > 1 && n > 1 && k > 0;
+        return m > 0 && n > 0 && k > 0;
     };
-    m > 1
-        && n > 1
+    m > 0
+        && n > 0
         && k > 0
         && (tile.k <= 8 || n % tile.n as usize == 0 && k > 1 && k % tile.k as usize == 0)
         && !(tile.k > 8 && m % tile.m as usize == 1)
@@ -593,6 +592,14 @@ fn prepare<'a>(case: &'a Case, config: &PrepareConfig) -> Prepared<'a> {
 
     let physical_children =
         plan.kernels().map(|kernel| kernel.sequence.as_ref().map_or(1, |sequence| sequence.steps.len())).sum::<usize>();
+    if case.op == "matmul_silu" && case.label.starts_with("fused/") && case.cube_eligible {
+        assert_eq!(plan.kernels().count(), 1, "fused matmul->SiLU must remain one logical kernel");
+        assert_eq!(physical_children, 2, "fused matmul->SiLU must contain Cube and Vector children");
+        for sequence in plan.kernels().filter_map(|kernel| kernel.sequence.as_ref()) {
+            assert_eq!(sequence.temporaries.len(), 1);
+            assert_eq!(sequence.temporaries[0].elements, case.output_numel, "composite temporary must be exactly M*N");
+        }
+    }
     let temporary_traffic = plan
         .kernels()
         .filter_map(|kernel| kernel.sequence.as_ref())
@@ -745,7 +752,7 @@ fn bench_ascend(c: &mut Criterion) {
         eprintln!("ascend bench: skipped, SVOD_DEVICE does not select ASCEND");
         return;
     }
-    let tile = cube_tile().map_or_else(|| "automatic-v3".into(), |tile| format!("{}x{}x{}", tile.m, tile.n, tile.k));
+    let tile = cube_tile().map_or_else(|| "automatic-v4".into(), |tile| format!("{}x{}x{}", tile.m, tile.n, tile.k));
     eprintln!("ascend bench: {}; SVOD_ASCEND_CUBE enabled={}, tile={tile}", vector_mode(), cube_enabled());
     let config = PrepareConfig::from_env();
     // 1Ki elements (4 KiB) is dispatch-bound; 1Mi (4 MiB) is one Ascend staging

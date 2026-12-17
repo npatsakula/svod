@@ -468,11 +468,208 @@ fn fused_matmul_kernel_ast(
     let a = producer(Tensor::empty(a_shape, in_dtype.clone()));
     let b = Tensor::empty(b_shape, in_dtype);
     let c = a.matmul_with().other(&b).dtype(out).call().expect("tensor matmul");
-    let rangeified = svod_schedule::rangeify_with_map(UOp::sink(vec![c.uop().contiguous()])).expect("rangeify matmul");
+    production_kernel_ast(c)
+}
+
+fn production_kernel_ast(output: Tensor) -> Arc<UOp> {
+    let rangeified = svod_schedule::rangeify_with_map(UOp::sink(vec![output.uop().contiguous()]))
+        .expect("rangeify production graph");
     let (kernel_graph, _) = svod_schedule::try_get_kernel_graph(rangeified.sink).expect("split kernels");
     let pre = crate::schedule::create_pre_schedule(kernel_graph).expect("prepare tensor schedule");
-    assert_eq!(pre.items.len(), 1, "matmul must remain one tensor kernel");
+    assert_eq!(pre.items.len(), 1, "production graph must remain one tensor kernel");
     pre.items[0].ast.clone()
+}
+
+#[test_case(1, 1, 1; "scalar outer product")]
+#[test_case(1, 16, 8; "unit M")]
+#[test_case(16, 1, 8; "unit N")]
+#[test_case(1, 47, 7; "unit M with N and K tails")]
+#[test_case(17, 1, 9; "unit N with M and K tails")]
+#[test_case(17, 16, 1; "outer product")]
+#[test_case(17, 47, 7; "ordinary tails")]
+fn production_unit_output_axes_retain_shared_matmul_semantics(m: usize, n: usize, k: usize) {
+    let ast = matmul_kernel_ast(&[m, k], &[k, n], DType::Float32, DType::Float32);
+    let analysis = svod_schedule::optimizer::matmul::analyze_matmul(&ast);
+    assert_eq!(analysis.candidates.len(), 1, "{:?}\n{}", analysis.declines, ast.tree());
+    let spec = &analysis.candidates[0].spec;
+    let extent =
+        |binding: &svod_schedule::optimizer::matmul::AxisBinding| binding.end.vmax().try_int().unwrap() as usize;
+    assert_eq!(spec.axes.m.iter().map(&extent).collect::<Vec<_>>(), [m]);
+    assert_eq!(spec.axes.n.iter().map(&extent).collect::<Vec<_>>(), [n]);
+    assert_eq!(spec.axes.k.iter().map(extent).collect::<Vec<_>>(), [k]);
+    assert_eq!(spec.output.dims.len(), 2);
+    if m == 1 || n == 1 || k == 1 {
+        assert!(spec.axis_choices.is_empty(), "existing tensor-core trials must not acquire unit axes");
+    }
+
+    let ast = svod_schedule::optimizer::apply_pre_optimization(ast).expect("pre-optimize production matmul");
+    let mut scheduler = svod_schedule::Scheduler::new(ast, svod_schedule::OptimizerRenderer::ascend_910b());
+    scheduler.convert_loop_to_global().expect("convert production output loops");
+    let ast = scheduler.ast().clone();
+    let target = svod_codegen::ascend::cube::CubeTarget::ascend_910b3().with_automatic_tile();
+    let svod_codegen::ascend::cube::CubePlanDecision::Claimed(claim) =
+        svod_codegen::ascend::cube::plan_kernel_detailed(&ast, &target)
+    else {
+        panic!(
+            "production {m}x{n}x{k} did not claim Cube: {:?}\n{}",
+            svod_codegen::ascend::cube::plan_kernel_detailed(&ast, &target),
+            ast.tree()
+        );
+    };
+    assert_eq!(claim.pending.shape(), svod_codegen::ascend::cube::CubeShape { m: m as u32, n: n as u32, k: k as u32 });
+    if m == 1 || n == 1 || k == 1 {
+        assert_eq!(claim.pending.tile(), svod_codegen::ascend::cube::CubeTile::BASELINE);
+    }
+    claim.pending.validate_post(&claim.sink).expect("production unit-axis post validation");
+}
+
+#[test]
+fn unit_axis_provenance_does_not_claim_reductions_or_squeezed_elementwise() {
+    let a = Tensor::empty(&[1, 8], DType::Float32);
+    let b = Tensor::empty(&[1, 8], DType::Float32);
+    let scalar = a.sum(1).unwrap();
+    let product_reduction = a.try_mul(&b).unwrap().sum(1).unwrap();
+    let squeezed = a.try_add(&b).unwrap().try_reshape([8]).unwrap();
+    for output in [scalar, product_reduction, squeezed] {
+        let ast = production_kernel_ast(output);
+        let analysis = svod_schedule::optimizer::matmul::analyze_matmul(&ast);
+        assert!(analysis.candidates.is_empty(), "non-matmul was claimed: {}", ast.tree());
+    }
+}
+
+#[test]
+fn unit_axis_provenance_is_released_for_generic_optimization() {
+    let vector = Tensor::empty(&[8], DType::Float32);
+    let matrix = Tensor::empty(&[8, 16], DType::Float32);
+    let outputs = [
+        vector.matmul(&matrix).unwrap(),
+        vector.sum(0).unwrap(),
+        vector.try_add(&vector).unwrap().try_reshape([1, 8]).unwrap().try_reshape([8]).unwrap(),
+    ];
+    let config = OptimizerConfig::builder().strategy(OptStrategy::None).build();
+    let renderer =
+        svod_schedule::OptimizerRenderer::cpu().with_rewrite_capabilities(svod_ir::RendererOps::all(), None, None);
+    for output in outputs {
+        let ast = production_kernel_ast(output);
+        let optimized =
+            svod_schedule::optimize_kernel_with_config(ast, &renderer, &config).expect("generic unit-axis release");
+        assert!(
+            optimized.toposort().iter().all(|node| {
+                node.tag().as_ref().is_none_or(|tags| !tags.contains(&svod_ir::uop::canonical::TAG_UNIT_AXIS))
+            }),
+            "temporary unit-axis provenance escaped into generic lowering"
+        );
+    }
+}
+
+fn copy_plan_f32_output(plan: &svod_runtime::ExecutionPlan, elements: usize) -> Vec<f32> {
+    let mut output = vec![0.0f32; elements];
+    let bytes = unsafe {
+        std::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<u8>(), elements * std::mem::size_of::<f32>())
+    };
+    plan.output_buffer().unwrap().copyout_prefix(bytes).unwrap();
+    output
+}
+
+fn validate_rank_one_cube(a: Tensor, b: Tensor, m: usize, n: usize, k: usize, config: &PrepareConfig) {
+    a.realize().unwrap();
+    b.realize().unwrap();
+    let original = [
+        (0..m * k).map(|i| ((i * 3 % 11) as f32 - 5.0) * 0.125).collect::<Vec<f32>>(),
+        (0..k * n).map(|i| ((i * 5 % 13) as f32 - 6.0) * 0.0625).collect::<Vec<f32>>(),
+    ];
+    let changed = [
+        (0..m * k).map(|i| ((i * 7 % 17) as f32 - 8.0) * 0.03125).collect::<Vec<f32>>(),
+        (0..k * n).map(|i| ((i * 2 % 19) as f32 - 9.0) * 0.125).collect::<Vec<f32>>(),
+    ];
+    let output = a.matmul(&b).unwrap();
+    let ast = production_kernel_ast(output.clone());
+    let analysis = svod_schedule::optimizer::matmul::analyze_matmul(&ast);
+    assert_eq!(analysis.candidates.len(), 1, "rank-1 {m}x{n}x{k} analysis: {:?}", analysis.declines);
+    let ast = svod_schedule::optimizer::apply_pre_optimization(ast).unwrap();
+    let target = svod_codegen::ascend::cube::CubeTarget::ascend_910b3().with_automatic_tile();
+    assert!(
+        matches!(
+            svod_codegen::ascend::cube::plan_kernel_detailed(&ast, &target),
+            svod_codegen::ascend::cube::CubePlanDecision::Claimed(_)
+        ),
+        "rank-1 {m}x{n}x{k} direct plan: {:?}\n{}",
+        svod_codegen::ascend::cube::plan_kernel_detailed(&ast, &target),
+        ast.tree()
+    );
+    let mut plan = output.prepare_with(config).unwrap();
+    assert_eq!(plan.kernels().count(), 1);
+    assert!(
+        plan.kernels().all(|kernel| kernel.code.contains("__cube__")),
+        "rank-1 {m}x{n}x{k} must select Cube: {}",
+        plan.kernels().map(|kernel| kernel.code.as_str()).collect::<Vec<_>>().join("\n")
+    );
+    let inputs = [&a, &b].map(|input| {
+        let id = input.buffer().unwrap().id();
+        plan.buffers().iter().position(|buffer| buffer.id() == id).unwrap()
+    });
+    let mut stable = [Vec::new(), Vec::new()];
+    for iteration in 0..22 {
+        let set = iteration % 2;
+        let data = if set == 0 { &original } else { &changed };
+        for (&index, values) in inputs.iter().zip(data) {
+            let bytes = unsafe {
+                std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), values.len() * std::mem::size_of::<f32>())
+            };
+            plan.buffer_at_mut(index).unwrap().copyin_at(0, bytes).unwrap();
+        }
+        let output = plan.output_buffer_idx().unwrap();
+        plan.buffer_at_mut(output).unwrap().copyin_at(0, &vec![0xcdu8; m * n * 4]).unwrap();
+        plan.execute().unwrap();
+        plan.output_buffer().unwrap().synchronize().unwrap();
+        let got = copy_plan_f32_output(&plan, m * n);
+        assert!(!got.iter().any(|value| value.to_bits() == 0xcdcd_cdcd));
+        let mut expected = vec![0.0f64; m * n];
+        for row in 0..m {
+            for col in 0..n {
+                for reduction in 0..k {
+                    expected[row * n + col] +=
+                        data[0][row * k + reduction] as f64 * data[1][reduction * n + col] as f64;
+                }
+            }
+        }
+        for (index, (&got, want)) in got.iter().zip(&expected).enumerate() {
+            assert!((got as f64 - want).abs() <= 1e-5, "rank-1 output {index}: got {got}, want {want}");
+        }
+        if iteration < 2 {
+            stable[set] = got;
+        } else {
+            assert!(got.iter().zip(&stable[set]).all(|(got, stable)| got.to_bits() == stable.to_bits()));
+        }
+    }
+}
+
+#[test]
+fn rank_one_matmuls_use_validated_cube_plans_on_ascend() {
+    let enabled =
+        std::env::var("SVOD_ASCEND_CUBE").is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+    if !enabled || !matches!(svod_dtype::default_device::default_device(), DeviceSpec::Ascend { .. }) {
+        eprintln!("skipped: requires ASCEND with SVOD_ASCEND_CUBE=1");
+        return;
+    }
+    let config = PrepareConfig::from_env();
+    validate_rank_one_cube(
+        Tensor::from_slice((0..8).map(|i| i as f32).collect::<Vec<_>>()),
+        Tensor::from_slice((0..8 * 16).map(|i| i as f32).collect::<Vec<_>>()).try_reshape([8, 16]).unwrap(),
+        1,
+        16,
+        8,
+        &config,
+    );
+    validate_rank_one_cube(
+        Tensor::from_slice((0..16 * 8).map(|i| i as f32).collect::<Vec<_>>()).try_reshape([16, 8]).unwrap(),
+        Tensor::from_slice((0..8).map(|i| i as f32).collect::<Vec<_>>()),
+        16,
+        1,
+        8,
+        &config,
+    );
+    validate_rank_one_cube(Tensor::from_slice([1.0f32]), Tensor::from_slice([2.0f32]), 1, 1, 1, &config);
 }
 
 /// `decompose_with` carries the renderer's dtype decompositor — FP8 emulation

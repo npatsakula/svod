@@ -242,13 +242,16 @@ fn selected_tiles_reject_unvalidated_geometry_and_unproven_n_k_tails() {
     assert_eq!("64x32x8".parse::<CubeTile>().unwrap(), CubeTile { m: 64, n: 32, k: 8 });
 }
 
+#[test_case::test_case(1, 1, 1, 16, 16, 8, 1; "scalar unit baseline")]
+#[test_case::test_case(1, 64, 32, 16, 16, 8, 4; "unit m avoids larger k")]
+#[test_case::test_case(65, 1, 32, 16, 16, 8, 5; "unit n with m tail")]
 #[test_case::test_case(16, 16, 1, 16, 16, 8, 1; "tiny baseline")]
 #[test_case::test_case(32, 48, 16, 16, 16, 8, 6; "rectangular baseline")]
 #[test_case::test_case(32, 47, 16, 16, 16, 8, 6; "n tail baseline")]
 #[test_case::test_case(32, 48, 7, 16, 16, 8, 6; "k tail baseline")]
 #[test_case::test_case(17, 47, 7, 16, 16, 8, 6; "combined tails baseline")]
 #[test_case::test_case(64, 32, 16, 32, 32, 8, 2; "small n32")]
-#[test_case::test_case(64, 64, 1, 32, 64, 8, 2; "tiny k wide")]
+#[test_case::test_case(64, 64, 1, 16, 16, 8, 16; "tiny k uses the conservative baseline")]
 #[test_case::test_case(64, 64, 8, 32, 64, 8, 2; "short k wide")]
 #[test_case::test_case(64, 64, 64, 64, 64, 32, 1; "small square k32")]
 #[test_case::test_case(128, 128, 128, 64, 64, 32, 4; "small medium square k32")]
@@ -282,7 +285,7 @@ fn automatic_policy_selects_the_measured_geometry(
     claim.pending.validate_post(&claim.sink).expect("automatic selected geometry");
     let code = claim.pending.emit_source(&claim.sink, "automatic_tile").unwrap();
     assert!(code.contains(&format!("tile={tile_m}x{tile_n}x{tile_k}")));
-    assert!(code.contains("selection=auto-v3"));
+    assert!(code.contains("selection=auto-v4"));
 }
 
 #[test]
@@ -759,11 +762,11 @@ fn scheduler_planner_identity_tracks_the_tile_selection_contract() {
     use svod_device::device::Renderer as _;
 
     let cube = crate::ascend::AscendRenderer::new().with_vector(false).with_cube(true).with_automatic_cube_tile();
-    assert_eq!(cube.physical_planner_identity().as_deref(), Some("ascend-cube-v6;tile-selection=automatic-v3"));
+    assert_eq!(cube.physical_planner_identity().as_deref(), Some("ascend-cube-v6;tile-selection=automatic-v4"));
     let composite = crate::ascend::AscendRenderer::new().with_vector(true).with_cube(true).with_automatic_cube_tile();
     assert_eq!(
         composite.physical_planner_identity().as_deref(),
-        Some("ascend-cube-vector-sequence-v6;tile-selection=automatic-v3")
+        Some("ascend-cube-vector-sequence-v6;tile-selection=automatic-v4")
     );
     let larger = crate::ascend::AscendRenderer::new().with_vector(false).with_cube(true).with_cube_tile(CubeTile {
         m: 64,
