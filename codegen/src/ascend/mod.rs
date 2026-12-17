@@ -13,7 +13,7 @@
 //! so it is the fallback for everything the planner cannot prove.
 //!
 //! [`cube`] is the separate pre-post physical planner for one restricted
-//! f32/f16/bf16 GEMM with f32 accumulation. Its claimed SINK and `PhysicalProgramPlan` are finalized only after
+//! f32/f16/bf16 GEMM with f32 accumulation, canonical batching and owned output slices. Its claimed SINK and `PhysicalProgramPlan` are finalized only after
 //! the ordinary post pipeline has run; legacy scalar/vector rendering does not
 //! discover Cube launch geometry.
 

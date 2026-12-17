@@ -1,8 +1,9 @@
 //! Restricted f32/f16/bf16 Cube planning and Ascend C emission for Atlas A2.
 //!
-//! The supported computation is one static, row-major `C[M,N] = A[M,K] * B[K,N]`
-//! with Zero initialization and explicitly validated logical/physical extent
-//! and padding restrictions. Planning is pure: an
+//! The supported computation is a static, row-major `C[batch,M,N] = A[batch,M,K]
+//! * B[batch,K,N]` with canonical broadcast and explicitly owned M/N output
+//! regions. Zero initialization, logical/physical extents, affine strides and
+//! padding are validated before claim. Planning is pure: an
 //! unsupported graph is returned unchanged to the ordinary optimizer. A claim
 //! carries the intermediate SINK and the physical choices through post passes;
 //! [`CubePlan::validate_post`] must succeed before launch or source emission.
@@ -23,7 +24,7 @@ use svod_schedule::optimizer::matmul::{
 
 use crate::{Error, Result};
 
-pub const CUBE_PLAN_SCHEMA_VERSION: u32 = 7;
+pub const CUBE_PLAN_SCHEMA_VERSION: u32 = 8;
 pub const CUBE_BLOCK: usize = 16;
 pub const CUBE_TILE_K: usize = 8;
 pub const CUBE_F32_C0: usize = 8;
@@ -43,6 +44,32 @@ pub struct CubeShape {
     pub m: u32,
     pub n: u32,
     pub k: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CubeAddressing {
+    pub batch_extents: Vec<u32>,
+    pub a_batch_strides: Vec<u64>,
+    pub b_batch_strides: Vec<u64>,
+    pub c_batch_strides: Vec<u64>,
+    pub lda: u32,
+    pub ldb: u32,
+    pub ldc: u32,
+    pub m_origin: u32,
+    pub n_origin: u32,
+    pub parent_m: u32,
+    pub parent_n: u32,
+}
+
+impl CubeAddressing {
+    fn batches(&self) -> Result<u32> {
+        self.batch_extents.iter().try_fold(1u32, |product, extent| {
+            product
+                .checked_mul(*extent)
+                .filter(|product| *product > 0)
+                .ok_or_else(|| Error::AscendPlan { reason: "Cube batch extent product overflows or is empty".into() })
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -367,7 +394,7 @@ pub enum CubeTailPolicy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CubeBlockMapping {
-    OneBlockPerOutputTileNFastest,
+    BatchThenOutputTileNFastest,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -384,7 +411,7 @@ pub enum CubeDecline {
     UnexpectedGraph,
     UnsupportedDtype(DType),
     PostAdd,
-    BatchedOrSplitAxes,
+    SplitOutputAxes,
     DynamicDimension,
     EmptyDimension,
     Tail,
@@ -432,6 +459,7 @@ struct CubeBindings {
     b: Arc<UOp>,
     mul: Arc<UOp>,
     output_index: Arc<UOp>,
+    batch_ranges: Vec<Arc<UOp>>,
     m_range: Arc<UOp>,
     n_range: Arc<UOp>,
     k_ranges: Vec<Arc<UOp>>,
@@ -441,6 +469,7 @@ struct CubeBindings {
 pub struct CubePlan {
     pub(crate) target: CubeTarget,
     pub(crate) shape: CubeShape,
+    pub(crate) addressing: CubeAddressing,
     pub(crate) tile: CubeTile,
     pub(crate) dtypes: CubeDtypes,
     pub(crate) blocks: u32,
@@ -467,6 +496,10 @@ impl CubePlan {
 
     pub fn shape(&self) -> CubeShape {
         self.shape
+    }
+
+    pub fn addressing(&self) -> &CubeAddressing {
+        &self.addressing
     }
 
     pub fn tile(&self) -> CubeTile {
@@ -547,19 +580,25 @@ impl CubePlan {
                 reason: "Cube logical extents or validated tail/padding policy changed".into(),
             });
         }
-        let [expected_blocks, n_tiles] = output_tiles(self.shape, self.tile)?;
+        let batches = self.addressing.batches()?;
+        let [tiles_per_batch, n_tiles] = output_tiles(self.shape, self.tile)?;
+        let expected_blocks =
+            tiles_per_batch.checked_mul(batches).filter(|blocks| *blocks > 0 && *blocks <= MAX_AIC_BLOCKS).ok_or_else(
+                || Error::AscendPlan { reason: "Cube batched output tile count exceeds the AIC launch limit".into() },
+            )?;
         let m_tiles = self.shape.m.div_ceil(self.tile.m);
         let valid_m = self.shape.m - (m_tiles - 1) * self.tile.m;
         let valid_n = self.shape.n - (n_tiles - 1) * self.tile.n;
         if !(1..=self.tile.m).contains(&valid_m)
             || !(1..=self.tile.n).contains(&valid_n)
-            || expected_blocks / n_tiles != m_tiles
+            || tiles_per_batch / n_tiles != m_tiles
         {
             return Err(Error::AscendPlan { reason: "Cube M/N-tail launch geometry changed".into() });
         }
         if self.blocks != expected_blocks || self.blocks == 0 || self.blocks > MAX_AIC_BLOCKS {
-            return Err(Error::AscendPlan { reason: "AIC blocks do not equal the output tile count".into() });
+            return Err(Error::AscendPlan { reason: "AIC blocks do not equal the batched output tile count".into() });
         }
+        validate_addressing(&self.addressing, self.shape)?;
         let input_bytes = self.dtypes.input.bytes();
         let a_bytes = self.tile.m as usize * self.tile.k as usize * input_bytes;
         let b_bytes = self.tile.n as usize * self.tile.k as usize * input_bytes;
@@ -593,7 +632,7 @@ impl CubePlan {
         {
             return Err(Error::AscendPlan { reason: "Cube synchronization order changed".into() });
         }
-        if self.block_mapping != CubeBlockMapping::OneBlockPerOutputTileNFastest
+        if self.block_mapping != CubeBlockMapping::BatchThenOutputTileNFastest
             || self.k_order != CubeKOrder::AscendingFromZero
             || self.numeric != numeric_policy(&self.dtypes)
         {
@@ -634,16 +673,16 @@ impl CubePlan {
     }
 
     fn affine_ranges(&self) -> Vec<&Arc<UOp>> {
-        affine_ranges(&self.bindings.m_range, &self.bindings.n_range, &self.bindings.k_ranges)
+        affine_ranges(
+            &self.bindings.batch_ranges,
+            &self.bindings.m_range,
+            &self.bindings.n_range,
+            &self.bindings.k_ranges,
+        )
     }
 
     fn expected_addresses(&self) -> (Vec<i128>, Vec<i128>, Vec<i128>) {
-        expected_addresses(
-            self.shape.n.into(),
-            self.shape.k.into(),
-            self.bindings.k_ranges.len(),
-            self.bindings.k_ranges.is_empty(),
-        )
+        expected_addresses(&self.addressing, self.bindings.k_ranges.len(), self.bindings.k_ranges.is_empty())
     }
 
     /// Validate the post-pass invariants of the ordered physical region.
@@ -707,13 +746,13 @@ impl CubePlan {
                         .ok_or_else(|| Error::AscendPlan { reason: "Cube B LOAD changed".into() })?;
                     let a = whole_param(
                         &a_index.0,
-                        Some(u64::from(self.shape.m) * u64::from(self.shape.k)),
+                        buffer_elements(&self.addressing, CubeOperand::A),
                         self.dtypes.input.clone(),
                     )
                     .ok_or_else(|| Error::AscendPlan { reason: "Cube A PARAM changed".into() })?;
                     let b = whole_param(
                         &b_index.0,
-                        Some(u64::from(self.shape.k) * u64::from(self.shape.n)),
+                        buffer_elements(&self.addressing, CubeOperand::B),
                         self.dtypes.input.clone(),
                     )
                     .ok_or_else(|| Error::AscendPlan { reason: "Cube B PARAM changed".into() })?;
@@ -736,7 +775,7 @@ impl CubePlan {
                         .ok_or_else(|| Error::AscendPlan { reason: "Cube output INDEX changed".into() })?;
                     let c = whole_param(
                         &output.0,
-                        Some(u64::from(self.shape.m) * u64::from(self.shape.n)),
+                        buffer_elements(&self.addressing, CubeOperand::C),
                         self.dtypes.output.clone(),
                     )
                     .ok_or_else(|| Error::AscendPlan { reason: "Cube output PARAM changed".into() })?;
@@ -759,7 +798,7 @@ impl CubePlan {
         if ends.is_empty() && self.shape.m == 1 && self.shape.n == 1 && self.dtypes.input != DType::Float32 {
             return self.check_launch_bindings(post);
         }
-        if ends.is_empty() || ends.len() > 2 {
+        if ends.is_empty() || ends.len() > self.bindings.batch_ranges.len() + 2 {
             return Err(Error::AscendPlan { reason: "post passes changed the Cube END structure".into() });
         }
         let mut closed = Vec::new();
@@ -774,7 +813,8 @@ impl CubePlan {
                 _ => return Err(Error::AscendPlan { reason: "Cube END chain changed".into() }),
             }
         }
-        let output_ranges = [&self.bindings.m_range, &self.bindings.n_range];
+        let output_ranges: Vec<_> =
+            self.bindings.batch_ranges.iter().chain([&self.bindings.m_range, &self.bindings.n_range]).collect();
         let full_direct: Vec<_> = output_ranges.iter().map(|range| range_axis(range)).collect();
         let direct: Vec<_> = output_ranges
             .into_iter()
@@ -853,6 +893,7 @@ impl CubePlan {
         field(&mut out, "l0c", (self.target.l0c_bytes as u64).to_be_bytes());
         field(&mut out, "semantic-content", self.original.content_hash.to_be_bytes());
         field(&mut out, "shape", [self.shape.m, self.shape.n, self.shape.k].map(u32::to_be_bytes).concat());
+        encode_addressing(&mut out, &self.addressing);
         field(&mut out, "input-dtype", format!("{:?}", self.dtypes.input));
         field(&mut out, "accumulator-dtype", format!("{:?}", self.dtypes.accumulator));
         field(&mut out, "output-dtype", format!("{:?}", self.dtypes.output));
@@ -923,12 +964,24 @@ impl CubePlan {
         lines.push(format!("#define CUBE_TILE_M {tile_m}\n#define CUBE_TILE_N {tile_n}\n#define CUBE_TILE_K {tile_k}"));
         lines.push(format!("#define CUBE_ALIGNED_NK {}", u8::from(aligned_nk)));
         lines.push(format!("#define CUBE_INPUT_KIND {}", self.dtypes.input_kind()));
+        let emitted_batch_rank = if self.addressing.batches()? == 1 { 0 } else { self.addressing.batch_extents.len() };
+        let general_addressing = emitted_batch_rank != 0
+            || self.addressing.m_origin != 0
+            || self.addressing.n_origin != 0
+            || self.addressing.ldc != self.shape.n;
+        lines.push(format!("#define CUBE_GENERAL_ADDRESSING {}", u8::from(general_addressing)));
+        lines.push(format!("#define CUBE_BATCH_RANK {emitted_batch_rank}"));
+        lines.push(format!("#define CUBE_BATCH_EXTENTS {{{}}}", join_constants(&self.addressing.batch_extents)));
+        lines.push(format!("#define CUBE_A_BATCH_STRIDES {{{}}}", join_constants(&self.addressing.a_batch_strides)));
+        lines.push(format!("#define CUBE_B_BATCH_STRIDES {{{}}}", join_constants(&self.addressing.b_batch_strides)));
+        lines.push(format!("#define CUBE_C_BATCH_STRIDES {{{}}}", join_constants(&self.addressing.c_batch_strides)));
         lines.push(include_str!("cube_kernel.cpp").into());
         let selection = if self.target.automatic { "auto-v5" } else { "explicit" };
         lines.push(format!(
-            "// svod-ascend-plan: cube-v{};engine=aic;blocks={};tile={}x{}x{};input={:?};accumulator={:?};output={:?};fractal-k={};conversion={};layout=nd-nz;sync=single;tail=valid-mn-zero-l1-padding;selection={selection}",
+            "// svod-ascend-plan: cube-v{};engine=aic;blocks={};batches={};tile={}x{}x{};input={:?};accumulator={:?};output={:?};fractal-k={};conversion={};layout=nd-nz;owned={}x{};origin={}x{};ldc={};sync=single;tail=valid-mn-zero-l1-padding;selection={selection}",
             CUBE_PLAN_SCHEMA_VERSION,
             self.blocks,
+            self.addressing.batches()?,
             tile_m,
             tile_n,
             tile_k,
@@ -937,6 +990,11 @@ impl CubePlan {
             self.dtypes.output,
             self.dtypes.c0(),
             self.numeric.output_conversion,
+            self.shape.m,
+            self.shape.n,
+            self.addressing.m_origin,
+            self.addressing.n_origin,
+            self.addressing.ldc,
         ));
         lines.push(format!("extern \"C\" __global__ __cube__ void {kernel_name}({signature}) {{"));
         lines.push("  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);".into());
@@ -951,7 +1009,19 @@ impl CubePlan {
         } else {
             unreachable!("validated Cube dtype")
         };
-        lines.push(format!("  CubeMatmul<{cpp_type}, {cpp_type}> op(M, N, K, K, N);"));
+        if general_addressing {
+            lines.push(format!(
+                "  CubeMatmul<{cpp_type}, {cpp_type}> op(M, N, K, {}, {}, {}, {}, {}, {});",
+                self.addressing.lda,
+                self.addressing.ldb,
+                self.addressing.ldc,
+                self.addressing.m_origin,
+                self.addressing.n_origin,
+                self.addressing.batches()?,
+            ));
+        } else {
+            lines.push(format!("  CubeMatmul<{cpp_type}, {cpp_type}> op(M, N, K, K, N);"));
+        }
         lines.push("  op.Init(data1, data2, data0);".into());
         lines.push("  op.Process();".into());
         lines.push("}".into());
@@ -974,6 +1044,23 @@ impl PhysicalPlan for CubePlan {
             detail: format!("Ascend Cube post validation: {error}"),
         })
     }
+}
+
+fn encode_addressing(out: &mut Vec<u8>, addressing: &CubeAddressing) {
+    field(out, "batch-extents", join_constants(&addressing.batch_extents));
+    field(out, "batch-flattening", "row-major-output-order;n-fastest-within-batch");
+    field(out, "a-batch-strides", join_constants(&addressing.a_batch_strides));
+    field(out, "b-batch-strides", join_constants(&addressing.b_batch_strides));
+    field(out, "c-batch-strides", join_constants(&addressing.c_batch_strides));
+    field(out, "lda-ldb-ldc", [addressing.lda, addressing.ldb, addressing.ldc].map(u32::to_be_bytes).concat());
+    field(out, "mn-origin", [addressing.m_origin, addressing.n_origin].map(u32::to_be_bytes).concat());
+    field(out, "parent-mn", [addressing.parent_m, addressing.parent_n].map(u32::to_be_bytes).concat());
+    field(out, "broadcast-policy", "analyzer-marked-operand-axis;zero-stride-only");
+    field(out, "unit-batch-policy", "product-one-elided-from-device-addressing");
+}
+
+fn join_constants<T: ToString>(values: &[T]) -> String {
+    if values.is_empty() { "1".into() } else { values.iter().map(ToString::to_string).collect::<Vec<_>>().join(",") }
 }
 
 fn encode_layout(out: &mut Vec<u8>, name: &str, layout: CubeLayout) {
@@ -1155,10 +1242,22 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
     if !supported_input {
         return CubePlanDecision::Declined(CubeDecline::UnsupportedDtype(spec.product_dtype.clone()));
     }
-    if !spec.axes.batch.is_empty() || spec.axes.m.len() != 1 || spec.axes.n.len() != 1 {
-        return CubePlanDecision::Declined(CubeDecline::BatchedOrSplitAxes);
+    if spec.axes.m.len() != 1 || spec.axes.n.len() != 1 {
+        return CubePlanDecision::Declined(CubeDecline::SplitOutputAxes);
     }
-    let [OutputAxis::M(m), OutputAxis::N(n)] = spec.output.dims.as_slice() else {
+    if spec.output.dims.len() != spec.axes.batch.len() + 2 {
+        return CubePlanDecision::Declined(CubeDecline::UnsupportedLayout("output-order"));
+    }
+    let output_split = spec.axes.batch.len();
+    for (axis, expected) in spec.output.dims[..output_split].iter().zip(&spec.axes.batch) {
+        let OutputAxis::Batch(axis) = axis else {
+            return CubePlanDecision::Declined(CubeDecline::UnsupportedLayout("output-order"));
+        };
+        if !Arc::ptr_eq(&axis.range, &expected.range) {
+            return CubePlanDecision::Declined(CubeDecline::UnexpectedGraph);
+        }
+    }
+    let [OutputAxis::M(m), OutputAxis::N(n)] = &spec.output.dims[output_split..] else {
         return CubePlanDecision::Declined(CubeDecline::UnsupportedLayout("output-order"));
     };
     if !Arc::ptr_eq(&m.range, &spec.axes.m[0].range) || !Arc::ptr_eq(&n.range, &spec.axes.n[0].range) {
@@ -1176,6 +1275,24 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
             return CubePlanDecision::Declined(CubeDecline::IndexOverflow);
         };
         k_extent = product;
+    }
+    let mut batch_extents = Vec::with_capacity(spec.axes.batch.len());
+    let mut batch_product = 1u32;
+    for binding in &spec.axes.batch {
+        let Some(extent) = static_extent(&binding.end) else {
+            return CubePlanDecision::Declined(CubeDecline::DynamicDimension);
+        };
+        if extent == 0 {
+            return CubePlanDecision::Declined(CubeDecline::EmptyDimension);
+        }
+        let Ok(extent) = u32::try_from(extent) else {
+            return CubePlanDecision::Declined(CubeDecline::IndexOverflow);
+        };
+        let Some(product) = batch_product.checked_mul(extent) else {
+            return CubePlanDecision::Declined(CubeDecline::IndexOverflow);
+        };
+        batch_product = product;
+        batch_extents.push(extent);
     }
     if m_extent == 0 || n_extent == 0 || k_extent == 0 {
         return CubePlanDecision::Declined(CubeDecline::EmptyDimension);
@@ -1209,7 +1326,10 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
     {
         return CubePlanDecision::Declined(CubeDecline::Tail);
     }
-    let Ok([blocks, _]) = output_tiles(shape, target.tile) else {
+    let Ok([tiles_per_batch, _]) = output_tiles(shape, target.tile) else {
+        return CubePlanDecision::Declined(CubeDecline::TooManyBlocks);
+    };
+    let Some(blocks) = tiles_per_batch.checked_mul(batch_product).filter(|blocks| *blocks <= MAX_AIC_BLOCKS) else {
         return CubePlanDecision::Declined(CubeDecline::TooManyBlocks);
     };
     let Op::Sink(ops::Sink { sources, info }) = sink.op() else {
@@ -1220,7 +1340,11 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
         return CubePlanDecision::Declined(CubeDecline::NotSingleStoredGemm);
     };
     let Op::End(ops::End { computation: store, ranges }) = end.op() else { unreachable!("filtered END") };
-    if ranges.len() != 2 || !Arc::ptr_eq(&ranges[0], &m.range) || !Arc::ptr_eq(&ranges[1], &n.range) {
+    if ranges.len() != output_split + 2
+        || !ranges[..output_split].iter().zip(&spec.axes.batch).all(|(range, axis)| Arc::ptr_eq(range, &axis.range))
+        || !Arc::ptr_eq(&ranges[output_split], &m.range)
+        || !Arc::ptr_eq(&ranges[output_split + 1], &n.range)
+    {
         return CubePlanDecision::Declined(CubeDecline::UnsupportedLayout("output-end-ranges"));
     }
     let Op::Store(ops::Store { index: output_index, value, gate: None }) = store.op() else {
@@ -1257,10 +1381,18 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
             (Some(a), Some(b), Some(c)) => (a, b, c),
             _ => return CubePlanDecision::Declined(CubeDecline::UnsupportedLayout("direct-single-index")),
         };
-    let a_buffer = whole_param(&a_index.0, m_extent.checked_mul(k_extent), spec.product_dtype.clone());
-    let b_buffer = whole_param(&b_index.0, k_extent.checked_mul(n_extent), spec.product_dtype.clone());
+    let k_ranges = spec.axes.k.iter().map(|binding| binding.range.clone()).collect::<Vec<_>>();
+    let batch_ranges = spec.axes.batch.iter().map(|binding| binding.range.clone()).collect::<Vec<_>>();
+    let ranges = affine_ranges(&batch_ranges, &m.range, &n.range, &k_ranges);
+    let addressing =
+        match plan_addressing(spec, &batch_extents, &a_index.1, &b_index.1, &c_index.0, &c_index.1, &ranges) {
+            Ok(addressing) => addressing,
+            Err(reason) => return CubePlanDecision::Declined(reason),
+        };
+    let a_buffer = whole_param(&a_index.0, buffer_elements(&addressing, CubeOperand::A), spec.product_dtype.clone());
+    let b_buffer = whole_param(&b_index.0, buffer_elements(&addressing, CubeOperand::B), spec.product_dtype.clone());
     let output_dtype = c_index.0.dtype();
-    let c_buffer = whole_param(&c_index.0, m_extent.checked_mul(n_extent), output_dtype);
+    let c_buffer = whole_param(&c_index.0, buffer_elements(&addressing, CubeOperand::C), output_dtype);
     let (a_buffer, b_buffer, c_buffer) = match (a_buffer, b_buffer, c_buffer) {
         (Some(a), Some(b), Some(c)) => (a, b, c),
         _ => return CubePlanDecision::Declined(CubeDecline::UnalignedBaseView),
@@ -1280,10 +1412,7 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
     if slots != [1, 2, 0] {
         return CubePlanDecision::Declined(CubeDecline::UnsupportedLayout("a-b-c-param-slots"));
     }
-    let k_ranges = spec.axes.k.iter().map(|binding| binding.range.clone()).collect::<Vec<_>>();
-    let ranges = affine_ranges(&m.range, &n.range, &k_ranges);
-    let (expected_a, expected_b, expected_c) =
-        expected_addresses(n_extent, k_extent, k_ranges.len(), k_ranges.is_empty());
+    let (expected_a, expected_b, expected_c) = expected_addresses(&addressing, k_ranges.len(), k_ranges.is_empty());
     if !affine_matches(&a_index.1, &ranges, expected_a)
         || !affine_matches(&b_index.1, &ranges, expected_b)
         || !affine_matches(&c_index.1, &ranges, expected_c)
@@ -1295,6 +1424,7 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
         b: spec.operands.b.value.clone(),
         mul: spec.mul.clone(),
         output_index: output_index.clone(),
+        batch_ranges: batch_ranges.clone(),
         m_range: m.range.clone(),
         n_range: n.range.clone(),
         k_ranges,
@@ -1320,14 +1450,19 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
     let fixpipe =
         UOp::custom(smallvec![physical.last().unwrap().clone(), output_index.clone()], STAGES[4].into(), DType::Void);
     physical.push(fixpipe.clone());
-    let claimed_end = fixpipe.end(smallvec![m.range.clone(), n.range.clone()]);
+    let mut claimed_ranges = batch_ranges.clone();
+    claimed_ranges.extend([m.range.clone(), n.range.clone()]);
+    let claimed_end = fixpipe.end(claimed_ranges.into());
     let mut claimed_sources = Vec::with_capacity(sources.len());
     let mut replaced = false;
     for source in sources {
         if Arc::ptr_eq(source, end) {
             claimed_sources.push(claimed_end.clone());
             replaced = true;
-        } else if Arc::ptr_eq(source, &m.range) || Arc::ptr_eq(source, &n.range) {
+        } else if batch_ranges.iter().any(|range| Arc::ptr_eq(source, range))
+            || Arc::ptr_eq(source, &m.range)
+            || Arc::ptr_eq(source, &n.range)
+        {
             claimed_sources.push(source.clone());
         } else {
             return CubePlanDecision::Declined(CubeDecline::NotSingleStoredGemm);
@@ -1348,11 +1483,12 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
     let mut plan = CubePlan {
         target: target.clone(),
         shape,
+        addressing,
         tile: target.tile,
         dtypes: dtypes.clone(),
         blocks,
         tail: CubeTailPolicy::ValidMnExtentsZeroL1Padding,
-        block_mapping: CubeBlockMapping::OneBlockPerOutputTileNFastest,
+        block_mapping: CubeBlockMapping::BatchThenOutputTileNFastest,
         k_order: CubeKOrder::AscendingFromZero,
         layouts: CubeLayouts {
             gm_a: CubeLayout::RowMajorNd,
@@ -1415,8 +1551,9 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
     CubePlanDecision::Claimed(CubeClaim { sink: claimed, pending: Arc::new(plan) })
 }
 
-fn affine_ranges<'a>(m: &'a Arc<UOp>, n: &'a Arc<UOp>, k: &'a [Arc<UOp>]) -> Vec<&'a Arc<UOp>> {
-    let mut ranges = Vec::with_capacity(k.len().max(1) + 2);
+fn affine_ranges<'a>(batch: &'a [Arc<UOp>], m: &'a Arc<UOp>, n: &'a Arc<UOp>, k: &'a [Arc<UOp>]) -> Vec<&'a Arc<UOp>> {
+    let mut ranges = Vec::with_capacity(batch.len() + k.len().max(1) + 2);
+    ranges.extend(batch);
     ranges.push(m);
     ranges.push(n);
     if k.is_empty() {
@@ -1427,18 +1564,230 @@ fn affine_ranges<'a>(m: &'a Arc<UOp>, n: &'a Arc<UOp>, k: &'a [Arc<UOp>]) -> Vec
     ranges
 }
 
-fn expected_addresses(n: u64, k: u64, k_count: usize, direct: bool) -> (Vec<i128>, Vec<i128>, Vec<i128>) {
-    let len = k_count.max(1) + 3;
+#[derive(Clone, Copy)]
+enum CubeOperand {
+    A,
+    B,
+    C,
+}
+
+fn plan_addressing(
+    spec: &MatmulSpec,
+    batch_extents: &[u32],
+    a_index: &Arc<UOp>,
+    b_index: &Arc<UOp>,
+    c_buffer: &Arc<UOp>,
+    c_index: &Arc<UOp>,
+    ranges: &[&Arc<UOp>],
+) -> std::result::Result<CubeAddressing, CubeDecline> {
+    let layout = || CubeDecline::UnsupportedLayout("batched-row-major-affine-address");
+    let rank = batch_extents.len();
+    let a = affine(a_index, ranges).ok_or_else(layout)?;
+    let b = affine(b_index, ranges).ok_or_else(layout)?;
+    let c = affine(c_index, ranges).ok_or_else(layout)?;
+    let k_count = spec.axes.k.len().max(1);
+    let constant = rank + k_count + 2;
+    if a.len() != constant + 1 || b.len() != constant + 1 || c.len() != constant + 1 {
+        return Err(layout());
+    }
+    let to_u32 = |value| u32::try_from(value).map_err(|_| CubeDecline::IndexOverflow);
+    let to_u64 = |value| u64::try_from(value).map_err(|_| CubeDecline::IndexOverflow);
+    let k_extent = spec.axes.k.iter().try_fold(1u32, |product, binding| {
+        static_extent(&binding.end)
+            .and_then(|extent| u32::try_from(extent).ok())
+            .and_then(|extent| product.checked_mul(extent))
+            .ok_or(CubeDecline::IndexOverflow)
+    })?;
+    let output_extent = |range: &Arc<UOp>| match range.op() {
+        Op::Range(ops::Range { end, .. }) => static_extent(end).and_then(|extent| u32::try_from(extent).ok()),
+        _ => None,
+    };
+    let m_extent = output_extent(ranges[rank]);
+    let n_extent = output_extent(ranges[rank + 1]);
+    let (Some(m_extent), Some(n_extent)) = (m_extent, n_extent) else {
+        return Err(CubeDecline::DynamicDimension);
+    };
+    let mut ldc = to_u32(c[rank])?;
+    if ldc == 0 && m_extent == 1 && c[constant] == 0 {
+        ldc = n_extent;
+    }
+    let lda = k_extent;
+    if ldc == 0 || c[constant] < 0 {
+        return Err(layout());
+    }
+    let m_origin = to_u32(c[constant] / i128::from(ldc))?;
+    let n_origin = to_u32(c[constant] % i128::from(ldc))?;
+    if n_origin.checked_add(n_extent).is_none_or(|end| end > ldc) {
+        return Err(CubeDecline::UnsupportedLayout("output-n-origin"));
+    }
+
+    let c_elements =
+        c_buffer.buffer_size().and_then(|size| u64::try_from(size).ok()).ok_or(CubeDecline::UnalignedBaseView)?;
+    let batch_product = batch_extents
+        .iter()
+        .try_fold(1u64, |product, extent| product.checked_mul(u64::from(*extent)).ok_or(CubeDecline::IndexOverflow))?;
+    let c_rows = batch_product.checked_mul(u64::from(ldc)).ok_or(CubeDecline::IndexOverflow)?;
+    if c_elements == 0 || c_elements % c_rows != 0 {
+        return Err(CubeDecline::UnalignedBaseView);
+    }
+    let parent_m = u32::try_from(c_elements / c_rows).map_err(|_| CubeDecline::IndexOverflow)?;
+    if parent_m < m_origin.checked_add(m_extent).ok_or(CubeDecline::IndexOverflow)? {
+        return Err(CubeDecline::UnsupportedLayout("output-m-origin"));
+    }
+    let a_batch_strides = a[..rank].iter().map(|stride| to_u64(*stride)).collect::<std::result::Result<Vec<_>, _>>()?;
+    let b_batch_strides = b[..rank].iter().map(|stride| to_u64(*stride)).collect::<std::result::Result<Vec<_>, _>>()?;
+    for (axis, extent) in batch_extents.iter().enumerate() {
+        for (map, strides) in [(&spec.operands.a, &a_batch_strides), (&spec.operands.b, &b_batch_strides)] {
+            match (map.dims.get(axis), strides[axis]) {
+                (Some(OperandAxis::Broadcast { .. }), 0) => {}
+                (Some(OperandAxis::Axis(_)), 0) if *extent == 1 => {}
+                (Some(OperandAxis::Axis(_)), _) => {}
+                _ => return Err(CubeDecline::UnsupportedLayout("batch-broadcast-stride")),
+            }
+        }
+    }
+
+    let mut c_batch_strides = vec![0; rank];
+    let mut stride = u64::from(parent_m).checked_mul(u64::from(ldc)).ok_or(CubeDecline::IndexOverflow)?;
+    for axis in (0..rank).rev() {
+        c_batch_strides[axis] = stride;
+        stride = stride.checked_mul(u64::from(batch_extents[axis])).ok_or(CubeDecline::IndexOverflow)?;
+    }
+    let addressing = CubeAddressing {
+        batch_extents: batch_extents.to_vec(),
+        a_batch_strides,
+        b_batch_strides,
+        c_batch_strides,
+        lda,
+        ldb: ldc,
+        ldc,
+        m_origin,
+        n_origin,
+        parent_m,
+        parent_n: ldc,
+    };
+    validate_addressing(&addressing, CubeShape { m: m_extent, n: n_extent, k: k_extent })
+        .map_err(|_| CubeDecline::UnsupportedLayout("batch-or-owned-output-strides"))?;
+    let (expected_a, expected_b, expected_c) =
+        expected_addresses(&addressing, spec.axes.k.len(), spec.axes.k.is_empty());
+    if !affine_matches(a_index, ranges, expected_a) {
+        return Err(CubeDecline::UnsupportedLayout("batched-a-affine-address"));
+    }
+    if !affine_matches(b_index, ranges, expected_b) {
+        return Err(CubeDecline::UnsupportedLayout("batched-b-affine-address"));
+    }
+    if !affine_matches(c_index, ranges, expected_c) {
+        return Err(CubeDecline::UnsupportedLayout("batched-c-affine-address"));
+    }
+    Ok(addressing)
+}
+
+fn validate_addressing(addressing: &CubeAddressing, shape: CubeShape) -> Result<()> {
+    let rank = addressing.batch_extents.len();
+    if addressing.a_batch_strides.len() != rank
+        || addressing.b_batch_strides.len() != rank
+        || addressing.c_batch_strides.len() != rank
+        || addressing.lda != shape.k
+        || addressing.ldb != addressing.parent_n
+        || addressing.ldc != addressing.parent_n
+        || addressing.m_origin.checked_add(shape.m).is_none_or(|end| end > addressing.parent_m)
+        || addressing.n_origin.checked_add(shape.n).is_none_or(|end| end > addressing.parent_n)
+        || addressing.parent_m > i32::MAX as u32
+        || addressing.parent_n > i32::MAX as u32
+        || addressing.lda > u16::MAX as u32
+        || addressing.ldb > u16::MAX as u32
+        || addressing.ldc > u16::MAX as u32
+    {
+        return Err(Error::AscendPlan { reason: "Cube affine strides, origins, or parent extents changed".into() });
+    }
+    let mut c_stride = u64::from(addressing.parent_m)
+        .checked_mul(u64::from(addressing.ldc))
+        .ok_or_else(|| Error::AscendPlan { reason: "Cube C batch stride overflow".into() })?;
+    let mut a_stride = u64::from(addressing.parent_m)
+        .checked_mul(u64::from(shape.k))
+        .ok_or_else(|| Error::AscendPlan { reason: "Cube A batch stride overflow".into() })?;
+    let mut b_stride = u64::from(shape.k)
+        .checked_mul(u64::from(addressing.parent_n))
+        .ok_or_else(|| Error::AscendPlan { reason: "Cube B batch stride overflow".into() })?;
+    for axis in (0..rank).rev() {
+        if addressing.batch_extents[axis] == 0 || addressing.c_batch_strides[axis] != c_stride {
+            return Err(Error::AscendPlan { reason: "Cube C batch flattening order changed".into() });
+        }
+        for (actual, canonical) in
+            [(addressing.a_batch_strides[axis], a_stride), (addressing.b_batch_strides[axis], b_stride)]
+        {
+            if actual != 0 && actual != canonical {
+                return Err(Error::AscendPlan {
+                    reason: "Cube operand batch stride is not canonical or broadcast".into(),
+                });
+            }
+        }
+        if addressing.a_batch_strides[axis] != 0 {
+            a_stride = a_stride
+                .checked_mul(u64::from(addressing.batch_extents[axis]))
+                .ok_or_else(|| Error::AscendPlan { reason: "Cube A batch size overflow".into() })?;
+        }
+        if addressing.b_batch_strides[axis] != 0 {
+            b_stride = b_stride
+                .checked_mul(u64::from(addressing.batch_extents[axis]))
+                .ok_or_else(|| Error::AscendPlan { reason: "Cube B batch size overflow".into() })?;
+        }
+        c_stride = c_stride
+            .checked_mul(u64::from(addressing.batch_extents[axis]))
+            .ok_or_else(|| Error::AscendPlan { reason: "Cube C batch size overflow".into() })?;
+    }
+    buffer_elements(addressing, CubeOperand::A)
+        .and_then(|_| buffer_elements(addressing, CubeOperand::B))
+        .and_then(|_| buffer_elements(addressing, CubeOperand::C))
+        .ok_or_else(|| Error::AscendPlan { reason: "Cube logical buffer extent overflow".into() })?;
+    Ok(())
+}
+
+fn buffer_elements(addressing: &CubeAddressing, operand: CubeOperand) -> Option<u64> {
+    let (strides, matrix) = match operand {
+        CubeOperand::A => {
+            (&addressing.a_batch_strides, u64::from(addressing.parent_m).checked_mul(u64::from(addressing.lda))?)
+        }
+        CubeOperand::B => {
+            (&addressing.b_batch_strides, u64::from(addressing.lda).checked_mul(u64::from(addressing.ldb))?)
+        }
+        CubeOperand::C => {
+            (&addressing.c_batch_strides, u64::from(addressing.parent_m).checked_mul(u64::from(addressing.ldc))?)
+        }
+    };
+    addressing
+        .batch_extents
+        .iter()
+        .zip(strides)
+        .filter(|(_, stride)| **stride != 0)
+        .try_fold(matrix, |elements, (extent, _)| elements.checked_mul(u64::from(*extent)))
+}
+
+fn expected_addresses(addressing: &CubeAddressing, k_count: usize, direct: bool) -> (Vec<i128>, Vec<i128>, Vec<i128>) {
+    let rank = addressing.batch_extents.len();
+    let len = rank + k_count.max(1) + 3;
     let k_index = i128::from(!direct);
     let mut a = vec![0; len];
-    a[0] = i128::from(k);
-    a[2..len - 1].fill(k_index);
+    for (axis, stride) in addressing.a_batch_strides.iter().enumerate() {
+        a[axis] = i128::from(*stride);
+    }
+    a[rank] = i128::from(addressing.lda);
+    a[rank + 2..len - 1].fill(k_index);
+    a[len - 1] = i128::from(addressing.m_origin) * i128::from(addressing.lda);
     let mut b = vec![0; len];
-    b[1] = 1;
-    b[2..len - 1].fill(i128::from(n) * k_index);
+    for (axis, stride) in addressing.b_batch_strides.iter().enumerate() {
+        b[axis] = i128::from(*stride);
+    }
+    b[rank + 1] = 1;
+    b[rank + 2..len - 1].fill(i128::from(addressing.ldb) * k_index);
+    b[len - 1] = i128::from(addressing.n_origin);
     let mut c = vec![0; len];
-    c[0] = i128::from(n);
-    c[1] = 1;
+    for (axis, stride) in addressing.c_batch_strides.iter().enumerate() {
+        c[axis] = i128::from(*stride);
+    }
+    c[rank] = i128::from(addressing.ldc);
+    c[rank + 1] = 1;
+    c[len - 1] = i128::from(addressing.m_origin) * i128::from(addressing.ldc) + i128::from(addressing.n_origin);
     (a, b, c)
 }
 

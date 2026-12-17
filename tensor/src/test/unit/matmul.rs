@@ -471,11 +471,15 @@ fn fused_matmul_kernel_ast(
     production_kernel_ast(c)
 }
 
-fn production_kernel_ast(output: Tensor) -> Arc<UOp> {
+fn production_pre_schedule(output: Tensor) -> crate::schedule::PreSchedule {
     let rangeified = svod_schedule::rangeify_with_map(UOp::sink(vec![output.uop().contiguous()]))
         .expect("rangeify production graph");
     let (kernel_graph, _) = svod_schedule::try_get_kernel_graph(rangeified.sink).expect("split kernels");
-    let pre = crate::schedule::create_pre_schedule(kernel_graph).expect("prepare tensor schedule");
+    crate::schedule::create_pre_schedule(kernel_graph).expect("prepare tensor schedule")
+}
+
+fn production_kernel_ast(output: Tensor) -> Arc<UOp> {
+    let pre = production_pre_schedule(output);
     assert_eq!(pre.items.len(), 1, "production graph must remain one tensor kernel");
     pre.items[0].ast.clone()
 }
@@ -624,6 +628,505 @@ fn check_narrow_cube_plan(
         assert_eq!(narrow_output(&plan, m * n), first[set], "non-bit-exact 16-bit stress replay");
     }
     plan
+}
+
+fn batched_narrow_expectation(
+    a: &[u16],
+    a_shape: &[usize],
+    b: &[u16],
+    b_shape: &[usize],
+    m: usize,
+    n: usize,
+    k: usize,
+    dtype: &DType,
+) -> Vec<u16> {
+    let a_batch = if a_shape.len() == 1 { &[][..] } else { &a_shape[..a_shape.len() - 2] };
+    let b_batch = if b_shape.len() == 1 { &[][..] } else { &b_shape[..b_shape.len() - 2] };
+    let rank = a_batch.len().max(b_batch.len());
+    let output_batch = (0..rank)
+        .map(|axis| {
+            let a_extent = a_batch.get(axis + a_batch.len().saturating_sub(rank)).copied().unwrap_or(1);
+            let b_extent = b_batch.get(axis + b_batch.len().saturating_sub(rank)).copied().unwrap_or(1);
+            assert!(a_extent == b_extent || a_extent == 1 || b_extent == 1);
+            a_extent.max(b_extent)
+        })
+        .collect::<Vec<_>>();
+    let batches = output_batch.iter().product::<usize>();
+    let scalar = dtype.scalar().unwrap();
+    let mut output = vec![0u16; batches * m * n];
+    for batch in 0..batches {
+        let mut remaining = batch;
+        let mut coordinates = vec![0; rank];
+        for axis in (0..rank).rev() {
+            coordinates[axis] = remaining % output_batch[axis];
+            remaining /= output_batch[axis];
+        }
+        let batch_offset = |shape: &[usize]| {
+            let prefix = if shape.len() == 1 { &[][..] } else { &shape[..shape.len() - 2] };
+            let offset = rank - prefix.len();
+            prefix.iter().enumerate().fold(0usize, |flat, (axis, extent)| {
+                flat * extent + if *extent == 1 { 0 } else { coordinates[offset + axis] }
+            })
+        };
+        let a_batch = batch_offset(a_shape);
+        let b_batch = batch_offset(b_shape);
+        for row in 0..m {
+            for column in 0..n {
+                let sum = (0..k).fold(0.0f32, |sum, reduction| {
+                    sum + narrow_float(a[(a_batch * m + row) * k + reduction], dtype)
+                        * narrow_float(b[(b_batch * k + reduction) * n + column], dtype)
+                });
+                output[(batch * m + row) * n + column] = svod_dtype::cast::committed_float_bits(
+                    svod_dtype::cast::commit_float(sum as f64, scalar).unwrap(),
+                    scalar,
+                )
+                .unwrap() as u16;
+            }
+        }
+    }
+    output
+}
+
+fn check_batched_narrow_cube_plan(
+    a: &Tensor,
+    b: &Tensor,
+    m: usize,
+    n: usize,
+    k: usize,
+    dtype: DType,
+    a_values: &[Vec<f32>],
+    b_values: &[Vec<f32>],
+) {
+    let config = env_config();
+    let build = || a.matmul(b).unwrap();
+    let output_shape = build().shape().unwrap().iter().map(|dim| dim.as_const().unwrap()).collect::<Vec<_>>();
+    let output_elements = output_shape.iter().product::<usize>();
+    let production = production_kernel_ast(build());
+    let decision = svod_codegen::ascend::cube::plan_kernel_detailed(
+        &production,
+        &svod_codegen::ascend::cube::CubeTarget::ascend_910b3().with_automatic_tile(),
+    );
+    assert!(
+        matches!(decision, svod_codegen::ascend::cube::CubePlanDecision::Claimed(_)),
+        "batched production Cube decline: {decision:?}\n{}",
+        production.tree()
+    );
+    let optimized =
+        svod_schedule::optimizer::apply_pre_optimization(production.clone()).expect("pre-optimize batched production");
+    let optimized_decision = svod_codegen::ascend::cube::plan_kernel_detailed(
+        &optimized,
+        &svod_codegen::ascend::cube::CubeTarget::ascend_910b3().with_automatic_tile(),
+    );
+    assert!(
+        matches!(optimized_decision, svod_codegen::ascend::cube::CubePlanDecision::Claimed(_)),
+        "optimized batched Cube decline: {optimized_decision:?}\n{}",
+        optimized.tree()
+    );
+    let plan = build().prepare_with(&config).unwrap();
+    assert_eq!(plan.kernels().count(), 1);
+    let code = &plan.kernels().next().unwrap().code;
+    assert!(code.contains("__cube__"), "batched {dtype:?} matmul did not select Cube:\n{code}");
+    assert!(code.contains("tile=16x16x16"), "{code}");
+    let a_bits = a_values.iter().map(|values| narrow_storage(values, &dtype)).collect::<Vec<_>>();
+    let b_bits = b_values.iter().map(|values| narrow_storage(values, &dtype)).collect::<Vec<_>>();
+    let mut first = Vec::new();
+    for iteration in 0..22 {
+        let set = iteration % 2;
+        for (tensor, bits) in [(a, &a_bits[set]), (b, &b_bits[set])] {
+            tensor
+                .buffer()
+                .unwrap()
+                .copyin(&bits.iter().flat_map(|bits| bits.to_le_bytes()).collect::<Vec<_>>())
+                .unwrap();
+        }
+        fill_narrow_sentinel(&plan, output_elements);
+        execute_narrow(&plan);
+        let got = narrow_output(&plan, output_elements);
+        assert!(!got.iter().any(|bits| *bits == 0xcdcd), "output contains an unwritten sentinel");
+        let expected = batched_narrow_expectation(
+            &a_bits[set],
+            &a.shape().unwrap().iter().map(|dim| dim.as_const().unwrap()).collect::<Vec<_>>(),
+            &b_bits[set],
+            &b.shape().unwrap().iter().map(|dim| dim.as_const().unwrap()).collect::<Vec<_>>(),
+            m,
+            n,
+            k,
+            &dtype,
+        );
+        for (index, (got, expected)) in got.iter().zip(&expected).enumerate() {
+            let got_float = narrow_float(*got, &dtype);
+            let expected_float = narrow_float(*expected, &dtype);
+            if expected_float.is_nan() {
+                assert!(got_float.is_nan(), "{dtype:?} output {index} should be NaN");
+            } else {
+                assert_eq!(
+                    got, expected,
+                    "{dtype:?} output {index} at iteration {iteration}: got {got_float}, expected {expected_float}\n{code}"
+                );
+            }
+        }
+        if iteration < 2 {
+            first.push(got);
+        } else {
+            assert_eq!(got, first[set], "non-bit-exact batched 16-bit stress replay");
+        }
+    }
+}
+
+#[test_case(DType::Float16; "f16")]
+#[test_case(DType::BFloat16; "bf16")]
+fn test_matmul_ascend_cube_16bit_batched_and_broadcast(dtype: DType) {
+    if !matches!(Tensor::from_slice([0.0f32]).device(), DeviceSpec::Ascend { .. })
+        || !std::env::var("SVOD_ASCEND_CUBE").is_ok_and(|value| value == "1")
+    {
+        eprintln!("skipped: Ascend Cube is not enabled");
+        return;
+    }
+    for (a_shape, b_shape, m, n, k) in [
+        (vec![1, 1, 1], vec![1, 1, 1], 1, 1, 1),
+        (vec![2, 16, 8], vec![2, 8, 16], 16, 16, 8),
+        (vec![3, 17, 7], vec![3, 7, 47], 17, 47, 7),
+        (vec![2, 3, 16, 8], vec![2, 3, 8, 16], 16, 16, 8),
+        (vec![16, 8], vec![2, 8, 16], 16, 16, 8),
+        (vec![2, 16, 8], vec![8, 16], 16, 16, 8),
+        (vec![2, 1, 16, 8], vec![1, 3, 8, 16], 16, 16, 8),
+        (vec![8], vec![2, 8, 16], 1, 16, 8),
+        (vec![2, 16, 8], vec![8], 16, 1, 8),
+    ] {
+        let a_elements = a_shape.iter().product::<usize>();
+        let b_elements = b_shape.iter().product::<usize>();
+        let data =
+            |count, phase| (0..count).map(|index| ((index * 7 + phase) % 17) as f32 / 32.0 - 0.25).collect::<Vec<_>>();
+        let a = data(a_elements, 0);
+        let b = data(b_elements, 3);
+        let changed_a = a.iter().map(|value| value + 0.03125).collect::<Vec<_>>();
+        let changed_b = b.iter().map(|value| value - 0.03125).collect::<Vec<_>>();
+        check_batched_narrow_cube_plan(
+            &narrow_tensor(&a, &a_shape, dtype.clone()),
+            &narrow_tensor(&b, &b_shape, dtype.clone()),
+            m,
+            n,
+            k,
+            dtype.clone(),
+            &[a, changed_a],
+            &[b, changed_b],
+        );
+    }
+}
+
+fn batched_f32_expectation(
+    a: &[f32],
+    a_shape: &[usize],
+    b: &[f32],
+    b_shape: &[usize],
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Vec<f32> {
+    let a_batch = if a_shape.len() == 1 { &[][..] } else { &a_shape[..a_shape.len() - 2] };
+    let b_batch = if b_shape.len() == 1 { &[][..] } else { &b_shape[..b_shape.len() - 2] };
+    let rank = a_batch.len().max(b_batch.len());
+    let output_batch = (0..rank)
+        .map(|axis| {
+            let a_extent = a_batch.get(axis + a_batch.len().saturating_sub(rank)).copied().unwrap_or(1);
+            let b_extent = b_batch.get(axis + b_batch.len().saturating_sub(rank)).copied().unwrap_or(1);
+            a_extent.max(b_extent)
+        })
+        .collect::<Vec<_>>();
+    let batches = output_batch.iter().product::<usize>();
+    let mut output = vec![0.0f32; batches * m * n];
+    for batch in 0..batches {
+        let mut remaining = batch;
+        let mut coordinates = vec![0; rank];
+        for axis in (0..rank).rev() {
+            coordinates[axis] = remaining % output_batch[axis];
+            remaining /= output_batch[axis];
+        }
+        let batch_offset = |shape: &[usize]| {
+            let prefix = if shape.len() == 1 { &[][..] } else { &shape[..shape.len() - 2] };
+            let offset = rank - prefix.len();
+            prefix.iter().enumerate().fold(0usize, |flat, (axis, extent)| {
+                flat * extent + if *extent == 1 { 0 } else { coordinates[offset + axis] }
+            })
+        };
+        let a_batch = batch_offset(a_shape);
+        let b_batch = batch_offset(b_shape);
+        for row in 0..m {
+            for column in 0..n {
+                let mut sum = 0.0f64;
+                for reduction in 0..k {
+                    sum += a[(a_batch * m + row) * k + reduction] as f64
+                        * b[(b_batch * k + reduction) * n + column] as f64;
+                }
+                output[(batch * m + row) * n + column] = sum as f32;
+            }
+        }
+    }
+    output
+}
+
+fn check_batched_f32_cube_plan(
+    a: &Tensor,
+    b: &Tensor,
+    m: usize,
+    n: usize,
+    k: usize,
+    a_values: &[Vec<f32>],
+    b_values: &[Vec<f32>],
+) {
+    let config = env_config();
+    let build = || a.matmul(b).unwrap();
+    let output = build();
+    let output_shape = output.shape().unwrap().iter().map(|dim| dim.as_const().unwrap()).collect::<Vec<_>>();
+    let output_elements = output_shape.iter().product::<usize>();
+    let production = production_kernel_ast(output);
+    let analysis = svod_schedule::optimizer::matmul::analyze_matmul(&production);
+    assert_eq!(analysis.candidates.len(), 1, "{:?}\n{}", analysis.declines, production.tree());
+    let mut plan = build().prepare_with(&config).unwrap();
+    assert_eq!(plan.kernels().count(), 1);
+    let code = plan.kernels().next().unwrap().code.clone();
+    assert!(code.contains("__cube__"), "batched f32 matmul did not select Cube:\n{code}");
+    let inputs = [a, b].map(|input| {
+        let id = input.buffer().unwrap().id();
+        plan.buffers().iter().position(|buffer| buffer.id() == id).unwrap()
+    });
+    let mut first = Vec::new();
+    for iteration in 0..22 {
+        let set = iteration % 2;
+        for (&index, values) in inputs.iter().zip([&a_values[set], &b_values[set]]) {
+            let bytes = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), values.len() * 4) };
+            plan.buffer_at_mut(index).unwrap().copyin_at(0, bytes).unwrap();
+        }
+        let output = plan.output_buffer_idx().unwrap();
+        plan.buffer_at_mut(output).unwrap().copyin_at(0, &vec![0xcdu8; output_elements * 4]).unwrap();
+        plan.execute().unwrap();
+        plan.output_buffer().unwrap().synchronize().unwrap();
+        let got = copy_plan_f32_output(&plan, output_elements);
+        assert!(!got.iter().any(|value| value.to_bits() == 0xcdcd_cdcd));
+        let expected = batched_f32_expectation(
+            &a_values[set],
+            &a.shape().unwrap().iter().map(|dim| dim.as_const().unwrap()).collect::<Vec<_>>(),
+            &b_values[set],
+            &b.shape().unwrap().iter().map(|dim| dim.as_const().unwrap()).collect::<Vec<_>>(),
+            m,
+            n,
+            k,
+        );
+        for (index, (got, expected)) in got.iter().zip(&expected).enumerate() {
+            assert!(
+                (got - expected).abs() <= 1e-5 * expected.abs().max(1.0),
+                "batched f32 output {index}: got {got}, expected {expected}\n{code}"
+            );
+        }
+        if iteration < 2 {
+            first.push(got);
+        } else {
+            assert!(
+                got.iter().zip(&first[set]).all(|(got, first)| got.to_bits() == first.to_bits()),
+                "non-bit-exact batched f32 stress replay"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_matmul_ascend_cube_f32_batched_and_broadcast() {
+    if !matches!(Tensor::from_slice([0.0f32]).device(), DeviceSpec::Ascend { .. })
+        || !std::env::var("SVOD_ASCEND_CUBE").is_ok_and(|value| value == "1")
+    {
+        eprintln!("skipped: Ascend Cube is not enabled");
+        return;
+    }
+    for (a_shape, b_shape, m, n, k) in [
+        (vec![1, 1, 1], vec![1, 1, 1], 1, 1, 1),
+        (vec![2, 16, 8], vec![2, 8, 16], 16, 16, 8),
+        (vec![3, 17, 7], vec![3, 7, 47], 17, 47, 7),
+        (vec![2, 3, 16, 8], vec![2, 3, 8, 16], 16, 16, 8),
+        (vec![16, 8], vec![2, 8, 16], 16, 16, 8),
+        (vec![2, 16, 8], vec![8, 16], 16, 16, 8),
+        (vec![2, 1, 16, 8], vec![1, 3, 8, 16], 16, 16, 8),
+        (vec![8], vec![2, 8, 16], 1, 16, 8),
+        (vec![2, 16, 8], vec![8], 16, 1, 8),
+    ] {
+        let data =
+            |count, phase| (0..count).map(|index| ((index * 7 + phase) % 17) as f32 / 32.0 - 0.25).collect::<Vec<_>>();
+        let a = data(a_shape.iter().product(), 0);
+        let b = data(b_shape.iter().product(), 3);
+        let changed_a = a.iter().map(|value| value + 0.03125).collect::<Vec<_>>();
+        let changed_b = b.iter().map(|value| value - 0.03125).collect::<Vec<_>>();
+        check_batched_f32_cube_plan(
+            &Tensor::from_slice(a.clone()).try_reshape(a_shape).unwrap(),
+            &Tensor::from_slice(b.clone()).try_reshape(b_shape).unwrap(),
+            m,
+            n,
+            k,
+            &[a, changed_a],
+            &[b, changed_b],
+        );
+    }
+}
+
+#[test_case(5, 7, 8, 16; "m and n owner")]
+#[test_case(0, 24, 32, 16; "n owner with parent ldc")]
+#[test_case(5, 0, 8, 64; "m owner with full width")]
+fn test_matmul_ascend_cube_owned_output_slice_replay(m0: usize, n0: usize, owned_m: usize, owned_n: usize) {
+    if !matches!(Tensor::from_slice([0.0f32]).device(), DeviceSpec::Ascend { .. })
+        || !std::env::var("SVOD_ASCEND_CUBE").is_ok_and(|value| value == "1")
+    {
+        eprintln!("skipped: Ascend Cube is not enabled");
+        return;
+    }
+    let (parent_m, parent_n, k) = (32, 64, 16);
+    let original_a = (0..parent_m * k).map(|index| (index % 13) as f32 / 32.0 - 0.1875).collect::<Vec<_>>();
+    let original_b = (0..k * parent_n).map(|index| (index % 17) as f32 / 64.0 - 0.125).collect::<Vec<_>>();
+    let changed_a = original_a.iter().map(|value| value + 0.03125).collect::<Vec<_>>();
+    let changed_b = original_b.iter().map(|value| value - 0.015625).collect::<Vec<_>>();
+    let a = Tensor::from_slice(original_a.clone()).try_reshape([parent_m, k]).unwrap();
+    let b = Tensor::from_slice(original_b.clone()).try_reshape([k, parent_n]).unwrap();
+    let parent = Tensor::from_slice(vec![0.25f32; parent_m * parent_n]).try_reshape([parent_m, parent_n]).unwrap();
+    parent.realize().unwrap();
+    let parent_id = parent.buffer().unwrap().id();
+    let product = a.matmul(&b).unwrap();
+    let product = product.try_shrink([(m0, m0 + owned_m), (n0, n0 + owned_n)]).unwrap();
+    parent.try_shrink([(m0, m0 + owned_m), (n0, n0 + owned_n)]).unwrap().assign(&product);
+    let zero = Tensor::from_slice(vec![0.0f32; parent_m * parent_n]).try_reshape([parent_m, parent_n]).unwrap();
+    let output = (&parent + &zero).unwrap();
+    let pre = production_pre_schedule(output.clone());
+    let mut claims = Vec::new();
+    for item in &pre.items {
+        let analysis = svod_schedule::optimizer::matmul::analyze_matmul(&item.ast);
+        if analysis.candidates.is_empty() {
+            continue;
+        }
+        let ast = svod_schedule::optimizer::apply_pre_optimization(item.ast.clone()).unwrap();
+        let decision = svod_codegen::ascend::cube::plan_kernel_detailed(
+            &ast,
+            &svod_codegen::ascend::cube::CubeTarget::ascend_910b3().with_automatic_tile(),
+        );
+        let svod_codegen::ascend::cube::CubePlanDecision::Claimed(claim) = decision else {
+            panic!("sliced production matmul declined: {decision:?}\n{}", ast.tree());
+        };
+        claims.push(claim.pending.addressing().clone());
+    }
+    assert_eq!(claims.len(), 1, "expected one owned Cube output region");
+    assert_eq!(claims[0].m_origin, m0 as u32);
+    assert_eq!(claims[0].n_origin, n0 as u32);
+    assert_eq!(claims[0].ldc, parent_n as u32);
+
+    let mut plan = output.prepare_with(&env_config()).unwrap();
+    assert!(
+        plan.kernels().any(|kernel| kernel.code.contains(&format!("origin={m0}x{n0};ldc={parent_n}"))),
+        "prepared plan did not retain the owned Cube region"
+    );
+    let inputs = [&a, &b].map(|input| {
+        let id = input.buffer().unwrap().id();
+        plan.buffers().iter().position(|buffer| buffer.id() == id).unwrap()
+    });
+    let parent_index = plan.buffers().iter().position(|buffer| buffer.id() == parent_id).unwrap();
+    let mut first = Vec::new();
+    for iteration in 0..22 {
+        let set = iteration % 2;
+        let (a_values, b_values) = if set == 0 { (&original_a, &original_b) } else { (&changed_a, &changed_b) };
+        for (&index, values) in inputs.iter().zip([a_values, b_values]) {
+            let bytes = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), values.len() * 4) };
+            plan.buffer_at_mut(index).unwrap().copyin_at(0, bytes).unwrap();
+        }
+        plan.buffer_at_mut(parent_index).unwrap().copyin_at(0, &vec![0x40u8; parent_m * parent_n * 4]).unwrap();
+        let output_index = plan.output_buffer_idx().unwrap();
+        plan.buffer_at_mut(output_index).unwrap().copyin_at(0, &vec![0xcdu8; parent_m * parent_n * 4]).unwrap();
+        plan.execute().unwrap();
+        plan.output_buffer().unwrap().synchronize().unwrap();
+        let got = copy_plan_f32_output(&plan, parent_m * parent_n);
+        assert!(!got.iter().any(|value| value.to_bits() == 0xcdcd_cdcd));
+        let expected_full =
+            batched_f32_expectation(a_values, &[parent_m, k], b_values, &[k, parent_n], parent_m, parent_n, k);
+        for row in 0..parent_m {
+            for column in 0..parent_n {
+                let index = row * parent_n + column;
+                let owned = (m0..m0 + owned_m).contains(&row) && (n0..n0 + owned_n).contains(&column);
+                let expected = if owned { expected_full[index] } else { f32::from_bits(0x4040_4040) };
+                assert!(
+                    (got[index] - expected).abs() <= 1e-5 * expected.abs().max(1.0),
+                    "owned output {row},{column}: got {}, expected {expected}",
+                    got[index]
+                );
+            }
+        }
+        if iteration < 2 {
+            first.push(got);
+        } else {
+            assert!(got.iter().zip(&first[set]).all(|(got, first)| got.to_bits() == first.to_bits()));
+        }
+    }
+}
+
+#[test_case(DType::Float16; "f16")]
+#[test_case(DType::BFloat16; "bf16")]
+fn test_matmul_ascend_cube_16bit_owned_output_slice_replay(dtype: DType) {
+    if !matches!(Tensor::from_slice([0.0f32]).device(), DeviceSpec::Ascend { .. })
+        || !std::env::var("SVOD_ASCEND_CUBE").is_ok_and(|value| value == "1")
+    {
+        eprintln!("skipped: Ascend Cube is not enabled");
+        return;
+    }
+    let (parent_m, parent_n, k, m0, n0, owned_m, owned_n) = (32, 64, 16, 5, 7, 8, 16);
+    let original_a = (0..parent_m * k).map(|index| (index % 13) as f32 / 32.0 - 0.1875).collect::<Vec<_>>();
+    let original_b = (0..k * parent_n).map(|index| (index % 17) as f32 / 64.0 - 0.125).collect::<Vec<_>>();
+    let changed_a = original_a.iter().map(|value| value + 0.03125).collect::<Vec<_>>();
+    let changed_b = original_b.iter().map(|value| value - 0.015625).collect::<Vec<_>>();
+    let a = narrow_tensor(&original_a, &[parent_m, k], dtype.clone());
+    let b = narrow_tensor(&original_b, &[k, parent_n], dtype.clone());
+    let parent = narrow_tensor(&vec![1.0; parent_m * parent_n], &[parent_m, parent_n], dtype.clone());
+    parent.realize().unwrap();
+    let parent_id = parent.buffer().unwrap().id();
+    let product = a.matmul(&b).unwrap().try_shrink([(m0, m0 + owned_m), (n0, n0 + owned_n)]).unwrap();
+    parent.try_shrink([(m0, m0 + owned_m), (n0, n0 + owned_n)]).unwrap().assign(&product);
+    let zero = narrow_tensor(&vec![0.0; parent_m * parent_n], &[parent_m, parent_n], dtype.clone());
+    let output = (&parent + &zero).unwrap();
+    let mut plan = output.prepare_with(&env_config()).unwrap();
+    assert!(plan.kernels().any(|kernel| kernel.code.contains("tile=16x16x16")
+        && kernel.code.contains(&format!("origin={m0}x{n0};ldc={parent_n}"))));
+    let inputs = [&a, &b].map(|input| {
+        let id = input.buffer().unwrap().id();
+        plan.buffers().iter().position(|buffer| buffer.id() == id).unwrap()
+    });
+    let parent_index = plan.buffers().iter().position(|buffer| buffer.id() == parent_id).unwrap();
+    let parent_bytes = narrow_storage(&vec![1.0; parent_m * parent_n], &dtype)
+        .iter()
+        .flat_map(|bits| bits.to_le_bytes())
+        .collect::<Vec<_>>();
+    let mut first = Vec::new();
+    for iteration in 0..22 {
+        let set = iteration % 2;
+        let (a_values, b_values) = if set == 0 { (&original_a, &original_b) } else { (&changed_a, &changed_b) };
+        let a_bits = narrow_storage(a_values, &dtype);
+        let b_bits = narrow_storage(b_values, &dtype);
+        for (&index, bits) in inputs.iter().zip([&a_bits, &b_bits]) {
+            plan.buffer_at_mut(index)
+                .unwrap()
+                .copyin_at(0, &bits.iter().flat_map(|bits| bits.to_le_bytes()).collect::<Vec<_>>())
+                .unwrap();
+        }
+        plan.buffer_at_mut(parent_index).unwrap().copyin_at(0, &parent_bytes).unwrap();
+        fill_narrow_sentinel(&plan, parent_m * parent_n);
+        execute_narrow(&plan);
+        let got = narrow_output(&plan, parent_m * parent_n);
+        assert!(!got.iter().any(|bits| *bits == 0xcdcd));
+        let expected_full = narrow_expectation(&a_bits, &b_bits, parent_m, parent_n, k, &dtype);
+        for row in 0..parent_m {
+            for column in 0..parent_n {
+                let index = row * parent_n + column;
+                let owned = (m0..m0 + owned_m).contains(&row) && (n0..n0 + owned_n).contains(&column);
+                let expected = if owned { expected_full[index] } else { narrow_storage(&[1.0], &dtype)[0] };
+                assert_eq!(got[index], expected, "{dtype:?} owned output {row},{column}");
+            }
+        }
+        if iteration < 2 {
+            first.push(got);
+        } else {
+            assert_eq!(got, first[set], "non-bit-exact sliced 16-bit replay");
+        }
+    }
 }
 
 #[test_case(DType::Float16; "f16")]
@@ -849,6 +1352,50 @@ fn production_unit_output_axes_retain_shared_matmul_semantics(m: usize, n: usize
         assert_eq!(claim.pending.tile(), svod_codegen::ascend::cube::CubeTile::BASELINE);
     }
     claim.pending.validate_post(&claim.sink).expect("production unit-axis post validation");
+}
+
+#[test_case(&[2, 16, 8], &[2, 8, 16]; "batched")]
+#[test_case(&[2, 3, 16, 8], &[2, 3, 8, 16]; "two batch axes")]
+#[test_case(&[2, 16, 8], &[8, 16]; "broadcast b")]
+#[test_case(&[16, 8], &[2, 8, 16]; "broadcast a")]
+fn production_batched_matmul_preserves_batch_ownership(a_shape: &[usize], b_shape: &[usize]) {
+    let ast = matmul_kernel_ast(a_shape, b_shape, DType::Float32, DType::Float32);
+    let analysis = svod_schedule::optimizer::matmul::analyze_matmul(&ast);
+    assert_eq!(analysis.candidates.len(), 1, "{:?}\n{}", analysis.declines, ast.tree());
+    let spec = &analysis.candidates[0].spec;
+    let expected_batch = a_shape.len().max(b_shape.len()) - 2;
+    assert_eq!(spec.axes.batch.len(), expected_batch, "{}\n{spec:?}", ast.tree());
+    assert_eq!(spec.axes.m.len(), 1);
+    assert_eq!(spec.axes.n.len(), 1);
+    assert_eq!(spec.output.dims.len(), expected_batch + 2);
+
+    let ast = svod_schedule::optimizer::apply_pre_optimization(ast).expect("pre-optimize batched matmul");
+    let target = svod_codegen::ascend::cube::CubeTarget::ascend_910b3().with_automatic_tile();
+    let svod_codegen::ascend::cube::CubePlanDecision::Claimed(claim) =
+        svod_codegen::ascend::cube::plan_kernel_detailed(&ast, &target)
+    else {
+        panic!(
+            "production batched matmul did not claim Cube: {:?}\n{}",
+            svod_codegen::ascend::cube::plan_kernel_detailed(&ast, &target),
+            ast.tree()
+        );
+    };
+    let batch_product = claim.pending.addressing().batch_extents.iter().product::<u32>();
+    let a_batch = &a_shape[..a_shape.len() - 2];
+    let b_batch = &b_shape[..b_shape.len() - 2];
+    let a_product = a_batch.iter().product::<usize>();
+    let b_product = b_batch.iter().product::<usize>();
+    let expected_product = if a_batch == b_batch { a_product } else { a_product.max(b_product) };
+    assert!(
+        batch_product == 1 || batch_product as usize == expected_product,
+        "post-preopt shape {:?}, addressing {:?}\n{}",
+        claim.pending.shape(),
+        claim.pending.addressing(),
+        ast.tree()
+    );
+    assert_eq!(claim.pending.addressing().m_origin, 0);
+    assert_eq!(claim.pending.addressing().n_origin, 0);
+    claim.pending.validate_post(&claim.sink).expect("batched production post validation");
 }
 
 #[test]
