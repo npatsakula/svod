@@ -8,8 +8,9 @@
 #   ASCEND_TOOLKIT_HOME (or ASCEND_HOME_PATH)  CANN root; default below
 #   SOC_VERSION                              default Ascend910B3
 #   CUBE_TILE_M, CUBE_TILE_N, CUBE_TILE_K    physical tile sizes (M/N 16-aligned)
+#   CUBE_INPUT_KIND                         0=f32, 1=f16, 2=bf16 (f32 accumulation)
 #   CUBE_MMAD_K_DIV, CUBE_B_BLOCKS_PER_REPEAT, CUBE_LD_STRIDE_UNIT_BLOCKS
-#                                            f32 Cube knobs to verify on hardware
+#                                            Cube knobs to verify on hardware
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -39,7 +40,8 @@ cmake -S "${here}" -B "${build}" \
     -DCUBE_TILE_K="${CUBE_TILE_K:-8}" \
     -DCUBE_MMAD_K_DIV="${CUBE_MMAD_K_DIV:-1}" \
     -DCUBE_B_BLOCKS_PER_REPEAT="${CUBE_B_BLOCKS_PER_REPEAT:-1}" \
-    -DCUBE_LD_STRIDE_UNIT_BLOCKS="${CUBE_LD_STRIDE_UNIT_BLOCKS:-0}"
+    -DCUBE_LD_STRIDE_UNIT_BLOCKS="${CUBE_LD_STRIDE_UNIT_BLOCKS:-0}" \
+    -DCUBE_INPUT_KIND="${CUBE_INPUT_KIND:-0}"
 cmake --build "${build}" -j"$(nproc)"
 cmake --install "${build}"
 

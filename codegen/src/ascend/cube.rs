@@ -1,4 +1,4 @@
-//! Restricted f32 Cube planning and Ascend C emission for Atlas A2.
+//! Restricted f32/f16/bf16 Cube planning and Ascend C emission for Atlas A2.
 //!
 //! The supported computation is one static, row-major `C[M,N] = A[M,K] * B[K,N]`
 //! with Zero initialization and explicitly validated logical/physical extent
@@ -23,10 +23,12 @@ use svod_schedule::optimizer::matmul::{
 
 use crate::{Error, Result};
 
-pub const CUBE_PLAN_SCHEMA_VERSION: u32 = 6;
+pub const CUBE_PLAN_SCHEMA_VERSION: u32 = 7;
 pub const CUBE_BLOCK: usize = 16;
 pub const CUBE_TILE_K: usize = 8;
 pub const CUBE_F32_C0: usize = 8;
+pub const CUBE_16BIT_C0: usize = 16;
+pub const CUBE_16BIT_TILE_K: u32 = 16;
 const MAX_AIC_BLOCKS: u32 = 65_535;
 const STAGES: [&str; 5] = [
     "svod.ascend.cube.v1:gm-l1",
@@ -52,8 +54,9 @@ pub struct CubeTile {
 
 impl CubeTile {
     pub const BASELINE: Self = Self { m: 16, n: 16, k: CUBE_TILE_K as u32 };
-    pub const SUPPORTED: [Self; 7] = [
+    pub const SUPPORTED: [Self; 8] = [
         Self::BASELINE,
+        Self { m: 16, n: 16, k: CUBE_16BIT_TILE_K },
         Self { m: 32, n: 32, k: CUBE_TILE_K as u32 },
         Self { m: 64, n: 32, k: CUBE_TILE_K as u32 },
         Self { m: 32, n: 64, k: CUBE_TILE_K as u32 },
@@ -68,7 +71,7 @@ impl CubeTile {
         } else {
             Err(Error::AscendPlan {
                 reason: format!(
-                    "unvalidated Cube tile {}x{}x{}; supported: 16x16x8, 32x32x8, 64x32x8, 32x64x8, 64x64x8, 64x64x16, 64x64x32",
+                    "unvalidated Cube tile {}x{}x{}; supported: 16x16x8, 16x16x16 (16-bit only), 32x32x8, 64x32x8, 32x64x8, 64x64x8, 64x64x16, 64x64x32",
                     self.m, self.n, self.k
                 ),
             })
@@ -82,7 +85,46 @@ impl Default for CubeTile {
     }
 }
 
-fn automatic_tile(shape: CubeShape) -> CubeTile {
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CubeDtypes {
+    pub input: DType,
+    pub accumulator: DType,
+    pub output: DType,
+}
+
+impl CubeDtypes {
+    fn supported(input: DType, accumulator: DType, output: DType) -> Option<Self> {
+        let supported = if input == DType::Float32 {
+            accumulator == DType::Float32 && output == DType::Float32
+        } else if input == DType::Float16 || input == DType::BFloat16 {
+            accumulator == DType::Float32 && output == input
+        } else {
+            false
+        };
+        supported.then_some(Self { input, accumulator, output })
+    }
+
+    pub fn c0(&self) -> usize {
+        32 / self.input.bytes()
+    }
+
+    fn input_kind(&self) -> u8 {
+        if self.input == DType::Float32 {
+            0
+        } else if self.input == DType::Float16 {
+            1
+        } else if self.input == DType::BFloat16 {
+            2
+        } else {
+            unreachable!("validated Cube dtype")
+        }
+    }
+}
+
+fn automatic_tile(shape: CubeShape, dtypes: &CubeDtypes) -> CubeTile {
+    if dtypes.input != DType::Float32 {
+        return CubeTile { m: 16, n: 16, k: CUBE_16BIT_TILE_K };
+    }
     if shape.m == 1 || shape.n == 1 || shape.k == 1 {
         return CubeTile::BASELINE;
     }
@@ -114,6 +156,28 @@ fn automatic_tile(shape: CubeShape) -> CubeTile {
         return CubeTile { m: 32, n: 32, k: 8 };
     }
     CubeTile::BASELINE
+}
+
+fn numeric_policy(dtypes: &CubeDtypes) -> CubeNumericPolicy {
+    let (product, output) = if dtypes.input == DType::Float32 {
+        ("cann-native-f32-unverified", "none-f32")
+    } else if dtypes.input == DType::Float16 {
+        ("cann-native-f16-input-f32-mmad", "fixpipe-f32-to-f16-rne")
+    } else if dtypes.input == DType::BFloat16 {
+        ("cann-native-bf16-input-f32-mmad", "fixpipe-f32-to-bf16-rne")
+    } else {
+        unreachable!("validated Cube dtype")
+    };
+    CubeNumericPolicy {
+        product_rounding: product,
+        accumulator_rounding: "cann-native-f32-unverified",
+        output_conversion: output,
+        k_order: "ascending-k0",
+        reassociation: "ascending-k0-tiles-with-cann-mmad-order-unverified",
+        hf32: false,
+        atomics: false,
+        special_values: "cann-native-unverified",
+    }
 }
 
 impl std::str::FromStr for CubeTile {
@@ -288,6 +352,7 @@ pub struct CubeSync {
 pub struct CubeNumericPolicy {
     pub product_rounding: &'static str,
     pub accumulator_rounding: &'static str,
+    pub output_conversion: &'static str,
     pub k_order: &'static str,
     pub reassociation: &'static str,
     pub hf32: bool,
@@ -377,6 +442,7 @@ pub struct CubePlan {
     pub(crate) target: CubeTarget,
     pub(crate) shape: CubeShape,
     pub(crate) tile: CubeTile,
+    pub(crate) dtypes: CubeDtypes,
     pub(crate) blocks: u32,
     pub(crate) tail: CubeTailPolicy,
     pub(crate) block_mapping: CubeBlockMapping,
@@ -405,6 +471,10 @@ impl CubePlan {
 
     pub fn tile(&self) -> CubeTile {
         self.tile
+    }
+
+    pub fn dtypes(&self) -> &CubeDtypes {
+        &self.dtypes
     }
 
     pub fn blocks(&self) -> u32 {
@@ -448,14 +518,26 @@ impl CubePlan {
         if self.identity.schema != CUBE_PLAN_SCHEMA_VERSION || self.identity.backend.as_str() != "ascend" {
             return Err(Error::AscendPlan { reason: "Cube plan identity schema or backend changed".into() });
         }
-        if self.tile != self.target.tile || self.target.automatic && self.tile != automatic_tile(self.shape) {
+        if CubeDtypes::supported(self.dtypes.input.clone(), self.dtypes.accumulator.clone(), self.dtypes.output.clone())
+            != Some(self.dtypes.clone())
+            || self.dtypes.input == DType::Float32 && self.tile == (CubeTile { m: 16, n: 16, k: 16 })
+            || self.dtypes.input != DType::Float32 && self.tile != (CubeTile { m: 16, n: 16, k: 16 })
+        {
+            return Err(Error::AscendPlan {
+                reason: "Cube dtype, accumulator, output, or tile contract changed".into(),
+            });
+        }
+        if self.tile != self.target.tile
+            || self.target.automatic && self.tile != automatic_tile(self.shape, &self.dtypes)
+        {
             return Err(Error::AscendPlan {
                 reason: "the Cube plan and target selected different physical tiles".into(),
             });
         }
         if self.tail != CubeTailPolicy::ValidMnExtentsZeroL1Padding
             || self.shape.k == 0
-            || self.tile.k > 8
+            || self.dtypes.input == DType::Float32
+                && self.tile.k > 8
                 && (self.shape.k == 1
                     || !self.shape.n.is_multiple_of(self.tile.n)
                     || !self.shape.k.is_multiple_of(self.tile.k)
@@ -478,11 +560,11 @@ impl CubePlan {
         if self.blocks != expected_blocks || self.blocks == 0 || self.blocks > MAX_AIC_BLOCKS {
             return Err(Error::AscendPlan { reason: "AIC blocks do not equal the output tile count".into() });
         }
-        let f32_bytes = std::mem::size_of::<f32>();
-        let a_bytes = self.tile.m as usize * self.tile.k as usize * f32_bytes;
-        let b_bytes = self.tile.n as usize * self.tile.k as usize * f32_bytes;
-        let l0b_bytes = CUBE_BLOCK * self.tile.k as usize * f32_bytes;
-        let output_bytes = self.tile.m as usize * self.tile.n as usize * f32_bytes;
+        let input_bytes = self.dtypes.input.bytes();
+        let a_bytes = self.tile.m as usize * self.tile.k as usize * input_bytes;
+        let b_bytes = self.tile.n as usize * self.tile.k as usize * input_bytes;
+        let l0b_bytes = CUBE_BLOCK * self.tile.k as usize * input_bytes;
+        let output_bytes = self.tile.m as usize * self.tile.n as usize * self.dtypes.accumulator.bytes();
         let memory = self.memory;
         if memory.l1_a_offset != 0
             || memory.l1_b_offset != a_bytes
@@ -513,16 +595,7 @@ impl CubePlan {
         }
         if self.block_mapping != CubeBlockMapping::OneBlockPerOutputTileNFastest
             || self.k_order != CubeKOrder::AscendingFromZero
-            || self.numeric
-                != (CubeNumericPolicy {
-                    product_rounding: "cann-native-f32-unverified",
-                    accumulator_rounding: "cann-native-f32-unverified",
-                    k_order: "ascending-k0",
-                    reassociation: "ascending-k0-tiles-with-cann-mmad-order-unverified",
-                    hf32: false,
-                    atomics: false,
-                    special_values: "cann-native-unverified",
-                })
+            || self.numeric != numeric_policy(&self.dtypes)
         {
             return Err(Error::AscendPlan { reason: "Cube mapping or numeric policy changed".into() });
         }
@@ -531,10 +604,10 @@ impl CubePlan {
                 gm_a: CubeLayout::RowMajorNd,
                 gm_b: CubeLayout::RowMajorNd,
                 gm_c: CubeLayout::RowMajorNd,
-                l1_a: CubeLayout::Nz { c0: CUBE_F32_C0 },
-                l1_b: CubeLayout::Nz { c0: CUBE_F32_C0 },
-                l0a: CubeLayout::Zz { c0: CUBE_F32_C0 },
-                l0b: CubeLayout::Zn { c0: CUBE_F32_C0 },
+                l1_a: CubeLayout::Nz { c0: self.dtypes.c0() },
+                l1_b: CubeLayout::Nz { c0: self.dtypes.c0() },
+                l0a: CubeLayout::Zz { c0: self.dtypes.c0() },
+                l0b: CubeLayout::Zn { c0: self.dtypes.c0() },
                 l0c: CubeLayout::Nz { c0: CUBE_BLOCK },
                 fixpipe: CubeLayout::Nz2Nd,
             })
@@ -613,16 +686,20 @@ impl CubePlan {
                     let Op::Binary(BinaryOp::Mul, lhs, rhs) = deps[2].op() else {
                         return Err(Error::AscendPlan { reason: "Cube original MUL binding changed".into() });
                     };
-                    let lhs = operand_root(lhs)
-                        .ok_or_else(|| Error::AscendPlan { reason: "Cube left MUL operand changed".into() })?;
-                    let rhs = operand_root(rhs)
-                        .ok_or_else(|| Error::AscendPlan { reason: "Cube right MUL operand changed".into() })?;
-                    let expected_lhs = operand_root(&deps[3])
-                        .ok_or_else(|| Error::AscendPlan { reason: "Cube A operand binding changed".into() })?;
-                    let expected_rhs = operand_root(&deps[4])
-                        .ok_or_else(|| Error::AscendPlan { reason: "Cube B operand binding changed".into() })?;
-                    if content(&lhs) != content(&expected_lhs) || content(&rhs) != content(&expected_rhs) {
-                        return Err(Error::AscendPlan { reason: "Cube MUL operands no longer match its loads".into() });
+                    if self.dtypes.input == DType::Float32 {
+                        let lhs = operand_root(lhs)
+                            .ok_or_else(|| Error::AscendPlan { reason: "Cube left MUL operand changed".into() })?;
+                        let rhs = operand_root(rhs)
+                            .ok_or_else(|| Error::AscendPlan { reason: "Cube right MUL operand changed".into() })?;
+                        let expected_lhs = operand_root(&deps[3])
+                            .ok_or_else(|| Error::AscendPlan { reason: "Cube A operand binding changed".into() })?;
+                        let expected_rhs = operand_root(&deps[4])
+                            .ok_or_else(|| Error::AscendPlan { reason: "Cube B operand binding changed".into() })?;
+                        if content(&lhs) != content(&expected_lhs) || content(&rhs) != content(&expected_rhs) {
+                            return Err(Error::AscendPlan {
+                                reason: "Cube MUL operands no longer match its loads".into(),
+                            });
+                        }
                     }
                     let a_index = operand_index(&deps[3])
                         .ok_or_else(|| Error::AscendPlan { reason: "Cube A LOAD changed".into() })?;
@@ -631,13 +708,13 @@ impl CubePlan {
                     let a = whole_param(
                         &a_index.0,
                         Some(u64::from(self.shape.m) * u64::from(self.shape.k)),
-                        DType::Float32,
+                        self.dtypes.input.clone(),
                     )
                     .ok_or_else(|| Error::AscendPlan { reason: "Cube A PARAM changed".into() })?;
                     let b = whole_param(
                         &b_index.0,
                         Some(u64::from(self.shape.k) * u64::from(self.shape.n)),
-                        DType::Float32,
+                        self.dtypes.input.clone(),
                     )
                     .ok_or_else(|| Error::AscendPlan { reason: "Cube B PARAM changed".into() })?;
                     if [param_slot(&a), param_slot(&b)] != [Some(1), Some(2)] {
@@ -657,9 +734,12 @@ impl CubePlan {
                     }
                     let output = index_of(&deps[1])
                         .ok_or_else(|| Error::AscendPlan { reason: "Cube output INDEX changed".into() })?;
-                    let c =
-                        whole_param(&output.0, Some(u64::from(self.shape.m) * u64::from(self.shape.n)), DType::Float32)
-                            .ok_or_else(|| Error::AscendPlan { reason: "Cube output PARAM changed".into() })?;
+                    let c = whole_param(
+                        &output.0,
+                        Some(u64::from(self.shape.m) * u64::from(self.shape.n)),
+                        self.dtypes.output.clone(),
+                    )
+                    .ok_or_else(|| Error::AscendPlan { reason: "Cube output PARAM changed".into() })?;
                     let ranges = self.affine_ranges();
                     let (_, _, expected_c) = self.expected_addresses();
                     if param_slot(&c) != Some(0) || !affine_matches(&output.1, &ranges, expected_c) {
@@ -676,6 +756,9 @@ impl CubePlan {
             }
         }
         let ends: Vec<_> = nodes.iter().filter(|node| matches!(node.op(), Op::End(..))).collect();
+        if ends.is_empty() && self.shape.m == 1 && self.shape.n == 1 && self.dtypes.input != DType::Float32 {
+            return self.check_launch_bindings(post);
+        }
         if ends.is_empty() || ends.len() > 2 {
             return Err(Error::AscendPlan { reason: "post passes changed the Cube END structure".into() });
         }
@@ -691,9 +774,20 @@ impl CubePlan {
                 _ => return Err(Error::AscendPlan { reason: "Cube END chain changed".into() }),
             }
         }
-        let direct = [range_axis(&self.bindings.m_range), range_axis(&self.bindings.n_range)];
-        let split = [range_axis(&self.bindings.n_range), range_axis(&self.bindings.m_range)];
-        if terminal_ends != 1 || nested_ends + 1 != ends.len() || closed != direct && closed != split {
+        let output_ranges = [&self.bindings.m_range, &self.bindings.n_range];
+        let full_direct: Vec<_> = output_ranges.iter().map(|range| range_axis(range)).collect();
+        let direct: Vec<_> = output_ranges
+            .into_iter()
+            .filter(|range| {
+                let Op::Range(ops::Range { end, .. }) = range.op() else { return false };
+                static_extent(end) != Some(1)
+            })
+            .map(range_axis)
+            .collect();
+        let split = direct.iter().rev().cloned().collect::<Vec<_>>();
+        let full_split = full_direct.iter().rev().cloned().collect::<Vec<_>>();
+        let order_matches = closed == direct || closed == split || closed == full_direct || closed == full_split;
+        if terminal_ends != 1 || nested_ends + 1 != ends.len() || !order_matches {
             return Err(Error::AscendPlan { reason: "Cube output ranges or region order changed".into() });
         }
         self.check_launch_bindings(post)
@@ -759,11 +853,15 @@ impl CubePlan {
         field(&mut out, "l0c", (self.target.l0c_bytes as u64).to_be_bytes());
         field(&mut out, "semantic-content", self.original.content_hash.to_be_bytes());
         field(&mut out, "shape", [self.shape.m, self.shape.n, self.shape.k].map(u32::to_be_bytes).concat());
+        field(&mut out, "input-dtype", format!("{:?}", self.dtypes.input));
+        field(&mut out, "accumulator-dtype", format!("{:?}", self.dtypes.accumulator));
+        field(&mut out, "output-dtype", format!("{:?}", self.dtypes.output));
+        field(&mut out, "input-fractal-k", (self.dtypes.c0() as u64).to_be_bytes());
         field(&mut out, "tile", [self.tile.m, self.tile.n, self.tile.k].map(u32::to_be_bytes).concat());
         field(
             &mut out,
             "tile-selection",
-            if self.target.automatic { b"automatic-v4".as_slice() } else { b"explicit".as_slice() },
+            if self.target.automatic { b"automatic-v5".as_slice() } else { b"explicit".as_slice() },
         );
         field(&mut out, "blocks", self.blocks.to_be_bytes());
         field(&mut out, "tail-policy", "valid-mn-extents;zero-l1-k-tail-and-n-tail;aligned-path-unchanged");
@@ -824,17 +922,36 @@ impl CubePlan {
         let mut lines = Vec::new();
         lines.push(format!("#define CUBE_TILE_M {tile_m}\n#define CUBE_TILE_N {tile_n}\n#define CUBE_TILE_K {tile_k}"));
         lines.push(format!("#define CUBE_ALIGNED_NK {}", u8::from(aligned_nk)));
+        lines.push(format!("#define CUBE_INPUT_KIND {}", self.dtypes.input_kind()));
         lines.push(include_str!("cube_kernel.cpp").into());
-        let selection = if self.target.automatic { "auto-v4" } else { "explicit" };
+        let selection = if self.target.automatic { "auto-v5" } else { "explicit" };
         lines.push(format!(
-            "// svod-ascend-plan: cube-v{};engine=aic;blocks={};tile={}x{}x{};layout=nd-nz;sync=single;tail=valid-mn-zero-l1-padding;selection={selection}",
-            CUBE_PLAN_SCHEMA_VERSION, self.blocks, tile_m, tile_n, tile_k
+            "// svod-ascend-plan: cube-v{};engine=aic;blocks={};tile={}x{}x{};input={:?};accumulator={:?};output={:?};fractal-k={};conversion={};layout=nd-nz;sync=single;tail=valid-mn-zero-l1-padding;selection={selection}",
+            CUBE_PLAN_SCHEMA_VERSION,
+            self.blocks,
+            tile_m,
+            tile_n,
+            tile_k,
+            self.dtypes.input,
+            self.dtypes.accumulator,
+            self.dtypes.output,
+            self.dtypes.c0(),
+            self.numeric.output_conversion,
         ));
         lines.push(format!("extern \"C\" __global__ __cube__ void {kernel_name}({signature}) {{"));
         lines.push("  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);".into());
         lines.push("  AscendC::InitSocState();".into());
         lines.push(format!("  constexpr uint32_t M = {m}, N = {n}, K = {k};"));
-        lines.push("  CubeMatmul op(M, N, K, K, N);".into());
+        let cpp_type = if self.dtypes.input == DType::Float32 {
+            "float"
+        } else if self.dtypes.input == DType::Float16 {
+            "half"
+        } else if self.dtypes.input == DType::BFloat16 {
+            "bfloat16_t"
+        } else {
+            unreachable!("validated Cube dtype")
+        };
+        lines.push(format!("  CubeMatmul<{cpp_type}, {cpp_type}> op(M, N, K, K, N);"));
         lines.push("  op.Init(data1, data2, data0);".into());
         lines.push("  op.Process();".into());
         lines.push("}".into());
@@ -928,6 +1045,7 @@ fn encode_sync(out: &mut Vec<u8>, sync: &CubeSync) {
 fn encode_numeric(out: &mut Vec<u8>, numeric: &CubeNumericPolicy) {
     field(out, "product-rounding", numeric.product_rounding);
     field(out, "accumulator-rounding", numeric.accumulator_rounding);
+    field(out, "output-conversion", numeric.output_conversion);
     field(out, "numeric-k-order", numeric.k_order);
     field(out, "reassociation", numeric.reassociation);
     field(out, "hf32", [u8::from(numeric.hf32)]);
@@ -964,7 +1082,7 @@ fn outer_product_spec(sink: &Arc<UOp>) -> Option<MatmulSpec> {
     let [m, n] = ranges.as_slice() else { return None };
     let Op::Store(ops::Store { index: _, value: mul, gate: None }) = store.op() else { return None };
     let Op::Binary(BinaryOp::Mul, a, b) = mul.op() else { return None };
-    if mul.dtype() != DType::Float32 || a.id == b.id {
+    if ![DType::Float32, DType::Float16, DType::BFloat16].contains(&mul.dtype()) || a.id == b.id {
         return None;
     }
     if sink.toposort().iter().filter(|node| matches!(node.op(), Op::Range(..))).count() != 2 {
@@ -985,7 +1103,7 @@ fn outer_product_spec(sink: &Arc<UOp>) -> Option<MatmulSpec> {
             c: None,
         },
         output: OutputMap { dims: vec![OutputAxis::M(m.clone()), OutputAxis::N(n)] },
-        product_dtype: DType::Float32,
+        product_dtype: mul.dtype(),
         accumulator_dtype: DType::Float32,
         initialization: AccumulatorInitialization::Zero,
         reduction: MatmulReduction { op: MatmulReduceOp::Sum, reassociation: Reassociation::SourceOrdered },
@@ -1032,7 +1150,9 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
     if spec.reduction.op != MatmulReduceOp::Sum || spec.reduction.reassociation != Reassociation::SourceOrdered {
         return CubePlanDecision::Declined(CubeDecline::UnexpectedGraph);
     }
-    if spec.product_dtype != DType::Float32 || spec.accumulator_dtype != DType::Float32 {
+    let supported_input = [DType::Float32, DType::Float16, DType::BFloat16].contains(&spec.product_dtype)
+        && spec.accumulator_dtype == DType::Float32;
+    if !supported_input {
         return CubePlanDecision::Declined(CubeDecline::UnsupportedDtype(spec.product_dtype.clone()));
     }
     if !spec.axes.batch.is_empty() || spec.axes.m.len() != 1 || spec.axes.n.len() != 1 {
@@ -1066,13 +1186,22 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
     let Some(shape) = u32_shape(m_extent, n_extent, k_extent) else {
         return CubePlanDecision::Declined(CubeDecline::IndexOverflow);
     };
-    let selected_target =
-        target.clone().with_selected_tile(if target.automatic { automatic_tile(shape) } else { target.tile });
+    let selection_dtypes = CubeDtypes {
+        input: spec.product_dtype.clone(),
+        accumulator: spec.accumulator_dtype.clone(),
+        output: spec.product_dtype.clone(),
+    };
+    let selected_target = target.clone().with_selected_tile(if target.automatic {
+        automatic_tile(shape, &selection_dtypes)
+    } else {
+        target.tile
+    });
     let target = &selected_target;
     if target.validate().is_err() {
         return CubePlanDecision::Declined(CubeDecline::TargetUnsupported);
     }
-    if target.tile.k > 8
+    if spec.product_dtype == DType::Float32
+        && target.tile.k > 8
         && (k_extent == 1
             || n_extent % u64::from(target.tile.n) != 0
             || k_extent % u64::from(target.tile.k) != 0
@@ -1098,7 +1227,14 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
         return CubePlanDecision::Declined(CubeDecline::NotSingleStoredGemm);
     };
     let stored_value = analysis.candidates.first().map(|candidate| &candidate.root).unwrap_or(&spec.mul);
-    if !Arc::ptr_eq(value, stored_value)
+    let output_dtype = index_of(output_index).map(|index| index.0.dtype());
+    let output_conversion = match value.op() {
+        Op::Cast(ops::Cast { src, .. }) => {
+            Arc::ptr_eq(src, stored_value) && output_dtype.as_ref() == Some(&value.dtype())
+        }
+        _ => false,
+    };
+    if !Arc::ptr_eq(value, stored_value) && !output_conversion
         || sink.toposort().iter().filter(|node| matches!(node.op(), Op::Store(..))).count() != 1
     {
         return CubePlanDecision::Declined(CubeDecline::NotSingleStoredGemm);
@@ -1121,12 +1257,18 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
             (Some(a), Some(b), Some(c)) => (a, b, c),
             _ => return CubePlanDecision::Declined(CubeDecline::UnsupportedLayout("direct-single-index")),
         };
-    let a_buffer = whole_param(&a_index.0, m_extent.checked_mul(k_extent), DType::Float32);
-    let b_buffer = whole_param(&b_index.0, k_extent.checked_mul(n_extent), DType::Float32);
-    let c_buffer = whole_param(&c_index.0, m_extent.checked_mul(n_extent), DType::Float32);
+    let a_buffer = whole_param(&a_index.0, m_extent.checked_mul(k_extent), spec.product_dtype.clone());
+    let b_buffer = whole_param(&b_index.0, k_extent.checked_mul(n_extent), spec.product_dtype.clone());
+    let output_dtype = c_index.0.dtype();
+    let c_buffer = whole_param(&c_index.0, m_extent.checked_mul(n_extent), output_dtype);
     let (a_buffer, b_buffer, c_buffer) = match (a_buffer, b_buffer, c_buffer) {
         (Some(a), Some(b), Some(c)) => (a, b, c),
         _ => return CubePlanDecision::Declined(CubeDecline::UnalignedBaseView),
+    };
+    let Some(dtypes) =
+        CubeDtypes::supported(spec.product_dtype.clone(), spec.accumulator_dtype.clone(), c_buffer.dtype())
+    else {
+        return CubePlanDecision::Declined(CubeDecline::UnsupportedDtype(c_buffer.dtype()));
     };
     if a_buffer.id == c_buffer.id || b_buffer.id == c_buffer.id {
         return CubePlanDecision::Declined(CubeDecline::AliasedOutput);
@@ -1198,15 +1340,16 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
         Some(info) => UOp::sink_with_info(claimed_sources, info.clone()),
         None => UOp::sink(claimed_sources),
     };
-    let f32_bytes = std::mem::size_of::<f32>();
-    let a_bytes = target.tile.m as usize * target.tile.k as usize * f32_bytes;
-    let b_bytes = target.tile.n as usize * target.tile.k as usize * f32_bytes;
-    let l0b_bytes = CUBE_BLOCK * target.tile.k as usize * f32_bytes;
-    let output_bytes = target.tile.m as usize * target.tile.n as usize * f32_bytes;
+    let input_bytes = dtypes.input.bytes();
+    let a_bytes = target.tile.m as usize * target.tile.k as usize * input_bytes;
+    let b_bytes = target.tile.n as usize * target.tile.k as usize * input_bytes;
+    let l0b_bytes = CUBE_BLOCK * target.tile.k as usize * input_bytes;
+    let output_bytes = target.tile.m as usize * target.tile.n as usize * dtypes.accumulator.bytes();
     let mut plan = CubePlan {
         target: target.clone(),
         shape,
         tile: target.tile,
+        dtypes: dtypes.clone(),
         blocks,
         tail: CubeTailPolicy::ValidMnExtentsZeroL1Padding,
         block_mapping: CubeBlockMapping::OneBlockPerOutputTileNFastest,
@@ -1215,10 +1358,10 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
             gm_a: CubeLayout::RowMajorNd,
             gm_b: CubeLayout::RowMajorNd,
             gm_c: CubeLayout::RowMajorNd,
-            l1_a: CubeLayout::Nz { c0: CUBE_F32_C0 },
-            l1_b: CubeLayout::Nz { c0: CUBE_F32_C0 },
-            l0a: CubeLayout::Zz { c0: CUBE_F32_C0 },
-            l0b: CubeLayout::Zn { c0: CUBE_F32_C0 },
+            l1_a: CubeLayout::Nz { c0: dtypes.c0() },
+            l1_b: CubeLayout::Nz { c0: dtypes.c0() },
+            l0a: CubeLayout::Zz { c0: dtypes.c0() },
+            l0b: CubeLayout::Zn { c0: dtypes.c0() },
             l0c: CubeLayout::Nz { c0: CUBE_BLOCK },
             fixpipe: CubeLayout::Nz2Nd,
         },
@@ -1247,15 +1390,7 @@ pub fn plan_kernel_detailed(sink: &Arc<UOp>, target: &CubeTarget) -> CubePlanDec
             ],
             final_drain: [CubeSyncStep::MToFix, CubeSyncStep::PipeAll],
         },
-        numeric: CubeNumericPolicy {
-            product_rounding: "cann-native-f32-unverified",
-            accumulator_rounding: "cann-native-f32-unverified",
-            k_order: "ascending-k0",
-            reassociation: "ascending-k0-tiles-with-cann-mmad-order-unverified",
-            hf32: false,
-            atomics: false,
-            special_values: "cann-native-unverified",
-        },
+        numeric: numeric_policy(&dtypes),
         original: sink.clone(),
         claimed: claimed.clone(),
         physical,
@@ -1339,20 +1474,28 @@ fn operand_root(value: &Arc<UOp>) -> Option<Arc<UOp>> {
 
 fn operand_index(value: &Arc<UOp>) -> Option<(Arc<UOp>, Arc<UOp>)> {
     match value.op() {
-        Op::Index(..) => index_of(value),
-        Op::Load(ops::Load { index, alt: None, gate: None }) => index_of(index),
-        _ => None,
+        Op::Index(..) => return index_of(value),
+        Op::Load(ops::Load { index, alt: None, gate: None }) => return index_of(index),
+        _ => {}
     }
+    let mut indices = value.toposort().into_iter().filter_map(|node| index_of(&node));
+    let first = indices.next()?;
+    indices
+        .all(|index| index.0.content_hash == first.0.content_hash && index.1.content_hash == first.1.content_hash)
+        .then_some(first)
 }
 
 fn whole_param(buffer: &Arc<UOp>, elements: Option<u64>, dtype: DType) -> Option<Arc<UOp>> {
     let Op::Param(ops::Param { arg, .. }) = buffer.op() else { return None };
     let device_supported = arg.device.as_ref().is_none_or(|device| matches!(device, DeviceSpec::Ascend { .. }));
     let size = buffer.buffer_size().and_then(|size| u64::try_from(size).ok());
+    let storage_matches = |actual: DType| {
+        actual == dtype || (dtype == DType::Float16 || dtype == DType::BFloat16) && actual == DType::UInt16
+    };
     (arg.addrspace == Some(svod_dtype::AddrSpace::Global)
         && device_supported
-        && arg.dtype == dtype
-        && buffer.dtype() == dtype
+        && storage_matches(arg.dtype.clone())
+        && storage_matches(buffer.dtype())
         && !arg.volatile
         && arg.tensor_map.is_none()
         && size == elements)

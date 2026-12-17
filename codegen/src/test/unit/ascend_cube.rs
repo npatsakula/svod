@@ -8,8 +8,8 @@ use svod_ir::ops;
 use svod_ir::{AxisId, AxisType, ConstValue, Op, ReduceOp, UOp, UOpKey};
 
 use crate::ascend::cube::{
-    CUBE_F32_C0, CubeBlockMapping, CubeDecline, CubeLayout, CubePlanDecision, CubeSyncStep, CubeTailPolicy, CubeTarget,
-    CubeTile, plan_kernel, plan_kernel_detailed,
+    CUBE_16BIT_C0, CUBE_F32_C0, CubeBlockMapping, CubeDecline, CubeLayout, CubePlanDecision, CubeSyncStep,
+    CubeTailPolicy, CubeTarget, CubeTile, plan_kernel, plan_kernel_detailed,
 };
 
 fn target() -> CubeTarget {
@@ -65,6 +65,18 @@ fn gemm_with(m: i64, n: i64, k: i64, dtype: DType, base: usize) -> Arc<UOp> {
 
 fn gemm(m: i64, n: i64, k: i64) -> Arc<UOp> {
     gemm_with(m, n, k, DType::Float32, 0)
+}
+
+fn gemm_16bit(m: i64, n: i64, k: i64, dtype: DType, output: DType) -> Arc<UOp> {
+    let (m_range, n_range, k_range) =
+        (range(m, 0, AxisType::Global), range(n, 1, AxisType::Global), range(k, 2, AxisType::Reduce));
+    let a_index = plus(times(cast_index(m_range.clone()), k), cast_index(k_range.clone()));
+    let b_index = plus(times(cast_index(k_range.clone()), n), cast_index(n_range.clone()));
+    let a = load(param(1, (m * k) as usize, dtype.clone()), a_index);
+    let b = load(param(2, (k * n) as usize, dtype), b_index);
+    let reduce = a.try_mul(&b).unwrap().cast(DType::Float32).reduce(vec![k_range].into(), ReduceOp::Add);
+    let store = element(param(0, (m * n) as usize, output), row_major(&m_range, &n_range, n)).store(reduce);
+    UOp::sink(vec![store.end(vec![m_range, n_range].into())])
 }
 
 fn gemm_split_k(m: i64, n: i64, k_reduce: i64, k_unroll: i64) -> Arc<UOp> {
@@ -221,7 +233,7 @@ fn selected_tiles_validate_resources_tails_and_real_ffn_launches(
 
 #[test]
 fn selected_tiles_reject_unvalidated_geometry_and_unproven_n_k_tails() {
-    for tile in CubeTile::SUPPORTED.into_iter().filter(|tile| tile.k > 8) {
+    for tile in CubeTile::SUPPORTED.into_iter().filter(|tile| tile.k > 8 && tile.m == 64) {
         let target = target().with_tile(tile);
         assert_eq!(
             plan_kernel_detailed(&gemm(32, tile.n as i64, 1), &target),
@@ -285,7 +297,76 @@ fn automatic_policy_selects_the_measured_geometry(
     claim.pending.validate_post(&claim.sink).expect("automatic selected geometry");
     let code = claim.pending.emit_source(&claim.sink, "automatic_tile").unwrap();
     assert!(code.contains(&format!("tile={tile_m}x{tile_n}x{tile_k}")));
-    assert!(code.contains("selection=auto-v4"));
+    assert!(code.contains("selection=auto-v5"));
+}
+
+#[test_case::test_case(DType::Float16, "half", "F322F16"; "fp16")]
+#[test_case::test_case(DType::BFloat16, "bfloat16_t", "F322BF16"; "bf16")]
+fn accepts_16bit_f32_accumulation_with_conservative_typed_plan(dtype: DType, cpp_type: &str, conversion: &str) {
+    for (m, n, k, blocks) in [
+        (1, 1, 1, 1),
+        (1, 16, 8, 1),
+        (16, 1, 8, 1),
+        (16, 16, 16, 1),
+        (32, 32, 32, 4),
+        (17, 47, 7, 6),
+        (32, 47, 16, 6),
+        (32, 48, 7, 6),
+        (33, 65, 33, 15),
+    ] {
+        let sink = gemm_16bit(m, n, k, dtype.clone(), dtype.clone());
+        let CubePlanDecision::Claimed(claim) =
+            plan_kernel_detailed(&sink, &CubeTarget::ascend_910b3().with_automatic_tile())
+        else {
+            panic!("automatic {dtype:?} plan declined {m}x{n}x{k}");
+        };
+        let plan = claim.pending;
+        assert_eq!(plan.tile(), CubeTile { m: 16, n: 16, k: 16 });
+        assert_eq!(plan.blocks(), blocks);
+        assert_eq!(plan.dtypes().input, dtype);
+        assert_eq!(plan.dtypes().accumulator, DType::Float32);
+        assert_eq!(plan.dtypes().output, dtype);
+        assert_eq!(plan.layouts().l0a, CubeLayout::Zz { c0: CUBE_16BIT_C0 });
+        assert_eq!(plan.memory().l1_a_bytes, 16 * 16 * 2);
+        assert_eq!(plan.memory().l1_b_offset, 16 * 16 * 2);
+        assert_eq!(plan.memory().l0c_bytes, 16 * 16 * 4);
+        assert_eq!(
+            plan.numeric().output_conversion,
+            if dtype == DType::Float16 { "fixpipe-f32-to-f16-rne" } else { "fixpipe-f32-to-bf16-rne" }
+        );
+        let code = plan.emit_source(&claim.sink, "gemm_16bit").unwrap();
+        assert!(code.contains("#define CUBE_INPUT_KIND"));
+        assert!(code.contains(&format!("CubeMatmul<{cpp_type}, {cpp_type}> op(M, N, K, K, N);")));
+        assert!(code.contains(&format!("QuantMode_t::{conversion}")));
+        assert!(code.contains("loadA.mExtension = CUBE_INPUT_KIND == 0 ? mm : CeilDiv(mm, kFractalMn) * kFractalMn;"));
+        let post = optimize_claimed(&claim.sink);
+        if let Err(error) = plan.validate_post(&post) {
+            panic!("16-bit physical post invariants failed for {m}x{n}x{k}: {error}");
+        }
+        assert_eq!(plan.emit_source(&post, "gemm_16bit").unwrap(), code);
+
+        let explicit = claim_with_tile(&sink, CubeTile { m: 16, n: 16, k: 16 }).pending;
+        assert_eq!(explicit.tile(), plan.tile());
+        assert_ne!(explicit.choices_encoding(), plan.choices_encoding());
+    }
+}
+
+#[test]
+fn unsupported_16bit_output_accumulation_and_f32_k16_decline() {
+    for dtype in [DType::Float16, DType::BFloat16] {
+        assert_eq!(
+            plan_kernel_detailed(
+                &gemm_16bit(16, 16, 16, dtype.clone(), DType::Float32),
+                &CubeTarget::ascend_910b3().with_automatic_tile()
+            ),
+            CubePlanDecision::Declined(CubeDecline::UnsupportedDtype(DType::Float32))
+        );
+        declined(&gemm_with(16, 16, 16, dtype.clone(), 0), CubeDecline::UnsupportedDtype(dtype));
+    }
+    assert!(matches!(
+        plan_kernel_detailed(&gemm(16, 16, 16), &target().with_tile(CubeTile { m: 16, n: 16, k: 16 })),
+        CubePlanDecision::Declined(_)
+    ));
 }
 
 #[test]
@@ -372,7 +453,7 @@ fn source_emits_exact_synchronous_aic_dataflow() {
         "KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);",
         "AscendC::InitSocState();",
         "constexpr uint32_t M = 32, N = 48, K = 32;",
-        "CubeMatmul op(M, N, K, K, N);",
+        "CubeMatmul<float, float> op(M, N, K, K, N);",
         "op.Init(data1, data2, data0);",
         "op.Process();",
         "AscendC::GetBlockIdx()",
@@ -382,13 +463,13 @@ fn source_emits_exact_synchronous_aic_dataflow() {
         "pipe_.InitBuffer(queueCO1_, 1, kTileM * kTileN * sizeof(float));",
         "for (uint32_t k0 = 0; k0 < k_; k0 += kTileK)",
         "const uint32_t k1 = Min(kTileK, k_ - k0);",
-        "if (!CUBE_ALIGNED_NK && k1 != kTileK) {",
+        "const bool zeroA = !CUBE_ALIGNED_NK && k1 != kTileK || CUBE_INPUT_KIND != 0 && mm != kTileM;",
         "ZeroL1(a1, kTileM * kTileK);",
         "ZeroL1(b1, kTileN * kTileK);",
         "AscendC::InitConstValue(dst,",
         "for (uint32_t nb = 0; nb < CeilDiv(nn, kFractalMn); ++nb)",
-        "AscendC::LoadData3DParamsV2<float> loadA;",
-        "AscendC::LoadData3DParamsV2<float> loadB;",
+        "AscendC::LoadData3DParamsV2<InputT> loadA;",
+        "AscendC::LoadData3DParamsV2<InputT> loadB;",
         "loadA.enTranspose = false;",
         "loadB.enTranspose = true;",
         "AscendC::Mmad(c1[nb * kTileM * kFractalMn], a2, b2, mmad);",
@@ -457,15 +538,15 @@ fn n_k_tail_source_zeroes_local_padding_and_preserves_logical_addresses() {
         "constexpr uint32_t M = 17, N = 47, K = 7;",
         "#define CUBE_ALIGNED_NK 0",
         "const uint16_t nn = static_cast<uint16_t>(Min(kTileN, n_ - n0));",
-        "if (!CUBE_ALIGNED_NK && k1 != kTileK) {",
+        "const bool zeroA = !CUBE_ALIGNED_NK && k1 != kTileK || CUBE_INPUT_KIND != 0 && mm != kTileM;",
         "ZeroL1(a1, kTileM * kTileK);",
         "ZeroL1(b1, kTileN * kTileK);",
-        "} else if (!CUBE_ALIGNED_NK && nn != kTileN) {",
+        "const bool zeroB = !CUBE_ALIGNED_NK && (k1 != kTileK || nn != kTileN);",
         "AscendC::PipeBarrier<PIPE_MTE2>();",
         "for (uint32_t nb = 0; nb < CeilDiv(nn, kFractalMn); ++nb)",
         "fixpipe.nSize = nn;",
         "fixpipe.dstStride = n_;",
-        "CubeMatmul op(M, N, K, K, N);",
+        "CubeMatmul<float, float> op(M, N, K, K, N);",
     ] {
         assert!(code.contains(needle), "missing {needle:?}:\n{code}");
     }
@@ -489,7 +570,7 @@ fn m_tail_source_uses_valid_rows_and_logical_output_extents() {
         "const uint16_t mm = static_cast<uint16_t>(Min(kTileM, m_ - m0));",
         "AscendC::Nd2NzParams{1, mm,",
         "loadA.l1W = mm;",
-        "loadA.mExtension = mm;",
+        "loadA.mExtension = CUBE_INPUT_KIND == 0 ? mm : CeilDiv(mm, kFractalMn) * kFractalMn;",
         "AscendC::MmadParams mmad{mm,",
         "fixpipe.mSize = mm;",
         "fixpipe.srcStride = kTileM;",
@@ -762,18 +843,18 @@ fn scheduler_planner_identity_tracks_the_tile_selection_contract() {
     use svod_device::device::Renderer as _;
 
     let cube = crate::ascend::AscendRenderer::new().with_vector(false).with_cube(true).with_automatic_cube_tile();
-    assert_eq!(cube.physical_planner_identity().as_deref(), Some("ascend-cube-v6;tile-selection=automatic-v4"));
+    assert_eq!(cube.physical_planner_identity().as_deref(), Some("ascend-cube-v7;tile-selection=automatic-v5"));
     let composite = crate::ascend::AscendRenderer::new().with_vector(true).with_cube(true).with_automatic_cube_tile();
     assert_eq!(
         composite.physical_planner_identity().as_deref(),
-        Some("ascend-cube-vector-sequence-v6;tile-selection=automatic-v4")
+        Some("ascend-cube-vector-sequence-v7;tile-selection=automatic-v5")
     );
     let larger = crate::ascend::AscendRenderer::new().with_vector(false).with_cube(true).with_cube_tile(CubeTile {
         m: 64,
         n: 32,
         k: 8,
     });
-    assert_eq!(larger.physical_planner_identity().as_deref(), Some("ascend-cube-v6;tile-selection=explicit-64x32x8"));
+    assert_eq!(larger.physical_planner_identity().as_deref(), Some("ascend-cube-v7;tile-selection=explicit-64x32x8"));
 }
 
 #[test]

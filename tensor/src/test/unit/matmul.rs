@@ -480,6 +480,334 @@ fn production_kernel_ast(output: Tensor) -> Arc<UOp> {
     pre.items[0].ast.clone()
 }
 
+fn narrow_storage(values: &[f32], dtype: &DType) -> Vec<u16> {
+    let scalar = dtype.scalar().unwrap();
+    values
+        .iter()
+        .map(|value| {
+            let committed = svod_dtype::cast::commit_float(*value as f64, scalar).unwrap();
+            svod_dtype::cast::committed_float_bits(committed, scalar).unwrap() as u16
+        })
+        .collect()
+}
+
+fn narrow_float(bits: u16, dtype: &DType) -> f32 {
+    if *dtype == DType::Float16 {
+        svod_dtype::cast::f16_bits_to_float(bits) as f32
+    } else {
+        f32::from_bits(u32::from(bits) << 16)
+    }
+}
+
+fn narrow_tensor(values: &[f32], shape: &[usize], dtype: DType) -> Tensor {
+    let bits = narrow_storage(values, &dtype);
+    let bytes = bits.iter().flat_map(|bits| bits.to_le_bytes()).collect::<Vec<_>>();
+    Tensor::from_raw_bytes(&bytes, shape, dtype).unwrap()
+}
+
+fn narrow_output(plan: &svod_runtime::ExecutionPlan, elements: usize) -> Vec<u16> {
+    let mut bytes = vec![0u8; elements * 2];
+    plan.output_buffer().unwrap().copyout_prefix(&mut bytes).unwrap();
+    bytes.chunks_exact(2).map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]])).collect()
+}
+
+fn narrow_expectation(a: &[u16], b: &[u16], m: usize, n: usize, k: usize, dtype: &DType) -> Vec<u16> {
+    let scalar = dtype.scalar().unwrap();
+    let mut output = vec![0u16; m * n];
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(16).min(m);
+    let rows_per_worker = m.div_ceil(workers);
+    std::thread::scope(|scope| {
+        for (chunk, output) in output.chunks_mut(rows_per_worker * n).enumerate() {
+            let first_row = chunk * rows_per_worker;
+            scope.spawn(move || {
+                for (offset, output) in output.chunks_exact_mut(n).enumerate() {
+                    let row = first_row + offset;
+                    for (column, output) in output.iter_mut().enumerate() {
+                        let sum = (0..k).fold(0.0f32, |sum, reduction| {
+                            sum + narrow_float(a[row * k + reduction], dtype)
+                                * narrow_float(b[reduction * n + column], dtype)
+                        });
+                        *output = svod_dtype::cast::committed_float_bits(
+                            svod_dtype::cast::commit_float(sum as f64, scalar).unwrap(),
+                            scalar,
+                        )
+                        .unwrap() as u16;
+                    }
+                }
+            });
+        }
+    });
+    output
+}
+
+fn execute_narrow(plan: &svod_runtime::ExecutionPlan) {
+    plan.execute().unwrap();
+    plan.output_buffer().unwrap().synchronize().unwrap();
+}
+
+fn fill_narrow_sentinel(plan: &svod_runtime::ExecutionPlan, elements: usize) {
+    let mut output = plan.output_buffer().unwrap().clone();
+    output.copyin(&vec![0xcdu8; elements * 2]).unwrap();
+}
+
+fn check_narrow_cube_plan(
+    a: &Tensor,
+    b: &Tensor,
+    m: usize,
+    n: usize,
+    k: usize,
+    dtype: DType,
+    a_values: &[Vec<f32>],
+    b_values: &[Vec<f32>],
+) -> svod_runtime::ExecutionPlan {
+    let config = env_config();
+    let build = || a.matmul(b).unwrap();
+    assert_eq!(build().uop().dtype(), dtype);
+    let production = production_kernel_ast(build());
+    let decision = svod_codegen::ascend::cube::plan_kernel_detailed(
+        &production,
+        &svod_codegen::ascend::cube::CubeTarget::ascend_910b3().with_automatic_tile(),
+    );
+    assert!(
+        matches!(decision, svod_codegen::ascend::cube::CubePlanDecision::Claimed(_)),
+        "production Cube decline: {decision:?}\n{}",
+        production.tree()
+    );
+    let plan = build().prepare_with(&config).unwrap();
+    assert_eq!(plan.kernels().count(), 1);
+    let code = &plan.kernels().next().unwrap().code;
+    assert!(code.contains("__cube__"), "16-bit matmul did not select Cube:\n{code}");
+    assert!(code.contains("tile=16x16x16"), "{code}");
+    assert!(code.contains("accumulator=Scalar(Float32)"), "{code}");
+    assert!(plan.kernels().all(|kernel| kernel.sequence.is_none()), "16-bit SiLU composition is not yet legal");
+
+    let a_bits = a_values.iter().map(|values| narrow_storage(values, &dtype)).collect::<Vec<_>>();
+    let b_bits = b_values.iter().map(|values| narrow_storage(values, &dtype)).collect::<Vec<_>>();
+    let mut first = Vec::new();
+    for set in 0..2 {
+        a.buffer()
+            .unwrap()
+            .copyin(&a_bits[set].iter().flat_map(|bits| bits.to_le_bytes()).collect::<Vec<_>>())
+            .unwrap();
+        b.buffer()
+            .unwrap()
+            .copyin(&b_bits[set].iter().flat_map(|bits| bits.to_le_bytes()).collect::<Vec<_>>())
+            .unwrap();
+        fill_narrow_sentinel(&plan, m * n);
+        execute_narrow(&plan);
+        let got = narrow_output(&plan, m * n);
+        assert!(!got.iter().any(|bits| *bits == 0xcdcd), "output contains an unwritten sentinel");
+        let expected = narrow_expectation(&a_bits[set], &b_bits[set], m, n, k, &dtype);
+        for (index, (got, expected)) in got.iter().zip(&expected).enumerate() {
+            let got_float = narrow_float(*got, &dtype);
+            let expected_float = narrow_float(*expected, &dtype);
+            if expected_float.is_nan() {
+                assert!(got_float.is_nan(), "{dtype:?} output {index} should be NaN");
+            } else {
+                assert_eq!(got, expected, "{dtype:?} output {index}: got {got_float}, expected {expected_float}");
+            }
+        }
+        first.push(got);
+    }
+    for iteration in 0..20 {
+        let set = iteration % 2;
+        a.buffer()
+            .unwrap()
+            .copyin(&a_bits[set].iter().flat_map(|bits| bits.to_le_bytes()).collect::<Vec<_>>())
+            .unwrap();
+        b.buffer()
+            .unwrap()
+            .copyin(&b_bits[set].iter().flat_map(|bits| bits.to_le_bytes()).collect::<Vec<_>>())
+            .unwrap();
+        fill_narrow_sentinel(&plan, m * n);
+        execute_narrow(&plan);
+        assert_eq!(narrow_output(&plan, m * n), first[set], "non-bit-exact 16-bit stress replay");
+    }
+    plan
+}
+
+#[test_case(DType::Float16; "f16")]
+#[test_case(DType::BFloat16; "bf16")]
+fn test_matmul_ascend_cube_16bit_generated_boundaries(dtype: DType) {
+    if !matches!(Tensor::from_slice([0.0f32]).device(), DeviceSpec::Ascend { .. })
+        || !std::env::var("SVOD_ASCEND_CUBE").is_ok_and(|value| value == "1")
+    {
+        eprintln!("skipped: Ascend Cube is not enabled");
+        return;
+    }
+    for (m, n, k) in [
+        (1, 1, 1),
+        (1, 16, 8),
+        (16, 1, 8),
+        (16, 16, 1),
+        (16, 16, 16),
+        (32, 32, 32),
+        (17, 47, 7),
+        (32, 47, 16),
+        (32, 48, 7),
+        (17, 1, 9),
+        (33, 65, 33),
+        (64, 64, 64),
+    ] {
+        let data =
+            |count, phase| (0..count).map(|index| ((index * 7 + phase) % 17) as f32 / 32.0 - 0.25).collect::<Vec<_>>();
+        check_narrow_cube_plan(
+            &narrow_tensor(&data(m * k, 0), &[m, k], dtype.clone()),
+            &narrow_tensor(&data(k * n, 3), &[k, n], dtype.clone()),
+            m,
+            n,
+            k,
+            dtype.clone(),
+            &[data(m * k, 0), data(m * k, 5)],
+            &[data(k * n, 3), data(k * n, 9)],
+        );
+    }
+}
+
+#[test_case(DType::Float16; "f16")]
+#[test_case(DType::BFloat16; "bf16")]
+fn test_matmul_ascend_cube_16bit_rank1_and_accumulation(dtype: DType) {
+    if !matches!(Tensor::from_slice([0.0f32]).device(), DeviceSpec::Ascend { .. })
+        || !std::env::var("SVOD_ASCEND_CUBE").is_ok_and(|value| value == "1")
+    {
+        eprintln!("skipped: Ascend Cube is not enabled");
+        return;
+    }
+    for (a_shape, b_shape, m, n, k) in
+        [(vec![1], vec![1], 1, 1, 1), (vec![8], vec![8, 16], 1, 16, 8), (vec![16, 8], vec![8], 16, 1, 8)]
+    {
+        let a = (0..m * k).map(|index| (index % 5) as f32 / 16.0 - 0.125).collect::<Vec<_>>();
+        let b = (0..k * n).map(|index| (index % 7) as f32 / 32.0 - 0.09375).collect::<Vec<_>>();
+        check_narrow_cube_plan(
+            &narrow_tensor(&a, &a_shape, dtype.clone()),
+            &narrow_tensor(&b, &b_shape, dtype.clone()),
+            m,
+            n,
+            k,
+            dtype.clone(),
+            &[a.clone(), a.iter().map(|value| value + 0.03125).collect()],
+            &[b.clone(), b.iter().map(|value| value - 0.03125).collect()],
+        );
+    }
+
+    let a = vec![1.0; 16];
+    let mut b = vec![0.0009765625; 16];
+    b[0] = 1.0;
+    check_narrow_cube_plan(
+        &narrow_tensor(&a, &[1, 16], dtype.clone()),
+        &narrow_tensor(&b, &[16, 1], dtype.clone()),
+        1,
+        1,
+        16,
+        dtype,
+        &[a.clone(), vec![1.0; 16]],
+        &[b.clone(), {
+            let mut changed = b.clone();
+            changed.reverse();
+            changed
+        }],
+    );
+}
+
+#[test_case(DType::Float16; "f16")]
+#[test_case(DType::BFloat16; "bf16")]
+fn test_matmul_ascend_cube_16bit_special_values_and_rounding(dtype: DType) {
+    if !matches!(Tensor::from_slice([0.0f32]).device(), DeviceSpec::Ascend { .. })
+        || !std::env::var("SVOD_ASCEND_CUBE").is_ok_and(|value| value == "1")
+    {
+        eprintln!("skipped: Ascend Cube is not enabled");
+        return;
+    }
+    let (half_ulp, maximum, minimum) = if dtype == DType::Float16 {
+        (2f32.powi(-11), 65504.0, 2f32.powi(-24))
+    } else {
+        (2f32.powi(-9), f32::from_bits(0x7f7f_0000), 2f32.powi(-133))
+    };
+    let mut a = vec![0.0f32; 32];
+    let mut b = vec![0.0f32; 32];
+    let mut set = |column, av: [f32; 2], bv: [f32; 2]| {
+        a[column * 2..column * 2 + 2].copy_from_slice(&av);
+        b[column] = bv[0];
+        b[16 + column] = bv[1];
+    };
+    set(0, [1.0, 1.0], [0.0, 0.0]);
+    set(1, [-1.0, -1.0], [0.0, 0.0]);
+    set(2, [1.0, 1.0], [-0.0, -0.0]);
+    set(3, [1.0, 1.0], [1.0, half_ulp]);
+    set(4, [1.0, 1.0], [1.0, 3.0 * half_ulp]);
+    set(5, [1.0, 1.0], [maximum, 0.0]);
+    set(6, [1.0, 1.0], [maximum, maximum]);
+    set(7, [minimum, minimum], [0.5, 0.5]);
+    set(8, [minimum, minimum], [1.5, 1.5]);
+    set(9, [f32::INFINITY, 1.0], [1.0, 0.0]);
+    set(10, [f32::NEG_INFINITY, 1.0], [1.0, 0.0]);
+    set(11, [f32::NAN, 1.0], [1.0, 0.0]);
+    set(12, [1.0, 1.0], [f32::INFINITY, f32::NEG_INFINITY]);
+    set(13, [-0.0, -0.0], [1.0, 1.0]);
+    set(14, [1.0, -1.0], [maximum, maximum]);
+    set(15, [1.0, 1.0], [minimum, -minimum]);
+    check_narrow_cube_plan(
+        &narrow_tensor(&a, &[16, 2], dtype.clone()),
+        &narrow_tensor(&b, &[2, 16], dtype.clone()),
+        16,
+        16,
+        2,
+        dtype.clone(),
+        &[a, vec![0.25; 32]],
+        &[b, vec![-0.125; 32]],
+    );
+}
+
+#[test]
+fn test_matmul_ascend_cube_16bit_prepared_benchmark() {
+    let Ok(mode) = std::env::var("SVOD_ASCEND_CUBE_DTYPE_BENCH") else { return };
+    if !matches!(Tensor::from_slice([0.0f32]).device(), DeviceSpec::Ascend { .. })
+        || !std::env::var("SVOD_ASCEND_CUBE").is_ok_and(|value| value == "1")
+    {
+        panic!("dtype benchmark requires ASCEND:0 with SVOD_ASCEND_CUBE=1");
+    }
+    let shapes: &[[usize; 3]] = match mode.as_str() {
+        "small" => &[[64, 64, 64], [256, 256, 256]],
+        "ffn" => &[[2750, 3072, 768], [2750, 768, 3072]],
+        _ => panic!("SVOD_ASCEND_CUBE_DTYPE_BENCH expects small or ffn"),
+    };
+    for dtype in [DType::Float16, DType::BFloat16] {
+        for &[m, n, k] in shapes {
+            let a = (0..m * k).map(|index| (index % 17) as f32 / 64.0 - 0.125).collect::<Vec<_>>();
+            let b = (0..k * n).map(|index| (index % 19) as f32 / 64.0 - 0.140625).collect::<Vec<_>>();
+            let changed_a = a.iter().map(|value| value + 0.015625).collect::<Vec<_>>();
+            let changed_b = b.iter().map(|value| value - 0.015625).collect::<Vec<_>>();
+            let plan = check_narrow_cube_plan(
+                &narrow_tensor(&a, &[m, k], dtype.clone()),
+                &narrow_tensor(&b, &[k, n], dtype.clone()),
+                m,
+                n,
+                k,
+                dtype.clone(),
+                &[a, changed_a],
+                &[b, changed_b],
+            );
+            for _ in 0..10 {
+                execute_narrow(&plan);
+            }
+            let mut samples = Vec::with_capacity(200);
+            for _ in 0..200 {
+                let start = std::time::Instant::now();
+                execute_narrow(&plan);
+                samples.push(start.elapsed().as_secs_f64());
+            }
+            samples.sort_by(f64::total_cmp);
+            let seconds = (samples[99] + samples[100]) / 2.0;
+            let blocks = m.div_ceil(16) * n.div_ceil(16);
+            eprintln!(
+                "ascend-cube-dtype {dtype:?} {m}x{n}x{k}: tile=16x16x16 blocks={blocks} median={:.6}ms throughput={:.3}GFLOP/s",
+                seconds * 1e3,
+                2.0 * m as f64 * n as f64 * k as f64 / seconds / 1e9
+            );
+        }
+    }
+}
+
 #[test_case(1, 1, 1; "scalar outer product")]
 #[test_case(1, 16, 8; "unit M")]
 #[test_case(16, 1, 8; "unit N")]

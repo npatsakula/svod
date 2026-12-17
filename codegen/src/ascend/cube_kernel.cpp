@@ -21,29 +21,36 @@
 #ifndef CUBE_ALIGNED_NK
 #define CUBE_ALIGNED_NK 0
 #endif
+#ifndef CUBE_INPUT_KIND
+#define CUBE_INPUT_KIND 0
+#endif
 
 namespace {
 
 constexpr uint16_t kFractalMn = 16;
-constexpr uint16_t kFractalK = 8;
+constexpr uint16_t kFractalK = CUBE_INPUT_KIND == 0 ? 8 : 16;
 constexpr int32_t kTileM = CUBE_TILE_M;
 constexpr int32_t kTileN = CUBE_TILE_N;
 constexpr int32_t kTileK = CUBE_TILE_K;
 constexpr uint32_t kLdStrideUnitBytes = CUBE_LD_STRIDE_UNIT_BLOCKS ? 1024 : 512;
 
+static_assert(CUBE_INPUT_KIND >= 0 && CUBE_INPUT_KIND <= 2, "Cube input kind is f32, f16, or bf16");
 static_assert(kTileM > 0 && kTileN > 0 && kTileK > 0, "Cube tiles are nonempty");
 static_assert(kTileM % kFractalMn == 0 && kTileN % kFractalMn == 0, "M/N tiles are fractal aligned");
+static_assert(kTileK % kFractalK == 0, "K tile covers whole input fractals");
 static_assert((kTileK / kFractalK) % CUBE_B_BLOCKS_PER_REPEAT == 0, "K tile covers whole B load repeats");
-static_assert((kTileM + kTileN) * kTileK * sizeof(float) <= 512u * 1024u - 128u, "L1 input tiles fit");
+static_assert((kTileM + kTileN) * kTileK * (CUBE_INPUT_KIND == 0 ? 4u : 2u) <= 512u * 1024u - 128u,
+    "L1 input tiles fit");
 static_assert(kTileM * kTileN * sizeof(float) <= 128u * 1024u, "L0C is 128 KiB per AIC");
-static_assert(kTileM * kTileK * sizeof(float) <= 64u * 1024u, "L0A is 64 KiB per AIC");
-static_assert(kTileK * kFractalMn * sizeof(float) <= 64u * 1024u, "L0B is 64 KiB per AIC");
-static_assert(kTileM * kTileK * sizeof(float) % 512u == 0 && kTileN * kTileK * sizeof(float) % 512u == 0,
+static_assert(kTileM * kTileK * (CUBE_INPUT_KIND == 0 ? 4u : 2u) <= 64u * 1024u, "L0A is 64 KiB per AIC");
+static_assert(kTileK * kFractalMn * (CUBE_INPUT_KIND == 0 ? 4u : 2u) <= 64u * 1024u, "L0B is 64 KiB per AIC");
+static_assert(kTileM * kTileK * (CUBE_INPUT_KIND == 0 ? 4u : 2u) % 512u == 0 &&
+        kTileN * kTileK * (CUBE_INPUT_KIND == 0 ? 4u : 2u) % 512u == 0,
     "L1 tail initialization covers whole 512-byte blocks");
 
 __aicore__ inline uint32_t LdStride(uint32_t elements)
 {
-    return elements * sizeof(float) / kLdStrideUnitBytes;
+    return elements * (CUBE_INPUT_KIND == 0 ? sizeof(float) : sizeof(uint16_t)) / kLdStrideUnitBytes;
 }
 
 __aicore__ inline uint32_t Min(uint32_t a, uint32_t b)
@@ -56,6 +63,7 @@ __aicore__ inline uint32_t CeilDiv(uint32_t a, uint32_t b)
     return (a + b - 1) / b;
 }
 
+template <typename InputT, typename OutputT>
 class CubeMatmul {
 public:
     __aicore__ inline CubeMatmul(uint32_t m, uint32_t n, uint32_t k, uint32_t lda, uint32_t ldb)
@@ -65,15 +73,17 @@ public:
 
     __aicore__ inline void Init(GM_ADDR a, GM_ADDR b, GM_ADDR c)
     {
-        AscendC::SetHF32Mode(AscendC::HF32Mode::DISABLE);
+        if constexpr (CUBE_INPUT_KIND == 0) {
+            AscendC::SetHF32Mode(AscendC::HF32Mode::DISABLE);
+        }
         AscendC::SetMMRowMajor();
-        aGM_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(a));
-        bGM_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(b));
-        cGM_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(c));
-        pipe_.InitBuffer(queueA1_, 1, kTileM * kTileK * sizeof(float));
-        pipe_.InitBuffer(queueA2_, 1, kTileM * kTileK * sizeof(float));
-        pipe_.InitBuffer(queueB1_, 1, kTileK * kTileN * sizeof(float));
-        pipe_.InitBuffer(queueB2_, 1, kTileK * kFractalMn * sizeof(float));
+        aGM_.SetGlobalBuffer(reinterpret_cast<__gm__ InputT *>(a));
+        bGM_.SetGlobalBuffer(reinterpret_cast<__gm__ InputT *>(b));
+        cGM_.SetGlobalBuffer(reinterpret_cast<__gm__ OutputT *>(c));
+        pipe_.InitBuffer(queueA1_, 1, kTileM * kTileK * sizeof(InputT));
+        pipe_.InitBuffer(queueA2_, 1, kTileM * kTileK * sizeof(InputT));
+        pipe_.InitBuffer(queueB1_, 1, kTileK * kTileN * sizeof(InputT));
+        pipe_.InitBuffer(queueB2_, 1, kTileK * kFractalMn * sizeof(InputT));
         pipe_.InitBuffer(queueCO1_, 1, kTileM * kTileN * sizeof(float));
     }
 
@@ -88,24 +98,27 @@ public:
     }
 
 private:
-    __aicore__ inline void ZeroL1(const AscendC::LocalTensor<float> &dst, uint32_t elements)
+    __aicore__ inline void ZeroL1(const AscendC::LocalTensor<InputT> &dst, uint32_t elements)
     {
         AscendC::InitConstValue(dst,
-            {1, static_cast<uint16_t>(elements * sizeof(float) / 512u), 0, 0.0f});
+            {1, static_cast<uint16_t>(elements * sizeof(InputT) / 512u), 0, InputT(0.0f)});
     }
 
     __aicore__ inline void CopyIn(uint32_t m0, uint32_t n0, uint32_t k0, uint16_t mm, uint16_t nn)
     {
-        AscendC::LocalTensor<float> a1 = queueA1_.AllocTensor<float>();
-        AscendC::LocalTensor<float> b1 = queueB1_.AllocTensor<float>();
+        AscendC::LocalTensor<InputT> a1 = queueA1_.AllocTensor<InputT>();
+        AscendC::LocalTensor<InputT> b1 = queueB1_.AllocTensor<InputT>();
         const uint32_t k1 = Min(kTileK, k_ - k0);
 
-        if (!CUBE_ALIGNED_NK && k1 != kTileK) {
+        const bool zeroA = !CUBE_ALIGNED_NK && k1 != kTileK || CUBE_INPUT_KIND != 0 && mm != kTileM;
+        const bool zeroB = !CUBE_ALIGNED_NK && (k1 != kTileK || nn != kTileN);
+        if (zeroA) {
             ZeroL1(a1, kTileM * kTileK);
+        }
+        if (zeroB) {
             ZeroL1(b1, kTileN * kTileK);
-            AscendC::PipeBarrier<PIPE_MTE2>();
-        } else if (!CUBE_ALIGNED_NK && nn != kTileN) {
-            ZeroL1(b1, kTileN * kTileK);
+        }
+        if (zeroA || zeroB) {
             AscendC::PipeBarrier<PIPE_MTE2>();
         }
         AscendC::DataCopy(a1, aGM_[m0 * lda_ + k0],
@@ -121,15 +134,15 @@ private:
 
     __aicore__ inline void SplitA(uint16_t mm)
     {
-        AscendC::LocalTensor<float> a1 = queueA1_.DeQue<float>();
-        AscendC::LocalTensor<float> a2 = queueA2_.AllocTensor<float>();
+        AscendC::LocalTensor<InputT> a1 = queueA1_.DeQue<InputT>();
+        AscendC::LocalTensor<InputT> a2 = queueA2_.AllocTensor<InputT>();
 
-        AscendC::LoadData3DParamsV2<float> loadA;
+        AscendC::LoadData3DParamsV2<InputT> loadA;
         loadA.l1H = 1;
         loadA.l1W = mm;
         loadA.channelSize = kTileK;
         loadA.kExtension = kTileK;
-        loadA.mExtension = mm;
+        loadA.mExtension = CUBE_INPUT_KIND == 0 ? mm : CeilDiv(mm, kFractalMn) * kFractalMn;
         loadA.strideW = 1;
         loadA.strideH = 1;
         loadA.filterW = 1;
@@ -146,11 +159,11 @@ private:
         queueA2_.EnQue(a2);
     }
 
-    __aicore__ inline void SplitB(const AscendC::LocalTensor<float> &b1, uint32_t nb)
+    __aicore__ inline void SplitB(const AscendC::LocalTensor<InputT> &b1, uint32_t nb)
     {
-        AscendC::LocalTensor<float> b2 = queueB2_.AllocTensor<float>();
+        AscendC::LocalTensor<InputT> b2 = queueB2_.AllocTensor<InputT>();
 
-        AscendC::LoadData3DParamsV2<float> loadB;
+        AscendC::LoadData3DParamsV2<InputT> loadB;
         loadB.l1H = 1;
         loadB.l1W = kTileK;
         loadB.channelSize = kFractalMn;
@@ -182,11 +195,11 @@ private:
             CopyIn(m0, n0, k0, mm, nn);
             AscendC::PipeBarrier<PIPE_ALL>();
             SplitA(mm);
-            AscendC::LocalTensor<float> a2 = queueA2_.DeQue<float>();
-            AscendC::LocalTensor<float> b1 = queueB1_.DeQue<float>();
+            AscendC::LocalTensor<InputT> a2 = queueA2_.DeQue<InputT>();
+            AscendC::LocalTensor<InputT> b1 = queueB1_.DeQue<InputT>();
             for (uint32_t nb = 0; nb < CeilDiv(nn, kFractalMn); ++nb) {
                 SplitB(b1, nb);
-                AscendC::LocalTensor<float> b2 = queueB2_.DeQue<float>();
+                AscendC::LocalTensor<InputT> b2 = queueB2_.DeQue<InputT>();
                 AscendC::MmadParams mmad{mm, kFractalMn, static_cast<uint16_t>(kTileK / CUBE_MMAD_K_DIV),
                     0, false, first};
                 AscendC::Mmad(c1[nb * kTileM * kFractalMn], a2, b2, mmad);
@@ -211,7 +224,13 @@ private:
         fixpipe.mSize = mm;
         fixpipe.srcStride = kTileM;
         fixpipe.dstStride = n_;
-        fixpipe.quantPre = QuantMode_t::NoQuant;
+        if constexpr (CUBE_INPUT_KIND == 1) {
+            fixpipe.quantPre = QuantMode_t::F322F16;
+        } else if constexpr (CUBE_INPUT_KIND == 2) {
+            fixpipe.quantPre = QuantMode_t::F322BF16;
+        } else {
+            fixpipe.quantPre = QuantMode_t::NoQuant;
+        }
         fixpipe.deqScalar = 0;
         fixpipe.reluEn = false;
         fixpipe.unitFlag = 0;
@@ -230,9 +249,9 @@ private:
     AscendC::TQue<AscendC::QuePosition::B1, 1> queueB1_;
     AscendC::TQue<AscendC::QuePosition::B2, 1> queueB2_;
     AscendC::TQue<AscendC::QuePosition::CO1, 1> queueCO1_;
-    AscendC::GlobalTensor<float> aGM_;
-    AscendC::GlobalTensor<float> bGM_;
-    AscendC::GlobalTensor<float> cGM_;
+    AscendC::GlobalTensor<InputT> aGM_;
+    AscendC::GlobalTensor<InputT> bGM_;
+    AscendC::GlobalTensor<OutputT> cGM_;
     uint32_t m_;
     uint32_t n_;
     uint32_t k_;

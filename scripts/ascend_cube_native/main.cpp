@@ -5,9 +5,9 @@
 // (runtime/src/ascend/compile.rs, device/src/ascend/program.rs). No GE, aclnn
 // or OPP is involved.
 //
-// Per shape it validates two input sets against an f64 host reference with a
-// sentinel-filled output, replays them under stress against the first native
-// result, writes the raw f32/f32 outputs for numeric analysis, and times replay
+// Per shape it validates two input sets against an f64 host reference over the
+// rounded inputs with a sentinel-filled output, replays them under stress
+// against the first native result, writes raw outputs for numeric analysis, and times replay
 // (launch + stream sync, no copy), enqueue-only, and every copy separately.
 // By default GM has exactly the logical M/N/K extents and device-local padding
 // is exercised. --host-pad-k retains the old host-zero-padded comparison mode.
@@ -25,8 +25,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #ifndef CUBE_TILE_M
@@ -47,16 +49,21 @@
 #ifndef CUBE_LD_STRIDE_UNIT_BLOCKS
 #define CUBE_LD_STRIDE_UNIT_BLOCKS 0
 #endif
+#ifndef CUBE_INPUT_KIND
+#define CUBE_INPUT_KIND 0
+#endif
 
 namespace {
 
+using Storage = std::conditional_t<CUBE_INPUT_KIND == 0, float, uint16_t>;
+constexpr size_t kElementBytes = sizeof(Storage);
 constexpr uint32_t kTileM = CUBE_TILE_M;
 constexpr uint32_t kTileN = CUBE_TILE_N;
 constexpr uint32_t kTileK = CUBE_TILE_K;
 constexpr uint32_t kFractalMn = 16;
 // Every byte of the sentinel is 0xCD, so aclrtMemsetAsync can plant it and an
-// unwritten f32 keeps the exact bit pattern 0xCDCDCDCD. The test inputs are
-// positive, so no correct result is negative.
+// unwritten element retains 0xCDCDCDCD (f32) or 0xCDCD (16-bit). The default
+// test inputs are positive, so no correct default result is negative.
 constexpr uint8_t kSentinelByte = 0xCD;
 constexpr uint32_t kSentinelBits = 0xCDCDCDCDu;
 constexpr uint32_t kInputSets = 2;
@@ -104,6 +111,88 @@ struct Numeric {
 };
 
 using Clock = std::chrono::steady_clock;
+
+Storage Encode(float value)
+{
+    if constexpr (CUBE_INPUT_KIND == 0) {
+        return value;
+    } else {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        const uint16_t sign = static_cast<uint16_t>((bits >> 16) & 0x8000u);
+        const uint32_t exponent = (bits >> 23) & 0xffu;
+        const uint32_t mantissa = bits & 0x7fffffu;
+        if constexpr (CUBE_INPUT_KIND == 2) {
+            if (exponent == 0xffu) {
+                return static_cast<Storage>(sign | 0x7f80u | (mantissa != 0 ? 0x0040u : 0));
+            }
+            const uint32_t rounded = bits + 0x7fffu + ((bits >> 16) & 1u);
+            return static_cast<Storage>(rounded >> 16);
+        } else {
+            if (exponent == 0xffu) {
+                return static_cast<Storage>(sign | 0x7c00u | (mantissa != 0 ? 0x0200u : 0));
+            }
+            int outputExponent = static_cast<int>(exponent) - 127 + 15;
+            if (outputExponent >= 31) {
+                return static_cast<Storage>(sign | 0x7c00u);
+            }
+            if (outputExponent <= 0) {
+                if (outputExponent < -10) {
+                    return static_cast<Storage>(sign);
+                }
+                const uint32_t significand = mantissa | 0x800000u;
+                const uint32_t shift = static_cast<uint32_t>(14 - outputExponent);
+                uint32_t rounded = significand >> shift;
+                const uint32_t remainder = significand & ((1u << shift) - 1u);
+                const uint32_t halfway = 1u << (shift - 1);
+                rounded += remainder > halfway || (remainder == halfway && (rounded & 1u) != 0);
+                return static_cast<Storage>(sign | rounded);
+            }
+            uint32_t rounded = (static_cast<uint32_t>(outputExponent) << 10) | (mantissa >> 13);
+            const uint32_t remainder = mantissa & 0x1fffu;
+            rounded += remainder > 0x1000u || (remainder == 0x1000u && (rounded & 1u) != 0);
+            return static_cast<Storage>(sign | rounded);
+        }
+    }
+}
+
+float Decode(Storage value)
+{
+    if constexpr (CUBE_INPUT_KIND == 0) {
+        return value;
+    } else if constexpr (CUBE_INPUT_KIND == 2) {
+        const uint32_t bits = static_cast<uint32_t>(value) << 16;
+        float decoded = 0.0f;
+        std::memcpy(&decoded, &bits, sizeof(decoded));
+        return decoded;
+    } else {
+        const uint32_t bits = value;
+        const uint32_t sign = bits & 0x8000u;
+        const uint32_t exponent = (bits >> 10) & 0x1fu;
+        const uint32_t mantissa = bits & 0x03ffu;
+        float decoded = 0.0f;
+        if (exponent == 0) {
+            decoded = std::ldexp(static_cast<float>(mantissa), -24);
+        } else if (exponent == 31) {
+            decoded = mantissa == 0 ? std::numeric_limits<float>::infinity()
+                                    : std::numeric_limits<float>::quiet_NaN();
+        } else {
+            decoded = std::ldexp(static_cast<float>(1024u + mantissa), static_cast<int>(exponent) - 25);
+        }
+        return sign == 0 ? decoded : -decoded;
+    }
+}
+
+uint32_t StorageBits(Storage value)
+{
+    if constexpr (CUBE_INPUT_KIND == 0) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        return bits;
+    } else {
+        return value;
+    }
+}
 
 double Micros(Clock::time_point start)
 {
@@ -193,7 +282,8 @@ void PrintHelp(const char *argv0)
 {
     std::printf(
         "usage: %s [options] [MxNxK ...]\n"
-        "  MxNxK        f32 C[M,N] = A[M,K] @ B[K,N]; positive M/N/K.\n"
+        "  MxNxK        C[M,N] = A[M,K] @ B[K,N]; positive M/N/K. f32/f16/bf16\n"
+        "               is selected at build time with CUBE_INPUT_KIND=0/1/2.\n"
         "               Default suite when no shape is given:\n"
         "                 128x128x16 256x256x1 256x256x32 256x512x256 272x400x336 1024x768x512\n"
         "  -b FILE      fatbin (default: <runner dir>/../fatbin/cube_matmul/cube_matmul.o)\n"
@@ -312,10 +402,10 @@ std::vector<double> Reference(const Shape &shape, const Inputs &inputs)
     for (size_t i = 0; i < m; ++i) {
         double *row = &c[i * n];
         for (size_t l = 0; l < k; ++l) {
-            const double aik = static_cast<double>(inputs.a[i * k + l]);
+            const double aik = static_cast<double>(Decode(Encode(inputs.a[i * k + l])));
             const float *brow = &inputs.b[l * n];
             for (size_t j = 0; j < n; ++j) {
-                row[j] += aik * static_cast<double>(brow[j]);
+                row[j] += aik * static_cast<double>(Decode(Encode(brow[j])));
             }
         }
     }
@@ -324,30 +414,31 @@ std::vector<double> Reference(const Shape &shape, const Inputs &inputs)
 
 int64_t OrderedBits(uint32_t bits)
 {
-    return (bits & 0x80000000u) != 0 ? -static_cast<int64_t>(bits & 0x7FFFFFFFu) : static_cast<int64_t>(bits);
+    const uint32_t sign = CUBE_INPUT_KIND == 0 ? 0x80000000u : 0x8000u;
+    const uint32_t magnitude = CUBE_INPUT_KIND == 0 ? 0x7fffffffu : 0x7fffu;
+    return (bits & sign) != 0 ? -static_cast<int64_t>(bits & magnitude) : static_cast<int64_t>(bits);
 }
 
-Numeric Analyze(const std::vector<float> &got, const std::vector<double> &reference, double tolerance)
+Numeric Analyze(const std::vector<Storage> &got, const std::vector<double> &reference, double tolerance)
 {
     Numeric numeric;
     for (size_t i = 0; i < got.size(); ++i) {
-        uint32_t bits = 0;
-        std::memcpy(&bits, &got[i], sizeof(bits));
-        if (bits == kSentinelBits) {
+        const uint32_t bits = StorageBits(got[i]);
+        const uint32_t sentinel = CUBE_INPUT_KIND == 0 ? kSentinelBits : 0xcdcd;
+        if (bits == sentinel) {
             ++numeric.sentinels;
             continue;
         }
         const double want = reference[i];
-        const double error = std::fabs(static_cast<double>(got[i]) - want);
+        const double error = std::fabs(static_cast<double>(Decode(got[i])) - want);
         const double relative = error / std::max(std::fabs(want), 1e-6);
         if (!(error <= tolerance)) {
             ++numeric.mismatches;
         }
         numeric.maxAbs = std::max(numeric.maxAbs, error);
         numeric.maxRel = std::max(numeric.maxRel, relative);
-        float rounded = static_cast<float>(want);
-        uint32_t wantBits = 0;
-        std::memcpy(&wantBits, &rounded, sizeof(wantBits));
+        const Storage rounded = Encode(static_cast<float>(want));
+        const uint32_t wantBits = StorageBits(rounded);
         const uint32_t ulp = static_cast<uint32_t>(
             std::llabs(OrderedBits(bits) - OrderedBits(wantBits)));
         numeric.maxUlp = std::max(numeric.maxUlp, ulp);
@@ -422,9 +513,9 @@ struct Buffers {
     void *a = nullptr;
     void *b = nullptr;
     void *c = nullptr;
-    float *aHost = nullptr;
-    float *bHost = nullptr;
-    float *cHost = nullptr;
+    Storage *aHost = nullptr;
+    Storage *bHost = nullptr;
+    Storage *cHost = nullptr;
     size_t aBytes = 0;
     size_t bBytes = 0;
     size_t cBytes = 0;
@@ -433,9 +524,9 @@ struct Buffers {
 
 bool Allocate(Buffers *buffers, const Shape &shape, uint32_t launchK)
 {
-    buffers->aBytes = static_cast<size_t>(shape.m) * launchK * sizeof(float);
-    buffers->bBytes = static_cast<size_t>(launchK) * shape.n * sizeof(float);
-    buffers->cBytes = static_cast<size_t>(shape.m) * shape.n * sizeof(float);
+    buffers->aBytes = static_cast<size_t>(shape.m) * launchK * kElementBytes;
+    buffers->bBytes = static_cast<size_t>(launchK) * shape.n * kElementBytes;
+    buffers->cBytes = static_cast<size_t>(shape.m) * shape.n * kElementBytes;
     ACL_CHECK(aclrtMalloc(&buffers->a, buffers->aBytes, ACL_MEM_MALLOC_HUGE_FIRST));
     ACL_CHECK(aclrtMalloc(&buffers->b, buffers->bBytes, ACL_MEM_MALLOC_HUGE_FIRST));
     ACL_CHECK(aclrtMalloc(&buffers->c, buffers->cBytes, ACL_MEM_MALLOC_HUGE_FIRST));
@@ -476,11 +567,14 @@ double StageInputs(Buffers *buffers, const Shape &shape, uint32_t launchK, const
     const Clock::time_point start = Clock::now();
     std::memset(buffers->aHost, 0, buffers->aBytes);
     std::memset(buffers->bHost, 0, buffers->bBytes);
-    for (uint32_t i = 0; i < shape.m; ++i) {
-        std::memcpy(buffers->aHost + static_cast<size_t>(i) * launchK, inputs.a.data() + static_cast<size_t>(i) * shape.k,
-            static_cast<size_t>(shape.k) * sizeof(float));
+    for (size_t i = 0; i < inputs.a.size(); ++i) {
+        const size_t row = i / shape.k;
+        const size_t column = i % shape.k;
+        buffers->aHost[row * launchK + column] = Encode(inputs.a[i]);
     }
-    std::memcpy(buffers->bHost, inputs.b.data(), static_cast<size_t>(shape.k) * shape.n * sizeof(float));
+    for (size_t i = 0; i < inputs.b.size(); ++i) {
+        buffers->bHost[i] = Encode(inputs.b[i]);
+    }
     return Micros(start);
 }
 
@@ -573,11 +667,14 @@ bool RunShape(const Runtime &runtime, const Options &options, const std::string 
     const Shape &shape = runtime.shape;
     const std::string tag = Tag(shape);
     const size_t outputs = static_cast<size_t>(shape.m) * shape.n;
-    // The same tolerance contract as the Rust bench: 1e-3 of the largest
-    // possible |sum| (K * 0.5 * 0.5), plus an absolute floor.
-    const double tolerance = 1e-3 * shape.k * 0.25 + 1e-6;
+    // The reference uses the rounded inputs and f64 accumulation. Allow the
+    // final dtype conversion and hardware accumulation order without requiring
+    // f64-level equality from a 16-bit output.
+    const double relative = CUBE_INPUT_KIND == 2 ? 1e-2 : 1e-3;
+    const double tolerance = relative * shape.k * 0.25 + (CUBE_INPUT_KIND == 0 ? 1e-6 : 1e-5);
     const uint64_t logicalBytes =
-        (static_cast<uint64_t>(shape.m) * shape.k + static_cast<uint64_t>(shape.k) * shape.n + outputs) * 4;
+        (static_cast<uint64_t>(shape.m) * shape.k + static_cast<uint64_t>(shape.k) * shape.n + outputs) *
+        kElementBytes;
     const uint64_t launchBytes = (runtime.buffers->aBytes + runtime.buffers->bBytes + runtime.buffers->cBytes);
 
     std::printf("== %s: launch K %u (host padding %s), tiles %ux%u, blocks %u, tolerance %.3g\n", tag.c_str(),
@@ -590,7 +687,7 @@ bool RunShape(const Runtime &runtime, const Options &options, const std::string 
         { Values(static_cast<size_t>(shape.m) * shape.k, 0.01f), Values(static_cast<size_t>(shape.k) * shape.n, 0.013f) },
         { Values(static_cast<size_t>(shape.m) * shape.k, 0.02f), Values(static_cast<size_t>(shape.k) * shape.n, 0.021f) },
     };
-    std::vector<float> native[kInputSets];
+    std::vector<Storage> native[kInputSets];
     Numeric numeric[kInputSets];
     double stagingMicros = 0.0;
     bool ok = true;
@@ -612,9 +709,17 @@ bool RunShape(const Runtime &runtime, const Options &options, const std::string 
         if (numeric[set].mismatches != 0 || numeric[set].sentinels != 0) {
             ok = false;
         }
-        const std::vector<float> rounded(reference.begin(), reference.end());
+        std::vector<float> nativeF32(outputs);
+        std::vector<float> rounded(outputs);
+        for (size_t i = 0; i < outputs; ++i) {
+            nativeF32[i] = Decode(native[set][i]);
+            rounded[i] = Decode(Encode(static_cast<float>(reference[i])));
+        }
+        const char *suffix = CUBE_INPUT_KIND == 0 ? "f32" : CUBE_INPUT_KIND == 1 ? "f16" : "bf16";
         if (!WriteFile(outDir + "/" + tag + (set == 0 ? "_native_f32.bin" : "_native_changed_f32.bin"),
-                native[set].data(), outputs * sizeof(float)) ||
+                nativeF32.data(), outputs * sizeof(float)) ||
+            !WriteFile(outDir + "/" + tag + (set == 0 ? "_native_" : "_native_changed_") + suffix + ".bin",
+                native[set].data(), outputs * sizeof(Storage)) ||
             !WriteFile(outDir + "/" + tag + (set == 0 ? "_host_f32.bin" : "_host_changed_f32.bin"), rounded.data(),
                 outputs * sizeof(float)) ||
             !WriteFile(outDir + "/" + tag + (set == 0 ? "_host_f64.bin" : "_host_changed_f64.bin"), reference.data(),
@@ -637,7 +742,7 @@ bool RunShape(const Runtime &runtime, const Options &options, const std::string 
         if (!Upload(runtime) || !FillSentinel(runtime) || !LaunchSynced(runtime) || !Readback(runtime)) {
             return false;
         }
-        if (std::memcmp(runtime.buffers->cHost, native[set].data(), outputs * sizeof(float)) != 0) {
+        if (std::memcmp(runtime.buffers->cHost, native[set].data(), outputs * sizeof(Storage)) != 0) {
             ++stressFailures;
         }
     }
@@ -715,9 +820,10 @@ int main(int argc, char **argv)
     const char *soc = aclrtGetSocName();
     std::printf("svod_cube_native: soc=%s, device=%d, fatbin=%s\n", soc == nullptr ? "?" : soc, options.deviceId,
         options.fatbin.c_str());
-    std::printf("tiles: M=%u N=%u K=%u; mmad_k_div=%d, b_blocks_per_repeat=%d, ld_stride_unit=%d B; iters=%d, "
-        "warmup=%d, stress=%d\n",
-        kTileM, kTileN, kTileK, CUBE_MMAD_K_DIV, CUBE_B_BLOCKS_PER_REPEAT,
+    const char *dtype = CUBE_INPUT_KIND == 0 ? "f32" : CUBE_INPUT_KIND == 1 ? "f16" : "bf16";
+    std::printf("tiles: M=%u N=%u K=%u; dtype=%s/f32-accumulator/%s; mmad_k_div=%d, b_blocks_per_repeat=%d, "
+        "ld_stride_unit=%d B; iters=%d, warmup=%d, stress=%d\n",
+        kTileM, kTileN, kTileK, dtype, dtype, CUBE_MMAD_K_DIV, CUBE_B_BLOCKS_PER_REPEAT,
         CUBE_LD_STRIDE_UNIT_BLOCKS ? 1024 : 512, options.iters, options.warmup, options.stress);
 
     std::error_code error;

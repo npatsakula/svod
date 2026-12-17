@@ -14,10 +14,11 @@ set(CMAKE_BUILD_TYPE "Release")
 
 set(CUBE_TILE_M 16 CACHE STRING "Output-tile rows per Mmad (multiple of 16)")
 set(CUBE_TILE_N 16 CACHE STRING "Output-tile columns per output tile (multiple of 16)")
-set(CUBE_TILE_K 8 CACHE STRING "K step per Mmad; the host pads K up to this")
+set(CUBE_TILE_K 8 CACHE STRING "K step per Mmad; local zero padding handles logical tails")
 set(CUBE_MMAD_K_DIV 1 CACHE STRING "MmadParams.k = CUBE_TILE_K / this (f32 K unit)")
 set(CUBE_B_BLOCKS_PER_REPEAT 1 CACHE STRING "16x8 B blocks per transposing LoadData repeat")
 set(CUBE_LD_STRIDE_UNIT_BLOCKS 0 CACHE STRING "LoadData srcStride unit: 0 = 512 B fractals, 1 = 1024 B blocks")
+set(CUBE_INPUT_KIND 0 CACHE STRING "Input/output dtype: 0 = f32, 1 = f16, 2 = bf16; accumulation is f32")
 
 if(EXISTS "${ASCEND_CANN_PACKAGE_PATH}/compiler/tikcpp/ascendc_kernel_cmake/ascendc.cmake")
     set(ASCENDC_CMAKE_DIR "${ASCEND_CANN_PACKAGE_PATH}/compiler/tikcpp/ascendc_kernel_cmake")
@@ -33,7 +34,7 @@ find_package(ASC REQUIRED)
 project(svod_cube_native LANGUAGES ASC CXX)
 include(GNUInstallDirs)
 
-# The kernel and the runner must agree on the tile sizes and the f32 knobs.
+# The kernel and the runner must agree on tile sizes, dtype, and Cube knobs.
 function(cube_definitions target)
     target_compile_definitions(${target} PRIVATE
         CUBE_TILE_M=${CUBE_TILE_M}
@@ -42,6 +43,7 @@ function(cube_definitions target)
         CUBE_MMAD_K_DIV=${CUBE_MMAD_K_DIV}
         CUBE_B_BLOCKS_PER_REPEAT=${CUBE_B_BLOCKS_PER_REPEAT}
         CUBE_LD_STRIDE_UNIT_BLOCKS=${CUBE_LD_STRIDE_UNIT_BLOCKS}
+        CUBE_INPUT_KIND=${CUBE_INPUT_KIND}
     )
 endfunction()
 

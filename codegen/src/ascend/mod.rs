@@ -12,8 +12,8 @@
 //! [`vector`] for that loop. The scalar rendering of the same IR stays correct,
 //! so it is the fallback for everything the planner cannot prove.
 //!
-//! [`cube`] is the separate pre-post physical planner for one restricted f32
-//! GEMM. Its claimed SINK and `PhysicalProgramPlan` are finalized only after
+//! [`cube`] is the separate pre-post physical planner for one restricted
+//! f32/f16/bf16 GEMM with f32 accumulation. Its claimed SINK and `PhysicalProgramPlan` are finalized only after
 //! the ordinary post pipeline has run; legacy scalar/vector rendering does not
 //! discover Cube launch geometry.
 
@@ -558,7 +558,7 @@ impl svod_device::device::Renderer for AscendRenderer {
             .as_ref()
             .map(|selection| match selection {
                 Some(tile) => format!("explicit-{}x{}x{}", tile.m, tile.n, tile.k),
-                None => "automatic-v4".into(),
+                None => "automatic-v5".into(),
             })
             .unwrap_or_else(|_| "invalid".into());
         Some(format!("ascend-{engine}-v{};tile-selection={tile}", cube::CUBE_PLAN_SCHEMA_VERSION))

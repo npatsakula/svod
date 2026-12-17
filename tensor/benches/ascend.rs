@@ -752,7 +752,7 @@ fn bench_ascend(c: &mut Criterion) {
         eprintln!("ascend bench: skipped, SVOD_DEVICE does not select ASCEND");
         return;
     }
-    let tile = cube_tile().map_or_else(|| "automatic-v4".into(), |tile| format!("{}x{}x{}", tile.m, tile.n, tile.k));
+    let tile = cube_tile().map_or_else(|| "automatic-v5".into(), |tile| format!("{}x{}x{}", tile.m, tile.n, tile.k));
     eprintln!("ascend bench: {}; SVOD_ASCEND_CUBE enabled={}, tile={tile}", vector_mode(), cube_enabled());
     let config = PrepareConfig::from_env();
     // 1Ki elements (4 KiB) is dispatch-bound; 1Mi (4 MiB) is one Ascend staging
