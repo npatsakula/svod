@@ -621,8 +621,8 @@ Automatic policy v1 therefore used these deterministic K=8 tiers, where
    `ceil(M/64)*(N/32)>=16`, otherwise 32x32.
 3. Other N aligned to 16: retain 16x16x8. Before schema v6, N/K tails declined.
 
-Automatic mode records `automatic-v1`, `automatic-v2` or current `automatic-v3`
-plus the concrete tile in plan, scheduler and cache identity. Post validation
+Automatic mode records `automatic-v1`, `automatic-v2`, `automatic-v3` or current
+`automatic-v4` plus the concrete tile in plan, scheduler and cache identity. Post validation
 recomputes the policy. Generated hardware replay confirmed every tier, including
 M tails and the original N/K-tail fallbacks. The small FFN selected 32x32 for
 expansion and 16x16 for
@@ -711,7 +711,7 @@ exactly zero, and valid K tiles retain ascending accumulation order. The
 existing PIPE_ALL schedule is unchanged; tail-only initialization adds a
 PIPE_MTE2 drain before copying. Generated aligned plans define
 `CUBE_ALIGNED_NK=1`, eliminating these branches; tail plans define it as zero.
-The source, padding policy, logical shape, tile, resources and automatic-v3
+The source, padding policy, logical shape, tile, resources and automatic-v4
 selection are covered by plan/cache identity and post validation.
 
 The native runner now allocates exactly logical K by default and reports
@@ -728,17 +728,70 @@ Generated prepared `ExecutionPlan` replay is the acceptance evidence. Explicit
 16x16x8 passed standalone 16x16x1, 16x16x8, 32x47x16, 32x48x7, 17x47x7,
 33x65x33, 65x64x64 and 2750x47x7, plus fused and explicit matmul->SiLU tails.
 Every other K8 tile passed generated 17x47x7 and 65x65x65 and fused 17x47x7.
-Automatic-v3 selected 16x16x8 for N/K tails, retained 64x64x32 on aligned
+Automatic-v4 selected 16x16x8 for N/K tails, retained 64x64x32 on aligned
 64x64x64, and selected safe 32x32x8 for restricted 65x64x64. Fused N/K tails use
 one logical kernel with Cube->Vector children and an exact `M*N` temporary.
 Original/changed references, sentinels and 20 alternating bit-exact replays
 passed for every generated case.
 
-A remaining recognition restriction is not hidden by these results: when M=1
-or N=1 is eliminated before planning, the shared analyzer has no corresponding
-output axis and production uses the ordinary path. In particular production
-1x1x1 was correct generic scalar, not Cube. Native 1x1x1 and synthetic direct
-planner coverage do not establish production Cube support for unit output axes.
+### Unit M/N Output-Axis Recognition (Automatic Policy v4)
+
+Unit-axis provenance was lost at three separate points. Tensor matmul did not
+insert an internal M/N broadcast axis for a 1-D operand, and its final public
+vector/scalar reshape removed that axis before range assignment. The tensor
+REDUCE constructor also discarded unit K axes, while `IndexingContext::new_range`
+turned every remaining extent-1 axis into constant zero. Production 1x1x1 thus
+reached the analyzer as `STORE(A[0] * B[0])`, without REDUCE or M/N ranges.
+
+The implementation preserves internal unit axes without changing public tensor
+shapes. One-D matmul construction retains canonical M/N positions and reshapes
+only the final result back to its existing vector/scalar shape. Requested unit
+reduction axes remain tensor REDUCEs. Rangeify marks extent-1 RANGEs with
+`TAG_UNIT_AXIS`; range conversion, renumbering and cleanup retain that marker.
+For a realized reshape that only removes unit dimensions, the contiguous output
+uses the source iteration space, so provenance survives until physical planning.
+No logical padding, semantic `Op::Matmul` or persistent candidate sidecar exists.
+
+Shared analysis projects a missing unit M/N only for an unbatched canonical
+two-axis `[M,N]` output with the other operand axis and K membership already
+proved. Extent-1 coordinates may be absent from physical A/B/C addresses because
+they are always zero; non-unit missing or repeated coordinates still decline.
+Scalar reductions, elementwise product reductions without two-axis provenance,
+and squeezed elementwise graphs are negative tests and remain unclaimed.
+Existing NVIDIA trials and explicit `Opt::TC` do not acquire these temporary unit
+axes. If no physical plan claims a marked graph, release passes collapse the
+unit loops, flatten unit-bearing indices and remove empty ENDs before ordinary
+scheduling; this covers heuristic, explicit, disabled, BEAM and scheduler-setup
+entries.
+
+Automatic-v4 conservatively selects 16x16x8 whenever logical M=1, N=1 or K=1.
+Other automatic-v3 aligned choices are unchanged. Cube post validation accepts a
+missing address coefficient only for the corresponding proven extent-1 axis and
+retains all whole-allocation, layout, launch and larger-K checks. A one-element
+Vector child carries the same unit marker until its tiled-region rewrite.
+
+Actual generated prepared-plan replay selected one Cube child for 1x1x1,
+1x1x7, 1x1x8, 1x16x8, 16x1x8, 1x47x7, 17x1x9, 17x47x7, 17x16x1,
+16x16x1, 1x64x32, 65x1x32, 2750x1x16, 1x2750x16, 16x16x8, 32x48x16 and
+64x64x64. Every case passed original/changed host references, complete sentinel
+coverage and 20 alternating bit-exact replays. Actual 1-D vector-matrix
+(1x16x8), matrix-vector (16x1x8) and scalar-dot (1x1x1) construction passed the
+same checks. Fused matmul->SiLU passed all seven unit/tail cases as one logical
+kernel with Cube->Vector children and exact `M*N` temporaries; explicit-boundary
+references also passed. Cube-disabled production 1x1x1, 1x16x8, 16x1x8 and
+17x47x7 retained correct ordinary execution.
+
+The default FFN retained two logical kernels and Cube->Vector->Cube children,
+64x64x32 tiles and 2,064/516 AIC blocks. It passed changed-input and 20 stress
+validation and measured **3.8729 ms / 6.701 TFLOP/s**, versus the previous
+3.8727 ms / 6.701 TFLOP/s. This stage is recognition work, not a unit-shape
+performance claim.
+
+Current host regressions passed 619 IR, 568 codegen, 1,891 schedule (one
+ignored), 1,057 device (11 ignored), 56 execution-plan, three physical-sequence,
+two kernel-cache and 27 tensor schedule-cache tests. Clippy and the external
+clang++ host mock remain unavailable; full runtime and unrestricted tensor
+suites retain their documented environment limitations.
 
 Aligned performance regression snapshots, all synchronized prepared replay:
 
@@ -769,10 +822,12 @@ Final schema-v6 host regressions passed 565 codegen, 1,891 schedule, 1,057
 device, 56 execution-plan, three physical-sequence, two kernel-cache and 27
 tensor schedule-cache tests. A broad tensor matmul-name run passed 192 tests and
 failed 30, all explicitly missing-Clang/BEAM JIT cases; no Ascend case failed.
-Clippy and the external clang++ host mock remain unavailable. The next general-
-backend work is shared recognition of unit M/N output axes (or a measured reason
-to keep them ordinary), followed by separate diagnosis of larger-K local tails;
-K64, double buffering and further FFN-only tuning remain out of scope.
+Clippy and the external clang++ host mock remain unavailable. Unit projection is
+still limited to unbatched canonical two-axis outputs; batched/split physical
+plans and unrelated layout forms remain declines. The next general-backend work
+is to extend target-owned coverage for those forms only with explicit output
+ownership proofs, followed separately by larger-K local-tail diagnosis. K64,
+double buffering and further FFN-only tuning remain out of scope.
 
 ## Milestone 3: Explicit Pipelining and Double Buffering
 

@@ -344,10 +344,10 @@ Native validation passed for M=1/15/16/17/31/32/33/65/2750, N=15/16/17/31/32/
 multi-block cases. The no-host-padding baseline suite covered 31 shapes; each
 other K8 tile passed ten more. Every case passed original/changed references,
 full-output sentinels and 20 alternating bit-exact replays. Generated prepared
-plans passed explicit baseline tails, every other K8 geometry, automatic-v3
-selection, and fused matmul+SiLU with exact `M*N` temporaries. Production M=1 or
-N=1 graphs whose unit output axis disappears before shared analysis remain on
-the correct ordinary path; production 1x1x1 is not claimed as Cube coverage.
+plans passed explicit baseline tails, every other K8 geometry, automatic-v4
+selection, and fused matmul+SiLU with exact `M*N` temporaries. Unit M/N output
+recognition is now validated through production graphs rather than inferred from
+native or synthetic specs; see the unit-axis paragraph below.
 
 Prepared, synchronized real-FFN matmul results (all passed original/changed f64
 references and 20 bit-exact stress replays) were:
@@ -367,14 +367,40 @@ M/N variants were 131.70, 38.133, 22.130, 24.690 and 13.922 ms. K16 measured
 7.274 ms and K32 measured 3.8704/3.8701 ms in fresh explicit runs. Automatic-v2
 originally selected K32 and measured **3.8675 ms, 6.710 TFLOP/s**. After the
 schema-v6 tail changes and compile-time aligned fast path, automatic-v3 measured
-**3.8727 ms, 6.701 TFLOP/s**, with identical tiles, block counts and full
-correctness/stress validation. Full-size standalone Vector SiLU was 61.4 us.
+3.8727 ms. The current automatic-v4 unit-axis recognition run measured
+**3.8729 ms, 6.701 TFLOP/s**, with identical 64x64x32 tiles, 2,064/516 blocks,
+two logical kernels, three children and full correctness/stress validation.
+Full-size standalone Vector SiLU was 61.4 us.
 Detailed crossover tables, block counts, analytic rereads and composition
 comparisons are in [ascend_performance_plan.md](ascend_performance_plan.md).
 Double buffering was not implemented: the permitted scope exit was taken after
 the simpler K32 single-buffered variant delivered a large stable win, so no
-overlap is claimed. K64 and further FFN-only tuning are paused; general unit-
-axis recognition and larger-K tail diagnosis remain separate follow-ups.
+overlap is claimed. K64 and further FFN-only tuning are paused; batched/split
+unit-axis physical plans and larger-K tail diagnosis remain separate follow-ups.
+
+Production unit-output matmuls previously lost M/N through 1-D broadcast
+construction, final vector/scalar reshapes and extent-1 range elimination; K=1
+was also discarded by the tensor REDUCE constructor. The current target-neutral
+pipeline retains those axes internally, marks rangeify extent-1 RANGEs as
+`TAG_UNIT_AXIS`, and preserves the source iteration space through realized
+unit-removing reshapes. Public vector/scalar shapes are unchanged. Shared
+analysis projects only a missing unit M/N in an unbatched canonical `[M,N]`
+output with operand and reduction membership proved. An absent address
+coefficient is accepted only for an extent-1 axis, where its coordinate is zero.
+Unclaimed graphs release the marker before generic scheduling, and existing
+NVIDIA/explicit-TC trials do not acquire unit axes.
+
+Automatic-v4 selects 16x16x8 for every unit M/N/K shape. Generated Cube replay
+passed 1x1x1, 1x1x7, 1x1x8, 1x16x8, 16x1x8, 1x47x7, 17x1x9, 17x47x7,
+17x16x1, 16x16x1, 1x64x32, 65x1x32, 2750x1x16, 1x2750x16 and aligned
+regressions. Actual 1-D vector-matrix, matrix-vector and scalar-dot forms also
+passed. Every accepted case had original/changed references, full-output
+sentinel checks and 20 alternating bit-exact replays. Seven fused unit/tail
+matmul->SiLU cases each used one logical Cube->Vector sequence with an exact
+`M*N` temporary. Scalar reductions, elementwise product reductions without
+two-axis output provenance and squeezed elementwise graphs were not claimed;
+Cube-disabled generic replay also passed. Batched/split unit projection and
+noncanonical output orders still decline.
 
 ### Ordered Cube and Vector programs
 

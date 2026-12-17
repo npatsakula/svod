@@ -214,8 +214,8 @@ For `PostAdd(C)`, `C` is added exactly once outside K. Initializing the physical
 
 Required invariants:
 
-- Every M binding occurs in A and every N binding occurs in B with its original logical role; neither is a reduction binding. Every occurrence of the same `AxisId` names the same bound UOp; conflicting extents are a candidate hazard.
-- Every K binding occurs once in the ordered reduction list and exactly once in each operand's logical index. K is consumed exactly once, not once per physical tile.
+- Every M binding occurs in A and every N binding occurs in B with its original logical role; neither is a reduction binding. A rangeify-proven extent-1 M/N binding may instead be projected from a canonical two-axis output when its physical coordinate is constant zero. Every occurrence of the same `AxisId` names the same bound UOp; conflicting extents are a candidate hazard.
+- Every K binding occurs once in the ordered reduction list and exactly once in each operand's logical index, except that an extent-1 K binding may have constant-zero physical operand addresses. K is consumed exactly once, not once per physical tile.
 - Batch bindings and broadcast extents explicitly define input/output correspondence. No implicit batch, M, N, or output dimension reordering is allowed.
 - `OutputMap.dims` is the authoritative output shape order. Its batch, M, and N entries preserve the original logical output order; shape inference does not reorder them or infer a different order by broadcasting three prefixes.
 - `product_dtype` equals the dtype of the original multiplication result; `accumulator_dtype` equals the claimed reduction/output dtype. C has accumulator dtype or its cast remains outside the op.
@@ -225,6 +225,8 @@ Required invariants:
 - K order is explicit. `SourceOrdered` preserves the original nested-loop addition order. `DeterministicTargetOrder` is permitted only where the source graph's existing optimization contract already permits deterministic reassociation; the exact target order becomes part of the target's numeric identity. No floating atomic reassociation is implicit.
 - K = 0 returns accumulator zero for `Zero`, and exactly C for `PostAdd`, including signed zero and NaN propagation. Restricted targets may decline this case before claim.
 - The described computation is a pure value operation. Its linked operand UOps retain their ordinary LOAD effects; the claim itself has no writes, barriers, events, workspaces, or launch effect.
+
+Unit output-axis projection is restricted to an unbatched canonical `[M,N]` output. Scalar reductions, elementwise products with no two-axis output provenance, arbitrary reshapes, and broadcast-only graphs remain declines. The unit marker is temporary graph provenance, not a persistent candidate or a semantic `Op::Matmul`; an unclaimed optimizer path releases it before ordinary scheduling. Requested unit reduction axes likewise remain tensor REDUCEs through rangeification instead of being discarded before analysis.
 
 An outer cast after the claimed expression stays linked outside the claim. A candidate that would require moving a cast into or out of K without preserving the original dtype semantics is not a matmul candidate.
 
