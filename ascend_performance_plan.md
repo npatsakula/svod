@@ -716,10 +716,10 @@ selection are covered by plan/cache identity and post validation.
 
 The native runner now allocates exactly logical K by default and reports
 `host padding disabled`; `--host-pad-k` is only an explicit comparison mode. The
-16x16x8 suite passed 31 N/K/M-boundary shapes, including 1x1x1, N=15/16/17/31/
-32/33/47/63/64/65, K=1/2/7/8/9/15/16/17/31/32/33/63/64/65, combined tails and
-M=2750. Each of the other four K8 tiles passed ten additional tail/regression
-shapes. Every accepted native case passed original/changed f64 references, full
+16x16x8 boundary suite passed 31 N/K/M shapes covering N=15/16/17/31/32/33/47/
+63/64/65, K=1/2/7/8/9/15/16/17/31/32/33/63/64/65, combined tails and M=2750.
+Separate baseline/final runs passed 1x1x1 and aligned regressions. Each of the
+other four K8 tiles passed ten additional tail/regression shapes. Every accepted native case passed original/changed f64 references, full
 output sentinels and 20 alternating bit-exact replays. Six aligned K16/K32
 regression cases also passed. The rejected K16 tail experiment failed 64x64x1,
 64x47x1, 17x47x7, 66x65x17, 67x47x33 and 2750x47x7; it was not exposed.
