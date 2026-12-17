@@ -578,6 +578,8 @@ pub const TAG_CODEGEN_PARAM: usize = usize::MAX - 3;
 pub const TAG_SCHEDULE_CACHE_PARAM: usize = usize::MAX - 4;
 /// Tag separating a CALL-source binding PARAM from its body-local counterpart.
 pub const TAG_CALL_BIND_PARAM: usize = usize::MAX - 5;
+/// Temporary rangeify provenance for an extent-1 tensor axis.
+pub const TAG_UNIT_AXIS: usize = usize::MAX - 6;
 
 fn canonical_arg(node: &Arc<UOp>, ids: &FxHashMap<u64, usize>, verbose: bool) -> crate::Result<CanonicalArg> {
     Ok(match node.op() {

@@ -39,7 +39,7 @@ impl IndexingContext {
         Self::default()
     }
 
-    /// Create new RANGE with unique ID. Returns const 0 if size is 1.
+    /// Create new RANGE with unique ID, retaining extent-1 axes for shared analysis.
     ///
     /// Ranges are created with `AxisId::Unrenumbered` to mark them as needing
     /// renumbering. The `renumber_range` pattern will later convert them to
@@ -51,12 +51,7 @@ impl IndexingContext {
         {
             return Arc::clone(u);
         }
-        // Check if size is constant 1
-        if let SInt::Const(1) = size {
-            return UOp::index_const(0);
-        }
 
-        // Create range with Unrenumbered axis_id
         let axis_id = AxisId::Unrenumbered(self.range_idx);
         self.range_idx += 1;
 
@@ -66,7 +61,12 @@ impl IndexingContext {
             SInt::Infer => panic!("cannot create a range from an inferred dimension"),
         };
 
-        UOp::range_axis(size_uop, axis_id, axistype)
+        let range = UOp::range_axis(size_uop, axis_id, axistype);
+        if matches!(size, SInt::Const(1)) {
+            range.with_tag(smallvec::smallvec![svod_ir::uop::canonical::TAG_UNIT_AXIS])
+        } else {
+            range
+        }
     }
 
     /// Create a new RANGE from an existing UOp end value.
@@ -619,6 +619,16 @@ pub(crate) fn merge_consumer_ranges(
     Ok(out_rngs)
 }
 
+fn unit_removing_reshape_source(uop: &Arc<UOp>) -> Option<svod_ir::shape::Shape> {
+    let Op::Reshape(ops::Reshape { src, .. }) = uop.op() else { return None };
+    let source = src.shape().ok().flatten()?.clone();
+    let output = uop.shape().ok().flatten()?;
+    let non_unit = |shape: &svod_ir::shape::Shape| {
+        shape.iter().filter(|dim| !matches!(dim, SInt::Const(1))).cloned().collect::<Vec<_>>()
+    };
+    (source.len() > output.len() && non_unit(&source) == non_unit(output)).then_some(source)
+}
+
 /// Assign input/output ranges for each UOp via reverse toposort traversal.
 #[instrument(skip_all)]
 fn assign_ranges(
@@ -692,6 +702,10 @@ fn assign_ranges(
                     }
                     s
                 }
+                Op::Contiguous(ops::Contiguous { src, .. }) => {
+                    unit_removing_reshape_source(src).map(Some).unwrap_or(x.shape()?.cloned())
+                }
+                Op::Reshape(..) => unit_removing_reshape_source(x).map(Some).unwrap_or(x.shape()?.cloned()),
                 _ => x.shape()?.cloned(),
             };
             if let Some(shape) = shape {
@@ -796,6 +810,9 @@ fn assign_ranges(
 
         // NOW compute in_rngs from the FINAL out_rngs (after any realization updates)
         let in_rngs = match x.op() {
+            Op::Reshape(..) if unit_removing_reshape_source(x).is_some_and(|source| source.len() == out_rngs.len()) => {
+                out_rngs.clone()
+            }
             Op::Reshape(ops::Reshape { src, .. })
             | Op::Permute(ops::Permute { src, .. })
             | Op::Expand(ops::Expand { src, .. })
@@ -1267,6 +1284,17 @@ pub fn all_ranges_same(ranges: &[Arc<UOp>]) -> bool {
     }
     let first_idx = ranges[0].get_idx();
     ranges.iter().skip(1).all(|r| Arc::ptr_eq(&first_idx, &r.get_idx()))
+}
+
+/// Whether rangeify retained this extent-1 RANGE as semantic axis provenance.
+pub fn is_unit_axis(range: &Arc<UOp>) -> bool {
+    matches!(range.op(), Op::Range(ops::Range { end, .. }) if matches!(end.op(), Op::Const(value) if value.0.try_int() == Some(1)))
+        && range.tag().as_ref().is_some_and(|tags| tags.contains(&svod_ir::uop::canonical::TAG_UNIT_AXIS))
+}
+
+/// Whether a graph still carries temporary unit-axis provenance.
+pub fn has_unit_axes(root: &Arc<UOp>) -> bool {
+    root.toposort().iter().any(|node| is_unit_axis(node))
 }
 
 /// Check if range is dead (size ≤ 1). Uses vmax analysis.

@@ -97,8 +97,8 @@ impl Tensor {
         let axis_w = -(dw.min(2) as isize);
         ensure!(self.dim(-1)? == other.dim(axis_w)?, DotShapeMismatchSnafu { lhs_shape: x_shape, rhs_shape: w_shape });
 
-        // Step 3: Reshape for broadcasting
-        let broadcast_dims = (dx - 1).min(dw - 1).min(1);
+        // Step 3: Reshape for broadcasting, retaining internal unit M/N axes for 1-D operands.
+        let broadcast_dims = if dx == 1 && dw == 1 { 2 } else { 1 };
 
         // Reshape x: [..., K] → [..., 1, K]
         let x_new_shape = build_matmul_broadcast_shape(&x_shape, dx - 1, broadcast_dims, dx - 1);
@@ -118,12 +118,24 @@ impl Tensor {
         // Cast the contraction result back to `product`'s dtype (the promoted
         // operand dtype), so an int8·int8 dot returns int8 rather than the widened
         // int32 sum accumulator. No-op for float dtypes.
-        if let Some(dt) = dtype {
-            product.sum_with().axes(-1).dtype(dt).call()
+        let result = if let Some(dt) = dtype {
+            product.sum_with().axes(-1).dtype(dt).call()?
         } else {
             let out_dtype = product.uop().dtype();
             let summed = product.sum(-1)?;
-            Ok(if summed.uop().dtype() != out_dtype { summed.cast(out_dtype) } else { summed })
+            if summed.uop().dtype() != out_dtype { summed.cast(out_dtype) } else { summed }
+        };
+        if dx == 1 || dw == 1 {
+            let mut output_shape = result.shape()?;
+            if dx == 1 {
+                output_shape.remove(output_shape.len() - 2);
+            }
+            if dw == 1 {
+                output_shape.pop();
+            }
+            Ok(result.uop().try_reshape(&output_shape).map(Self::new).context(UOpSnafu)?)
+        } else {
+            Ok(result)
         }
     }
 

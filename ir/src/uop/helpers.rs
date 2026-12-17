@@ -328,7 +328,7 @@ impl UOp {
     /// ```
     pub fn with_axis_type(self: &Arc<Self>, new_type: AxisType) -> Arc<Self> {
         if let Op::Range(ops::Range { end, axis_id, .. }) = self.op() {
-            Self::range_axis(end.clone(), axis_id.clone(), new_type)
+            Self::range_axis(end.clone(), axis_id.clone(), new_type).rtag(self.tag().clone())
         } else {
             panic!("with_axis_type() called on non-RANGE operation: {:?}", self.op);
         }

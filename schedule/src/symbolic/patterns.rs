@@ -1451,7 +1451,8 @@ pub fn dead_loop_patterns() -> &'static TypedPatternMatcher {
         r @ Range { .. } if is_empty_range(r) => UOp::index_const(0),
 
         // RANGE(Const) with vmin == vmax (trivial) → Const(vmin)
-        r @ Range { end: Const(_) } if is_trivial_range(r) => trivial_range_value(r),
+        r @ Range { end: Const(_) } if is_trivial_range(r) && !crate::rangeify::indexing::is_unit_axis(r)
+            => trivial_range_value(r),
     }
 }
 

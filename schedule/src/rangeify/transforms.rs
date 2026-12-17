@@ -412,6 +412,36 @@ pub fn rangeify_with_map(sink: Arc<UOp>) -> svod_ir::Result<RangeifyResult> {
     Ok(RangeifyResult { sink, context: rangeify_ctx, uop_list })
 }
 
+/// Release temporary unit-axis provenance when no physical plan claimed it.
+pub(crate) fn release_unit_axes(root: Arc<UOp>) -> Arc<UOp> {
+    if !super::indexing::has_unit_axes(&root) {
+        return root;
+    }
+    static FLATTEN_INDICES: LazyLock<crate::TypedPatternMatcher> = LazyLock::new(|| {
+        crate::patterns! {
+            Index { buffer, indices } if indices.len() > 1 && indices.iter().any(super::indexing::is_unit_axis) => {
+                let flat = linearize_unit_axis_ranges(indices)?;
+                Some(UOp::index().buffer(buffer.clone()).indices(vec![flat]).call().ok()?)
+            },
+        }
+    });
+    let root = crate::rewrite::graph_rewrite_bottom_up(&*FLATTEN_INDICES, root, &mut ());
+    static RELEASE: LazyLock<crate::TypedPatternMatcher> = LazyLock::new(|| {
+        crate::symbolic::symbolic()
+            + super::patterns::pm_reduce_simplify().clone()
+            + pm_flatten_range().clone()
+            + crate::patterns! {
+                range @ Range { .. } if super::indexing::is_unit_axis(range) => {
+                    let mut tags = range.tag().clone().unwrap_or_default();
+                    tags.retain(|tag| *tag != svod_ir::uop::canonical::TAG_UNIT_AXIS);
+                    range.rtag((!tags.is_empty()).then_some(tags))
+                },
+                End { computation, ranges } if ranges.is_empty() => computation.clone(),
+            }
+    });
+    crate::rewrite::graph_rewrite(&*RELEASE, root, &mut ())
+}
+
 /// Pattern matcher for range flattening.
 ///
 /// Extracts all RANGE operations from nested END/REDUCE/STORE structures.
@@ -502,7 +532,7 @@ fn is_divisible_range_end(end: &Arc<UOp>, c: &Arc<UOp>) -> bool {
 
 /// Mark a range for modulo decomposition.
 fn mark_range_mod(ctx: &mut SplitRangesContext, r: &Arc<UOp>, c: &Arc<UOp>) {
-    if ctx.marked_ranges.contains_key(&r.id) {
+    if super::indexing::is_unit_axis(r) || ctx.marked_ranges.contains_key(&r.id) {
         return;
     }
 
@@ -651,7 +681,7 @@ pub fn transform_sources_with_bufferize(x: &Arc<UOp>, ctx: &mut IndexingContext)
 /// After this, `bufferize_to_store` only sees single-range STAGE.
 fn flatten_bufferize(stage: &Arc<UOp>) -> Option<Arc<UOp>> {
     let Op::Stage(ops::Stage { compute, ranges, opts }) = stage.op() else { return None };
-    if ranges.len() <= 1 {
+    if ranges.len() <= 1 || ranges.iter().any(super::indexing::is_unit_axis) {
         return None;
     }
     let shape: Shape = ranges.iter().map(|r| svod_ir::SInt::from(range_extent(r))).collect();
@@ -911,6 +941,21 @@ fn new_lunique_buffer(
         .with_tag(smallvec::smallvec![svod_ir::uop::canonical::TAG_SCHEDULE_LOCAL_BUFFER])
 }
 
+fn linearize_unit_axis_ranges(ranges: &SmallVec<[Arc<UOp>; 4]>) -> Option<Arc<UOp>> {
+    let mut stride = 1usize;
+    let mut flat: Option<Arc<UOp>> = None;
+    for range in ranges.iter().rev() {
+        let coordinate =
+            if stride == 1 { range.clone() } else { range.mul(&UOp::index_const(i64::try_from(stride).ok()?)) };
+        flat = Some(match flat {
+            Some(previous) => previous.add(&coordinate),
+            None => coordinate,
+        });
+        stride = stride.checked_mul(range_extent(range))?;
+    }
+    flat.or_else(|| Some(UOp::index_const(0)))
+}
+
 /// Convert STAGE operation to STORE with buffer allocation and END wrapping.
 ///
 /// # Arguments
@@ -1012,7 +1057,14 @@ pub fn bufferize_to_store(bufferize_op: &Arc<UOp>, ctx: &mut RangeifyBufferConte
     let vcount = compute.dtype().vcount();
     let store_buffer = if vcount > 1 { buffer.broadcast(vcount) } else { buffer.clone() };
 
-    let store_target = if !sorted_ranges.is_empty() {
+    let store_target = if ranges.iter().any(super::indexing::is_unit_axis) {
+        let idx = linearize_unit_axis_ranges(ranges)?;
+        UOp::index()
+            .buffer(store_buffer)
+            .indices(vec![idx])
+            .call()
+            .expect("Failed to create unit-axis INDEX for STAGE-to-STORE conversion")
+    } else if !sorted_ranges.is_empty() {
         // After flatten_bufferize, ranges[0] may be the already-linearized flat index.
         // Use it directly. For non-flattened single-range, the RANGE is used directly.
         assert!(
@@ -1274,6 +1326,9 @@ pub fn simplify_merge_adjacent(ctx: &mut SimplifyRangesContext, u: &Arc<UOp>) ->
     for (i0, i1) in pairs {
         let r0 = &ended_ranges[i0];
         let r1 = &ended_ranges[i1];
+        if super::indexing::is_unit_axis(r0) || super::indexing::is_unit_axis(r1) {
+            continue;
+        }
 
         let (r0_axis_type, r0_end) = match r0.op() {
             Op::Range(ops::Range { end, axis_type, .. }) => (axis_type, end),

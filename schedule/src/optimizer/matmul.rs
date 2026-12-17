@@ -266,7 +266,7 @@ fn analyze_reduce(
     check_conflicts(a.ranges.iter().chain(b.ranges.iter()).chain(k_ranges.iter()))?;
 
     for range in &k_ranges {
-        if a.count(range) != 1 || b.count(range) != 1 {
+        if (a.count(range) == 0 || b.count(range) == 0) && !crate::rangeify::indexing::is_unit_axis(range) {
             return Err(hazard(MatmulHazard::ReduceRangeMissingFromOperand { range: range.clone() }));
         }
     }
@@ -278,26 +278,20 @@ fn analyze_reduce(
         .filter(|range| b.ranges.iter().any(|other| Arc::ptr_eq(range, other)))
         .cloned()
         .collect();
-    let m: Vec<_> = a
+    let mut m: Vec<_> = a
         .ranges
         .iter()
         .filter(|range| !k_ranges.iter().any(|k| Arc::ptr_eq(range, k)))
         .filter(|range| !b.ranges.iter().any(|other| Arc::ptr_eq(range, other)))
         .cloned()
         .collect();
-    let n: Vec<_> = b
+    let mut n: Vec<_> = b
         .ranges
         .iter()
         .filter(|range| !k_ranges.iter().any(|k| Arc::ptr_eq(range, k)))
         .filter(|range| !a.ranges.iter().any(|other| Arc::ptr_eq(range, other)))
         .cloned()
         .collect();
-    if m.is_empty() {
-        return Err(hazard(MatmulHazard::MissingMRange));
-    }
-    if n.is_empty() {
-        return Err(hazard(MatmulHazard::MissingNRange));
-    }
     let Op::Sink(ops::Sink { sources: sink_sources, .. }) = sink.op() else {
         return Err(hazard(MatmulHazard::UnprovenOutputMapping));
     };
@@ -309,6 +303,36 @@ fn analyze_reduce(
             _ => vec![],
         })
         .collect();
+    if shared.is_empty() && declared_output_sources.len() == 2 && (m.is_empty() || n.is_empty()) {
+        let first = &declared_output_sources[0];
+        let second = &declared_output_sources[1];
+        match (m.is_empty(), n.is_empty()) {
+            (true, false)
+                if crate::rangeify::indexing::is_unit_axis(first) && Arc::ptr_eq(second, &n[0]) && n.len() == 1 =>
+            {
+                m.push(first.clone());
+            }
+            (false, true)
+                if crate::rangeify::indexing::is_unit_axis(second) && Arc::ptr_eq(first, &m[0]) && m.len() == 1 =>
+            {
+                n.push(second.clone());
+            }
+            (true, true)
+                if crate::rangeify::indexing::is_unit_axis(first)
+                    && crate::rangeify::indexing::is_unit_axis(second) =>
+            {
+                m.push(first.clone());
+                n.push(second.clone());
+            }
+            _ => {}
+        }
+    }
+    if m.is_empty() {
+        return Err(hazard(MatmulHazard::MissingMRange));
+    }
+    if n.is_empty() {
+        return Err(hazard(MatmulHazard::MissingNRange));
+    }
     let output_ranges: Vec<_> = shared.iter().chain(m.iter()).chain(n.iter()).cloned().collect();
     check_conflicts(output_ranges.iter().chain(
         declared_output_sources.iter().filter(|range| output_ranges.iter().any(|used| axis_id(used) == axis_id(range))),
@@ -466,7 +490,7 @@ fn validate_output_stores(
             return Err(hazard(MatmulHazard::UnassignedOutputRange { range }));
         }
         for range in output_ranges {
-            if output.count(range) != 1 {
+            if output.count(range) == 0 && !crate::rangeify::indexing::is_unit_axis(range) {
                 return Err(hazard(MatmulHazard::MissingOutputRange { range: range.clone() }));
             }
         }
@@ -688,6 +712,15 @@ fn check_conflicts<'a>(ranges: impl IntoIterator<Item = &'a Arc<UOp>>) -> Result
 }
 
 fn axis_choices(axes: &MatmulAxes) -> Vec<MatmulAxisChoice> {
+    if axes
+        .m
+        .iter()
+        .chain(&axes.n)
+        .chain(&axes.k)
+        .any(|binding| crate::rangeify::indexing::is_unit_axis(&binding.range))
+    {
+        return Vec::new();
+    }
     // Existing TC trials use descending axis IDs; axes.k retains semantic source order.
     let mut m: Vec<_> = axes.m.iter().map(|binding| binding.range.clone()).collect();
     let mut n: Vec<_> = axes.n.iter().map(|binding| binding.range.clone()).collect();

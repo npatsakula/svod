@@ -17,10 +17,10 @@ fn var() -> Arc<UOp> {
 }
 
 /// Ranges are numbered sequentially as `AxisId::Unrenumbered`, keep their extent
-/// (constant or symbolic), and a size-1 axis short-circuits to CONST 0 without
-/// consuming an id. Contexts number their ranges independently.
+/// (constant or symbolic), and retain tagged provenance for size-1 axes.
+/// Contexts number their ranges independently.
 #[test]
-fn ranges_are_numbered_sequentially_and_size_one_axes_are_free() {
+fn ranges_are_numbered_sequentially_and_size_one_axes_keep_provenance() {
     let mut ctx = IndexingContext::new();
     assert_eq!(ctx.range_counter(), 0);
 
@@ -30,8 +30,12 @@ fn ranges_are_numbered_sequentially_and_size_one_axes_are_free() {
         assert_eq!(expect_range_extent(&range), extent);
         assert_eq!(ctx.range_counter(), i + 1);
     }
-    assert_const!(ctx.new_range(&SInt::Const(1), AxisType::Loop), 0);
-    assert_eq!(ctx.range_counter(), 4, "a singleton consumes no axis id");
+    let unit = ctx.new_range(&SInt::Const(1), AxisType::Loop);
+    assert_eq!(range_axis_id(&unit), AxisId::Unrenumbered(4));
+    assert_eq!(expect_range_extent(&unit), 1);
+    assert!(crate::rangeify::indexing::is_unit_axis(&unit));
+    assert!(crate::rangeify::indexing::is_unit_axis(&unit.with_axis_type(AxisType::Global)));
+    assert_eq!(ctx.range_counter(), 5);
 
     let n = UOp::define_var("n".to_string(), 0, i64::MAX);
     let symbolic = ctx.new_range(&SInt::Symbolic(n.clone()), AxisType::Loop);

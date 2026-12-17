@@ -73,7 +73,7 @@ fn test_reduce_axis_full_reduction_is_leading_tensor_reduce() {
 }
 
 #[test]
-fn test_reduce_axis_size_one_dims_filtered() {
+fn test_reduce_axis_size_one_dims_preserved() {
     use crate::SInt;
     use crate::shape::shape_to_uop;
     use smallvec::smallvec;
@@ -86,9 +86,12 @@ fn test_reduce_axis_size_one_dims_filtered() {
     let result = shaped.try_reduce_axis(ReduceOp::Add, vec![0, 2]).unwrap();
 
     assert_eq!(result.dtype(), shaped.dtype());
-    assert!(
-        matches!(result.op(), crate::Op::Reshape(ops::Reshape { src, .. }) if std::sync::Arc::ptr_eq(src, &shaped))
-    );
+    let crate::Op::Reduce(ops::Reduce { src, ranges, num_axes: 2, .. }) = result.op() else {
+        panic!("expected a tensor REDUCE retaining both unit axes")
+    };
+    assert!(ranges.is_empty());
+    assert!(matches!(src.op(), crate::Op::Permute(ops::Permute { src, axes })
+        if std::sync::Arc::ptr_eq(src, &shaped) && axes == &[0, 2, 1, 3]));
     assert_eq!(result.shape().unwrap().unwrap().as_slice(), &[SInt::Const(3), SInt::Const(4)]);
 }
 
@@ -106,15 +109,11 @@ fn test_reduce_axis_mixed_size_dims() {
 
     let result = shaped.try_reduce_axis(ReduceOp::Add, vec![0, 1, 2]).unwrap();
 
-    let Op::Reshape(ops::Reshape { src: reduced, .. }) = result.op() else {
-        panic!("expected singleton-removing RESHAPE")
-    };
-    let Op::Reduce(ops::Reduce { src: permuted, ranges, num_axes: 1, .. }) = reduced.op() else {
-        panic!("expected tensor REDUCE")
+    let Op::Reduce(ops::Reduce { src, ranges, num_axes: 3, .. }) = result.op() else {
+        panic!("expected tensor REDUCE retaining unit and non-unit axes")
     };
     assert!(ranges.is_empty());
-    assert!(matches!(permuted.op(), Op::Permute(ops::Permute { src, axes })
-        if std::sync::Arc::ptr_eq(src, &shaped) && axes == &[1, 0, 2, 3]));
+    assert!(std::sync::Arc::ptr_eq(src, &shaped));
     assert_eq!(result.shape().unwrap().unwrap().as_slice(), &[SInt::Const(4)]);
 }
 

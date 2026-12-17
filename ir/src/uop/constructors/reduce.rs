@@ -27,24 +27,17 @@ impl UOp {
         axes.sort_unstable();
         Self::validate_reduce_axes(&axes, src_shape.len())?;
 
-        let reduce_axes: Vec<usize> =
-            axes.iter().copied().filter(|&axis| !matches!(src_shape[axis], SInt::Const(1))).collect();
         let output_shape: SmallVec<[SInt; 4]> =
             src_shape.iter().enumerate().filter(|(axis, _)| !axes.contains(axis)).map(|(_, dim)| dim.clone()).collect();
 
-        if reduce_axes.is_empty() {
+        if axes.is_empty() {
             return self.try_reshape(&output_shape);
         }
 
-        let permutation: Vec<usize> = reduce_axes
-            .iter()
-            .copied()
-            .chain((0..src_shape.len()).filter(|axis| !reduce_axes.contains(axis)))
-            .collect();
+        let permutation: Vec<usize> =
+            axes.iter().copied().chain((0..src_shape.len()).filter(|axis| !axes.contains(axis))).collect();
         let permuted = self.try_permute(permutation)?;
-        let reduced = permuted.reduce_with_num_axes(SmallVec::new(), reduce_op, reduce_axes.len());
-
-        if axes == reduce_axes { Ok(reduced) } else { reduced.try_reshape(&output_shape) }
+        Ok(permuted.reduce_with_num_axes(SmallVec::new(), reduce_op, axes.len()))
     }
 
     /// Reduce across loop ranges using reduce_op.

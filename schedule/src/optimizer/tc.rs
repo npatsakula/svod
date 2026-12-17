@@ -93,7 +93,7 @@ pub fn detect_matmul_for_root(scheduler: &Scheduler, root: &Arc<UOp>) -> Result<
     let in1_all_ranges = get_ranges(&in1);
 
     let red_ranges: Vec<_> = if let Op::Reduce(svod_ir::ops::Reduce { ranges, .. }) = reduce_op.op() {
-        ranges.iter().cloned().collect()
+        ranges.iter().filter(|range| !crate::rangeify::indexing::is_unit_axis(range)).cloned().collect()
     } else {
         vec![]
     };
@@ -173,7 +173,10 @@ pub(crate) fn tc_operand(operand: &Arc<UOp>) -> Arc<UOp> {
 }
 
 fn get_ranges(uop: &Arc<UOp>) -> Vec<Arc<UOp>> {
-    uop.backward_slice().into_iter().filter(|node| matches!(node.op(), Op::Range(..))).collect()
+    uop.backward_slice()
+        .into_iter()
+        .filter(|node| matches!(node.op(), Op::Range(..)) && !crate::rangeify::indexing::is_unit_axis(node))
+        .collect()
 }
 
 fn get_axis_id(range: &Arc<UOp>) -> AxisId {

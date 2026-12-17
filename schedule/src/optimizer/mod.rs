@@ -1058,10 +1058,13 @@ fn optimize_kernel_with_config_impl(
     let pre_optimized = apply_pre_optimization(ast)?;
 
     let optimized = if let Some(opts) = explicit_opts {
+        let pre_optimized = crate::rangeify::transforms::release_unit_axes(pre_optimized);
         OptimizedKernel { sink: apply_explicit_opts(pre_optimized, renderer, &opts, naming)?, pending: None }
     } else {
         match config.strategy {
-            OptStrategy::None => OptimizedKernel { sink: pre_optimized, pending: None },
+            OptStrategy::None => {
+                OptimizedKernel { sink: crate::rangeify::transforms::release_unit_axes(pre_optimized), pending: None }
+            }
             OptStrategy::Heuristic => optimize_heuristic(pre_optimized, renderer, &config.heuristics, naming)?,
             OptStrategy::Beam { .. } => {
                 // Beam search requires a compile_and_time function.
@@ -1195,6 +1198,7 @@ where
 {
     // Step 0: Per-kernel pre-optimization.
     let pre_optimized = apply_pre_optimization(ast)?;
+    let pre_optimized = crate::rangeify::transforms::release_unit_axes(pre_optimized);
 
     // Step 1: Create scheduler (AST already simplified by apply_pre_optimization Stage 3)
     let mut scheduler = Scheduler::new(pre_optimized, renderer.clone());
@@ -1220,7 +1224,7 @@ where
 ///
 /// A `Scheduler` with loops converted to globals (if applicable).
 pub fn prepare_scheduler(ast: Arc<svod_ir::UOp>, renderer: &Renderer) -> Result<Scheduler, OptError> {
-    let pre_optimized = apply_pre_optimization(ast)?;
+    let pre_optimized = crate::rangeify::transforms::release_unit_axes(apply_pre_optimization(ast)?);
     let mut scheduler = Scheduler::new(pre_optimized, renderer.clone());
     let _ = scheduler.convert_loop_to_global(); // GPU: LOOP→GLOBAL
     // Rangeify produces LOOP-typed axes by default; threading is left to the
@@ -1235,11 +1239,22 @@ fn optimize_heuristic(
     config: &HeuristicsConfig,
     naming: KernelNaming,
 ) -> Result<OptimizedKernel, OptError> {
+    let has_unit_axes = crate::rangeify::indexing::has_unit_axes(&ast);
+
     // Step 1: Create scheduler (AST already simplified by apply_pre_optimization Stage 3)
     let mut scheduler = Scheduler::new(ast, renderer.clone());
 
     // Step 3: Convert axes for parallelization/vectorization
     let _ = scheduler.convert_loop_to_global(); // GPU: LOOP→GLOBAL
+
+    if has_unit_axes {
+        if heuristics::try_tensor_cores(&mut scheduler, config)? {
+            let sink = scheduler.get_optimized_ast_with_naming(naming);
+            return Ok(OptimizedKernel { sink, pending: scheduler.pending_plan });
+        }
+        let released = crate::rangeify::transforms::release_unit_axes(scheduler.ast().clone());
+        scheduler.set_ast(released);
+    }
 
     // Step 4: Apply hand-coded heuristics with config
     heuristics::hand_coded_optimizations(&mut scheduler, config)?;

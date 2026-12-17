@@ -446,7 +446,9 @@ fn cleanup_dead_axes_bufferize(
         // 2. OR it's a RANGE with size 1
         // 3. OR it's a RANGE not in compute's ranges
         let is_const = matches!(range.op(), Op::Const(_));
-        let is_unused = matches!(range.op(), Op::Range(..)) && !compute_ranges.iter().any(|r| Arc::ptr_eq(r, range));
+        let is_unused = matches!(range.op(), Op::Range(..))
+            && !super::indexing::is_unit_axis(range)
+            && !compute_ranges.iter().any(|r| Arc::ptr_eq(r, range));
 
         if is_const || is_unused {
             reshape_dims.push(SInt::Const(1)); // Dead axis → size 1
@@ -631,9 +633,11 @@ pub fn split_reduceop_patterns() -> TypedPatternMatcher<SplitReduceOpConfig> {
 pub(crate) fn pm_reduce_unparented() -> &'static TypedPatternMatcher {
     crate::cached_patterns! {
         reduce @ Reduce { src, ranges, reduce_op: reduce_op @ (ReduceOp::Add | ReduceOp::Max | ReduceOp::Mul), num_axes } => {
-            // `dead_loop_patterns` folds a trip-1 RANGE to its only value and
-            // `IndexingContext::new_range` never builds one, so a CONST in the range
-            // list is a single point: unparented by construction, scaling by one.
+            if ranges.iter().any(super::indexing::is_unit_axis) {
+                return None;
+            }
+            // `dead_loop_patterns` folds an ordinary trip-1 RANGE to its only value;
+            // a CONST in the range list is a single point, unparented by construction.
             // Anything else is a shape this rule has no trip count for.
             if !ranges.iter().all(|r| matches!(r.op(), Op::Range(..) | Op::Const(..))) {
                 return None;
@@ -768,7 +772,8 @@ pub fn pm_reduce_simplify() -> &'static TypedPatternMatcher {
     static CACHED: std::sync::LazyLock<TypedPatternMatcher> = std::sync::LazyLock::new(|| {
         pm_reduce_unparented()
             + crate::patterns! {
-                Reduce { src, ranges, reduce_op, num_axes } if *reduce_op == ReduceOp::Add && *num_axes == 0
+                Reduce { src, ranges, reduce_op, num_axes }
+                    if *reduce_op == ReduceOp::Add && *num_axes == 0 && !ranges.iter().any(super::indexing::is_unit_axis)
                     => super::transforms::reduce_collapse(src, ranges),
 
                 Reduce { src, ranges, reduce_op, num_axes }
@@ -991,8 +996,8 @@ pub fn to_param_patterns() -> TypedPatternMatcher<RangeifyBufferContext> {
             Some(UOp::index_const(0))
         },
         // Renumber RANGE axis_id (Unrenumbered → Renumbered)
-        Range { end, axis_id, axis_type } if matches!(axis_id, AxisId::Unrenumbered(_)) => {
-            Some(UOp::range_axis(end.clone(), AxisId::Renumbered(ctx.next_range()), *axis_type))
+        range @ Range { end, axis_id, axis_type } if matches!(axis_id, AxisId::Unrenumbered(_)) => {
+            Some(UOp::range_axis(end.clone(), AxisId::Renumbered(ctx.next_range()), *axis_type).rtag(range.tag().clone()))
         },
         // Replace CALL references with their output buffer
         Call { body, args: _, info: _ } => find_kernel_output(body),
@@ -1059,8 +1064,8 @@ pub fn local_to_param_patterns() -> TypedPatternMatcher<LocalAddBufferContext> {
             Some(UOp::index_const(0))
         },
         // Renumber Unrenumbered Range axis_id.
-        Range { end, axis_id, axis_type } if matches!(axis_id, AxisId::Unrenumbered(_)) => {
-            Some(UOp::range_axis(end.clone(), AxisId::Renumbered(ctx.next_range()), *axis_type))
+        range @ Range { end, axis_id, axis_type } if matches!(axis_id, AxisId::Unrenumbered(_)) => {
+            Some(UOp::range_axis(end.clone(), AxisId::Renumbered(ctx.next_range()), *axis_type).rtag(range.tag().clone()))
         },
     }
 }
