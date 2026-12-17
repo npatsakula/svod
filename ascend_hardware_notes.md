@@ -275,7 +275,7 @@ The restricted Cube implementation uses the direct compiler/runtime route and a
 target-owned execution artifact for its AIC launch and physical choices. The
 conservative shared kernel was first validated on `16x16x1`, `16x16x8`,
 `32x48x16` and `64x64x64`; the broader current envelope is specified below. This
-does not validate dynamic shapes, batched/split axes, other dtypes/layouts or general matmul support.
+does not validate dynamic shapes, arbitrary/noncanonical layouts, other dtypes or unrestricted matmul support; the separately validated batch/ownership envelope is below.
 Narrower synchronization experiments and their timings are recorded in
 [ascend_performance_plan.md](ascend_performance_plan.md); the full drains remain
 because the correct narrower barriers did not show a repeatable across-shape
@@ -379,8 +379,8 @@ Detailed crossover tables, block counts, analytic rereads and composition
 comparisons are in [ascend_performance_plan.md](ascend_performance_plan.md).
 Double buffering was not implemented: the permitted scope exit was taken after
 the simpler K32 single-buffered variant delivered a large stable win, so no
-overlap is claimed. K64 and further FFN-only tuning are paused; batched/split
-unit-axis physical plans and larger-K tail diagnosis remain separate follow-ups.
+overlap is claimed. K64, further FFN-only tuning and larger-K tail diagnosis
+remain separate follow-ups.
 
 Production unit-output matmuls previously lost M/N through 1-D broadcast
 construction, final vector/scalar reshapes and extent-1 range elimination; K=1
@@ -388,8 +388,8 @@ was also discarded by the tensor REDUCE constructor. The current target-neutral
 pipeline retains those axes internally, marks rangeify extent-1 RANGEs as
 `TAG_UNIT_AXIS`, and preserves the source iteration space through realized
 unit-removing reshapes. Public vector/scalar shapes are unchanged. Shared
-analysis projects only a missing unit M/N in an unbatched canonical `[M,N]`
-output with operand and reduction membership proved. An absent address
+analysis projects only a missing unit M/N in the canonical `[M,N]` output
+suffix with operand and reduction membership proved; any batch prefix is retained. An absent address
 coefficient is accepted only for an extent-1 axis, where its coordinate is zero.
 Unclaimed graphs release the marker before generic scheduling, and existing
 NVIDIA/explicit-TC trials do not acquire unit axes.
@@ -403,8 +403,8 @@ sentinel checks and 20 alternating bit-exact replays. Seven fused unit/tail
 matmul->SiLU cases each used one logical Cube->Vector sequence with an exact
 `M*N` temporary. Scalar reductions, elementwise product reductions without
 two-axis output provenance and squeezed elementwise graphs were not claimed;
-Cube-disabled generic replay also passed. Batched/split unit projection and
-noncanonical output orders still decline.
+Cube-disabled generic replay also passed. Noncanonical output orders, arbitrary
+views and ambiguous multi-writer claims still decline.
 
 ### FP16/BF16 Cube inputs with f32 accumulation
 
@@ -471,6 +471,71 @@ These are conservative correctness-first numbers, not comparisons of equivalent
 f32 and 16-bit numerical contracts or claims of peak Cube throughput. No larger
 16-bit tile, double buffering or dtype-specific performance search is exposed.
 
+### Canonical batching, broadcast and owned output regions
+
+Cube schema v8 extends the same f32/f16/bf16 plans to canonical static
+`[batch..., M, K] x [batch..., K, N]` graphs, including rank-1 operands and any
+ordered batch-prefix broadcast. Shared analysis uses the canonical output suffix
+to distinguish M/N from batch: a prefix axis used by only one operand becomes an
+explicit `OperandAxis::Broadcast`, not another M/N axis. Existing noncanonical
+multi-axis recognition is unchanged. Scalar and broadcast reductions without
+canonical M/N ownership continue declining.
+
+The target independently proves the flattened A/B/C affine addresses. A and B
+have one stride per output batch axis; a zero stride is legal only for an
+analyzer-marked broadcast axis (or a unit axis whose coordinate is always zero).
+Nonzero strides follow reverse output-batch order over that operand's
+nonbroadcast axes. C uses canonical contiguous batch strides. `lda=K`,
+`ldb=parent_N`; the output has a separate `ldc=parent_N`. Dynamic or empty
+extents, transposes, padded/noncanonical views, mixed dtypes, aliases and
+noncanonical output order decline before claim.
+
+A physical block maps to `flat_batch = block / tiles_per_batch`, then to an N-
+fastest M/N tile. Batch coordinates are decoded in reverse row-major order and
+A/B/C base offsets use 64-bit element arithmetic. Batch products, per-batch tile
+products, logical allocation sizes and the 65,535-block ceiling use checked
+arithmetic. Product-one batch addressing is elided from device code. Ordinary
+unbatched, unsliced plans preprocess to the prior shared-kernel body; generalized
+addressing does not alter their GM copies, constructor, launch loop or Fixpipe.
+
+For sliced outputs, `CubeShape` contains owned M/N/K extents while
+`CubeAddressing` contains M/N origins, parent M/N and per-matrix/batch strides.
+The C base is `batch + M_origin*ldc + N_origin`; A and B use the same M/N origins
+and their own canonical strides. Launch covers only the owned region, and
+Fixpipe writes valid owned M/N with parent `ldc`. Each Cube program accepts one
+output owner; a sink with multiple matmul candidates or ambiguous/overlapping
+ownership is not claimed as one program. Independent output owners remain
+separate ordinary kernels. Ordered K ranges still contribute to one accumulator;
+split-K partial outputs, atomics and a second reduction stage are not supported.
+
+All batch extents, flattening order, A/B/C strides, origins, parent extents,
+broadcast policy and dtype/tile/padding choices join schema-v8 source and cache
+identity and are rechecked after post passes. Existing f32 automatic-v5 uses the
+per-matrix M/N/K thresholds unchanged; 16-bit plans remain 16x16x16. Cube->Vector
+SiLU composition remains f32-only, with temporary extent `batch_product*M*N`.
+
+Generated prepared-plan validation on Ascend910B3 covered f32, f16 and bf16 for
+batch 1, 2 and 3, two batch axes, `16x16x8`, `17x47x7`, whole and partial A/B
+broadcast, zero/nonzero stride combinations, batched scalar and actual rank-1
+forms. Every case checked each batch against original and changed host inputs,
+filled the complete output with sentinels and passed 20 alternating bit-exact
+replays. Sliced production assignment graphs passed combined M/N, N-only with
+`ldc > owned_N`, and full-width M-only ownership for f32, plus combined M/N
+ownership for both 16-bit dtypes. Elements outside the owned region retained a
+known parent pattern. Existing aligned, unit, tail, 16-bit special-value and
+round-to-nearest-even suites also passed in the consolidated run.
+
+During investigation, FP16 K=1 intermittently returned `0x7fff` in both generated
+and native replay, including an A/B run with the committed kernel body. Three
+subsequent fresh native runs and the complete generated suite passed unchanged;
+this is recorded as an intermittent platform/baseline observation, not as proof
+that a failing variant is correct. No synchronization was changed.
+
+The schema-v8 default FFN retained Cube->Vector->Cube, 64x64x32 tiles and
+2,064/516 blocks. Changed-input and 20 stress validation passed; 20 Criterion
+samples measured **3.8672 ms / 6.711 TFLOP/s**, statistically unchanged from the
+3.8668 ms schema-v7 reference.
+
 ### Ordered Cube and Vector programs
 
 Eligible fused matmul+SiLU logical kernels now lower to separate AIC Cube and
@@ -488,7 +553,7 @@ replicated plans receive independent scratch. Producer/consumer order is part of
 the sequence identity. The composite remains restricted to static, row-major f32
 Cube geometries with the K8 arbitrary-M/N/K and larger-K restrictions above,
 together with the existing exact Vector SiLU region. Its temporary always has
-the logical `M*N` extent. Unsupported graphs retain ordinary execution.
+the logical `batch_product*M*N` extent. Unsupported graphs retain ordinary execution.
 
 Hardware validation included automatic matmul+SiLU and the default small
 Conformer FFN graph, changed inputs, sentinel-filled outputs and 20 alternating

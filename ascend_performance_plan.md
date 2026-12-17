@@ -752,9 +752,9 @@ For a realized reshape that only removes unit dimensions, the contiguous output
 uses the source iteration space, so provenance survives until physical planning.
 No logical padding, semantic `Op::Matmul` or persistent candidate sidecar exists.
 
-Shared analysis projects a missing unit M/N only for an unbatched canonical
-two-axis `[M,N]` output with the other operand axis and K membership already
-proved. Extent-1 coordinates may be absent from physical A/B/C addresses because
+Shared analysis projects a missing unit M/N only for the canonical `[M,N]`
+output suffix with any batch prefix retained and the other operand axis and K
+membership already proved. Extent-1 coordinates may be absent from physical A/B/C addresses because
 they are always zero; non-unit missing or repeated coordinates still decline.
 Scalar reductions, elementwise product reductions without two-axis provenance,
 and squeezed elementwise graphs are negative tests and remain unclaimed.
@@ -822,10 +822,11 @@ Final schema-v6 host regressions passed 565 codegen, 1,891 schedule, 1,057
 device, 56 execution-plan, three physical-sequence, two kernel-cache and 27
 tensor schedule-cache tests. A broad tensor matmul-name run passed 192 tests and
 failed 30, all explicitly missing-Clang/BEAM JIT cases; no Ascend case failed.
-Clippy and the external clang++ host mock remain unavailable. Unit projection is
-still limited to unbatched canonical two-axis outputs; batched/split physical
-plans and unrelated layout forms remain declines. Larger-K local-tail diagnosis,
-K64, double buffering and further FFN-only tuning remain separate work.
+Clippy and the external clang++ host mock remain unavailable. At this historical
+stage, unit projection was limited to unbatched canonical two-axis outputs.
+Schema v8 subsequently added the canonical batch and owned-output envelope below;
+unrelated layout forms remain declines. Larger-K local-tail diagnosis, K64,
+double buffering and further FFN-only tuning remain separate work.
 
 ## FP16/BF16 Cube Inputs With F32 Accumulation
 
@@ -1019,6 +1020,50 @@ Because no narrower schedule passed native validation **and** demonstrated a
 repeatable performance win, no experimental variant advanced to generated-Svod
 replay. Double buffering was not started. Generated-Svod replay therefore
 remains required before accepting any future native synchronization winner.
+
+### Canonical batch and output-ownership extension
+
+Schema v8 now accepts canonical static batched matmul for all existing Cube dtype
+contracts, including explicit A/B broadcast and rank-1 forms. The shared analyzer
+classifies an operand-exclusive canonical output-prefix axis as batch, not M/N,
+and records explicit broadcast provenance. The target separately proves all
+affine strides, logical buffer extents and output ownership. Physical launch is
+flat `batch -> M/N tile`, with checked products and 64-bit GM element offsets.
+Product-one batch addressing and ordinary unbatched plans retain the original
+kernel body.
+
+Owned M/N slices carry origins and parent `ldc`; only that region launches and
+Fixpipe stores. A physical Cube program has one unambiguous output owner;
+multiple, overlapping or ambiguous writers do not become one claim. Split-K
+partial kernels remain unsupported, while existing ordered K ranges retain one
+accumulator. All addressing and ownership choices are in plan/cache/post
+identity. Noncanonical layouts, arbitrary views, dynamic/empty extents, mixed
+dtypes and split-M/N factor axes still decline.
+
+Actual generated prepared replay passed batch 1/2/3, two batch axes, rectangular
+M/N/K tails, whole and partial broadcast, unit/rank-1 combinations, and sliced
+parent-output assignments for f32/f16/bf16. Every accepted case had original and
+changed references, complete sentinels and 20 alternating bit-exact replays;
+sliced tests also verified all elements outside the owned region. Existing
+unit/tail/numerical suites passed again. One intermittent FP16 K=1 NaN was also
+reproduced with the committed kernel body, followed by three clean fresh native
+runs and a clean consolidated generated run; it is documented in the hardware
+notes rather than hidden.
+
+The default f32 FFN retained Cube->Vector->Cube, 64x64x32 tiles and 2,064/516
+blocks. It passed changed-input/stress validation and measured **3.8672 ms /
+6.711 TFLOP/s** over 20 Criterion samples, with no statistically significant
+change from schema v7. No new tile tuning or 16-bit performance heuristic was
+introduced. Native f32 200-iteration medians for 16x16x1, 16x16x8, 32x48x16 and
+64x64x64 were 17.3, 17.6, 21.0 and 22.8 us respectively, all with zero reference,
+sentinel or stress failures. See `ascend_hardware_notes.md` for the detailed
+addressing contract.
+
+Final host regressions passed 619 IR, 1,893 schedule (one ignored), 1,057 device
+(11 ignored), 583 codegen, 56 execution-plan, three physical-sequence, two
+kernel-cache and 27 tensor schedule-cache tests. Clippy and the external clang++
+host mock remain unavailable. Full runtime and unrestricted tensor suites retain
+their documented Clang/LLVM and unrelated bf16 limitations.
 
 ### Verification
 

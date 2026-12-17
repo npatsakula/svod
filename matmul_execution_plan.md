@@ -226,7 +226,9 @@ Required invariants:
 - K = 0 returns accumulator zero for `Zero`, and exactly C for `PostAdd`, including signed zero and NaN propagation. Restricted targets may decline this case before claim.
 - The described computation is a pure value operation. Its linked operand UOps retain their ordinary LOAD effects; the claim itself has no writes, barriers, events, workspaces, or launch effect.
 
-Unit output-axis projection is restricted to an unbatched canonical `[M,N]` output. Scalar reductions, elementwise products with no two-axis output provenance, arbitrary reshapes, and broadcast-only graphs remain declines. The unit marker is temporary graph provenance, not a persistent candidate or a semantic `Op::Matmul`; an unclaimed optimizer path releases it before ordinary scheduling. Requested unit reduction axes likewise remain tensor REDUCEs through rangeification instead of being discarded before analysis.
+Unit output-axis projection uses the canonical output suffix `[M,N]`, with any proven batch prefix retained. Scalar reductions, elementwise products without that output provenance, arbitrary reshapes, and broadcast-only graphs remain declines. The unit marker is temporary graph provenance, not a persistent candidate or a semantic `Op::Matmul`; an unclaimed optimizer path releases it before ordinary scheduling. Requested unit reduction axes likewise remain tensor REDUCEs through rangeification instead of being discarded before analysis.
+
+For canonical `[batch..., M, N]` outputs, an output-prefix range used by only one operand is a broadcast batch axis, not an additional M or N axis. The corresponding `OperandAxis::Broadcast` entry is required before a target may use a zero batch stride. This role rule does not apply to noncanonical multi-axis output orders; their existing explicit output mapping is preserved. Physical plans must separately prove the affine addresses, logical buffer extents, and output ownership rather than treating this semantic role as a layout proof.
 
 An outer cast after the claimed expression stays linked outside the claim. A candidate that would require moving a cast into or out of K without preserving the original dtype semantics is not a matmul candidate.
 
@@ -551,6 +553,8 @@ L0C starts at positive zero once per output tile. K advances in the recorded til
 The single-kernel slice uses only `plan_kernel`: analyzer on the sink -> `MatmulSpec` -> Cube physical nodes + pending `CubePlan` -> candidate discarded -> post passes once -> `finalize_execution` -> `PhysicalProgramPlan` -> PROGRAM. `plan_graph` and the optional `Op::Matmul` are added together only when a real extension requires layout-conversion CALLs, GM partials, or split-K; that extension is the first real consumer of both. Those resources and dependencies are introduced after rangeification and before `create_pre_schedule`, so ordinary allocation, liveness, prepared-plan binding, and replay own them. Final global reads/writes remain visible in ordinary SINK effects.
 
 Dynamic shapes, alternate layouts, double buffering, mixed engines, and split-K are later measured extensions, each with its own schema/identity and hardware tests. Same-dtype f16/bf16 with f32 accumulation is now separately validated as described below. Validated K8 M/N/K tails now use target-owned local padding; larger-K tails remain declined.
+
+The current schema-v8 Cube extension also supports canonical batch prefixes, explicit broadcast zero strides, and independently owned M/N output slices with parent `ldc`. Semantic analysis supplies ordered batch roles and broadcast markers; the target proves exact affine addresses and allocation extents. Each physical Cube program has one output owner, so independent owners remain ordinary separate kernels. Split-K partials and noncanonical output orders still require future restructuring and decline.
 
 ### 9.3 Cross-stage graph flow (optional)
 
