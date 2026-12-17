@@ -271,7 +271,7 @@ fn analyze_reduce(
         }
     }
 
-    let shared: Vec<_> = a
+    let mut shared: Vec<_> = a
         .ranges
         .iter()
         .filter(|range| !k_ranges.iter().any(|k| Arc::ptr_eq(range, k)))
@@ -303,7 +303,42 @@ fn analyze_reduce(
             _ => vec![],
         })
         .collect();
-    if shared.is_empty() && declared_output_sources.len() == 2 && (m.is_empty() || n.is_empty()) {
+    let canonical_tail = declared_output_sources.len() >= 2 && {
+        let split = declared_output_sources.len() - 2;
+        let (m_output, n_output) = (&declared_output_sources[split], &declared_output_sources[split + 1]);
+        (m.iter().any(|range| Arc::ptr_eq(range, m_output))
+            || m.is_empty() && crate::rangeify::indexing::is_unit_axis(m_output))
+            && (n.iter().any(|range| Arc::ptr_eq(range, n_output))
+                || n.is_empty() && crate::rangeify::indexing::is_unit_axis(n_output))
+    };
+    if declared_output_sources.len() >= 3 && canonical_tail {
+        let split = declared_output_sources.len() - 2;
+        let (batch_output, mn_output) = declared_output_sources.split_at(split);
+        for range in batch_output {
+            if k_ranges.iter().any(|k| Arc::ptr_eq(range, k)) {
+                return Err(hazard(MatmulHazard::ConflictingAxisRole { axis: axis_id(range) }));
+            }
+            if a.count(range) == 0 && b.count(range) == 0 {
+                if used_by_other_store(range, reduce, nodes) {
+                    continue;
+                }
+                if !crate::rangeify::indexing::is_unit_axis(range) {
+                    return Err(hazard(MatmulHazard::UnassignedOutputRange { range: range.clone() }));
+                }
+            }
+            m.retain(|other| !Arc::ptr_eq(other, range));
+            n.retain(|other| !Arc::ptr_eq(other, range));
+            if !shared.iter().any(|other| Arc::ptr_eq(other, range)) {
+                shared.push(range.clone());
+            }
+        }
+        if m.is_empty() && crate::rangeify::indexing::is_unit_axis(&mn_output[0]) {
+            m.push(mn_output[0].clone());
+        }
+        if n.is_empty() && crate::rangeify::indexing::is_unit_axis(&mn_output[1]) {
+            n.push(mn_output[1].clone());
+        }
+    } else if shared.is_empty() && declared_output_sources.len() == 2 && (m.is_empty() || n.is_empty()) {
         let first = &declared_output_sources[0];
         let second = &declared_output_sources[1];
         match (m.is_empty(), n.is_empty()) {
@@ -369,8 +404,8 @@ fn analyze_reduce(
         output.dims.push(axis);
     }
 
-    let a_map = operand_map(a.value, &batch, &m, &k, &[], a.provenance);
-    let b_map = operand_map(b.value, &batch, &[], &k, &n, b.provenance);
+    let a_map = operand_map(a.value.clone(), &batch, &m, &k, &[], &a, a.provenance.clone());
+    let b_map = operand_map(b.value.clone(), &batch, &[], &k, &n, &b, b.provenance.clone());
     let mut spec = MatmulSpec {
         axes: MatmulAxes { batch, m, n, k },
         operands: OperandMaps { a: a_map, b: b_map, c: None },
@@ -455,8 +490,15 @@ fn add_post_add(
         return Err(hazard(MatmulHazard::PostAddBroadcastUnsupported));
     }
     check_conflicts(c_uses.ranges.iter().chain(output_ranges.iter()))?;
-    spec.operands.c =
-        Some(operand_map(c.clone(), &spec.axes.batch, &spec.axes.m, &[], &spec.axes.n, c_uses.provenance));
+    spec.operands.c = Some(operand_map(
+        c.clone(),
+        &spec.axes.batch,
+        &spec.axes.m,
+        &[],
+        &spec.axes.n,
+        &c_uses,
+        c_uses.provenance.clone(),
+    ));
     spec.initialization = AccumulatorInitialization::PostAdd;
     spec.accumulator_dtype = root.dtype();
     Ok(())
@@ -526,10 +568,18 @@ fn operand_map(
     m: &[AxisBinding],
     k: &[AxisBinding],
     n: &[AxisBinding],
+    uses: &OperandUses,
     provenance: Vec<Arc<UOp>>,
 ) -> OperandMap {
     let mut dims = Vec::new();
-    for binding in batch.iter().chain(m.iter()).chain(k.iter()).chain(n.iter()) {
+    for binding in batch {
+        if uses.count(&binding.range) == 0 {
+            dims.push(OperandAxis::Broadcast { extent: binding.end.clone() });
+        } else {
+            dims.push(OperandAxis::Axis(binding.clone()));
+        }
+    }
+    for binding in m.iter().chain(k.iter()).chain(n.iter()) {
         dims.push(OperandAxis::Axis(binding.clone()));
     }
     OperandMap { value, dims, provenance }

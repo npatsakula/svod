@@ -4,8 +4,8 @@ use svod_dtype::DType;
 use svod_ir::{AxisId, AxisType, BinaryOp, Op, ReduceOp, UOp, ops};
 
 use crate::optimizer::matmul::{
-    AccumulatorInitialization, MatmulDeclineReason, MatmulHazard, MatmulReduceOp, NotMatmulReason, OutputAxis,
-    Reassociation, analyze_matmul,
+    AccumulatorInitialization, MatmulDeclineReason, MatmulHazard, MatmulReduceOp, NotMatmulReason, OperandAxis,
+    OutputAxis, Reassociation, analyze_matmul,
 };
 use crate::test::support::prelude::*;
 use crate::test::unit::optimizer::kernels::{Ranged, matmul_accum, matmul_with, plus, times};
@@ -179,6 +179,56 @@ fn batch_and_multiple_n_axes_preserve_sink_output_order() {
     let direct = &spec.axis_choices[0];
     assert!(Arc::ptr_eq(&direct.n, &n2), "NVIDIA trials retain descending-axis-ID order");
     assert!(Arc::ptr_eq(&direct.m, &m));
+}
+
+#[test]
+fn canonical_batch_axes_distinguish_exclusive_broadcast_from_m_n() {
+    for (a_has_batch, b_has_batch) in [(true, false), (false, true), (true, true)] {
+        let kernel = Ranged::new(&[
+            (2, AxisType::Global),
+            (16, AxisType::Global),
+            (16, AxisType::Global),
+            (8, AxisType::Reduce),
+        ]);
+        let (batch, m, n, k) = (kernel.range(0), kernel.range(1), kernel.range(2), kernel.range(3));
+        let a_tail = plus(times(&m, 8), k.clone());
+        let b_tail = plus(times(&k, 16), n.clone());
+        let a_index = if a_has_batch { plus(times(&batch, 128), a_tail) } else { a_tail };
+        let b_index = if b_has_batch { plus(times(&batch, 128), b_tail) } else { b_tail };
+        let a = kernel.index(&DType::Float32, if a_has_batch { 256 } else { 128 }, a_index);
+        let b = kernel.index(&DType::Float32, if b_has_batch { 256 } else { 128 }, b_index);
+        let reduce = a.try_mul(&b).unwrap().reduce(vec![k].into(), ReduceOp::Add);
+        let sink = UOp::sink(vec![reduce, batch.clone(), m.clone(), n.clone()]);
+
+        let report = analyze_matmul(&sink);
+        assert_eq!(report.candidates.len(), 1, "{:?}", report.declines);
+        let spec = &report.candidates[0].spec;
+        assert_eq!(spec.axes.batch.len(), 1);
+        assert!(Arc::ptr_eq(&spec.axes.batch[0].range, &batch));
+        assert_eq!(spec.axes.m.len(), 1);
+        assert_eq!(spec.axes.n.len(), 1);
+        assert!(Arc::ptr_eq(&spec.axes.m[0].range, &m));
+        assert!(Arc::ptr_eq(&spec.axes.n[0].range, &n));
+        assert_eq!(spec.operands.a.dims.len(), 3);
+        assert_eq!(spec.operands.b.dims.len(), 3);
+        assert!(matches!(spec.operands.a.dims[0], OperandAxis::Broadcast { .. }) != a_has_batch);
+        assert!(matches!(spec.operands.b.dims[0], OperandAxis::Broadcast { .. }) != b_has_batch);
+        assert!(matches!(spec.output.dims[0], OutputAxis::Batch(_)));
+        assert!(matches!(spec.output.dims[1], OutputAxis::M(_)));
+        assert!(matches!(spec.output.dims[2], OutputAxis::N(_)));
+    }
+}
+
+#[test]
+fn broadcast_product_reduction_without_m_n_is_not_matmul() {
+    let kernel = Ranged::new(&[(2, AxisType::Global), (8, AxisType::Reduce)]);
+    let (batch, k) = (kernel.range(0), kernel.range(1));
+    let a = kernel.index(&DType::Float32, 16, plus(times(&batch, 8), k.clone()));
+    let b = kernel.index(&DType::Float32, 8, k.clone());
+    let reduce = a.try_mul(&b).unwrap().reduce(vec![k].into(), ReduceOp::Add);
+    let report = analyze_matmul(&UOp::sink(vec![reduce, batch]));
+    assert!(report.candidates.is_empty());
+    assert!(matches!(report.declines[0].reason, MatmulDeclineReason::CandidateHazard(MatmulHazard::MissingNRange)));
 }
 
 #[test]
