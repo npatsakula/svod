@@ -261,9 +261,10 @@ below still apply to other operations:
   `codegen/src/ascend/types.rs:48` rejects vector values and LOCAL storage.
 - Eligible static, row-major 2-D f32 GEMMs are claimed before generic reduction
   lowering and use the restricted AIC Cube path in `codegen/src/ascend/cube.rs`
-  when explicitly enabled on the validated target. M-only tails are supported;
-  N must be aligned to the selected 16-multiple tile and K must be one or
-  8-aligned. Other matmuls retain the generic scalar path.
+  when explicitly enabled on the validated target. K8 tiles support independent
+  M/N/K tails; K16/K32 retain aligned non-unit-K restrictions. Unit output axes
+  eliminated before shared matmul analysis and other unsupported matmuls retain
+  the ordinary path.
 - Generic `LOCAL` means SIMT workgroup-shared memory and activates matching
   barrier inference. It must not be treated as synonymous with block-private UB.
 - The existing direct fatbin loader, managed argument handles, prepared-plan
@@ -271,39 +272,47 @@ below still apply to other operations:
 
 The restricted Cube implementation uses the direct compiler/runtime route and a
 target-owned execution artifact for its AIC launch and physical choices. The
-conservative shared kernel has passed changed-input, sentinel and bit-exact
-stress validation on this 910B3 for `16x16x1`, `16x16x8`, `32x48x16` and
-`64x64x64`. This does not validate other shapes or general matmul support.
+conservative shared kernel was first validated on `16x16x1`, `16x16x8`,
+`32x48x16` and `64x64x64`; the broader current envelope is specified below. This
+does not validate dynamic shapes, other dtypes/layouts or general matmul support.
 Narrower synchronization experiments and their timings are recorded in
 [ascend_performance_plan.md](ascend_performance_plan.md); the full drains remain
 because the correct narrower barriers did not show a repeatable across-shape
 win, and an explicit `MTE2_MTE1` event hung during stress replay.
 
-### Valid-row Cube M tails
+### Valid-extent Cube M/N/K tails
 
-Cube schema v5 supports explicit 16x16x8, 32x32x8, 64x32x8, 32x64x8,
+Cube schema v6 supports explicit 16x16x8, 32x32x8, 64x32x8, 32x64x8,
 64x64x8, 64x64x16 and 64x64x32 through `SVOD_ASCEND_CUBE_TILE`. With no
-explicit selection, automatic policy v2 deterministically chooses geometry from
+explicit selection, automatic policy v3 deterministically chooses geometry from
 logical M/N/K, output tile count and measured work thresholds. It prefers
 64x64x32 whenever N%64=0, K!=1, K%32=0 and M%64!=1; smaller and incompatible
-shapes use the measured K=8 M/N tiers. The policy and concrete selected tile
-are in plan, scheduler and cache identity, and post validation recomputes it.
+shapes use the measured K=8 M/N tiers, and newly supported N/K tails
+conservatively select 16x16x8. The policy and concrete selected tile are in
+plan, scheduler and cache identity, and post validation recomputes it.
 
-The launch is `ceil(M/tileM) * (N/tileN)` AIC blocks, with checked arithmetic
-and the existing 65,535-block limit. N must be aligned to the selected tile. For each
-tile, `mm = min(tileM, M - m0)`. The shared kernel passes that valid extent to
-the GM-to-L1 `Nd2NzParams::nValue`, L1-to-L0A `LoadData3DParamsV2::mExtension`,
-`MmadParams::m`, and Fixpipe `mSize`. Thus only logical A rows are read, Mmad
-consumes no padded rows, and Fixpipe writes no padded C rows.
+The launch is `ceil(M/tileM) * ceil(N/tileN)` AIC blocks, with checked arithmetic
+and the existing 65,535-block limit. For each tile, `mm = min(tileM, M - m0)` and
+`nn = min(tileN, N - n0)`. The shared kernel passes valid M to GM-to-L1,
+L1-to-L0A, Mmad and Fixpipe; valid N bounds the GM copy and Fixpipe output. B
+uses `ceil(nn/16)` fractals, including one partial final fractal. L0C uses fixed
+`tileM` row spacing and Fixpipe uses logical `N` as destination stride. Only
+logical A/B extents are copied and only logical C elements are stored.
 
 L0C fractal outputs use a fixed `tileM` row stride, and Fixpipe receives that
 same `srcStride`. The previous `mm`-based multi-fractal offset caused ACL 507015
 on partial-M 32x32 tiles; fixed tile-M spacing corrected it. L1/L0 buffers retain
 their selected full-tile capacities, but no GM padding or logical-shape change is
-needed. N tails and non-unit K not aligned to the selected tile decline. K16/K32
-also decline M%64=1 with K!=1 because the hardware produced a wrong one-row
-tail; K32/K=1 declines because direct generated replay exposed uninitialized
-local K padding that the native host's zero-padded GM inputs had hidden.
+needed. On a K tail, `InitConstValue` zeros full A/B L1 tiles before valid-extent
+copies; on an N-only tail it zeros B. This covers every element full-K Mmad can
+consume and makes all padding exactly zero without changing ascending K order.
+A tail-only PIPE_MTE2 barrier precedes copying; existing PIPE_ALL drains remain.
+Generated aligned shapes compile with `CUBE_ALIGNED_NK=1`, removing tail work.
+
+K16/K32 still decline M%64=1 with K!=1 because the hardware produced a wrong
+one-row tail. They now decline all N/K tails, including K=1: the explicit local
+zero-fill experiment failed six K16 no-host-padding cases, so neither larger-K
+geometry relies on the old incidental K16/K=1 contents or K32 host padding.
 
 The tail policy, logical shape, selected tile, launch geometry and derived memory
 sizes are included in plan and scheduler/cache identity. Post validation also
@@ -330,15 +339,15 @@ M tails, K=1, rectangular outputs and composition. The partial-M 32x32 ACL
 507015 failure was fixed before any claim of support; no requested variant was
 rejected after the stride correction.
 
-Native validation passed for M=1/15/16/17/31/32/33/2750, including rectangular,
-multi-block, K=1 and aligned regressions. Prepared production replay selected
-Cube for M=15/16/17/31/32/33/2750 and passed original/changed references,
-full-output sentinel checks and 20 alternating bit-exact replays. M=1 passed the
-native contract but its production unit-row graph used the ordinary path.
-Standalone N=47 and K=7 cases, and fused matmul+SiLU with those tails, retained
-ordinary execution and passed original/changed validation. Fused M=17 and
-M=2750 SiLU graphs selected automatic Cube->Vector sequences with logical-sized
-temporaries and passed all sentinel and stress checks.
+Native validation passed for M=1/15/16/17/31/32/33/65/2750, N=15/16/17/31/32/
+33/47/63/64/65, K=1/2/7/8/9/15/16/17/31/32/33/63/64/65, rectangular and
+multi-block cases. The no-host-padding baseline suite covered 31 shapes; each
+other K8 tile passed ten more. Every case passed original/changed references,
+full-output sentinels and 20 alternating bit-exact replays. Generated prepared
+plans passed explicit baseline tails, every other K8 geometry, automatic-v3
+selection, and fused matmul+SiLU with exact `M*N` temporaries. Production M=1 or
+N=1 graphs whose unit output axis disappears before shared analysis remain on
+the correct ordinary path; production 1x1x1 is not claimed as Cube coverage.
 
 Prepared, synchronized real-FFN matmul results (all passed original/changed f64
 references and 20 bit-exact stress replays) were:
@@ -356,13 +365,16 @@ references and 20 bit-exact stress replays) were:
 Fresh 64x64x8 repeats were 7.009/6.942 ms. Complete FFN times for the five K=8
 M/N variants were 131.70, 38.133, 22.130, 24.690 and 13.922 ms. K16 measured
 7.274 ms and K32 measured 3.8704/3.8701 ms in fresh explicit runs. Automatic-v2
-selected K32 and measured **3.8675 ms, 6.710 TFLOP/s**. Full-size standalone
-Vector SiLU was 61.4 us. Detailed crossover tables, block counts, analytic
-rereads and composition comparisons are in
-[ascend_performance_plan.md](ascend_performance_plan.md). Double buffering was
-not implemented: the permitted scope exit was taken after the simpler K32
-single-buffered variant delivered a large stable win, so no overlap is claimed.
-A separate 64x64x64 K-extent probe is the next simple performance experiment.
+originally selected K32 and measured **3.8675 ms, 6.710 TFLOP/s**. After the
+schema-v6 tail changes and compile-time aligned fast path, automatic-v3 measured
+**3.8727 ms, 6.701 TFLOP/s**, with identical tiles, block counts and full
+correctness/stress validation. Full-size standalone Vector SiLU was 61.4 us.
+Detailed crossover tables, block counts, analytic rereads and composition
+comparisons are in [ascend_performance_plan.md](ascend_performance_plan.md).
+Double buffering was not implemented: the permitted scope exit was taken after
+the simpler K32 single-buffered variant delivered a large stable win, so no
+overlap is claimed. K64 and further FFN-only tuning are paused; general unit-
+axis recognition and larger-K tail diagnosis remain separate follow-ups.
 
 ### Ordered Cube and Vector programs
 
@@ -379,10 +391,9 @@ allocation is owned by each prepared `ExecutionPlan`, not by either loaded
 program or the process-global kernel cache, so replay does no allocation and
 replicated plans receive independent scratch. Producer/consumer order is part of
 the sequence identity. The composite remains restricted to static, row-major f32
-Cube geometries with N aligned to the selected tile, K aligned to that tile with
-the larger-K exceptions above, and valid-row M tails, together with the existing
-exact Vector SiLU region. Its temporary always has the logical `M*N` extent.
-Unsupported graphs retain ordinary execution.
+Cube geometries with the K8 arbitrary-M/N/K and larger-K restrictions above,
+together with the existing exact Vector SiLU region. Its temporary always has
+the logical `M*N` extent. Unsupported graphs retain ordinary execution.
 
 Hardware validation included automatic matmul+SiLU and the default small
 Conformer FFN graph, changed inputs, sentinel-filled outputs and 20 alternating

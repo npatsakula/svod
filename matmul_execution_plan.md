@@ -548,7 +548,7 @@ L0C starts at positive zero once per output tile. K advances in the recorded til
 
 The single-kernel slice uses only `plan_kernel`: analyzer on the sink -> `MatmulSpec` -> Cube physical nodes + pending `CubePlan` -> candidate discarded -> post passes once -> `finalize_execution` -> `PhysicalProgramPlan` -> PROGRAM. `plan_graph` and the optional `Op::Matmul` are added together only when a real extension requires layout-conversion CALLs, GM partials, or split-K; that extension is the first real consumer of both. Those resources and dependencies are introduced after rangeification and before `create_pre_schedule`, so ordinary allocation, liveness, prepared-plan binding, and replay own them. Final global reads/writes remain visible in ordinary SINK effects.
 
-Dynamic shapes, tails, alternate layouts, double buffering, f16/bf16, mixed engines, and split-K are later measured extensions, each with its own schema/identity and hardware tests.
+Dynamic shapes, alternate layouts, double buffering, f16/bf16, mixed engines, and split-K are later measured extensions, each with its own schema/identity and hardware tests. Validated K8 M/N/K tails now use target-owned local padding; larger-K tails remain declined.
 
 ### 9.3 Cross-stage graph flow (optional)
 
@@ -787,13 +787,13 @@ CUDA validation used an NVIDIA GeForce RTX 3060 (SM 8.6), driver 620.85.02. The 
 **Exit criteria:**
 
 - hardware parity with generic matmul and native Ascend C over supported K = 1/many cases and aligned rectangular shapes, using sentinel outputs, repeated changed-input replay, and stress iterations within the declared numeric policy;
-- K = 0 and unsupported dynamic, N/K-tail, layout, or aliased-output cases decline before claim and preserve the original IR, with K = 0 correctness checked through the canonical generic path;
+- K = 0 and unsupported dynamic, layout, or aliased-output cases decline before claim and preserve the original IR, with K = 0 correctness checked through the canonical generic path; validated K8 N/K tails preserve logical extents and initialize local padding, while larger-K tails decline;
 - source, plan, launch, ABI, object cache, and prepared replay agree;
 - no `Op::Matmul` appears in the single-kernel slice's IR, artifacts, or PROGRAM;
 - TFLOP/s and end-to-end time are reported against generic and native Cube with layout/copy costs identified;
 - `msobjdump` ELF/section/resource inspection succeeds where supported, and any instruction-disassembly limitation is stated rather than inferred away.
 
-**Implementation status:** the optional artifact, planned PROGRAM/SOURCE/BINARY/cache path, and restricted Ascend Cube planner/emitter are implemented and hardware-validated. The accepted domain is direct row-major f32 with zero initialization, positive M with valid-row tails, N aligned to the selected 16-multiple tile, and K=1 or a multiple of eight subject to the explicitly validated larger-K tail restrictions. Native and generated prepared-plan replay have passed changed-input, sentinel and alternating bit-exact stress checks on Ascend910B3/CANN 9.1.0, including aligned rectangular and M-tail shapes. Cube is opt-in with `SVOD_ASCEND_CUBE=1`, requires the exact opened SoC/CANN/BiSheng snapshot and `SVOD_ASCEND_DRIVER_VERSION=25.5.0`, and remains disabled by default. This remains a restricted physical planner, not general matmul support.
+**Implementation status:** the optional artifact, planned PROGRAM/SOURCE/BINARY/cache path, and restricted Ascend Cube planner/emitter are implemented and hardware-validated. The accepted domain is direct row-major f32 with zero initialization. All five K8 tiles support arbitrary positive M/N/K with valid output extents and target-owned zeroed L1 padding; K16/K32 accept only aligned K>1 without the measured one-row M-tail restriction. Production graphs whose unit M/N output axes disappear before shared analysis remain ordinary. Native no-host-padding and generated prepared-plan replay have passed changed-input, sentinel and alternating bit-exact stress checks on Ascend910B3/CANN 9.1.0, including rectangular and combined M/N/K-tail shapes and Cube->Vector composition. Cube is opt-in with `SVOD_ASCEND_CUBE=1`, requires the exact opened SoC/CANN/BiSheng snapshot and `SVOD_ASCEND_DRIVER_VERSION=25.5.0`, and remains disabled by default. This remains a restricted physical planner, not general matmul support.
 
 ### Milestone 4 — Prove real out-of-tree operation
 

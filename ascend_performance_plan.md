@@ -392,14 +392,15 @@ only a synchronous aggregate request waits for the final child. No host
 synchronization, vendor graph execution or mixed AIC/AIV entry is involved.
 
 The slice accepts one static, row-major f32 Cube GEMM followed by Svod's exact
-SiLU expression when both Cube and Vector planning succeed. N must be aligned to
-the selected 16-multiple tile and K must be one or 8-aligned; M may end in a
-partial tile. It uses one
-f32 temporary of the logical `M*N` elements, never a padded
-`ceil(M/tileM)*tileM*N` allocation. Cube writes it as child slot 0 and the flattened contiguous Vector
-SiLU reads it as child slot 1; the parent ABI still contains only output, A and
-B. Unsupported dtypes, layouts, dynamic scalars, N/K tails, failed UB/resource
-checks and disabled physical planners decline without a partial claim. Child
+SiLU expression when both Cube and Vector planning succeed. The K8 geometries
+support independent positive M/N/K tails; larger-K geometries retain their
+explicit aligned non-unit-K restrictions below. It uses one f32 temporary of the
+logical `M*N` elements, never a padded physical-tile allocation. Cube writes it
+as child slot 0 and the flattened contiguous Vector SiLU reads it as child slot
+1; the parent ABI still contains only output, A and B. Unsupported dtypes,
+layouts, dynamic scalars, unit-output-axis graphs eliminated before shared
+matmul analysis, failed UB/resource checks and disabled physical planners
+decline without a partial claim. Child
 launches are currently static. Sequence-aware
 backend graph capture and native linked replay decline to ordinary direct
 prepared-plan dispatch.
@@ -429,8 +430,8 @@ Original and changed inputs passed host-reference checks, sentinel-filled final
 outputs had no unwritten elements, and every case passed 20 alternating replays
 with bit-exact output for the same input set. Eligible `32x48x16` and the small
 FFN selected the expected paths. Before M-tail enablement, `15x48x16` correctly
-retained ordinary fused execution; `32x47x16` and `32x48x7` still retain it.
-All three passed the same checks in that validation run. Standalone
+retained ordinary fused execution. At that stage `32x47x16` and `32x48x7` also
+retained it; schema v6 later enabled both through Cube and Cube->Vector. Standalone
 Cube (`16x16x1`, `32x48x16`, `64x64x64`), Vector SiLU (1024 and 1003 elements),
 and fused/unfused Add-Mul retained their paths and passed validation.
 
@@ -445,15 +446,15 @@ Clang/LLVM command-line tools, and an unrestricted tensor run encountered an
 unrelated LLVM bf16 selection abort. Clippy and the external clang++ host mock
 remain unavailable.
 
-Cube schema v5 supports explicit single-buffered 16x16x8, 32x32x8, 64x32x8,
+Cube schema v6 supports explicit single-buffered 16x16x8, 32x32x8, 64x32x8,
 32x64x8, 64x64x8, 64x64x16 and 64x64x32 plans through
-`SVOD_ASCEND_CUBE_TILE=MxNxK`. With that variable unset, a versioned automatic
-shape policy selects the concrete tile. Invalid or unvalidated geometry is an
-error rather than a fallback. The planner launches
-`ceil(M/tileM) * (N/tileN)` blocks with checked arithmetic and the existing
-65,535-block limit. N must be aligned to the selected tile; K must be one or
-aligned to the selected tile, subject to the larger-K restrictions below.
-Logical shapes are never padded.
+`SVOD_ASCEND_CUBE_TILE=MxNxK`. With that variable unset, automatic policy v3
+selects the concrete tile. Invalid or unvalidated geometry is an error rather
+than a fallback. The planner launches `ceil(M/tileM) * ceil(N/tileN)` blocks
+with checked arithmetic and the existing 65,535-block limit. All five K8 tiles
+accept arbitrary positive N/K; K16/K32 retain the restrictions below. Automatic
+mode conservatively selects 16x16x8 for N/K tails. Logical shapes are never
+padded.
 
 The shared kernel's per-tile `mm` bounds the GM-to-L1 copy, L1-to-L0A transfer,
 Mmad and Fixpipe output rows. L0C uses a fixed `tileM` stride between 16-column
@@ -469,9 +470,9 @@ rectangular, multi-block and K=1 cases through M=2750, with two input sets,
 sentinel-filled outputs and 20 alternating bit-exact replays. Automatic fused
 matmul+SiLU selected Cube->Vector for `17x16x8` (38.2 us) and `2750x32x16`
 (85.4 us); their explicit two-kernel references measured 42.9 and 81.1 us.
-N=47 and K=7 fused graphs correctly remained on ordinary execution. Unit-M
-native execution was correct, while the simplified production unit-row graph
-remained generic.
+N=47 and K=7 fused graphs still used ordinary execution before schema v6.
+Unit-M native execution was correct, while the simplified production unit-row
+graph remained generic.
 
 The default `BT=2750 D=768 FF=3072` FFN now automatically selects two logical
 kernels and three physical children: Cube (33,024 blocks) -> persistent Vector
@@ -618,12 +619,13 @@ Automatic policy v1 therefore used these deterministic K=8 tiers, where
    work>2,097,152, and 32x32 for the remaining small cases.
 2. Otherwise N aligned to 32: choose 64x32 when
    `ceil(M/64)*(N/32)>=16`, otherwise 32x32.
-3. Other N aligned to 16: retain 16x16x8. N/K tails otherwise decline.
+3. Other N aligned to 16: retain 16x16x8. Before schema v6, N/K tails declined.
 
-Automatic mode records `automatic-v1` or `automatic-v2` plus the concrete tile
-in plan, scheduler and cache identity. Post validation recomputes the policy.
-Generated hardware replay confirmed every tier, including M tails and ordinary
-N/K-tail fallbacks. The small FFN selected 32x32 for expansion and 16x16 for
+Automatic mode records `automatic-v1`, `automatic-v2` or current `automatic-v3`
+plus the concrete tile in plan, scheduler and cache identity. Post validation
+recomputes the policy. Generated hardware replay confirmed every tier, including
+M tails and the original N/K-tail fallbacks. The small FFN selected 32x32 for
+expansion and 16x16 for
 contraction and passed at 49.24 us. Explicit environment selection remains
 available for every validated candidate.
 
@@ -637,10 +639,13 @@ validation:
 
 - For either K>8 candidate, `M mod 64 == 1 && K != 1` produces 64 wrong outputs
   on the one-row tail (M=1/65 failed; M=2/17/66/67/80/2750 passed). Such plans
-  decline. K=1 remains legal for K16 and passed direct generated replay.
-- K32 with K=1 passed the native host only because that harness zero-pads GM K;
-  direct generated K=1 read uninitialized local padding and failed. K32/K=1
-  therefore declines rather than adding a new initialization/sync variant.
+  decline.
+- Before schema v6, K16/K=1 had passed generated replay with incidental local
+  contents, while K32/K=1 passed native only with host-padded GM and failed
+  generated replay. The explicit L1 zero-fill experiment did not make larger-K
+  tails coherent: K16 failed six of seven no-host-padding tail cases, including
+  K=1. Both larger-K geometries therefore decline K=1 and all other K/N tails;
+  only aligned K>1 plans remain accepted.
 
 Common-shape results for the 64x64 output tile were:
 
@@ -679,16 +684,95 @@ No double-buffered variant was implemented. The task allowed this scope exit
 when larger K already supplied a useful win, and K32 supplied a stable ~1.9x
 additional improvement over K16 and ~3.6x over K8. There is therefore no claim
 of pipeline overlap or double-buffered performance. Conservative PIPE_ALL drains
-and single buffering remain unchanged. The next highest-value experiment is a
-separately validated single-buffered 64x64x64 K-extent legality/performance
-probe; device pipe profiling should precede any more complex synchronization
-work.
+and single buffering remain unchanged. K64 and further FFN-only tuning are
+paused while the general f32 extent contract is completed below.
 
 Final host regressions passed 553 codegen, 1,891 schedule, 1,057 device, 56
 execution-plan, three physical-sequence, two kernel-cache and 27 tensor
 schedule-cache tests. Tensor matmul again passed 125 tests with the same 17
 missing-Clang/BEAM failures. Clippy and the external clang++ host mock remain
 unavailable; no new failure was hidden by those environment limitations.
+
+### General Logical N/K Extents and Local Padding (Schema v6)
+
+The current K8 Cube contract is one static, contiguous, row-major f32 GEMM with
+positive M/N/K and zero accumulation, subject to shared-analyzer recognition,
+whole-input/output parameters, non-aliasing and the 65,535-block launch limit.
+All five K8 tiles support independent M/N/K tails. Launch geometry is
+`ceil(M/tileM) * ceil(N/tileN)`. Each block computes `mm`, `nn` and `k1` as the
+valid logical extents; only those GM elements are copied. B processing uses
+`ceil(nn/16)` fractals, and Fixpipe receives logical `nn`/`N` so padded output
+columns are not stored. L0C retains fixed `tileM` fractal spacing.
+
+On a K tail, `InitConstValue` zeros the complete A and B L1 tiles in 512-byte
+units before the valid `Nd2Nz` copies. On an N-only tail it zeros B. Thus every
+A/B element consumed by full-K Mmad is initialized, padded products contribute
+exactly zero, and valid K tiles retain ascending accumulation order. The
+existing PIPE_ALL schedule is unchanged; tail-only initialization adds a
+PIPE_MTE2 drain before copying. Generated aligned plans define
+`CUBE_ALIGNED_NK=1`, eliminating these branches; tail plans define it as zero.
+The source, padding policy, logical shape, tile, resources and automatic-v3
+selection are covered by plan/cache identity and post validation.
+
+The native runner now allocates exactly logical K by default and reports
+`host padding disabled`; `--host-pad-k` is only an explicit comparison mode. The
+16x16x8 suite passed 31 N/K/M-boundary shapes, including 1x1x1, N=15/16/17/31/
+32/33/47/63/64/65, K=1/2/7/8/9/15/16/17/31/32/33/63/64/65, combined tails and
+M=2750. Each of the other four K8 tiles passed ten additional tail/regression
+shapes. Every accepted native case passed original/changed f64 references, full
+output sentinels and 20 alternating bit-exact replays. Six aligned K16/K32
+regression cases also passed. The rejected K16 tail experiment failed 64x64x1,
+64x47x1, 17x47x7, 66x65x17, 67x47x33 and 2750x47x7; it was not exposed.
+
+Generated prepared `ExecutionPlan` replay is the acceptance evidence. Explicit
+16x16x8 passed standalone 16x16x1, 16x16x8, 32x47x16, 32x48x7, 17x47x7,
+33x65x33, 65x64x64 and 2750x47x7, plus fused and explicit matmul->SiLU tails.
+Every other K8 tile passed generated 17x47x7 and 65x65x65 and fused 17x47x7.
+Automatic-v3 selected 16x16x8 for N/K tails, retained 64x64x32 on aligned
+64x64x64, and selected safe 32x32x8 for restricted 65x64x64. Fused N/K tails use
+one logical kernel with Cube->Vector children and an exact `M*N` temporary.
+Original/changed references, sentinels and 20 alternating bit-exact replays
+passed for every generated case.
+
+A remaining recognition restriction is not hidden by these results: when M=1
+or N=1 is eliminated before planning, the shared analyzer has no corresponding
+output axis and production uses the ordinary path. In particular production
+1x1x1 was correct generic scalar, not Cube. Native 1x1x1 and synthetic direct
+planner coverage do not establish production Cube support for unit output axes.
+
+Aligned performance regression snapshots, all synchronized prepared replay:
+
+| Case | Automatic tile | Time |
+|---|---|---:|
+| 16x16x1 | 16x16x8 | 30.463 us |
+| 16x16x8 | 16x16x8 | 30.642 us |
+| 32x48x16 | 16x16x8 | 30.060 us |
+| 17x47x7 | 16x16x8 | 30.733 us |
+| 32x47x16 | 16x16x8 | 31.177 us |
+| 32x48x7 | 16x16x8 | 31.116 us |
+| 64x64x64 | 64x64x32 | 30.150 us |
+| 128x128x128 | 64x64x32 | 32.194 us |
+| 256x256x256 | 64x64x32 | 36.754 us |
+| 2750x32x16 | 64x32x8 | 36.020 us |
+
+Automatic fused matmul->SiLU measured 38.024 us at 32x48x16, 38.265 us at
+17x47x7 and 38.553 us at 2750x32x16; explicit two-kernel references measured
+42.126, 42.590 and 42.684 us. The complete default FFN retained two logical
+kernels, Cube->Vector->Cube children, 64x64x32 tiles and 2,064/516 AIC blocks.
+It passed full original/changed host references, sentinels and 20 stress
+replays, and measured **3.8727 ms / 6.701 TFLOP/s**, versus the previous
+3.8675 ms / 6.710 TFLOP/s (about 0.14% slower). An earlier version without the
+compile-time aligned branch measured 3.9153 ms, which motivated restoring that
+fast path before acceptance.
+
+Final schema-v6 host regressions passed 565 codegen, 1,891 schedule, 1,057
+device, 56 execution-plan, three physical-sequence, two kernel-cache and 27
+tensor schedule-cache tests. A broad tensor matmul-name run passed 192 tests and
+failed 30, all explicitly missing-Clang/BEAM JIT cases; no Ascend case failed.
+Clippy and the external clang++ host mock remain unavailable. The next general-
+backend work is shared recognition of unit M/N output axes (or a measured reason
+to keep them ordinary), followed by separate diagnosis of larger-K local tails;
+K64, double buffering and further FFN-only tuning remain out of scope.
 
 ## Milestone 3: Explicit Pipelining and Double Buffering
 
