@@ -259,12 +259,13 @@ below still apply to other operations:
   operations from `codegen/src/ascend/vector.rs`.
 - Shared devectorization scalarizes shaped operations, while
   `codegen/src/ascend/types.rs:48` rejects vector values and LOCAL storage.
-- Eligible static, row-major 2-D f32 GEMMs are claimed before generic reduction
-  lowering and use the restricted AIC Cube path in `codegen/src/ascend/cube.rs`
-  when explicitly enabled on the validated target. K8 tiles support independent
-  M/N/K tails; K16/K32 retain aligned non-unit-K restrictions. Unit output axes
-  eliminated before shared matmul analysis and other unsupported matmuls retain
-  the ordinary path.
+- Eligible static, row-major canonical f32/f16/bf16 GEMMs are claimed before
+  generic reduction lowering and use the restricted AIC Cube path in
+  `codegen/src/ascend/cube.rs` when explicitly enabled on the validated target.
+  All use f32 accumulation; f16/bf16 return their input dtype. F32 K8 tiles
+  support independent M/N/K tails; f32 K16/K32 retain aligned non-unit-K
+  restrictions. Unit output axes are preserved through shared analysis. Other
+  unsupported matmuls retain the ordinary path.
 - Generic `LOCAL` means SIMT workgroup-shared memory and activates matching
   barrier inference. It must not be treated as synonymous with block-private UB.
 - The existing direct fatbin loader, managed argument handles, prepared-plan
@@ -274,7 +275,7 @@ The restricted Cube implementation uses the direct compiler/runtime route and a
 target-owned execution artifact for its AIC launch and physical choices. The
 conservative shared kernel was first validated on `16x16x1`, `16x16x8`,
 `32x48x16` and `64x64x64`; the broader current envelope is specified below. This
-does not validate dynamic shapes, other dtypes/layouts or general matmul support.
+does not validate dynamic shapes, batched/split axes, other dtypes/layouts or general matmul support.
 Narrower synchronization experiments and their timings are recorded in
 [ascend_performance_plan.md](ascend_performance_plan.md); the full drains remain
 because the correct narrower barriers did not show a repeatable across-shape
@@ -282,9 +283,10 @@ win, and an explicit `MTE2_MTE1` event hung during stress replay.
 
 ### Valid-extent Cube M/N/K tails
 
-Cube schema v6 supports explicit 16x16x8, 32x32x8, 64x32x8, 32x64x8,
-64x64x8, 64x64x16 and 64x64x32 through `SVOD_ASCEND_CUBE_TILE`. With no
-explicit selection, automatic policy v3 deterministically chooses geometry from
+Cube schema v7 supports explicit f32 16x16x8, 32x32x8, 64x32x8, 32x64x8,
+64x64x8, 64x64x16 and 64x64x32 through `SVOD_ASCEND_CUBE_TILE`; the separate
+16-bit contract is below. With no explicit selection, automatic policy v5
+retains the established f32 geometry choices from
 logical M/N/K, output tile count and measured work thresholds. It prefers
 64x64x32 whenever N%64=0, K!=1, K%32=0 and M%64!=1; smaller and incompatible
 shapes use the measured K=8 M/N tiers, and newly supported N/K tails
@@ -344,7 +346,7 @@ Native validation passed for M=1/15/16/17/31/32/33/65/2750, N=15/16/17/31/32/
 multi-block cases. The no-host-padding baseline suite covered 31 shapes; each
 other K8 tile passed ten more. Every case passed original/changed references,
 full-output sentinels and 20 alternating bit-exact replays. Generated prepared
-plans passed explicit baseline tails, every other K8 geometry, automatic-v4
+plans passed explicit baseline tails, every other K8 geometry, automatic-v5
 selection, and fused matmul+SiLU with exact `M*N` temporaries. Unit M/N output
 recognition is now validated through production graphs rather than inferred from
 native or synthetic specs; see the unit-axis paragraph below.
@@ -367,10 +369,12 @@ M/N variants were 131.70, 38.133, 22.130, 24.690 and 13.922 ms. K16 measured
 7.274 ms and K32 measured 3.8704/3.8701 ms in fresh explicit runs. Automatic-v2
 originally selected K32 and measured **3.8675 ms, 6.710 TFLOP/s**. After the
 schema-v6 tail changes and compile-time aligned fast path, automatic-v3 measured
-3.8727 ms. The current automatic-v4 unit-axis recognition run measured
+3.8727 ms. The automatic-v4 unit-axis recognition run measured
 **3.8729 ms, 6.701 TFLOP/s**, with identical 64x64x32 tiles, 2,064/516 blocks,
 two logical kernels, three children and full correctness/stress validation.
-Full-size standalone Vector SiLU was 61.4 us.
+Schema-v7 automatic-v5 retained those choices and measured **3.8668 ms / 6.712
+TFLOP/s** over 20 Criterion samples after the dtype extension, within noise of
+that reference. Full-size standalone Vector SiLU was 61.4 us.
 Detailed crossover tables, block counts, analytic rereads and composition
 comparisons are in [ascend_performance_plan.md](ascend_performance_plan.md).
 Double buffering was not implemented: the permitted scope exit was taken after
@@ -401,6 +405,71 @@ matmul->SiLU cases each used one logical Cube->Vector sequence with an exact
 two-axis output provenance and squeezed elementwise graphs were not claimed;
 Cube-disabled generic replay also passed. Batched/split unit projection and
 noncanonical output orders still decline.
+
+### FP16/BF16 Cube inputs with f32 accumulation
+
+Schema v7 accepts same-dtype `f16 x f16 -> f16` and `bf16 x bf16 -> bf16`
+matmuls, with f32 L0C accumulation, through the existing shared analyzer and
+physical-plan path. Automatic-v5 conservatively selects **16x16x16** for both;
+`SVOD_ASCEND_CUBE_TILE=16x16x16` selects the same contract explicitly. Mixed
+inputs, 16-bit accumulators, implicit f32 outputs, other dtypes and other 16-bit
+geometries decline. Explicit `matmul_with(...).dtype(Float32)` therefore keeps
+ordinary execution rather than acquiring an implicit output cast. The f32 tile
+rules and HF32-disabled mode are unchanged.
+
+The target-specific evidence is in CANN's
+`asc/impl/basic_api/dav_c220/kernel_operator_mm_impl.h` (16-bit Mmad and LoadData),
+`kernel_operator_fixpipe_v2_impl.h` (f32 conversion targets), and
+`asc/impl/basic_api/kernel_operator_mm_check.h` (K0 and alignment checks).
+The 32-byte input fractal has K0=16 for 16-bit inputs instead of f32 K0=8. The
+shared C++ implementation is templated on the real input/output types; Nd2Nz and
+LoadData use those types, Mmad is `float <- input,input`, and L0C allocation and
+all resource accounting remain byte-based. L1 A and B each use 512 B, L0A 512 B,
+one L0B fractal 512 B, and the 16x16 f32 L0C tile 1,024 B. `InitConstValue`
+zeroes typed L1 padding. In addition to N/K-tail initialization, a 16-bit M tail
+zeroes A and rounds the LoadData M extent up to 16 while Mmad and Fixpipe retain
+valid logical `mm`. Fixpipe uses `F322F16` or `F322BF16`, fixed f32 L0C source
+spacing, logical output strides, and valid M/N only. Fully aligned 16-bit tiles
+do not pay the local zero-fill.
+
+Ordinary `Tensor::matmul` exposes the same input/output dtype and f32
+accumulator. Fixpipe conversion matched Svod's host round-to-nearest-even
+reference at tested FP16/BF16 midpoint cases, including overflow and subnormal
+rounding. Signed zero, NaN, infinities and cancellation cases passed; NaN payload
+bits are not part of the host comparison, while same-input replay is bit-exact.
+Mmad does not insert a separate 16-bit product rounding before its f32
+accumulation, and CANN's internal tile accumulation order is not specified, so
+bitwise equality with every generic scalar evaluation is not promised.
+
+Native logical-unpadded-K screening passed nine shapes per dtype, including
+1x1x1, K=1, aligned/multi-tile, unit M/N and combined M/N/K tails. Generated
+prepared plans passed 12 boundary shapes per dtype through actual production
+graphs, three actual rank-1 forms per dtype, a case distinguishing f32 from
+repeated 16-bit accumulation, and the special-value/rounding matrix. Every case
+had original/changed references, complete sentinel checks and 20 alternating
+bit-exact stress replays. The post pipeline may rewrite the retained semantic
+16-bit cast into UInt16 storage and scalar conversion IR; post validation still
+requires the unique original whole PARAM, exact row-major affine index, selected
+dtype contract and physical chain. The emitted AIC kernel does not execute that
+scalar conversion IR. FP16/BF16 matmul->SiLU does not form a Cube->Vector
+sequence while Vector SiLU remains f32-only.
+
+Synchronized prepared replay with 200 timed iterations measured:
+
+| Input/accumulator/output | Shape | Tile / AIC blocks | Median | Throughput |
+|---|---|---|---:|---:|
+| f16 / f32 / f16 | 64x64x64 | 16x16x16 / 16 | 92.468 us | 5.670 GFLOP/s |
+| f16 / f32 / f16 | 256x256x256 | 16x16x16 / 256 | 198.876 us | 168.720 GFLOP/s |
+| f16 / f32 / f16 | 2750x3072x768 | 16x16x16 / 33,024 | 35.876 ms | 361.692 GFLOP/s |
+| f16 / f32 / f16 | 2750x768x3072 | 16x16x16 / 8,256 | 32.822 ms | 395.346 GFLOP/s |
+| bf16 / f32 / bf16 | 64x64x64 | 16x16x16 / 16 | 92.472 us | 5.670 GFLOP/s |
+| bf16 / f32 / bf16 | 256x256x256 | 16x16x16 / 256 | 201.181 us | 166.788 GFLOP/s |
+| bf16 / f32 / bf16 | 2750x3072x768 | 16x16x16 / 33,024 | 35.863 ms | 361.822 GFLOP/s |
+| bf16 / f32 / bf16 | 2750x768x3072 | 16x16x16 / 8,256 | 32.838 ms | 395.159 GFLOP/s |
+
+These are conservative correctness-first numbers, not comparisons of equivalent
+f32 and 16-bit numerical contracts or claims of peak Cube throughput. No larger
+16-bit tile, double buffering or dtype-specific performance search is exposed.
 
 ### Ordered Cube and Vector programs
 

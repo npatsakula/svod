@@ -622,7 +622,7 @@ Automatic policy v1 therefore used these deterministic K=8 tiers, where
 3. Other N aligned to 16: retain 16x16x8. Before schema v6, N/K tails declined.
 
 Automatic mode records `automatic-v1`, `automatic-v2`, `automatic-v3` or current
-`automatic-v4` plus the concrete tile in plan, scheduler and cache identity. Post validation
+`automatic-v5` plus the concrete tile in plan, scheduler and cache identity. Post validation
 recomputes the policy. Generated hardware replay confirmed every tier, including
 M tails and the original N/K-tail fallbacks. The small FFN selected 32x32 for
 expansion and 16x16 for
@@ -711,7 +711,7 @@ exactly zero, and valid K tiles retain ascending accumulation order. The
 existing PIPE_ALL schedule is unchanged; tail-only initialization adds a
 PIPE_MTE2 drain before copying. Generated aligned plans define
 `CUBE_ALIGNED_NK=1`, eliminating these branches; tail plans define it as zero.
-The source, padding policy, logical shape, tile, resources and automatic-v4
+The source, padding policy, logical shape, tile, resources and automatic-v5
 selection are covered by plan/cache identity and post validation.
 
 The native runner now allocates exactly logical K by default and reports
@@ -824,10 +824,71 @@ tensor schedule-cache tests. A broad tensor matmul-name run passed 192 tests and
 failed 30, all explicitly missing-Clang/BEAM JIT cases; no Ascend case failed.
 Clippy and the external clang++ host mock remain unavailable. Unit projection is
 still limited to unbatched canonical two-axis outputs; batched/split physical
-plans and unrelated layout forms remain declines. The next general-backend work
-is to extend target-owned coverage for those forms only with explicit output
-ownership proofs, followed separately by larger-K local-tail diagnosis. K64,
-double buffering and further FFN-only tuning remain out of scope.
+plans and unrelated layout forms remain declines. Larger-K local-tail diagnosis,
+K64, double buffering and further FFN-only tuning remain separate work.
+
+## FP16/BF16 Cube Inputs With F32 Accumulation
+
+Schema v7 adds target-owned dtype contracts without changing the f32 automatic
+geometry choices. Ordinary same-dtype `f16 x f16` and `bf16 x bf16` matmuls retain
+their public input/output dtype, accumulate in f32 L0C, and convert once through
+Fixpipe. Both automatically use 16x16x16 (K0=16 for a 32-byte 16-bit fractal).
+Explicit 16x16x16 selection is available; other 16-bit geometries, mixed inputs,
+16-bit accumulators and implicit f32 outputs decline. Existing f32 HF32,
+synchronization, aligned/tail behavior and f32-only Cube->Vector composition are
+unchanged. No 16-bit SiLU sequence is claimed.
+
+The shared kernel uses C++ input/output types rather than textual substitution.
+Resource sizes are byte-based; the 16-bit 16x16x16 plan uses 512 B each for L1 A,
+L1 B, L0A and one L0B fractal, plus 1,024 B f32 L0C. Typed zero initialization
+covers K/N padding and the aligned LoadData reads needed for M tails, while
+Mmad/Fixpipe receive valid logical M/N and Fixpipe writes only logical outputs.
+Aligned inputs avoid zero filling. `F322F16`/`F322BF16` matched host RNE at
+midpoint, overflow and underflow cases; signed zero, NaN and infinities were also
+exercised. Mmad has no separate 16-bit product-rounding stage and its internal
+accumulation order remains CANN-native.
+
+Native no-host-padding screening passed nine shapes for each dtype. Generated
+production prepared-plan validation passed 12 aligned/unit/tail shapes per dtype,
+actual rank-1 vector-matrix/matrix-vector/scalar-dot forms, an f32-versus-16-bit
+accumulation discriminator, and special-value/RNE cases. All included original
+and changed inputs, complete sentinel coverage and 20 alternating bit-exact
+replays. Post validation follows the unique underlying whole PARAM and affine
+address through CANN's UInt16 storage/cast decomposition; emitted code remains
+the direct typed AIC pipeline.
+
+Prepared synchronized replay medians over 200 iterations were:
+
+| Dtype (input / accumulator / output) | Shape | Tile | AIC blocks | Time | GFLOP/s |
+|---|---|---|---:|---:|---:|
+| f16 / f32 / f16 | 64x64x64 | 16x16x16 | 16 | 92.468 us | 5.670 |
+| f16 / f32 / f16 | 256x256x256 | 16x16x16 | 256 | 198.876 us | 168.720 |
+| f16 / f32 / f16 | 2750x3072x768 | 16x16x16 | 33,024 | 35.876 ms | 361.692 |
+| f16 / f32 / f16 | 2750x768x3072 | 16x16x16 | 8,256 | 32.822 ms | 395.346 |
+| bf16 / f32 / bf16 | 64x64x64 | 16x16x16 | 16 | 92.472 us | 5.670 |
+| bf16 / f32 / bf16 | 256x256x256 | 16x16x16 | 256 | 201.181 us | 166.788 |
+| bf16 / f32 / bf16 | 2750x3072x768 | 16x16x16 | 33,024 | 35.863 ms | 361.822 |
+| bf16 / f32 / bf16 | 2750x768x3072 | 16x16x16 | 8,256 | 32.838 ms | 395.159 |
+
+These conservative numbers are not like-for-like f32 numerical comparisons or
+peak-performance claims. Larger 16-bit tiles, automatic dtype-specific
+performance thresholds and double buffering were not explored. As a shared-kernel
+f32 regression, the native 16x16x1, 16x16x8, 32x48x16 and 64x64x64 cases passed
+both references and 20 stress replays, with 200-iteration launch+sync medians of
+19.4, 19.9, 23.4 and 24.3 us respectively. The schema-v7 automatic-v5 default
+f32 FFN retained two logical kernels, Cube->Vector->Cube children and
+64x64x32/2,064+516-block plans; changed-input and 20 stress validation passed,
+and 20 Criterion samples measured **3.8668 ms / 6.712 TFLOP/s**, within noise of
+the prior 3.8729 ms / 6.701 TFLOP/s.
+
+Host regressions passed 619 IR, 571 codegen, 1,891 schedule (one ignored), 1,057
+device (11 ignored), 56 execution-plan, three physical-sequence, two kernel-cache
+and 27 tensor schedule-cache tests. Formatting and `git diff --check` passed.
+Clippy and the external clang++ host mock remain unavailable; full runtime and
+unrestricted tensor suites retain their documented environment limitations.
+The next
+highest-value general-backend work is broader canonical matmul/layout coverage;
+16-bit tile tuning should follow only with separately measured production wins.
 
 ## Milestone 3: Explicit Pipelining and Double Buffering
 
