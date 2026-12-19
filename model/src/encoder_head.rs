@@ -24,6 +24,7 @@
 //! ([`Pooling`]).
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -304,14 +305,18 @@ pub(crate) fn dense_id2label(raw: &Option<HashMap<String, String>>) -> Vec<Strin
 
 /// What the `jit_wrapper!`-generated head types add to every plan
 /// ([`jit::JitPlan`], which the macro gives them: the inputs by name and the
-/// run): their model, their `with_bounds` bound setter, their two-input
-/// `prepare_with_config`, `execute_bound` / `execute_profiled_bound`, and their
-/// one output read as f32.
+/// run): their model, their two-input `prepare_head`, `execute_bound` /
+/// `execute_profiled_bound`, and their one output read as f32.
 pub(crate) trait HeadJit: jit::JitPlan + Sized {
     type Model: Clone;
-    fn new(model: Self::Model) -> Self;
-    fn with_bounds(self, max_batch: usize, max_seq: usize) -> Self;
-    fn prepare_with_config(&mut self, ids: InputSpec, mask: InputSpec, config: &PrepareConfig) -> jit::Result<()>;
+    fn prepare_head(
+        model: Self::Model,
+        max_batch: NonZeroUsize,
+        max_seq: NonZeroUsize,
+        ids: InputSpec,
+        mask: InputSpec,
+        config: &PrepareConfig,
+    ) -> jit::Result<Self>;
     fn execute_bound(&mut self, b: i64, l: i64) -> jit::Result<()>;
     fn execute_profiled_bound(&mut self, b: i64, l: i64) -> jit::Result<Vec<KernelProfile>>;
     /// The declared output's live elements, as f32.
@@ -333,19 +338,18 @@ macro_rules! head_jit {
     ($jit:ty, $model:ty, $read:ident) => {
         impl $crate::encoder_head::HeadJit for $jit {
             type Model = $model;
-            fn new(model: $model) -> Self {
-                <$jit>::new(model)
-            }
-            fn with_bounds(self, max_batch: usize, max_seq: usize) -> Self {
-                self.with_b_bound(max_batch).with_l_bound(max_seq)
-            }
-            fn prepare_with_config(
-                &mut self,
+            fn prepare_head(
+                model: $model,
+                max_batch: ::std::num::NonZeroUsize,
+                max_seq: ::std::num::NonZeroUsize,
                 ids: $crate::jit::InputSpec,
                 mask: $crate::jit::InputSpec,
                 config: &::svod_tensor::PrepareConfig,
-            ) -> $crate::jit::Result<()> {
-                <$jit>::prepare_with_config(self, ids, mask, config)
+            ) -> $crate::jit::Result<Self> {
+                <$jit>::builder(model)
+                    .with_b_bound(max_batch)
+                    .with_l_bound(max_seq)
+                    .prepare_with_config(ids, mask, config)
             }
             fn execute_bound(&mut self, b: i64, l: i64) -> $crate::jit::Result<()> {
                 <$jit>::execute_bound(self, b, l)
@@ -398,14 +402,17 @@ impl<J: HeadJit> HeadPlans<J> {
         pad_id: usize,
         stage: &'static str,
     ) -> Result<Self, HeadError> {
-        ensure!(max_batch > 0 && max_seq > 0, EmptyCapacitySnafu { stage, max_batch, max_seq });
+        let (Some(max_batch_nz), Some(max_seq_nz)) = (NonZeroUsize::new(max_batch), NonZeroUsize::new(max_seq)) else {
+            return EmptyCapacitySnafu { stage, max_batch, max_seq }.fail();
+        };
         ensure!(max_seq <= max_positions, BeyondPositionsSnafu { stage, max_seq, max_positions });
         let pad_id = i64::try_from(pad_id).expect("a pad id fits the i64 inputs");
-        let mut plan = J::new(model).with_bounds(max_batch, max_seq);
         let spec = InputSpec::i64(&[max_batch, max_seq]);
         // The stage name roots every origin path the capture mints.
-        scoped(stage, || plan.prepare_with_config(spec.clone(), spec, &PrepareConfig::device_local()))
-            .context(JitSnafu)?;
+        let plan = scoped(stage, || {
+            J::prepare_head(model, max_batch_nz, max_seq_nz, spec.clone(), spec, &PrepareConfig::device_local())
+        })
+        .context(JitSnafu)?;
         Ok(Self { max_batch, max_seq, pad_id, device: default_device(), stage, plan })
     }
 

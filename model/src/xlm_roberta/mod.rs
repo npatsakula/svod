@@ -42,7 +42,10 @@ pub use encoder::XlmRobertaEncoder;
 pub use encoder_layer::EncoderLayer;
 pub use error::{Error, Result};
 pub use feed_forward::FeedForwardWeights;
-pub use jit::{XlmRobertaClassifierJit, XlmRobertaEmbedderJit, XlmRobertaJit, XlmRobertaTokenClassifierJit};
+pub use jit::{
+    XlmRobertaClassifierJit, XlmRobertaClassifierJitBuilder, XlmRobertaEmbedderJit, XlmRobertaEmbedderJitBuilder,
+    XlmRobertaJit, XlmRobertaJitBuilder, XlmRobertaTokenClassifierJit, XlmRobertaTokenClassifierJitBuilder,
+};
 pub use model::XlmRobertaModel;
 pub use pipeline::{from_hub, from_hub_classifier, from_hub_token_classification};
 pub use position_ids::position_ids_from_input_ids;

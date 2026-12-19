@@ -133,8 +133,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut enh = vec![0.0f32; waveform.len()];
 
     let t = Instant::now();
-    let mut jit = GtcrnJit::new(model);
-    jit.prepare(InputSpec::f32(&[1, CHUNK_SAMPLES]))?;
+    let mut jit = GtcrnJit::prepare(model, InputSpec::f32(&[1, CHUNK_SAMPLES]))?;
     println!("JIT prepare ({CHUNK_FRAMES} frames/chunk): {:.2}s", t.elapsed().as_secs_f32());
 
     let t = Instant::now();
@@ -146,9 +145,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let take = (waveform.len() - done).min(CHUNK_SAMPLES);
         buf[..take].copy_from_slice(&waveform[done..done + take]);
         buf[take..].fill(0.0);
-        jit.waveform_mut()?.copyin(bytemuck::cast_slice(&buf))?;
+        jit.waveform_mut().copyin(bytemuck::cast_slice(&buf))?;
         jit.execute()?;
-        jit.output()?.copyout(bytemuck::cast_slice_mut(&mut out_buf))?;
+        jit.output().copyout(bytemuck::cast_slice_mut(&mut out_buf))?;
         enh[done..done + take].copy_from_slice(&out_buf[..take]);
         done += take;
     }
@@ -165,7 +164,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let head = CHUNK_SAMPLES.min(waveform.len());
         buf[..head].copy_from_slice(&waveform[..head]);
         buf[head..].fill(0.0);
-        jit.waveform_mut()?.copyin(bytemuck::cast_slice(&buf))?;
+        jit.waveform_mut().copyin(bytemuck::cast_slice(&buf))?;
         let t = Instant::now();
         let kernels = jit.execute_profiled()?;
         let stage = svod_runtime::StageProfile::gpu("enhance_chunk", t.elapsed(), kernels);

@@ -303,11 +303,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // --- prepare: graph build + first compile ------------------------------
     let t_prepare = Instant::now();
-    let mut jit = Yolo26DetectJit::new(model);
+    let mut builder = Yolo26DetectJit::builder(model);
     if !args.dynamic_batch {
-        jit = jit.with_b_fixed(args.batch.max(1));
+        builder = builder.with_b_fixed(std::num::NonZeroUsize::new(args.batch.max(1)).expect("batch >= 1"));
     }
-    jit.prepare_with_config(
+    let mut jit = builder.prepare_with_config(
         InputSpec::f32(&[args.batch, 3, args.size, args.size]).device_local(),
         &PrepareConfig::device_local(),
     )?;
@@ -333,7 +333,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => synth_input(args.size, args.batch),
     };
 
-    jit.images_mut()?.copyin(bytemuck::cast_slice(&input))?;
+    jit.images_mut().copyin(bytemuck::cast_slice(&input))?;
 
     // --- warmup (untimed) --------------------------------------------------
     for _ in 0..args.warmup {

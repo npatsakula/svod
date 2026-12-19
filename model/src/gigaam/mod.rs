@@ -42,7 +42,7 @@ pub use config::{
 };
 pub use ctc::CTCHead;
 pub use error::{Error, Result};
-pub use jit::GigaAmEncoderJit;
+pub use jit::{GigaAmEncoderJit, GigaAmEncoderJitBuilder};
 pub use language::{Language, LanguageTag};
 pub use model::{Checkpoint, EncoderDtype, GigaAm, Heads, LoadOpts, TUNED_TARGET_SECS, Tokenizers};
 pub use rnnt::RnntHead;

@@ -3,6 +3,8 @@
 //! RNN-T path's projections read; the CTC path fuses its heads into the plan
 //! instead (`GigaAmCtcJit`).
 
+use std::num::NonZeroUsize;
+
 use svod_macros::jit_wrapper;
 use svod_tensor::PrepareConfig;
 use svod_tensor::jit::InputSpec;
@@ -10,20 +12,25 @@ use svod_tensor::jit::InputSpec;
 use super::error::Error;
 use super::model::GigaAm;
 
-pub(super) fn mel_cap_for_quanta(model: &GigaAm, max_batch: usize, max_t_q: usize) -> crate::jit::Result<usize> {
-    if max_batch == 0 || max_t_q == 0 {
+pub(super) fn mel_cap_for_quanta(
+    model: &GigaAm,
+    max_batch: usize,
+    max_t_q: usize,
+) -> crate::jit::Result<(NonZeroUsize, NonZeroUsize, usize)> {
+    let (Some(max_batch_nz), Some(max_t_q_nz)) = (NonZeroUsize::new(max_batch), NonZeroUsize::new(max_t_q)) else {
         return Err(crate::jit::JitError::Build {
             source: Box::new(Error::EncoderConfig {
                 message: format!("max_batch ({max_batch}) and max_t_q ({max_t_q}) must be > 0"),
             }),
         });
-    }
+    };
     let quantum = model.time_quantum();
-    max_t_q.checked_mul(quantum).ok_or_else(|| crate::jit::JitError::Build {
+    let mel_cap = max_t_q.checked_mul(quantum).ok_or_else(|| crate::jit::JitError::Build {
         source: Box::new(Error::EncoderConfig {
             message: format!("mel capacity overflows usize: max_t_q ({max_t_q}) * time_quantum ({quantum})"),
         }),
-    })
+    })?;
+    Ok((max_batch_nz, max_t_q_nz, mel_cap))
 }
 
 pub(super) fn shrink_mel_to_quanta(
@@ -93,11 +100,6 @@ jit_wrapper! {
 }
 
 impl GigaAmEncoderJit {
-    #[cfg(test)]
-    pub(crate) fn time_quantum(&self) -> usize {
-        self.model.time_quantum()
-    }
-
     /// Create and prepare the encoder JIT with `mel_cap = max_t_q * model.time_quantum()`,
     /// keeping `b` and `t_q` bounds synchronized with the prepared input shapes.
     pub fn prepare_for_quanta(
@@ -106,15 +108,13 @@ impl GigaAmEncoderJit {
         max_t_q: usize,
         config: &PrepareConfig,
     ) -> crate::jit::Result<Self> {
-        let mel_cap = mel_cap_for_quanta(&model, max_batch, max_t_q)?;
+        let (max_batch_nz, max_t_q_nz, mel_cap) = mel_cap_for_quanta(&model, max_batch, max_t_q)?;
         let n_mels = model.config.n_mels;
-        let mut jit = Self::new(model).with_b_bound(max_batch).with_t_q_bound(max_t_q);
-        jit.prepare_with_config(
+        Self::builder(model).with_b_bound(max_batch_nz).with_t_q_bound(max_t_q_nz).prepare_with_config(
             InputSpec::f32(&[max_batch, n_mels, mel_cap]).device_local(),
             InputSpec::i32(&[max_batch]),
             config,
-        )?;
-        Ok(jit)
+        )
     }
 }
 
@@ -129,15 +129,13 @@ impl GigaAmLangEncoderJit {
         lang_dim: usize,
         config: &PrepareConfig,
     ) -> crate::jit::Result<Self> {
-        let mel_cap = mel_cap_for_quanta(&model, max_batch, max_t_q)?;
+        let (max_batch_nz, max_t_q_nz, mel_cap) = mel_cap_for_quanta(&model, max_batch, max_t_q)?;
         let n_mels = model.config.n_mels;
-        let mut jit = Self::new(model).with_b_bound(max_batch).with_t_q_bound(max_t_q);
-        jit.prepare_with_config(
+        Self::builder(model).with_b_bound(max_batch_nz).with_t_q_bound(max_t_q_nz).prepare_with_config(
             InputSpec::f32(&[max_batch, n_mels, mel_cap]).device_local(),
             InputSpec::i32(&[max_batch]),
             InputSpec::f32(&[1, lang_dim]),
             config,
-        )?;
-        Ok(jit)
+        )
     }
 }

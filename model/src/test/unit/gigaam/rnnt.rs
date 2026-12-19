@@ -140,7 +140,7 @@ fn staged(model: &GigaAm, mel_frames: [usize; 2]) -> Staged {
     let cap_t_sub = subsampled_len(3, cap);
 
     let mut jit = prepared_encoder_jit(model, 2, cap);
-    let rows = run_encoder_jit(&mut jit, &rows, &mel_frames);
+    let rows = run_encoder_jit(&mut jit, quantum, &rows, &mel_frames);
     Staged { jit, rows, valid, cap_t_sub }
 }
 
@@ -158,9 +158,7 @@ fn decoding_fixture(sparse: bool) -> (GigaAm, Staged) {
 fn backend<const W: usize>(staged: &Staged, head: RnntHead, max_symbols: NonZeroUsize) -> RnntBlockBackend<W> {
     let mut backend =
         RnntBlockBackend::from_head(head, max_symbols, 2, 2, staged.cap_t_sub).expect("the block backend");
-    backend
-        .bind_frames(0, 2, staged.cap_t_sub, staged.jit.frames().expect("the encoder's frames"))
-        .expect("bind the frames");
+    backend.bind_frames(0, 2, staged.cap_t_sub, staged.jit.frames()).expect("bind the frames");
     backend.set_valid(&staged.valid).expect("the lanes' frame counts");
     backend
 }
@@ -195,7 +193,7 @@ fn the_block_plan_reduces_over_padded_classes_only() {
     let mut backend: RnntBlockBackend =
         backend::<DECODE_WINDOW>(&staged, head(&model, HeadName::E2e), NonZeroUsize::new(3).unwrap());
 
-    let names = backend.kernel_names().expect("kernel names");
+    let names = backend.kernel_names();
     let with_dim = |d: usize| names.iter().filter(|n| n.split('_').any(|dim| dim == d.to_string())).collect::<Vec<_>>();
     // The argmax is what must not see the raw axis: reducing over 17 would be
     // ragged. Kernel names spell the loop dims the optimizer *chose*, so they

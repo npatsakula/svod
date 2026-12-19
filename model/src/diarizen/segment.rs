@@ -97,8 +97,12 @@ impl DiariZenSegmenter {
             step: cfg.wavlm.extractor_stride() as f32 / sr,
         };
 
-        let mut jit = DiariZenSegmentationJit::new(model).with_b_bound(max_batch);
-        jit.prepare(InputSpec::f32(&[max_batch, 1, window_samples]))?;
+        let max_batch_nz = std::num::NonZeroUsize::new(max_batch).expect("max_batch >= 1");
+        let jit = DiariZenSegmentationJit::builder(model).with_b_bound(max_batch_nz).prepare(InputSpec::f32(&[
+            max_batch,
+            1,
+            window_samples,
+        ]))?;
 
         // Frames-per-chunk is fixed (the window length is concrete); read it
         // off the plan's live output shape `(b, frames, k)` instead of

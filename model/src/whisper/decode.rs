@@ -43,7 +43,7 @@ pub(crate) fn detect_language_profile(
 ) -> Result<LanguageDetection> {
     // Row 0 of the prefill logits is conditioned on SOT alone, so the tokens
     // after it may be anything; SOT again keeps the prompt well-formed.
-    let prompt_len = prefill_jit.tokens_mut()?.size() / size_of::<i32>();
+    let prompt_len = prefill_jit.tokens_mut().size() / size_of::<i32>();
     write_prefill_tokens(prefill_jit, &vec![tokenizer.sot() as i32; prompt_len], copies, "language_tokens")?;
     run_prefill_graph(prefill_jit, graph)?;
     let logits = read_prefill_logits(prefill_jit, n_vocab, copies, "language_logits")?;
@@ -266,8 +266,8 @@ pub(crate) fn prefill_decode_seed(
     }
     // The graph's outputs are overwritten by the next window, so the seed
     // snapshots them.
-    let (self_k, self_v) = (prefill_jit.self_k()?, prefill_jit.self_v()?);
-    let (cross_k, cross_v) = (prefill_jit.cross_k()?, prefill_jit.cross_v()?);
+    let (self_k, self_v) = (prefill_jit.self_k(), prefill_jit.self_v());
+    let (cross_k, cross_v) = (prefill_jit.cross_k(), prefill_jit.cross_v());
     let bytes = self_k.size() + self_v.size() + cross_k.size() + cross_v.size();
     let (self_k, self_v, cross_k, cross_v) = copies.d2d("seed_snapshots", 4, bytes, self_k, || -> Result<_> {
         Ok((
@@ -361,7 +361,7 @@ fn write_prefill_tokens(
     copies: &mut CopyProfile,
     name: &'static str,
 ) -> Result<()> {
-    let fence = jit.tokens_mut()?.clone();
+    let fence = jit.tokens_mut().clone();
     copies.h2d(name, 1, size_of_val(tokens), &fence, || -> Result<()> {
         let mut dst = jit.tokens_host_write::<i32>()?;
         if dst.len() != tokens.len() {
@@ -377,7 +377,7 @@ fn run_prefill_graph(jit: &mut WhisperPrefillJit, graph: &mut GraphProfile) -> R
         |jit| -> Result<()> { Ok(jit.execute()?) },
         |jit| {
             let kernels = jit.execute_profiled_static()?;
-            jit.logits()?.synchronize()?;
+            jit.logits().synchronize()?;
             Ok(kernels)
         },
     )
@@ -389,7 +389,7 @@ fn read_prefill_logits(
     copies: &mut CopyProfile,
     name: &'static str,
 ) -> Result<Vec<f32>> {
-    let logits = jit.logits()?;
+    let logits = jit.logits();
     copies.d2h(name, 1, count * size_of::<f32>(), logits, || read_f32(logits, 0, count))
 }
 
@@ -648,12 +648,12 @@ fn seed_attempt_rows(
     // row -- there is one live attempt per request, so no two live attempts
     // can name the same slot.
     let cross_stride = seed.cross_k.size();
-    copy_device_cache_row(jit.cross_k_mut()?, cross_slot, cross_stride, &seed.cross_k)?;
-    copy_device_cache_row(jit.cross_v_mut()?, cross_slot, cross_stride, &seed.cross_v)?;
+    copy_device_cache_row(jit.cross_k_mut(), cross_slot, cross_stride, &seed.cross_k)?;
+    copy_device_cache_row(jit.cross_v_mut(), cross_slot, cross_stride, &seed.cross_v)?;
     let self_stride = n_text_ctx * seed.per_pos_bytes;
     for &row in rows {
-        copy_device_cache_row(jit.self_k_cache_mut()?, row, self_stride, &seed.self_k)?;
-        copy_device_cache_row(jit.self_v_cache_mut()?, row, self_stride, &seed.self_v)?;
+        copy_device_cache_row(jit.self_k_cache_mut(), row, self_stride, &seed.self_k)?;
+        copy_device_cache_row(jit.self_v_cache_mut(), row, self_stride, &seed.self_v)?;
     }
     let slot = i32::try_from(cross_slot).map_err(|_| decode_err("cross cache row exceeds i32"))?;
     let rows: Vec<_> = rows.iter().map(|&row| (row, slot)).collect();
@@ -684,8 +684,8 @@ fn clone_cache_prefix(
     let len = positions * per_pos_bytes;
     for copy in copies {
         let (src, dst) = (copy.src_row * row_stride_bytes, copy.dst_row * row_stride_bytes);
-        jit.self_k_cache_mut()?.copy_within(dst, src, len)?;
-        jit.self_v_cache_mut()?.copy_within(dst, src, len)?;
+        jit.self_k_cache_mut().copy_within(dst, src, len)?;
+        jit.self_v_cache_mut().copy_within(dst, src, len)?;
     }
     Ok(())
 }
@@ -762,7 +762,7 @@ pub(crate) fn run_fixed_slot_decode(
                 &mut rngs[request],
                 sample_lens[request],
             )?;
-            let fence = step_jit.self_k_cache_mut()?.clone();
+            let fence = step_jit.self_k_cache_mut().clone();
             let bytes = attempt.width() * seed.self_k.size() * 2 + seed.cross_k.size() * 2;
             copies.d2d("scheduler_seeding", attempt.width() * 2 + 2, bytes, &fence, || -> Result<()> {
                 seed_attempt_rows(step_jit, &attempt.reserved_rows, request, seed, n_text_ctx)
@@ -795,7 +795,7 @@ pub(crate) fn run_fixed_slot_decode(
         }
 
         if !tokens.is_empty() {
-            let fence = step_jit.token_mut()?.clone();
+            let fence = step_jit.token_mut().clone();
             copies.h2d("decoder_controls", 2, tokens.len() * 2 * size_of::<i32>(), &fence, || -> Result<()> {
                 step_jit.token_host_write::<i32>()?.rows(&tokens)?;
                 Ok(step_jit.self_key_lens_host_write::<i32>()?.rows(&positions)?)
@@ -809,7 +809,7 @@ pub(crate) fn run_fixed_slot_decode(
                 |jit| -> Result<()> { Ok(jit.execute()?) },
                 |jit| {
                     let kernels = jit.execute_profiled_static()?;
-                    jit.logits()?.synchronize()?;
+                    jit.logits().synchronize()?;
                     Ok(kernels)
                 },
             )?;
@@ -826,7 +826,7 @@ pub(crate) fn run_fixed_slot_decode(
                 options.strategy = attempt.strategy;
 
                 let rows = attempt.rows.clone();
-                let fence = step_jit.new_self_k()?.clone();
+                let fence = step_jit.new_self_k().clone();
                 copies.d2d(
                     "cache_append",
                     rows.len() * 2,
@@ -836,7 +836,7 @@ pub(crate) fn run_fixed_slot_decode(
                         rows.iter().try_for_each(|&row| append_row_cache(step_jit, row, pos, per_pos_bytes, row_stride))
                     },
                 )?;
-                let fence = step_jit.logits()?.clone();
+                let fence = step_jit.logits().clone();
                 let logits = copies.d2h(
                     "decoder_logits",
                     rows.len(),
@@ -862,7 +862,7 @@ pub(crate) fn run_fixed_slot_decode(
 
                 let cloned = assignment.copies.len();
                 let clone_bytes = cloned * attempt.pos * per_pos_bytes * 2;
-                let fence = step_jit.self_k_cache_mut()?.clone();
+                let fence = step_jit.self_k_cache_mut().clone();
                 copies.d2d("beam_clone", cloned * 2, clone_bytes, &fence, || -> Result<()> {
                     clone_cache_prefix(step_jit, &assignment.copies, attempt.pos, per_pos_bytes, row_stride)
                 })?;
@@ -927,7 +927,7 @@ fn read_logits_rows(jit: &WhisperDecoderStepJit, rows: &[usize], n_vocab: usize)
     let (Some(&first), Some(&last)) = (rows.iter().min(), rows.iter().max()) else {
         return Ok(Vec::new());
     };
-    let span = read_f32(jit.logits()?, first * n_vocab, (last + 1 - first) * n_vocab)?;
+    let span = read_f32(jit.logits(), first * n_vocab, (last + 1 - first) * n_vocab)?;
     Ok(rows.iter().map(|&row| span[(row - first) * n_vocab..(row + 1 - first) * n_vocab].to_vec()).collect())
 }
 

@@ -155,8 +155,8 @@ impl Diarizer {
         let framed_len = model.mel().frames_len(step_frames * config.subsampling_factor);
         let capacity = config.step_capacity(&profile);
         let (max_batch, hidden) = (config.max_batch, config.hidden_size);
-        let mut jit = NemotronDiarStepJit::new(model.clone());
-        jit.prepare_with_config(
+        let jit = NemotronDiarStepJit::prepare_with_config(
+            model.clone(),
             InputSpec::f32(&[max_batch, framed_len]).device_local(),
             InputSpec::i32(&[max_batch]),
             InputSpec::f32(&[max_batch, capacity, hidden]).device_local(),
@@ -321,12 +321,12 @@ impl Diarizer {
         }
 
         let jit = &mut self.jit;
-        jit.framed_mut()?.copyin_at(0, bytemuck::cast_slice(&self.framed))?;
-        jit.sources_mut()?.copyin(bytemuck::cast_slice(&self.sources))?;
+        jit.framed_mut().copyin_at(0, bytemuck::cast_slice(&self.framed))?;
+        jit.sources_mut().copyin(bytemuck::cast_slice(&self.sources))?;
         let row_bytes = capacity * hidden * size_of::<f32>();
         for (b, session) in sessions.iter().enumerate() {
             if let Some(previous) = &session.previous {
-                jit.previous_mut()?.copy_region_from(b * row_bytes, previous, 0, session.previous_bytes)?;
+                jit.previous_mut().copy_region_from(b * row_bytes, previous, 0, session.previous_bytes)?;
             }
         }
         // Padding rows encode one zero frame, attending to itself; a live row
@@ -353,9 +353,9 @@ impl Diarizer {
 
         let row_probs = seq_cap * factor * speakers;
         self.probs.resize(batch * row_probs, 0.0);
-        jit.probs()?.copyout_prefix(bytemuck::cast_slice_mut(&mut self.probs))?;
+        jit.probs().copyout_prefix(bytemuck::cast_slice_mut(&mut self.probs))?;
 
-        let input = jit.input()?;
+        let input = jit.input();
         for (b, (session, plan)) in sessions.iter_mut().zip(plans).enumerate() {
             let row = &self.probs[b * row_probs..(b + 1) * row_probs];
             // A recording ends at its last mel frame, inside the last stack.

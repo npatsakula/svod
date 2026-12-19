@@ -299,11 +299,11 @@ impl VadInference {
         };
         let head = VadHead { w_hh, final_w, final_b };
 
-        let mut jit = SileroVadFeatureJit::new(vad);
         // Device-local output: the [FEATURE_BATCH, 4*HIDDEN] gates readback
         // (8 MiB per dispatch) goes over the SDMA copy queue instead of the
         // ~21 MB/s host-mapped BAR — same pattern as the encoder output.
-        jit.prepare_with_config(
+        let jit = SileroVadFeatureJit::prepare_with_config(
+            vad,
             InputSpec::f32(&[FEATURE_BATCH, CHUNK_LEN]),
             &svod_tensor::PrepareConfig::device_local(),
         )?;
@@ -346,7 +346,7 @@ impl VadInference {
             self.jit.execute()?;
             // Device-local output: SDMA-stage only the valid rows out.
             let dst = &mut gates[done * 4 * h..(done + b) * 4 * h];
-            self.jit.output()?.copyout_prefix(bytemuck::cast_slice_mut(dst))?;
+            self.jit.output().copyout_prefix(bytemuck::cast_slice_mut(dst))?;
             done += b;
         }
         let feature_ms = t_feat.elapsed().as_secs_f64() * 1e3;

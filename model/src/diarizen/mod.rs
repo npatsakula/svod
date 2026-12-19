@@ -18,7 +18,7 @@ pub use conformer::{
     PositionwiseFeedForward,
 };
 pub use error::{Error, Result};
-pub use jit::DiariZenSegmentationJit;
+pub use jit::{DiariZenSegmentationJit, DiariZenSegmentationJitBuilder};
 pub use model::{DiariZenSegmentationModel, ForwardIntermediates};
 pub use powerset::powerset_to_multilabel;
 pub use segment::{DiariZenSegmenter, SegmentOutput, SlidingWindow};

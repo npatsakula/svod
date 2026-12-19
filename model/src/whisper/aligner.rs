@@ -1,5 +1,6 @@
 //! Symbolic `(b, l)` teacher-forced decoder alignment and host-side DTW.
 
+use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use svod_arch::pipelines::audio::Segment;
@@ -85,9 +86,9 @@ impl WhisperAligner {
     /// prepared at `(batch_size, text_ctx)` capacity and rebound per batch to
     /// the live `(b, l)`.
     pub fn new(model: Whisper, size: WhisperSize, batch_size: usize, max_tokens: usize) -> Result<Self> {
-        if batch_size == 0 {
+        let Some(batch_size_nz) = NonZeroUsize::new(batch_size) else {
             return Err(decode_err("alignment batch must be non-zero"));
-        }
+        };
         let heads = size.alignment_heads().to_vec();
         let dims = &model.dims;
         let expected = ModelDimensions::for_size(size);
@@ -108,17 +109,19 @@ impl WhisperAligner {
         let cache_bytes = N_AUDIO_CTX * layer_heads * d_head * cache_dtype.bytes();
         let cache_spec =
             InputSpec::new(&[batch_size, N_AUDIO_CTX, layer_heads, d_head], cache_dtype.clone()).device_local();
-        let mut jit = WhisperAlignmentJit::new(WhisperAlignmentModel::new(model, heads.clone()))
-            .with_b_bound(batch_size)
-            .with_l_bound(text_ctx);
+        let text_ctx_nz =
+            NonZeroUsize::new(text_ctx).ok_or_else(|| decode_err("alignment context must be non-zero"))?;
         // The attention output is read back with one copyout; see the
         // recogniser's `prepare_config` for why the host mapping is avoided.
-        jit.prepare_with_config(
-            cache_spec.clone(),
-            cache_spec,
-            InputSpec::i32(&[batch_size, text_ctx]),
-            &svod_tensor::PrepareConfig::device_local(),
-        )?;
+        let jit = WhisperAlignmentJit::builder(WhisperAlignmentModel::new(model, heads.clone()))
+            .with_b_bound(batch_size_nz)
+            .with_l_bound(text_ctx_nz)
+            .prepare_with_config(
+                cache_spec.clone(),
+                cache_spec,
+                InputSpec::i32(&[batch_size, text_ctx]),
+                &svod_tensor::PrepareConfig::device_local(),
+            )?;
         Ok(Self { jit, n_heads: heads.len(), batch_size, text_ctx, cache_dtype, cache_bytes })
     }
 
@@ -171,8 +174,8 @@ impl WhisperAligner {
                     Ok(packed.copy_region_from(lane * cache_bytes, cache, 0, cache_bytes)?)
                 };
                 for (lane, input) in inputs.iter().enumerate() {
-                    pack(jit.cross_k_mut()?, input.cross_k, lane)?;
-                    pack(jit.cross_v_mut()?, input.cross_v, lane)?;
+                    pack(jit.cross_k_mut(), input.cross_k, lane)?;
+                    pack(jit.cross_v_mut(), input.cross_v, lane)?;
                 }
                 Ok(())
             },
@@ -212,7 +215,7 @@ impl WhisperAligner {
         }
         let live_l = lanes.iter().map(|l| l.valid_text).max().unwrap_or(1).max(1);
 
-        let fence = jit.tokens_mut()?.clone();
+        let fence = jit.tokens_mut().clone();
         copies.h2d("alignment_tokens", 1, size_of_val(packed_tokens.as_slice()), &fence, || -> Result<()> {
             Ok(jit.tokens_host_write::<i32>()?.copy_at(0, &packed_tokens)?)
         })?;
@@ -222,12 +225,12 @@ impl WhisperAligner {
             |jit| -> Result<()> { Ok(jit.execute_bound(live_b as i64, live_l as i64)?) },
             |jit| {
                 let kernels = jit.execute_with_vars_profiled(&[("b", live_b as i64), ("l", live_l as i64)])?;
-                jit.qk()?.synchronize()?;
+                jit.qk().synchronize()?;
                 Ok(kernels)
             },
         )?;
         let qk_stride = self.n_heads * live_l * N_AUDIO_CTX;
-        let qk = copies.d2h("alignment_qk", 1, live_b * qk_stride * size_of::<f32>(), jit.qk()?, || -> Result<_> {
+        let qk = copies.d2h("alignment_qk", 1, live_b * qk_stride * size_of::<f32>(), jit.qk(), || -> Result<_> {
             Ok(jit.qk_to_vec::<f32>()?)
         })?;
 

@@ -95,18 +95,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ── Whisper ────────────────────────────────────────────────────────────
     let whisper = WhisperMel::new(80);
-    let mut jit = WhisperMelJit::new(whisper);
     let t = Instant::now();
-    jit.prepare_with_config(InputSpec::f32(&[1, N_SAMPLES]).device_local(), &PrepareConfig::device_local())?;
+    let mut jit = WhisperMelJit::prepare_with_config(
+        whisper,
+        InputSpec::f32(&[1, N_SAMPLES]).device_local(),
+        &PrepareConfig::device_local(),
+    )?;
     let prepare = t.elapsed();
     let mut samples = vec![0.0f32; N_SAMPLES];
     let stage = timed(args.runs, || {
         WhisperMel::pad_or_trim_into(&audio, &mut samples);
-        jit.samples_mut().unwrap().copyin(bytemuck::cast_slice(&samples)).unwrap();
+        jit.samples_mut().copyin(bytemuck::cast_slice(&samples)).unwrap();
     });
     let execute = timed(args.runs, || {
         jit.execute().unwrap();
-        jit.output().unwrap().synchronize().unwrap();
+        jit.output().synchronize().unwrap();
     });
     row("whisper 80 mel", prepare, stage, execute);
     print_kernels("whisper", &jit.execute_profiled()?);
@@ -128,9 +131,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mel = MelSpectrogram::new(&config);
     let frames = mel.num_frames(audio.len());
     let framed_len = mel.framed_len(audio.len());
-    let mut jit = MelJit::new(mel.clone());
     let t = Instant::now();
-    jit.prepare_with_config(
+    let mut jit = MelJit::prepare_with_config(
+        mel.clone(),
         InputSpec::f32(&[1, framed_len]).device_local(),
         InputSpec::i32(&[1]),
         &PrepareConfig::device_local(),
@@ -139,12 +142,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut framed = vec![0.0f32; framed_len];
     let stage = timed(args.runs, || {
         mel.frame_into(&audio, &mut framed);
-        jit.framed_mut().unwrap().copyin(bytemuck::cast_slice(&framed)).unwrap();
+        jit.framed_mut().copyin(bytemuck::cast_slice(&framed)).unwrap();
         jit.frames_host_write::<i32>().unwrap().copy_at(0, &[frames as i32]).unwrap();
     });
     let execute = timed(args.runs, || {
         jit.execute_bound(1).unwrap();
-        jit.output().unwrap().synchronize().unwrap();
+        jit.output().synchronize().unwrap();
     });
     row("gigaam 64 mel", prepare, stage, execute);
     print_kernels("gigaam", &jit.execute_with_vars_profiled(&[("b", 1)])?);

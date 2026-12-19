@@ -139,9 +139,11 @@ fn free_batch_jit_takes_flash_attention_with_the_mask() {
         lens.iter().flat_map(|&n| (0..len).map(move |t| if t < n { 3 + (t as i64 * 7) % 90 } else { 1 })).collect();
     let mask: Vec<i64> = lens.iter().flat_map(|&n| (0..len).map(move |t| i64::from(t < n))).collect();
 
-    let mut jit = XlmRobertaJit::new(model).with_l_fixed(len);
-    jit.prepare(InputSpec::i64(&[rows, len]), InputSpec::i64(&[rows, len])).expect("prepare");
-    let kernels = jit.prepared_kernels().expect("kernels");
+    let mut jit = XlmRobertaJit::builder(model)
+        .with_l_fixed(std::num::NonZeroUsize::new(len).unwrap())
+        .prepare(InputSpec::i64(&[rows, len]), InputSpec::i64(&[rows, len]))
+        .expect("prepare");
+    let kernels = jit.prepared_kernels();
     assert!(
         kernels.iter().any(|k| k.kernel.entry_point.starts_with("flash_attention")),
         "the plan has no flash attention"
@@ -153,7 +155,7 @@ fn free_batch_jit_takes_flash_attention_with_the_mask() {
         jit.execute_bound(live as i64, len as i64).expect("execute");
         // bf16 is the top half of an f32.
         let mut raw = vec![0u8; live * len * d * 2];
-        jit.hidden().expect("hidden").copyout_prefix(&mut raw).expect("read");
+        jit.hidden().copyout_prefix(&mut raw).expect("read");
         raw.as_chunks::<2>().0.iter().map(|&h| f32::from_bits(u32::from(u16::from_le_bytes(h)) << 16)).collect()
     };
 
@@ -182,8 +184,10 @@ fn jit_rebinds_batch_and_sequence_length() {
     let cfg = XlmRobertaConfig { max_batch_size: 4, max_position_embeddings: 20, ..tiny_cfg() };
     let model = XlmRobertaModel::empty(cfg.clone());
     let (b_cap, l_cap, d) = (4usize, 12usize, cfg.hidden_size);
-    let mut jit = XlmRobertaJit::new(model.clone()).with_l_bound(l_cap);
-    jit.prepare(InputSpec::i64(&[b_cap, l_cap]), InputSpec::i64(&[b_cap, l_cap])).expect("prepare");
+    let mut jit = XlmRobertaJit::builder(model.clone())
+        .with_l_bound(std::num::NonZeroUsize::new(l_cap).unwrap())
+        .prepare(InputSpec::i64(&[b_cap, l_cap]), InputSpec::i64(&[b_cap, l_cap]))
+        .expect("prepare");
 
     let ids_cap: Vec<i64> = (0..b_cap * l_cap).map(|i| ((i * 7 + 3) % cfg.vocab_size) as i64).collect();
     let mask_cap: Vec<i64> = (0..b_cap * l_cap).map(|i| if (i % l_cap) + 1 == 5 { 0 } else { 1 }).collect();

@@ -129,17 +129,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("load: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
 
     let t = Instant::now();
-    let mut jit = ModernBertJit::new(model);
+    let mut builder = ModernBertJit::builder(model);
     if !args.dynamic_batch {
-        jit = jit.with_b_fixed(b);
+        builder = builder.with_b_fixed(std::num::NonZeroUsize::new(b).ok_or("--batch must be >= 1")?);
     }
-    if args.dynamic_seq {
-        jit = jit.with_l_bound(max_seq);
+    builder = if args.dynamic_seq {
+        builder.with_l_bound(std::num::NonZeroUsize::new(max_seq).ok_or("--max-seq must be >= 1")?)
     } else {
-        jit = jit.with_l_fixed(l);
-    }
+        builder.with_l_fixed(std::num::NonZeroUsize::new(l).ok_or("--seq must be >= 1")?)
+    };
     let cap_seq = if args.dynamic_seq { max_seq } else { l };
-    jit.prepare_with_config(
+    let mut jit = builder.prepare_with_config(
         InputSpec::i64(&[b, cap_seq]).device_local(),
         InputSpec::i64(&[b, cap_seq]).device_local(),
         &PrepareConfig::device_local(),
@@ -158,18 +158,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             mask[row * cap_seq + pos] = 1;
         }
     }
-    jit.input_ids_mut()?.copyin(bytemuck::cast_slice(&ids))?;
-    jit.attention_mask_mut()?.copyin(bytemuck::cast_slice(&mask))?;
+    jit.input_ids_mut().copyin(bytemuck::cast_slice(&ids))?;
+    jit.attention_mask_mut().copyin(bytemuck::cast_slice(&mask))?;
 
     for _ in 0..args.warmup {
         jit.execute_bound(b as i64, l as i64)?;
-        jit.hidden()?.synchronize()?;
+        jit.hidden().synchronize()?;
     }
     let mut forward = Vec::with_capacity(args.iters);
     for _ in 0..args.iters {
         let t = Instant::now();
         jit.execute_bound(b as i64, l as i64)?;
-        jit.hidden()?.synchronize()?;
+        jit.hidden().synchronize()?;
         forward.push(t.elapsed());
     }
     let min = forward.iter().min().copied().unwrap_or_default();
@@ -181,7 +181,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     if let Some(path) = &args.dump {
-        let buf = jit.hidden()?;
+        let buf = jit.hidden();
         let mut bytes = vec![0u8; buf.size()];
         buf.copyout(&mut bytes)?;
         let n = b * l * hidden;

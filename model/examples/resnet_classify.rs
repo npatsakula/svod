@@ -134,13 +134,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  loaded in {:.2}s", t_load.elapsed().as_secs_f64());
 
     println!("Preparing JIT plan for [1, 3, {side}, {side}]...", side = args.side);
-    let mut jit = ResNetJit::new(model);
     let t_prepare = Instant::now();
-    jit.prepare(InputSpec::new(&[1, 3, args.side, args.side], DType::Float32))?;
+    let mut jit = ResNetJit::prepare(model, InputSpec::new(&[1, 3, args.side, args.side], DType::Float32))?;
     println!("  prepared in {:.2}s", t_prepare.elapsed().as_secs_f64());
 
     let input = load_input(&args)?;
-    jit.images_mut()?.copyin(bytemuck::cast_slice(&input))?;
+    jit.images_mut().copyin(bytemuck::cast_slice(&input))?;
 
     let t_exec = Instant::now();
     jit.execute_bound(1)?;

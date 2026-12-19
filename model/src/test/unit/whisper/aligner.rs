@@ -1,5 +1,7 @@
 //! Alignment lane construction and DTW word-timing tests.
 
+use std::num::NonZeroUsize;
+
 use svod_dtype::DType;
 use svod_tensor::{PrepareConfig, Tensor};
 
@@ -71,10 +73,10 @@ fn alignment_jit_rebinds_batch_and_sequence_length_matching_eager() {
 
     let model = Whisper::empty(dims.clone());
     let cross_spec = InputSpec::new(&[b_cap, dims.n_audio_ctx, layer_heads, d_head], dims.cache_dtype());
-    let mut jit = WhisperAlignmentJit::new(WhisperAlignmentModel::new(model.clone(), heads.clone()))
-        .with_b_bound(b_cap)
-        .with_l_bound(l_cap);
-    jit.prepare_with_config(cross_spec.clone(), cross_spec, InputSpec::i32(&[b_cap, l_cap]), &PrepareConfig::default())
+    let mut jit = WhisperAlignmentJit::builder(WhisperAlignmentModel::new(model.clone(), heads.clone()))
+        .with_b_bound(NonZeroUsize::new(b_cap).unwrap())
+        .with_l_bound(NonZeroUsize::new(l_cap).unwrap())
+        .prepare_with_config(cross_spec.clone(), cross_spec, InputSpec::i32(&[b_cap, l_cap]), &PrepareConfig::default())
         .unwrap();
 
     let kv_elems = b_cap * dims.n_audio_ctx * layer_heads * d_head;

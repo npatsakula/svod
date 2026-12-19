@@ -22,5 +22,5 @@ mod model;
 pub use config::{CachePolicy, NemotronDiarConfig, Profile, StreamingMode};
 pub use diarize::{Diarization, Diarizer, Session};
 pub use error::{Error, Result};
-pub use jit::NemotronDiarStepJit;
+pub use jit::{NemotronDiarStepJit, NemotronDiarStepJitBuilder};
 pub use model::{Attention, EncoderLayer, HUB_REPO, Mlp, NemotronDiar};

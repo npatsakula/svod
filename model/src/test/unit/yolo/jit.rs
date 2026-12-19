@@ -9,8 +9,9 @@ use crate::yolo::{Yolo26Classify, Yolo26ClassifyJit, YoloConfig, YoloScale};
 fn predictions_shape_tracks_the_bound_batch() {
     let max_batch = 2;
     let cfg = YoloConfig::new(YoloScale::Nano, 10).with_max_batch_size(max_batch);
-    let mut jit = Yolo26ClassifyJit::new(Yolo26Classify::with_zero_weights(cfg));
-    jit.prepare(InputSpec::f32(&[max_batch, 3, 64, 64])).unwrap();
+    let mut jit =
+        Yolo26ClassifyJit::prepare(Yolo26Classify::with_zero_weights(cfg), InputSpec::f32(&[max_batch, 3, 64, 64]))
+            .unwrap();
 
     for b in [1, 2] {
         jit.execute_bound(b as i64).unwrap();

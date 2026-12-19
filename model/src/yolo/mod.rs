@@ -21,9 +21,8 @@
 //! let model = Yolo26Detect::from_hub("ultralytics/yolo26n",
 //!     YoloConfig::new(YoloScale::Nano, 80))?;
 //!
-//! let mut jit = Yolo26DetectJit::new(model);
-//! jit.prepare(InputSpec::f32(&[1, 3, 640, 640]))?;
-//! // copy NCHW image into jit.images_mut()?, then:
+//! let mut jit = Yolo26DetectJit::prepare(model, InputSpec::f32(&[1, 3, 640, 640]))?;
+//! // copy NCHW image into jit.images_mut(), then:
 //! jit.execute_bound(1)?;
 //! let shape = jit.predictions_shape()?;
 //! let preds = jit.predictions_to_vec::<f32>()?;
@@ -58,7 +57,11 @@ pub use depth::{DepthHead, Yolo26Depth};
 pub use detect::{Detect, Yolo26Detect, Yolo26DetectP2, Yolo26DetectP6};
 pub use error::{Error, Result};
 pub use head::{BoxBranch, ClsBranch, Detection, postprocess, postprocess_raw};
-pub use jit::{Yolo26ClassifyJit, Yolo26DepthJit, Yolo26DetectJit, Yolo26ObbJit, Yolo26PoseJit, Yolo26SemSegJit};
+pub use jit::{
+    Yolo26ClassifyJit, Yolo26ClassifyJitBuilder, Yolo26DepthJit, Yolo26DepthJitBuilder, Yolo26DetectJit,
+    Yolo26DetectJitBuilder, Yolo26ObbJit, Yolo26ObbJitBuilder, Yolo26PoseJit, Yolo26PoseJitBuilder, Yolo26SemSegJit,
+    Yolo26SemSegJitBuilder,
+};
 pub use neck::{YoloNeck, YoloNeckP2, YoloNeckP6};
 pub use obb::{AngleBranch, OBB26, Yolo26Obb};
 pub use pose::{Pose26, PoseFeatBranch, Yolo26Pose};
