@@ -186,12 +186,12 @@ fn a_planner_plans_for_a_card_without_it() {
     let planner = Planner::measured(target, probe::stored(&dir, &Target::card("h100-pcie").unwrap()).unwrap())
         .expect("an H100 has SMs");
     let bf16 = [DType::BFloat16; 2];
-    let x = Extent { dims: vec![4096, 4096], var: false };
+    let x = Extent::static_dims([4096, 4096]);
     let Plan::Kernel(gemm) = shape::linear(Some(&planner), &bf16, Some(&x), 4096, &Epilogue::DEFAULT) else {
         panic!("no GEMM")
     };
     assert_eq!(gemm[0].core, Core::Group, "{:?}", gemm[0]);
-    let q = Extent { dims: vec![8, 1024, 16, 128], var: false };
+    let q = Extent::static_dims([8, 1024, 16, 128]);
     let Plan::Kernel(fa) = shape::attention(Some(&planner), &[DType::BFloat16; 3], Some(&q), Some(&q), true, false)
     else {
         panic!("no attention")

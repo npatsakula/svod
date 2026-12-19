@@ -1,7 +1,7 @@
 //! The attention prologue: a fused `[q | k | v]` projection row split into
 //! sequence-major heads, `q` and `k` RMS-normalized over the head and rotated.
 
-use super::{Batch, affine, batch_offset, bound, load_f32};
+use super::{Batch, affine, batch_offset, launched, live_bound, load_f32};
 use crate::build::*;
 use crate::ir::*;
 use crate::kernels::rows::NormCfg;
@@ -13,11 +13,14 @@ pub struct Rope {
     pub per_batch: bool,
 }
 
-/// `[batch, t, (heads + 2·kv_heads)·d]` rows of a fused projection.
+/// `[batch, t, (heads + 2·kv_heads)·d]` rows of a fused projection;
+/// `live_t`, when `Some`, binds the live sequence length at launch while
+/// buffers stay at capacity `t` stride.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HeadsSpec {
     pub batch: Batch,
     pub t: usize,
+    pub live_t: Option<Var>,
     pub heads: usize,
     pub kv_heads: usize,
     pub d: usize,
@@ -38,7 +41,12 @@ pub fn heads<T: Elem>(spec: &HeadsSpec) -> Program {
 }
 
 fn heads_body<'k, T: Elem>(k: &mut Kernel<'k>, spec: &HeadsSpec) {
-    let HeadsSpec { ref batch, t, heads, kv_heads, d, q_norm, k_norm, eps, rope, cfg: NormCfg { br } } = *spec;
+    let HeadsSpec { ref batch, t, ref live_t, heads, kv_heads, d, q_norm, k_norm, eps, rope, cfg: NormCfg { br } } =
+        *spec;
+    let live = live_t.as_ref().map(|v| {
+        assert_eq!(v.max as usize, t, "live_t bound {} must match capacity t {t}", v.max);
+        k.var(v.name.clone(), v.min, v.max)
+    });
     let (slots, half) = (heads + 2 * kv_heads, d / 2);
     let cap = batch.capacity();
     let qkv = k.input::<T>("qkv", cap * t * slots * d);
@@ -54,17 +62,18 @@ fn heads_body<'k, T: Elem>(k: &mut Kernel<'k>, spec: &HeadsSpec) {
     // The head slots of a row group are the fastest-moving blocks, so the
     // blocks a dispatcher deals in turn read one row group's contiguous
     // bytes rather than a chunk of every row a row apart.
-    k.grid([Sc::from(slots), Sc::from(t.div_ceil(br)), gz]);
+    k.grid([Sc::from(slots), launched(&live, t, br), gz]);
     k.warps(br as u32);
     let slot = k.block(0);
     let row0 = k.block(1) * br;
+    let row_bound = live_bound(&live, t, br);
     let shape = Shape::new(br, half);
-    let tiles = Tiles { bb: bb.clone(), row0: row0.clone(), shape, t, br, half };
+    let tiles = Tiles { bb: bb.clone(), row0: row0.clone(), shape, t, row_bound: row_bound.clone(), half };
     let src = tiles.of(k, qkv, slots * d, slot.clone() * d);
     let tables = rope.map(|r| {
         let offset = if r.per_batch { batch_offset(&bb, t * half) } else { Sc::from(0) };
         let table = |k: &mut Kernel<'k>, p: ParamRef<'k, T, In>| {
-            let view = k.view(p, offset.clone(), [half, 1], shape, [bound(t, br), None]);
+            let view = k.view(p, offset.clone(), [half, 1], shape, [row_bound.clone(), None]);
             let tile = k.at(view, row0.clone(), 0);
             load_f32(k, tile)
         };
@@ -131,7 +140,7 @@ struct Tiles<'k> {
     row0: Sc<'k>,
     shape: Shape,
     t: usize,
-    br: usize,
+    row_bound: Option<Sc<'k>>,
     half: usize,
 }
 
@@ -143,8 +152,8 @@ impl<'k> Tiles<'k> {
         width: usize,
         col: Sc<'k>,
     ) -> [Gmem<'k, T, A>; 2] {
-        let Tiles { bb, row0, shape, t, br, half } = self;
-        let view = k.view(p, batch_offset(bb, t * width) + col, [width, 1], *shape, [bound(*t, *br), None]);
+        let Tiles { bb, row0, shape, t, row_bound, half } = self;
+        let view = k.view(p, batch_offset(bb, t * width) + col, [width, 1], *shape, [row_bound.clone(), None]);
         [k.at(view, row0.clone(), 0), k.at(view, row0.clone(), *half)]
     }
 }

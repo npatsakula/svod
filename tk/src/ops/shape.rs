@@ -38,24 +38,70 @@ pub enum Fallback {
     Config,
 }
 
-/// An operand's dims at capacity and whether dim 0 is a bound variable.
+/// An operand's dims at capacity and which axes are bound to unpinned runtime
+/// variables (`min < max`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Extent {
     pub dims: Vec<usize>,
-    pub var: bool,
+    /// True at axis `i` when axis `i` is bound to an unpinned runtime variable.
+    pub vars: Vec<bool>,
 }
 
-/// `t`'s dims at capacity and its leading dim where a runtime variable (the
-/// JIT `batch_var`) binds it, as the operand spells it; `None` when a dim
-/// other than a bound leading one is symbolic.
-pub fn extent(shape: &[SInt]) -> Option<(Extent, Option<SInt>)> {
-    let (var, pinned) = match shape.first() {
-        Some(dim @ SInt::Symbolic(_)) => (Some(dim.clone()), bound_var(dim)?.pinned()),
-        _ => (None, false),
-    };
-    let dims: Option<Vec<usize>> =
-        shape.iter().enumerate().map(|(i, d)| if i == 0 { d.vmax() } else { d.as_const() }).collect();
-    Some((Extent { dims: dims?, var: var.is_some() && !pinned }, var))
+impl Extent {
+    /// Static dims with no runtime variables.
+    pub fn static_dims(dims: impl Into<Vec<usize>>) -> Self {
+        let dims = dims.into();
+        let vars = vec![false; dims.len()];
+        Self { dims, vars }
+    }
+
+    /// Whether dim 0 is bound to an unpinned runtime variable.
+    pub fn leading_var(&self) -> bool {
+        self.vars.first().copied().unwrap_or(false)
+    }
+
+    /// Whether axis `axis` is bound to an unpinned runtime variable.
+    pub fn has_var_at(&self, axis: usize) -> bool {
+        self.vars.get(axis).copied().unwrap_or(false)
+    }
+
+    /// Whether any axis past dim 0 is bound to an unpinned runtime variable.
+    pub fn has_non_leading_var(&self) -> bool {
+        self.vars.iter().skip(1).any(|&v| v)
+    }
+
+    /// Whether any axis is bound to an unpinned runtime variable.
+    pub fn any_var(&self) -> bool {
+        self.vars.iter().any(|&v| v)
+    }
+}
+
+/// `shape`'s dims at capacity and which axes are bound to unpinned runtime
+/// variables (`min < max`); `None` when any symbolic dim is not a bounded
+/// variable (e.g. a compound expression or an unbounded var).
+pub fn extent(shape: &[SInt]) -> Option<Extent> {
+    let mut dims = Vec::with_capacity(shape.len());
+    let mut vars = Vec::with_capacity(shape.len());
+    for d in shape {
+        match d {
+            SInt::Const(v) => {
+                dims.push(*v);
+                vars.push(false);
+            }
+            SInt::Symbolic(_) => {
+                let v = bound_var(d)?;
+                dims.push(d.vmax()?);
+                vars.push(!v.pinned());
+            }
+            SInt::Infer => return None,
+        }
+    }
+    Some(Extent { dims, vars })
+}
+
+/// The unpinned runtime variable bound to `dim`, if any.
+pub fn live_var(dim: &SInt) -> Option<Var> {
+    bound_var(dim).filter(|v| !v.pinned())
 }
 
 /// The variable bound to `dim`, as a kernel binds it at launch: `None` for
@@ -98,13 +144,45 @@ fn gate<'a>(planner: Option<&'a Planner>, dtypes: &[DType]) -> Result<&'a Planne
     typed.then_some(planner).ok_or(Fallback::Dtype)
 }
 
-/// The last dim, which a bound batch variable must not be.
-fn reduced(x: &Extent) -> Result<usize, Fallback> {
-    match x.dims[..] {
-        [] => Err(Fallback::Shape),
-        [_] if x.var => Err(Fallback::Symbolic),
-        [.., last] => Ok(last),
+/// Partition `[lead..., last]` into `(batches, rows, last, live_row_axis)` for
+/// row-wise ops (`linear`, `norm`).
+///
+/// - The last (reduced) axis must be concrete.
+/// - No unpinned vars: `(1, prod(lead), last, None)`.
+/// - Leading var only (dim 0): `(lead[0], prod(lead[1..]), last, None)`.
+/// - Unpinned var on the last leading axis (`lead.len() - 1`, rank ≥ 3):
+///   middle dims must be concrete, and if `lead.len() > 2`, dim 0 must also be
+///   concrete. Outer dims walk grid z (`batches = prod(lead[..last_lead])`) and
+///   `rows = lead[last_lead]` with live extent bound on `last_lead`.
+pub(crate) fn row_partition(x: &Extent) -> Result<(usize, usize, usize, Option<usize>), Fallback> {
+    let n = x.dims.len();
+    if n == 0 {
+        return Err(Fallback::Shape);
     }
+    if x.has_var_at(n - 1) {
+        return Err(Fallback::Symbolic);
+    }
+    let last = x.dims[n - 1];
+    let lead = &x.dims[..n - 1];
+    let lead_vars = &x.vars[..n - 1];
+    if !lead_vars.iter().any(|&v| v) {
+        return Ok((1, lead.iter().product(), last, None));
+    }
+    if lead_vars[0] && !lead_vars[1..].iter().any(|&v| v) {
+        return Ok((lead[0], lead[1..].iter().product(), last, None));
+    }
+    let seq_axis = lead.len().checked_sub(1).ok_or(Fallback::Symbolic)?;
+    if seq_axis == 0 || !lead_vars[seq_axis] {
+        return Err(Fallback::Symbolic);
+    }
+    // Every axis between dim 0 and `seq_axis` must be concrete, and if there
+    // are multiple outer axes (`seq_axis > 1`), dim 0 must be concrete too so
+    // the grid-z batch axis stays a single static count or single variable.
+    if lead_vars[1..seq_axis].iter().any(|&v| v) || (seq_axis > 1 && lead_vars[0]) {
+        return Err(Fallback::Symbolic);
+    }
+    let batches: usize = lead[..seq_axis].iter().product();
+    Ok((batches, lead[seq_axis], last, Some(seq_axis)))
 }
 
 fn plan<C>(f: impl FnOnce() -> Result<Arc<[C]>, Fallback>) -> Plan<C> {
@@ -126,10 +204,7 @@ pub fn linear(
 ) -> Plan<GemmCfg> {
     plan(|| {
         let (planner, x) = (gate(planner, dtypes)?, x.ok_or(Fallback::Symbolic)?);
-        let k = reduced(x)?;
-        // A bound batch walks grid z; each batch is a GEMM over the rows behind it.
-        let lead = &x.dims[..x.dims.len() - 1];
-        let (batches, rows) = if x.var { (lead[0], lead[1..].iter().product()) } else { (1, lead.iter().product()) };
+        let (batches, rows, k, _) = row_partition(x)?;
         // Columns are stored in vector runs: a run never straddles `n`.
         if !n.is_multiple_of(8) || rows * batches == 0 {
             return Err(Fallback::Shape);
@@ -159,6 +234,9 @@ pub fn conv2d(
 ) -> Plan<ConvCfg> {
     plan(|| {
         let (planner, x) = (gate(planner, dtypes)?, x.ok_or(Fallback::Symbolic)?);
+        if x.has_non_leading_var() {
+            return Err(Fallback::Symbolic);
+        }
         let wide = out == DType::Float32;
         if !(out == dtypes[0] || wide) || residual.is_some_and(|r| r != out) {
             return Err(Fallback::Dtype);
@@ -181,7 +259,7 @@ pub fn conv2d(
 /// folds into the GEMM rows, a bound one walks grid z.
 pub fn conv_grid(x: &Extent, geom: &ConvGeom) -> (usize, usize) {
     let [ho, wo] = geom.out_hw();
-    if x.var { (x.dims[0], ho * wo) } else { (1, x.dims[0] * ho * wo) }
+    if x.leading_var() { (x.dims[0], ho * wo) } else { (1, x.dims[0] * ho * wo) }
 }
 
 /// `q [b, t, h, d]` against `k`/`v [b, tk, h_kv, d]`, `causal` under that mask,
@@ -197,6 +275,12 @@ pub fn attention(
     plan(|| {
         let planner = gate(planner, dtypes)?;
         let (q, k) = (q.ok_or(Fallback::Symbolic)?, k.ok_or(Fallback::Symbolic)?);
+        if q.dims.len() != 4 || k.dims.len() != 4 {
+            return Err(Fallback::Shape);
+        }
+        if q.has_var_at(2) || q.has_var_at(3) || k.has_var_at(2) || k.has_var_at(3) {
+            return Err(Fallback::Symbolic);
+        }
         if q.dims.contains(&0) || k.dims.contains(&0) {
             return Err(Fallback::Shape);
         }
@@ -213,6 +297,9 @@ pub fn heads(planner: Option<&Planner>, dtypes: &[DType], x: Option<&Extent>, d:
         if x.dims.len() != 3 || x.dims.contains(&0) {
             return Err(Fallback::Shape);
         }
+        if x.has_var_at(2) {
+            return Err(Fallback::Symbolic);
+        }
         candidates(config::heads_candidates(d).into(), Fallback::Shape)
     })
 }
@@ -222,8 +309,8 @@ pub fn norm(planner: Option<&Planner>, dtypes: &[DType], x: Option<&Extent>) -> 
     plan(|| {
         gate(planner, dtypes)?;
         let x = x.ok_or(Fallback::Symbolic)?;
-        let d = reduced(x)?;
-        if x.dims.contains(&0) {
+        let (batches, rows, d, _) = row_partition(x)?;
+        if batches * rows * d == 0 || x.dims.contains(&0) {
             return Err(Fallback::Shape);
         }
         candidates(config::norm_candidates(d).into(), Fallback::Shape)
@@ -263,7 +350,7 @@ pub fn nearest(
         };
         let dtype = dtypes[0].scalar().ok_or(Fallback::Dtype)?;
         let (x, c) = (x.ok_or(Fallback::Symbolic)?, c.ok_or(Fallback::Symbolic)?);
-        if c.var {
+        if x.has_non_leading_var() || c.any_var() {
             return Err(Fallback::Symbolic);
         }
         let ([n, d], [m, _]) = (dims2(x)?, dims2(c)?);

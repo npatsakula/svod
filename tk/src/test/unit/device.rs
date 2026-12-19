@@ -394,7 +394,7 @@ fn a_periodic_table_matches_the_interpreter(period: usize) {
 fn turning_gemms_match_the_interpreter(normed: bool) {
     let Some(planner) = super::device_planner() else { return };
     let (m, n, k, d) = (200, 576, 128, 64);
-    let rope = Rope { heads: 6, head_dim: d, seq: 50, norm: normed.then_some(Scale::new(1e-6)) };
+    let rope = Rope { heads: 6, head_dim: d, seq: 50, per_batch: false, norm: normed.then_some(Scale::new(1e-6)) };
     let epilogue = Epilogue { rope: Some(rope), ..Epilogue::DEFAULT };
     let spec = GemmSpec { epilogue, ..gemm_spec(m, n, k) };
     let ranked: Vec<GemmCfg> = planner.gemm_ranked(1, m, n, k, &epilogue).to_vec();
@@ -529,7 +529,15 @@ fn gemm_tail_probe() {
         plans.extend(whole.map(|(price, plan)| (format!("split-K x{}", plan.split), Some(plan), price)));
         plans.extend(tailed.map(|(price, plan)| (format!("tail split x{}", plan.split), Some(plan), price)));
         let spec = assumed(
-            GemmSpec { m, n, k, batch: Batch::Static(1), epilogue: Epilogue::DEFAULT, windows: Default::default() },
+            GemmSpec {
+                m,
+                n,
+                k,
+                batch: Batch::Static(1),
+                live_m: None,
+                epilogue: Epilogue::DEFAULT,
+                windows: Default::default(),
+            },
             cfg,
         );
         let lowering = cfg.lowering(&planner.device);

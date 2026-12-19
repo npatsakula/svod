@@ -494,7 +494,15 @@ fn gemm_nt_cfg(tile: [usize; 3], stages: usize) -> GemmCfg {
 
 /// A single `m×n×k` GEMM with no epilogue.
 pub(super) fn gemm_spec(m: usize, n: usize, k: usize) -> GemmSpec {
-    GemmSpec { m, n, k, batch: Batch::Static(1), epilogue: Epilogue::DEFAULT, windows: Default::default() }
+    GemmSpec {
+        m,
+        n,
+        k,
+        batch: Batch::Static(1),
+        live_m: None,
+        epilogue: Epilogue::DEFAULT,
+        windows: Default::default(),
+    }
 }
 
 /// The next value of a 64-bit LCG stepping `seed`, uniform in `[-1, 1)`.

@@ -56,7 +56,7 @@ use crate::ops::config::{Family, Planner, Rejected};
 /// ```compile_fail,E0308
 /// # use svod_tk::build::BF16;
 /// # use svod_tk::kernels::{Batch, gemm::{Epilogue, GemmSpec, gemm}};
-/// let spec = GemmSpec { m: 40, n: 40, k: 72, batch: Batch::Static(1), epilogue: Epilogue::DEFAULT, windows: Default::default() };
+/// let spec = GemmSpec { m: 40, n: 40, k: 72, batch: Batch::Static(1), live_m: None, epilogue: Epilogue::DEFAULT, windows: Default::default() };
 /// gemm::<BF16>(&spec);
 /// ```
 ///
@@ -267,6 +267,21 @@ fn batch_offset<'k>(batch: &Option<Sc<'k>>, stride: usize) -> Sc<'k> {
 /// A row/column bound only where the tile grid overhangs `len`.
 fn bound<'k>(len: usize, tile: usize) -> Option<Sc<'k>> {
     (!len.is_multiple_of(tile)).then(|| Sc::from(len))
+}
+
+/// The blocks of `per` rows a launch of `cap` rows takes, `live` of them where
+/// they vary: one at least, as a launch has no empty grid (its rows bound off).
+pub(crate) fn launched<'k>(live: &Option<Sc<'k>>, cap: usize, per: usize) -> Sc<'k> {
+    match live {
+        Some(rows) => ((rows.clone() + (per - 1)) / per).max(1),
+        None => Sc::from(cap.div_ceil(per)),
+    }
+}
+
+/// A row/column bound: always `Some(live)` when dynamic, else only where the
+/// tile grid overhangs `cap`.
+pub(crate) fn live_bound<'k>(live: &Option<Sc<'k>>, cap: usize, tile: usize) -> Option<Sc<'k>> {
+    live.clone().or_else(|| bound(cap, tile))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

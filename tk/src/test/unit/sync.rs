@@ -403,7 +403,7 @@ fn nearest_spec(d: usize, floors: Floors, k: usize) -> NearestSpec {
 #[test_case(attention::<BF16>(&assumed(
     AttnSpec {
         batch: Batch::var("b", 1, 2),
-        t: 4, tk: 200, heads: 4, kv_heads: 2, d: 64,
+        t: 4, tk: 200, live_t: None, live_tk: None, heads: 4, kv_heads: 2, d: 64,
         mask: AttnMask { causal: true, key_lens: true, key_mask: true, ..AttnMask::default() },
         cache: Some(CacheLayout { rows: 3, heads_total: 6, row_map: true, appended: 4, app_lens: true }),
         packed: false,

@@ -262,7 +262,7 @@ pub fn k_nearest_reranked(
     super::ran(RERANK, "nearest", (dtype, cfg));
     let index = if coarse == 1 { index.try_unsqueeze(1).context(graph_err())? } else { index };
     let index = index.contiguous();
-    let x_var = extent(&xs).and_then(|(_, v)| v);
+    let x_var = xs.first().cloned().filter(|d| !d.is_const());
     live_k(rescored(&planner, (&xf, &cf, &index), top, opts, &k_var, &x_var)?)
 }
 
@@ -277,13 +277,14 @@ fn searched(
     coarse: usize,
     opts: Nearest,
 ) -> Option<(NearestCfg, Option<u64>, f64)> {
-    let ((x_ext, x_var), c_ext) = (extent(xs).unzip(), extent(cs).map(|(e, _)| e));
+    let (x_ext, c_ext) = (extent(xs), extent(cs));
+    let x_var = xs.first().cloned().filter(|d| !d.is_const());
     let (metric, floors, groups) = (opts.metric, opts.floors(), opts.groups.is_some());
     let dtypes = [DType::Scalar(dtype), DType::Scalar(dtype)];
     let plan = shape::nearest(Some(planner), &dtypes, x_ext.as_ref(), c_ext.as_ref(), metric, floors, groups, coarse);
     let cfgs = super::kernel(OP, plan)?;
     let ([n, d], m) = (x_ext?.dims[..].try_into().ok()?, c_ext?.dims[0]);
-    let live = Live { rows: live_rows(&x_var.flatten()), k: None };
+    let live = Live { rows: live_rows(&x_var), k: None };
     let d = planner.nearest_depth(d, dtype)?;
     let spec = NearestSpec { n, m, d, dtype, metric, floors, groups, k: coarse, live };
     let (spec, ns) = timed(TuneStore::global(), planner, DType::Scalar(dtype), &cfgs, spec);
@@ -522,8 +523,8 @@ fn launched(
         Ok((cut(score).context(GraphSnafu { op: OP })?, cut(index).context(GraphSnafu { op: OP })?))
     };
 
-    let ((x_ext, x_var), c_ext) = (extent(&xs).unzip(), extent(&cs).map(|(e, _)| e));
-    let x_var = x_var.flatten();
+    let (x_ext, c_ext) = (extent(&xs), extent(&cs));
+    let x_var = xs.first().cloned().filter(|d| !d.is_const());
     let planner = super::planner(&x.device());
     let (metric, floors, groups) = (opts.metric, opts.floors(), opts.groups.is_some());
     let dtypes = [x.dtype(), c.dtype()];

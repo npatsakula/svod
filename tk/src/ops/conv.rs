@@ -125,7 +125,7 @@ pub fn conv2d(x: &Tensor, w: &Tensor, opts: Conv) -> Result<Tensor> {
         return super::linear(x, &w2, lin);
     }
 
-    let (ext, var) = extent(&xs).unzip();
+    let ext = extent(&xs);
     let planner = super::planner(&x.device());
     let dtypes: Vec<DType> = [Some(x), Some(w), opts.bias].into_iter().flatten().map(Tensor::dtype).collect();
     let residual_dtype = opts.residual.map(Tensor::dtype);
@@ -155,7 +155,8 @@ pub fn conv2d(x: &Tensor, w: &Tensor, opts: Conv) -> Result<Tensor> {
         }
     }
     let Some(cfgs) = super::kernel(OP, plan) else { return graph(x, w, opts).context(GraphSnafu { op: OP }) };
-    let (ext, var, planner) = (ext.expect("planned"), var.flatten(), planner.expect("planned"));
+    let (ext, planner) = (ext.expect("planned"), planner.expect("planned"));
+    let var = xs.first().cloned().filter(|d| !d.is_const());
     let images = ext.dims[0];
     let ((x, xw), residual) = (bound(x), opts.residual.map(bound));
     let (residual, rw) = (residual.as_ref().map(|(r, _)| r), residual.as_ref().and_then(|(_, w)| *w));
@@ -225,7 +226,7 @@ pub fn tuned<'t>(
         g.dilation[1],
     ];
     let bound = matches!(spec.batch, Batch::Var(_));
-    let (batches, m) = shape::conv_grid(&shape::Extent { dims: vec![images], var: bound }, &g);
+    let (batches, m) = shape::conv_grid(&shape::Extent { dims: vec![images], vars: vec![bound] }, &g);
     let expand = |admitted: &[ConvCfg]| {
         let mut list = planner.conv_splits(batches, m, &g, admitted);
         // Grid z is the batch's when it is bound.

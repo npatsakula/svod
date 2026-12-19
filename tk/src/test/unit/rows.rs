@@ -24,7 +24,17 @@ fn gemm_nt_epilogue(m: usize, n: usize, k: usize, cfg: GemmCfg, epilogue: Epilog
 }
 
 fn norm_rows(norm_: Norm, rows: usize, d: usize, br: usize, eps: f64, residual: bool, bias: bool) -> Program {
-    let spec = NormSpec { norm: norm_, rows, d, batch: Batch::Static(1), eps, residual, bias, cfg: NormCfg { br } };
+    let spec = NormSpec {
+        norm: norm_,
+        rows,
+        d,
+        batch: Batch::Static(1),
+        live_rows: None,
+        eps,
+        residual,
+        bias,
+        cfg: NormCfg { br },
+    };
     norm::<BF16>(&spec)
 }
 
@@ -266,4 +276,222 @@ fn a_lane_norms_one_row_whatever_the_block() {
     let four = shuffles(4);
     assert!(four > 0);
     assert_eq!([shuffles(8), shuffles(16)], [four, four]);
+}
+
+/// GEMM and norm kernels with a live non-leading row variable (`live_m` /
+/// `live_rows`), both under a static multi-batch and a `Batch::Var`, match the
+/// static per-batch reference and never write past `live_m` / `live_rows` or
+/// `live_b`, and lower cleanly across CUDA and AMD targets.
+#[test]
+fn live_sequence_rows_match_reference_in_gemm_and_norm() {
+    use crate::ir::Var;
+    use crate::kernels::gemm::Rope;
+
+    let (b_cap, b_live, m_cap, m_live, n, k) = (3usize, 2usize, 64usize, 20usize, 128usize, 64usize);
+    let l_var = Var { name: "l".into(), min: 1, max: m_cap as i64 };
+    let cfg = gemm_cfg([32, 64, 32], 2, [2, 1], false);
+    assert!(cfg.turns(64));
+
+    for (batch, live_b, vars) in [
+        (Batch::Static(b_cap), b_cap, vec![("l", m_live as i64)]),
+        (Batch::var("b", 1, b_cap as i64), b_live, vec![("b", b_live as i64), ("l", m_live as i64)]),
+    ] {
+        let rope = Rope { heads: 1, head_dim: 64, seq: m_cap, per_batch: false, norm: None };
+        let epilogue = Epilogue { rope: Some(rope), ..Epilogue::DEFAULT };
+        let spec = assumed(
+            GemmSpec {
+                m: m_cap,
+                n,
+                k,
+                batch: batch.clone(),
+                live_m: Some(l_var.clone()),
+                epilogue,
+                windows: Default::default(),
+            },
+            cfg,
+        );
+        let prog = gemm::<BF16>(&spec);
+        for target in [
+            sm86(),
+            crate::sweep::hopper(),
+            crate::sweep::amd(svod_dtype::AmdArch::Gfx942, 304),
+            crate::sweep::amd(svod_dtype::AmdArch::Gfx1201, 64),
+        ] {
+            if cfg.fits(&target) {
+                let _ = super::targets::render(prog.clone(), &cfg.lowering(&declared(target)));
+            }
+        }
+        let mut seed = 17u64;
+        let a = bf16s(b_cap * m_cap * k, &mut seed, |x| x);
+        let b = bf16s(n * k, &mut seed, |x| 0.5 * x);
+        let cos = bf16s(m_cap * 32, &mut seed, |x| x.cos());
+        let sin = bf16s(m_cap * 32, &mut seed, |x| x.sin());
+        let c = vec![0.0; b_cap * m_cap * n];
+        let got = run(&prog, vec![a.clone(), b.clone(), cos.clone(), sin.clone(), c], &vars).unwrap().pop().unwrap();
+
+        let ref_epilogue = Epilogue { rope: Some(Rope { seq: m_live, ..rope }), ..Epilogue::DEFAULT };
+        let ref_spec = assumed(
+            GemmSpec {
+                m: m_live,
+                n,
+                k,
+                batch: Batch::Static(1),
+                live_m: None,
+                epilogue: ref_epilogue,
+                windows: Default::default(),
+            },
+            cfg,
+        );
+        let ref_prog = gemm::<BF16>(&ref_spec);
+        for bb in 0..live_b {
+            let a_row = a[bb * m_cap * k..bb * m_cap * k + m_live * k].to_vec();
+            let want = run(
+                &ref_prog,
+                vec![a_row, b.clone(), cos[..m_live * 32].to_vec(), sin[..m_live * 32].to_vec(), vec![0.0; m_live * n]],
+                &[],
+            )
+            .unwrap()
+            .pop()
+            .unwrap();
+            let got_slice = &got[bb * m_cap * n..bb * m_cap * n + m_live * n];
+            assert_rel_close("gemm live_m", got_slice, &want, 1e-2);
+            assert!(got[bb * m_cap * n + m_live * n..(bb + 1) * m_cap * n].iter().all(|&x| x == 0.0));
+        }
+        assert!(got[live_b * m_cap * n..].iter().all(|&x| x == 0.0));
+    }
+
+    let d = 256usize;
+    let norm_spec = NormSpec {
+        norm: Norm::Layer,
+        rows: m_cap,
+        d,
+        batch: Batch::var("b", 1, b_cap as i64),
+        live_rows: Some(l_var),
+        eps: 1e-5,
+        residual: true,
+        bias: true,
+        cfg: NormCfg { br: 4 },
+    };
+    let nprog = norm::<BF16>(&norm_spec);
+    for target in [
+        sm86(),
+        crate::sweep::hopper(),
+        crate::sweep::amd(svod_dtype::AmdArch::Gfx942, 304),
+        crate::sweep::amd(svod_dtype::AmdArch::Gfx1201, 64),
+    ] {
+        let _ = super::targets::render(nprog.clone(), &Lowering::new(&declared(target)));
+    }
+    let mut seed = 23u64;
+    let x = bf16s(b_cap * m_cap * d, &mut seed, |v| 2.0 * v);
+    let res = bf16s(b_cap * m_cap * d, &mut seed, |v| v);
+    let w = bf16s(d, &mut seed, |v| 0.5 + v);
+    let bias = bf16s(d, &mut seed, |v| v);
+    let out = vec![0.0; b_cap * m_cap * d];
+    let sum = vec![0.0; b_cap * m_cap * d];
+    let got =
+        run(&nprog, vec![x.clone(), res.clone(), w.clone(), bias.clone(), out, sum], &[("b", 2), ("l", 20)]).unwrap();
+    for bb in 0..2 {
+        let x_b = x[bb * m_cap * d..bb * m_cap * d + m_live * d].to_vec();
+        let r_b = res[bb * m_cap * d..bb * m_cap * d + m_live * d].to_vec();
+        let (want_out, want_sum) =
+            norm_reference(Norm::Layer, m_live, d, 1e-5, true, true, &[x_b, r_b, w.clone(), bias.clone()]);
+        assert_rel_close("norm live_rows out", &got[4][bb * m_cap * d..bb * m_cap * d + m_live * d], &want_out, 1e-2);
+        assert_rel_close("norm live_rows sum", &got[5][bb * m_cap * d..bb * m_cap * d + m_live * d], &want_sum, 0.0);
+        assert!(got[4][bb * m_cap * d + m_live * d..(bb + 1) * m_cap * d].iter().all(|&v| v == 0.0));
+    }
+    assert!(got[4][2 * m_cap * d..].iter().all(|&v| v == 0.0));
+}
+
+#[test]
+fn per_batch_rope_live_rows_match_reference_in_gemm() {
+    use crate::kernels::gemm::Rope;
+
+    let plain = Rope { heads: 1, head_dim: 64, seq: 64, per_batch: false, norm: None };
+    assert_eq!(format!("{plain:?}"), "Rope { heads: 1, head_dim: 64, seq: 64 }");
+    let pb = Rope { per_batch: true, ..plain };
+    assert_eq!(format!("{pb:?}"), "Rope { heads: 1, head_dim: 64, seq: 64, per_batch: true }");
+
+    let (b_cap, b_live, m_cap, m_live, n, k, head_dim, heads) =
+        (3usize, 2usize, 64usize, 20usize, 128usize, 64usize, 64usize, 1usize);
+    let half = head_dim / 2;
+    let l_var = Var { name: "l".into(), min: 1, max: m_cap as i64 };
+    let cfg = gemm_cfg([32, 64, 32], 2, [2, 1], false);
+    assert!(cfg.turns(head_dim));
+
+    for norm in [None, Some(Scale::new(1e-6))] {
+        for (batch, live_b, vars) in [
+            (Batch::Static(b_cap), b_cap, vec![("l", m_live as i64)]),
+            (Batch::var("b", 1, b_cap as i64), b_live, vec![("b", b_live as i64), ("l", m_live as i64)]),
+        ] {
+            let rope = Rope { heads, head_dim, seq: m_cap, per_batch: true, norm };
+            let epilogue = Epilogue { rope: Some(rope), ..Epilogue::DEFAULT };
+            let spec = assumed(
+                GemmSpec {
+                    m: m_cap,
+                    n,
+                    k,
+                    batch: batch.clone(),
+                    live_m: Some(l_var.clone()),
+                    epilogue,
+                    windows: Default::default(),
+                },
+                cfg,
+            );
+            let prog = gemm::<BF16>(&spec);
+            for target in [
+                sm86(),
+                crate::sweep::hopper(),
+                crate::sweep::amd(svod_dtype::AmdArch::Gfx942, 304),
+                crate::sweep::amd(svod_dtype::AmdArch::Gfx1201, 64),
+            ] {
+                if cfg.fits(&target) {
+                    let _ = super::targets::render(prog.clone(), &cfg.lowering(&declared(target)));
+                }
+            }
+            let mut seed = if norm.is_some() { 53u64 } else { 31u64 };
+            let a = bf16s(b_cap * m_cap * k, &mut seed, |x| x);
+            let b = bf16s(n * k, &mut seed, |x| 0.5 * x);
+            let cos = bf16s(b_cap * m_cap * half, &mut seed, |x| x.cos());
+            let sin = bf16s(b_cap * m_cap * half, &mut seed, |x| x.sin());
+            let w = norm.map(|_| bf16s(heads * head_dim, &mut seed, |x| 0.5 + 0.25 * x));
+            let c = vec![0.0; b_cap * m_cap * n];
+            let mut ins = vec![a.clone(), b.clone(), cos.clone(), sin.clone()];
+            if let Some(ref w) = w {
+                ins.push(w.clone());
+            }
+            ins.push(c);
+            let got = run(&prog, ins, &vars).unwrap().pop().unwrap();
+
+            let ref_epilogue =
+                Epilogue { rope: Some(Rope { seq: m_live, per_batch: false, ..rope }), ..Epilogue::DEFAULT };
+            let ref_spec = assumed(
+                GemmSpec {
+                    m: m_live,
+                    n,
+                    k,
+                    batch: Batch::Static(1),
+                    live_m: None,
+                    epilogue: ref_epilogue,
+                    windows: Default::default(),
+                },
+                cfg,
+            );
+            let ref_prog = gemm::<BF16>(&ref_spec);
+            for bb in 0..live_b {
+                let a_row = a[bb * m_cap * k..bb * m_cap * k + m_live * k].to_vec();
+                let c_row = cos[bb * m_cap * half..bb * m_cap * half + m_live * half].to_vec();
+                let s_row = sin[bb * m_cap * half..bb * m_cap * half + m_live * half].to_vec();
+                let mut ref_ins = vec![a_row, b.clone(), c_row, s_row];
+                if let Some(ref w) = w {
+                    ref_ins.push(w.clone());
+                }
+                ref_ins.push(vec![0.0; m_live * n]);
+                let want = run(&ref_prog, ref_ins, &[]).unwrap().pop().unwrap();
+                let got_slice = &got[bb * m_cap * n..bb * m_cap * n + m_live * n];
+                assert_rel_close("gemm per_batch rope live_m", got_slice, &want, 1e-2);
+                assert!(got[bb * m_cap * n + m_live * n..(bb + 1) * m_cap * n].iter().all(|&x| x == 0.0));
+            }
+            assert!(got[live_b * m_cap * n..].iter().all(|&x| x == 0.0));
+        }
+    }
 }

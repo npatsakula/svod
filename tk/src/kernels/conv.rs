@@ -84,7 +84,7 @@ impl Admits for ConvSpec {
 
     fn problem(&self) -> ConvProblem {
         let bound = matches!(self.batch, Batch::Var(_));
-        let (batches, m) = conv_grid(&Extent { dims: vec![self.batch.capacity()], var: bound }, &self.geom);
+        let (batches, m) = conv_grid(&Extent { dims: vec![self.batch.capacity()], vars: vec![bound] }, &self.geom);
         ConvProblem::new(batches, m, &self.geom, &self.epilogue)
     }
 }
@@ -103,7 +103,15 @@ impl ConvSpec {
             Batch::Static(n) => (n * ho * wo, Batch::Static(1)),
             ref var => (ho * wo, var.clone()),
         };
-        GemmSpec { m, n: self.geom.cout, k: self.geom.k(), batch, epilogue: self.epilogue, windows: self.windows }
+        GemmSpec {
+            m,
+            n: self.geom.cout,
+            k: self.geom.k(),
+            batch,
+            live_m: None,
+            epilogue: self.epilogue,
+            windows: self.windows,
+        }
     }
 
     /// The merge of a split convolution.

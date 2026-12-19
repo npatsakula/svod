@@ -9,13 +9,14 @@ use svod_dtype::DType;
 use svod_ir::SInt;
 use svod_tensor::Tensor;
 
-use super::config::{Planner, distinct_configs};
+use super::config::{self, Planner, Tiled, distinct_configs};
 use super::shape::{self, Plan, extent, shape_of};
 use super::{
     Act, DEVICE_TEST, DtypeSnafu, GraphSnafu, LaunchSnafu, Result, ShapeSnafu, Tuner, assigned, batch_of, bound,
-    channels, fmt_shape, kernel_buffer, output, typed, window_into,
+    channels, fmt_shape, kernel_buffer, output_shaped, typed, window_into,
 };
-use crate::kernels::gemm::{Epilogue, GemmCfg, GemmSpec, Rope, Scale, TailSpec, gemm, gemm_tail};
+use crate::ir::Schedule;
+use crate::kernels::gemm::{Epilogue, GemmCfg, GemmSpec, Rope, Scale, Store, TailSpec, gemm, gemm_tail};
 use crate::kernels::{Admits, Admitted, Batch, Windows};
 use crate::launch;
 use crate::lower::Lowering;
@@ -113,7 +114,7 @@ pub fn linear(x: &Tensor, w: &Tensor, opts: Linear) -> Result<Tensor> {
         (None, _) => None,
     };
 
-    let (ext, var) = extent(&xs).unzip();
+    let ext = extent(&xs);
     let planner = super::planner(&x.device());
     let dtypes: Vec<_> =
         [Some(x), Some(w), opts.bias, opts.residual].into_iter().flatten().map(Tensor::dtype).collect();
@@ -132,11 +133,11 @@ pub fn linear(x: &Tensor, w: &Tensor, opts: Linear) -> Result<Tensor> {
         None => Plan::Graph(shape::Fallback::Symbolic),
     };
     let Some(cfgs) = super::kernel(OP, plan) else { return graph(x, w, opts).context(GraphSnafu { op: OP }) };
-    let (ext, var, planner) = (ext.expect("planned"), var.flatten(), planner.expect("planned"));
-    let (lead, k) = (&ext.dims[..ext.dims.len() - 1], ext.dims[ext.dims.len() - 1]);
+    let (ext, planner) = (ext.expect("planned"), planner.expect("planned"));
+    let (batches, m, k, live_axis) = shape::row_partition(&ext).expect("planned");
+    let live_m = live_axis.and_then(|ax| shape::live_var(&xs[ax]));
+    let var = xs.first().cloned().filter(|d| !d.is_const());
     let n = n.as_const().expect("planned");
-    // A bound batch walks grid z; each batch is a GEMM over the rows behind it.
-    let m = lead[usize::from(ext.var)..].iter().product();
     // A turn runs alone after the bias: beside an activation, a residual or
     // a scale the whole linear runs on the graph, which rotates before them.
     // Its tables ride the stream dtype; tiles that hold no whole heads are
@@ -145,34 +146,56 @@ pub fn linear(x: &Tensor, w: &Tensor, opts: Linear) -> Result<Tensor> {
     if opts.rope.is_some() && !(opts.act == Act::None && opts.residual.is_none() && opts.scale.is_none()) {
         return graph(x, w, opts).context(GraphSnafu { op: OP });
     }
-    // Tables by token hold a row per output row: a static batch's alone.
-    let tables = |r: &Rotary| {
-        let by_token = r.cos.dim(0).is_ok_and(|b| b != SInt::Const(1));
-        let stream = [Some(r.cos), Some(r.sin), r.norm.map(|(w, _)| w)];
-        stream.into_iter().flatten().all(|t| t.dtype() == x.dtype()) && !(by_token && ext.var)
-    };
-    let rope = opts.rope.filter(tables).map(|r| {
-        let by_token = r.cos.dim(0).is_ok_and(|b| b != SInt::Const(1));
-        let seq = if by_token { m } else { ext.dims[ext.dims.len() - 2] };
-        Rope { heads: r.heads, head_dim: r.head_dim, seq, norm: r.norm.map(|(_, eps)| Scale::new(eps as f32)) }
-    });
+    let rope = rope_for_linear(opts.rope, x.dtype(), &ext, batches, m, live_m.is_some());
     let cfgs: Vec<GemmCfg> = match rope {
-        Some(rope) => {
-            let batches = if ext.var { lead[0] } else { 1 };
-            planner.gemm_ranked(batches, m, n, k, &Epilogue { rope: Some(rope), ..epilogue }).to_vec()
-        }
+        Some(rope) => planner.gemm_ranked(batches, m, n, k, &Epilogue { rope: Some(rope), ..epilogue }).to_vec(),
         None => cfgs.to_vec(),
     };
-    // A tail split runs a single static batch: a bound one of a single row
-    // walks each tile whole.
-    let cfgs = match ext.var {
-        true => distinct_configs(&cfgs.iter().map(|c| GemmCfg { tail: None, ..*c }).collect::<Vec<_>>()),
-        false => cfgs,
+    let epilogue = Epilogue { rope, ..epilogue };
+    // A tail split runs a single static batch and static row count; a live row
+    // bound also refuses TMA bulk fills/stores (`NotBulk::VariableBound`). When
+    // `live_m` is present, append top distinct short-sequence candidates behind
+    // the leading full-capacity ones so `SVOD_TK_TUNE=0` walks full-capacity
+    // order while tuning can still weigh balanced tiles within `SHORTLIST`.
+    let cfgs = if ext.leading_var() || live_m.is_some() {
+        let sanitize = |c: &GemmCfg| {
+            (live_m.is_none() || (!matches!(c.schedule, Schedule::Bulk { .. }) && c.store != Store::Bulk))
+                .then_some(GemmCfg { tail: None, ..*c })
+        };
+        let full_cfgs: Vec<GemmCfg> = cfgs.iter().filter_map(sanitize).collect();
+        let short_cfgs: Vec<GemmCfg> = if live_m.is_some() {
+            let full_spec = GemmSpec {
+                m,
+                n,
+                k,
+                batch: batch_of(&var, batches),
+                live_m: live_m.clone(),
+                epilogue,
+                windows: Windows::default(),
+            };
+            if let Some(short_spec) = short_live_spec(&full_spec) {
+                let full_problem = full_spec.problem();
+                let short_b = short_spec.batch.capacity();
+                planner
+                    .gemm_ranked(short_b, short_spec.m, n, k, &short_spec.epilogue)
+                    .iter()
+                    .filter_map(sanitize)
+                    .filter(|c| full_problem.admit(&planner, c).is_ok())
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        merge_live_cfgs(&full_cfgs, &short_cfgs)
+    } else {
+        cfgs
     };
     if let Some(r) = opts.rope.filter(|_| rope.is_none() || cfgs.is_empty()) {
         // `rope` is `None` when its tables were refused (`tables` above), `cfgs` empty when no tile carries the turn.
         let why = if rope.is_none() {
-            "tables off the stream dtype, or by token under a bound batch"
+            "tables off the stream dtype, or by token with incompatible shape or bound"
         } else {
             "no tile turns"
         };
@@ -184,16 +207,16 @@ pub fn linear(x: &Tensor, w: &Tensor, opts: Linear) -> Result<Tensor> {
             None => Ok(y),
         };
     }
-    let epilogue = Epilogue { rope, ..epilogue };
-    let batch = batch_of(&var, 1);
+    let batch = batch_of(&var, batches);
     let ((x, xw), residual) = (bound(x), opts.residual.map(bound));
     let (residual, rw) = (residual.as_ref().map(|(r, _)| r), residual.as_ref().and_then(|(_, w)| *w));
     let windows = Windows { a: xw, residual: rw, c: cw };
-    let spec = tuned(TuneStore::global(), &planner, x.dtype(), &cfgs, GemmSpec { m, n, k, batch, epilogue, windows });
+    let spec =
+        tuned(TuneStore::global(), &planner, x.dtype(), &cfgs, GemmSpec { m, n, k, batch, live_m, epilogue, windows });
     super::ran(OP, "gemm", spec.cfg());
     let y = match opts.into {
         Some((into, _)) => into.clone(),
-        None => output(&[lead, &[n]].concat(), &var, x.dtype()).context(GraphSnafu { op: OP })?,
+        None => output_shaped(&out, x.dtype()).context(GraphSnafu { op: OP })?,
     };
     // The tables bind only where the kernel turns: `epilogue.rope` is the
     // kernel's own word for it (`opts.rope` may have fallen back to the
@@ -211,6 +234,41 @@ pub fn linear(x: &Tensor, w: &Tensor, opts: Linear) -> Result<Tensor> {
             launched(prog, &lowering, &ins, [xc, None, None, rc, None, None, None, yc])
         }
     }
+}
+
+/// Tables by token hold a row per output row: flat `[B·L, Dh/2]` when batch
+/// and length are static, or `[batches, seq, Dh/2]` with `per_batch` when
+/// either axis is live and `m == seq`.
+pub(crate) fn rope_for_linear(
+    rope: Option<Rotary<'_>>,
+    dtype: DType,
+    ext: &shape::Extent,
+    batches: usize,
+    m: usize,
+    has_live_m: bool,
+) -> Option<Rope> {
+    let r = rope?;
+    let by_token = r.cos.dim(0).is_ok_and(|b| b != SInt::Const(1));
+    let per_batch = by_token && (batches > 1 || ext.leading_var());
+    let stream = [Some(r.cos), Some(r.sin), r.norm.map(|(w, _)| w)];
+    let layout_ok = if per_batch {
+        m == ext.dims[ext.dims.len() - 2]
+            && r.cos.dim(0).ok().and_then(|d| d.vmax()) == Some(batches)
+            && r.cos.dim(1).ok().and_then(|d| d.vmax()) == Some(m)
+    } else {
+        !(by_token && has_live_m)
+    };
+    if !stream.into_iter().flatten().all(|t| t.dtype() == dtype) || !layout_ok {
+        return None;
+    }
+    let seq = if by_token && !per_batch { m } else { ext.dims[ext.dims.len() - 2] };
+    Some(Rope {
+        heads: r.heads,
+        head_dim: r.head_dim,
+        seq,
+        per_batch,
+        norm: r.norm.map(|(_, eps)| Scale::new(eps as f32)),
+    })
 }
 
 /// The channels of their buffers a GEMM's windowed operands touch.
@@ -276,9 +334,91 @@ pub fn programs(spec: &Admitted<GemmSpec>, dtype: &DType, planner: &Planner) -> 
 /// The tail split `spec`'s config runs, as the planner plans it for the shape.
 fn tail<'t>(spec: &Admitted<'t, GemmSpec>, planner: &Planner) -> Option<TailSpec<'t>> {
     let cfg = spec.cfg();
-    cfg.tail.filter(|_| spec.batch == Batch::Static(1))?;
+    cfg.tail.filter(|_| spec.batch == Batch::Static(1) && spec.live_m.is_none())?;
     let plan = spec.problem().tail_plan(planner, &cfg).expect("an admitted tail split runs its problem");
     Some(TailSpec { gemm: spec.clone(), plan })
+}
+
+/// Keeps the top `config::FIRST` distinct full-capacity tile representatives
+/// first (so `SVOD_TK_TUNE=0` walks full-capacity order cleanly), places up to
+/// `config::FIRST` distinct short-capacity tile representatives right behind
+/// them so they remain reachable within `SHORTLIST`, then appends the remaining
+/// full-capacity and short-capacity configs.
+pub(crate) fn merge_live_cfgs(full: &[GemmCfg], short: &[GemmCfg]) -> Vec<GemmCfg> {
+    if short.is_empty() {
+        return distinct_configs(full);
+    }
+    let mut head_tiles = Vec::new();
+    let mut split = full.len();
+    for (i, c) in full.iter().enumerate() {
+        if c.represents() {
+            let tile = c.tile();
+            if !head_tiles.contains(&tile) {
+                if head_tiles.len() == config::FIRST {
+                    split = i;
+                    break;
+                }
+                head_tiles.push(tile);
+            }
+        }
+    }
+    let mut short_tiles = Vec::new();
+    let mut short_head = Vec::new();
+    let mut short_tail = Vec::new();
+    for c in short {
+        let tile = c.tile();
+        if c.represents()
+            && !head_tiles.contains(&tile)
+            && !short_tiles.contains(&tile)
+            && short_tiles.len() < config::FIRST
+        {
+            short_tiles.push(tile);
+            short_head.push(*c);
+        } else {
+            short_tail.push(*c);
+        }
+    }
+    let mut out = Vec::with_capacity(full.len() + short.len());
+    out.extend_from_slice(&full[..split]);
+    out.extend(short_head);
+    out.extend_from_slice(&full[split..]);
+    out.extend(short_tail);
+    distinct_configs(&out)
+}
+
+/// For a `live_m` GEMM with a paired shorter-sequence spec, restricts `ranked`
+/// to configs admitted by both the full problem and the short problem (falling
+/// back to no pairing only if that intersection is empty).
+pub(crate) fn live_ranked(planner: &Planner, spec: &GemmSpec, ranked: &[GemmCfg]) -> (Option<GemmSpec>, Vec<GemmCfg>) {
+    let Some(short) = short_live_spec(spec) else {
+        return (None, ranked.to_vec());
+    };
+    let full_problem = spec.problem();
+    let short_problem = short.problem();
+    let both: Vec<GemmCfg> = ranked
+        .iter()
+        .copied()
+        .filter(|c| full_problem.admit(planner, c).is_ok() && short_problem.admit(planner, c).is_ok())
+        .collect();
+    if both.is_empty() { (None, ranked.to_vec()) } else { (Some(short), both) }
+}
+
+/// A representative shorter-sequence static spec paired with a `live_m` GEMM
+/// during tuning, mirroring `attention::timed_keys`: tiles that tie at full
+/// capacity are separated by their efficiency on short live sequences.
+pub(crate) fn short_live_spec(spec: &GemmSpec) -> Option<GemmSpec> {
+    spec.live_m.as_ref()?;
+    let short_m = (spec.m / 4).clamp(64, 128).min(spec.m);
+    if short_m >= spec.m {
+        return None;
+    }
+    let short_batch = match &spec.batch {
+        Batch::Var(v) => Batch::Static((v.max as usize / 2).max(1)),
+        other => other.clone(),
+    };
+    let short_epilogue =
+        Epilogue { rope: spec.epilogue.rope.map(|r| Rope { seq: r.seq.min(short_m), ..r }), ..spec.epilogue };
+    Some(GemmSpec { m: short_m, batch: short_batch, live_m: None, epilogue: short_epilogue, ..spec.clone() })
 }
 
 /// `spec` under the config [`linear`] launches for its shape and epilogue:
@@ -291,8 +431,12 @@ pub fn tuned<'t>(
     ranked: &[GemmCfg],
     spec: GemmSpec,
 ) -> Admitted<'t, GemmSpec> {
-    let salt = (&spec.batch, spec.epilogue);
-    tune(store, planner, dtype, ranked, (OP, salt), spec.clone())
+    match &spec.live_m {
+        Some(live_m) => {
+            tune(store, planner, dtype, ranked, (OP, ("live_m_q4", &spec.batch, spec.epilogue, live_m)), spec.clone())
+        }
+        None => tune(store, planner, dtype, ranked, (OP, (&spec.batch, spec.epilogue)), spec.clone()),
+    }
 }
 
 /// [`tuned`] as the device tests and GEMM probes tune: under the kernel's
@@ -317,10 +461,24 @@ fn tune<'t>(
 ) -> Admitted<'t, GemmSpec> {
     let shape = [spec.batch.capacity(), spec.m, spec.n, spec.k];
     let problem = spec.problem();
-    let build = |cfg: GemmCfg| programs(&spec.clone().admit_ranked(planner, cfg), &dtype, planner);
+    let (short, ranked) = live_ranked(planner, &spec, ranked);
+    let short_problem = short.as_ref().map(GemmSpec::problem);
+    let build = |cfg: GemmCfg| {
+        let mut out = programs(&spec.clone().admit_ranked(planner, cfg), &dtype, planner);
+        if let Some(short) = &short {
+            out.extend(programs(&short.clone().admit_ranked(planner, cfg), &dtype, planner));
+        }
+        out
+    };
     let cfg = Tuner::new(store, &planner.device, dtype.clone(), &shape, salt, build)
-        .floored(|cfg| planner.floor_of(&problem, cfg))
-        .tuned(op, ranked, <[_]>::to_vec);
+        .floored(|cfg| {
+            let floor = planner.floor_of(&problem, cfg);
+            match short_problem.as_ref() {
+                Some(sp) => floor.zip(planner.floor_of(sp, cfg)).map(|(a, b)| a + b),
+                None => floor,
+            }
+        })
+        .tuned(op, &ranked, <[_]>::to_vec);
     spec.admit_ranked(planner, cfg)
 }
 

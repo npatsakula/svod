@@ -11,9 +11,9 @@ use super::shape::Fallback;
 use super::shape::{self, extent, shape_of};
 use super::{
     DtypeSnafu, GraphSnafu, HeadsSnafu, LaunchSnafu, Result, ShapeSnafu, Tuner, batch_of, fmt_shape, kernel_buffer,
-    output, typed,
+    output_shaped, typed,
 };
-use crate::ir::Var;
+use crate::ir::{Schedule, Var};
 use crate::kernels;
 pub use crate::kernels::attention::Chunk;
 use crate::kernels::attention::{
@@ -197,24 +197,35 @@ fn attend(q: &Tensor, k: &Tensor, v: &Tensor, packed: Option<&Tensor>, opts: Att
         None => None,
     };
 
-    let (q_ext, var) = extent(&qs).unzip();
-    let k_ext = extent(&ks).map(|(e, _)| e);
+    let (q_ext, k_ext) = (extent(&qs), extent(&ks));
     let planner = super::planner(&q.device());
     let dtypes: Vec<DType> = [q, k, v].into_iter().chain(opts.bias).map(Tensor::dtype).collect();
     // A chunk mask skips about as many key blocks as a causal one.
     let causal = opts.causal || opts.chunk.is_some();
     let biased = bias_rows.is_some();
-    let plan = shape::attention(planner.as_deref(), &dtypes, q_ext.as_ref(), k_ext.as_ref(), causal, biased);
+    let plan = if appended > 0 && ks[1].as_const().is_none() {
+        shape::Plan::Graph(Fallback::Symbolic)
+    } else {
+        shape::attention(planner.as_deref(), &dtypes, q_ext.as_ref(), k_ext.as_ref(), causal, biased)
+    };
     let Some(cfgs) = super::kernel(OP, plan) else { return graph(q, k, v, opts).context(GraphSnafu { op: OP }) };
-    let cfgs: Vec<FaCfg> = cfgs.iter().copied().filter(|c| c.holds_appended(appended)).collect();
+    let live_t = shape::live_var(&qs[1]);
+    let live_tk = shape::live_var(&ks[1]);
+    let live_any = live_t.is_some() || live_tk.is_some();
+    let cfgs: Vec<FaCfg> = cfgs
+        .iter()
+        .copied()
+        .filter(|c| c.holds_appended(appended) && (!live_any || !matches!(c.schedule, Schedule::Bulk { .. })))
+        .collect();
     if cfgs.is_empty() {
         tracing::debug!(target: super::PLAN, op = OP, appended, "graph: no config holds the appended rows");
         super::ran_graph(OP, Fallback::Config);
         return graph(q, k, v, opts).context(GraphSnafu { op: OP });
     }
-    let (q_ext, k_ext, var) = (q_ext.expect("planned"), k_ext.expect("planned"), var.flatten());
+    let (q_ext, k_ext) = (q_ext.expect("planned"), k_ext.expect("planned"));
     let planner = planner.expect("planned");
     let ([b, t, heads, d], [kv_rows, tk, heads_total, _]) = (dims4(&q_ext.dims), dims4(&k_ext.dims));
+    let var = qs.first().cloned().filter(|d| !d.is_const());
     let batch = batch_of(&var, b);
     let kv_heads = opts.cache.map_or(heads_total, |c| c.kv_heads);
     let cache = opts.cache.map(|c| kernels::attention::CacheLayout {
@@ -228,8 +239,20 @@ fn attend(q: &Tensor, k: &Tensor, v: &Tensor, packed: Option<&Tensor>, opts: Att
     // `lens`, `bools` and `segs` are set below; the tuner reads the key lengths' presence.
     let mask = AttnMask { key_lens: lens.is_some(), bias: bias_rows, ..edges };
     let scale = opts.scale.unwrap_or(1.0 / (d as f32).sqrt());
-    let spec =
-        AttnSpec { batch: batch.clone(), t, tk, heads, kv_heads, d, mask, cache, packed: packed.is_some(), scale };
+    let spec = AttnSpec {
+        batch: batch.clone(),
+        t,
+        tk,
+        live_t: live_t.clone(),
+        live_tk,
+        heads,
+        kv_heads,
+        d,
+        mask,
+        cache,
+        packed: packed.is_some(),
+        scale,
+    };
     let spec = tuned(TuneStore::global(), &planner, q.dtype(), &cfgs, spec, opts.splits);
     let cfg = spec.cfg();
     super::ran(OP, "flash_attention", cfg);
@@ -278,7 +301,7 @@ fn attend(q: &Tensor, k: &Tensor, v: &Tensor, packed: Option<&Tensor>, opts: Att
         bias.as_ref(),
     ];
     if cfg.splits == 1 {
-        let o = output(&q_ext.dims, &var, q.dtype()).context(GraphSnafu { op: OP })?;
+        let o = output_shaped(&qs, q.dtype()).context(GraphSnafu { op: OP })?;
         let ins: Vec<&Tensor> = operands.into_iter().chain([&o]).chain(extras.into_iter().flatten()).collect();
         return launch::graph_launch(typed!(q.dtype(), fa, &spec), &lowering, &ins).context(LaunchSnafu { op: OP });
     }
@@ -295,8 +318,8 @@ fn attend(q: &Tensor, k: &Tensor, v: &Tensor, packed: Option<&Tensor>, opts: Att
         operands.into_iter().chain([&o_part, &m_part, &l_part]).chain(extras.into_iter().flatten()).collect();
     let parts =
         launch::graph_launch_all(typed!(q.dtype(), fa, &spec), &lowering, &ins).context(LaunchSnafu { op: OP })?;
-    let merge = merge(batch, t, heads, d, cfg.splits);
-    let o = output(&q_ext.dims, &var, q.dtype()).context(GraphSnafu { op: OP })?;
+    let merge = merge(batch, t, live_t, heads, d, cfg.splits);
+    let o = output_shaped(&qs, q.dtype()).context(GraphSnafu { op: OP })?;
     let ins = [&parts[3], &parts[4], &parts[5], &o];
     launch::graph_launch(typed!(q.dtype(), combine, &merge), &Lowering::new(&planner.device), &ins)
         .context(LaunchSnafu { op: OP })
@@ -308,18 +331,25 @@ pub fn programs(spec: &Admitted<AttnSpec>, keys: &[usize], dtype: &DType, planne
     let cfg = spec.cfg();
     let mut programs: Vec<_> = keys
         .iter()
-        .map(|&tk| (typed!(dtype, fa, &spec.map(|spec| AttnSpec { tk, ..spec })), cfg.lowering(&planner.device)))
+        .map(|&tk| {
+            let s = spec.map(|spec| AttnSpec {
+                tk,
+                live_tk: spec.live_tk.map(|v| Var { min: v.min.min(tk as i64), max: tk as i64, ..v }),
+                ..spec
+            });
+            (typed!(dtype, fa, &s), cfg.lowering(&planner.device))
+        })
         .collect();
     if cfg.splits > 1 {
-        let merge = merge(spec.batch.clone(), spec.t, spec.heads, spec.d, cfg.splits);
+        let merge = merge(spec.batch.clone(), spec.t, spec.live_t.clone(), spec.heads, spec.d, cfg.splits);
         programs.push((typed!(dtype, combine, &merge), Lowering::new(&planner.device)));
     }
     programs
 }
 
 /// The merge of `splits` partial results.
-pub(crate) fn merge(batch: Batch, t: usize, heads: usize, d: usize, splits: usize) -> CombineSpec {
-    CombineSpec { batch, t, heads, d, splits, cfg: NormCfg { br: MERGE_ROWS } }
+pub(crate) fn merge(batch: Batch, t: usize, live_t: Option<Var>, heads: usize, d: usize, splits: usize) -> CombineSpec {
+    CombineSpec { batch, t, live_t, heads, d, splits, cfg: NormCfg { br: MERGE_ROWS } }
 }
 
 /// `spec` under the config [`attention`] launches for its shape and masks
@@ -370,7 +400,6 @@ pub fn tuned<'t>(
     let rows = cache.map(|c| c.rows.min(measured.capacity()));
     let mapped = cache.is_some_and(|c| c.row_map) && rows.is_some_and(|r| r < measured.capacity());
     let shape = [measured.capacity(), t, tk, heads, spec.kv_heads, d];
-    let salt = (&measured, measured_mask, cache.map(|c| c.heads_total), rows, mapped, splits);
     let build = |cfg: FaCfg| {
         // Scratch caches hold no appended rows and no garbage: a zero map.
         let plain = cache.map(|c| kernels::attention::CacheLayout {
@@ -391,10 +420,19 @@ pub fn tuned<'t>(
         let below = !spec.packed && (cache.is_some() || lens);
         programs(&spec, &timed_keys(tk, below, &cfg), &dtype, planner)
     };
-    let mut tuner = Tuner::new(store, &planner.device, dtype.clone(), &shape, salt, build)
-        .floored(|cfg| planner.floor_of(&problem, cfg));
     let op = if spec.packed { PACKED } else { OP };
-    let cfg = tune(op, &mut tuner, &split, bias_rows.is_some(), expand);
+    let cfg = if spec.live_t.is_some() || spec.live_tk.is_some() {
+        let salt =
+            (&measured, measured_mask, cache.map(|c| c.heads_total), rows, mapped, splits, &spec.live_t, &spec.live_tk);
+        let mut tuner = Tuner::new(store, &planner.device, dtype.clone(), &shape, salt, build)
+            .floored(|cfg| planner.floor_of(&problem, cfg));
+        tune(op, &mut tuner, &split, bias_rows.is_some(), expand)
+    } else {
+        let salt = (&measured, measured_mask, cache.map(|c| c.heads_total), rows, mapped, splits);
+        let mut tuner = Tuner::new(store, &planner.device, dtype.clone(), &shape, salt, build)
+            .floored(|cfg| planner.floor_of(&problem, cfg));
+        tune(op, &mut tuner, &split, bias_rows.is_some(), expand)
+    };
     tracing::debug!(target: super::PLAN, op, ?shape, pick = ?cfg, "attention tuned");
     spec.admit_ranked(planner, cfg)
 }
@@ -507,19 +545,19 @@ pub(crate) fn graph(q: &Tensor, k: &Tensor, v: &Tensor, opts: Attn) -> svod_tens
         }
     };
     let (k_app, v_app) = opts.cache.and_then(|c| c.appended).unzip();
-    let cached_keys = k.dim_const(1)?;
+    let cached_keys = k_app.is_some().then(|| k.dim_const(1)).transpose()?;
     let (k, v) = (cached(k, k_app)?, cached(v, v_app)?);
-    let tk = k.dim_const(1)?;
+    let tk = k.dim(1)?;
     // Key validity and segment masks are properties of the lengths, shared
     // by every layer: built outside the caller's origin scope so they share.
     let _shared = OriginScope::suspend();
     let valid = match opts.keys {
         KeyMask::Lens(lens) => {
-            let prefix = Tensor::sequence_mask(lens, tk)?;
-            Some(match k_app {
+            let prefix = Tensor::sequence_mask_dynamic(lens, &tk)?;
+            Some(match cached_keys {
                 // The appended keys, after the cache, are seen: all, or the counted ones.
-                Some(_) => {
-                    let offset = Tensor::arange(0, Some(tk as i64), None)?.try_sub(cached_keys as i32)?;
+                Some(cached_keys) => {
+                    let offset = Tensor::position_arange(&tk)?.try_sub(cached_keys as i32)?;
                     let seen = match opts.cache.and_then(|c| c.app_lens) {
                         Some(n) => offset
                             .try_ge(0i32)?
@@ -537,19 +575,27 @@ pub(crate) fn graph(q: &Tensor, k: &Tensor, v: &Tensor, opts: Attn) -> svod_tens
     // Keys before the query's own segment are masked out (`true`).
     let mut hidden = match opts.seg_start {
         Some(start) => {
-            let (b, t) = (start.dim(0)?, start.dim_const(1)?);
-            let keys = Tensor::arange(0, Some(tk as i64), None)?.try_reshape([1isize, 1, 1, tk as isize])?;
-            Some(keys.try_lt(&start.try_reshape([b, SInt::Const(1), SInt::Const(t), SInt::Const(1)])?)?)
+            let (b, t) = (start.dim(0)?, start.dim(1)?);
+            let keys = Tensor::position_arange(&tk)?.try_reshape([
+                SInt::Const(1),
+                SInt::Const(1),
+                SInt::Const(1),
+                tk.clone(),
+            ])?;
+            Some(keys.try_lt(&start.try_reshape([b, SInt::Const(1), t, SInt::Const(1)])?)?)
         }
         None => None,
     };
     // Keys of a chunk past the reach ahead or behind are masked out.
     if let Some(Chunk { size, left, right }) = opts.chunk {
-        let t = q.dim_const(1)?;
-        let chunk_of = |n: usize, shape: [isize; 4]| -> svod_tensor::error::Result<Tensor> {
-            Tensor::arange(0, Some(n as i64), None)?.try_cdiv(size as i32)?.try_reshape(shape)
+        let t = q.dim(1)?;
+        let chunk_of = |n: &SInt, shape: [SInt; 4]| -> svod_tensor::error::Result<Tensor> {
+            Tensor::position_arange(n)?.try_cdiv(size as i32)?.try_reshape(shape)
         };
-        let (cq, ck) = (chunk_of(t, [1, 1, t as isize, 1])?, chunk_of(tk, [1, 1, 1, tk as isize])?);
+        let (cq, ck) = (
+            chunk_of(&t, [SInt::Const(1), SInt::Const(1), t.clone(), SInt::Const(1)])?,
+            chunk_of(&tk, [SInt::Const(1), SInt::Const(1), SInt::Const(1), tk.clone()])?,
+        );
         let mut out = ck.try_gt(&cq.try_add(right as i32)?)?;
         if let Some(left) = left {
             out = out.try_bitor(&ck.try_add(left as i32)?.try_lt(&cq)?)?;
