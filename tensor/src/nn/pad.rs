@@ -172,6 +172,21 @@ impl Tensor {
         padded.try_add(&fill_term)
     }
 
+    pub(crate) fn pad_const_sint(&self, padding: &[(SInt, SInt)], value: ConstValue) -> Result<Tensor> {
+        use snafu::ResultExt;
+        let pad = |t: &Tensor| t.uop().try_pad(padding).map(Tensor::new).context(crate::UOpSnafu);
+        let dtype = self.uop().dtype();
+        let sdtype = dtype.scalar().expect("pad_const_sint requires scalar dtype");
+        if value == ConstValue::zero(sdtype) {
+            return Ok(pad(self)?);
+        }
+        let zero = Tensor::new(UOp::const_(dtype.clone(), ConstValue::zero(sdtype)));
+        let ones = Tensor::new(UOp::const_(dtype.clone(), ConstValue::one(sdtype))).broadcast_to(&self.shape()?)?;
+        let in_bounds = pad(&ones)?.try_ne(&zero)?;
+        let fill = Tensor::new(UOp::const_(dtype, value));
+        pad(self)?.where_(&in_bounds, &fill)
+    }
+
     /// Pad with a typed constant fill.
     ///
     /// [`try_pad_value`](Self::try_pad_value) routes its fill through `f64`,

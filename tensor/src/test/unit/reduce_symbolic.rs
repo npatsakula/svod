@@ -159,12 +159,19 @@ fn a_symbolic_reduced_axis_is_rejected_with_a_clear_error(op: &str) {
 
 #[test_case("cumsum")]
 #[test_case("cumprod")]
-#[test_case("cumsum_exclusive")]
-#[test_case("cumprod_exclusive")]
 #[test_case("cumsum_reverse")]
 #[test_case("cumprod_reverse")]
-fn a_cumulative_op_rejects_a_symbolic_axis(op: &str) {
-    // pad → pool → reduce needs the axis extent as a kernel size.
+fn a_cumulative_op_preserves_a_bounded_symbolic_axis(op: &str) {
+    // Bounded symbolic axis pads to vmax, runs the concrete path, and shrinks back.
+    let shape = cumulative(op, &symbolic(), 0).unwrap().shape().unwrap();
+    assert_eq!(shape.len(), 2, "{op}: {shape:?}");
+    assert!(shape[0].is_symbolic(), "{op}: the symbolic axis must survive, got {shape:?}");
+    assert_eq!(shape[1].as_const(), Some(3), "{op}: {shape:?}");
+}
+
+#[test_case("cumsum_exclusive")]
+#[test_case("cumprod_exclusive")]
+fn an_exclusive_cumulative_op_rejects_a_symbolic_axis(op: &str) {
     let err = cumulative(op, &symbolic(), 0).unwrap_err();
     assert!(matches!(err.kind(), ErrorKind::SymbolicShapeUnsupported { .. }), "{op}: {err:?}");
 }

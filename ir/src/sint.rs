@@ -44,7 +44,7 @@ fn symbolic_contains_max_term(expr: &Arc<UOp>, needle: &Arc<UOp>) -> bool {
 fn const_leaf(uop: &UOp) -> Option<i128> {
     match uop.op() {
         Op::Const(c) => const_to_i128(&c.0),
-        Op::Binary(BinaryOp::Mul, lhs, rhs) => Some(const_leaf(lhs)? * const_leaf(rhs)?),
+        Op::Binary(BinaryOp::Mul, lhs, rhs) => const_leaf(lhs)?.checked_mul(const_leaf(rhs)?),
         _ => None,
     }
 }
@@ -75,6 +75,89 @@ fn affine_difference(a: &Arc<UOp>, b: &Arc<UOp>) -> Option<i128> {
     terms_a.sort_unstable();
     terms_b.sort_unstable();
     (terms_a == terms_b).then_some(c_a - c_b)
+}
+
+fn is_lossless_int_cast(src: &svod_dtype::DType, dst: &svod_dtype::DType) -> bool {
+    let (Some(s), Some(d)) = (src.scalar(), dst.scalar()) else {
+        return false;
+    };
+    if !s.is_int() || !d.is_int() {
+        return false;
+    }
+    if s == d {
+        return true;
+    }
+    match (s, d) {
+        (svod_dtype::ScalarDType::WeakInt, _) | (_, svod_dtype::ScalarDType::WeakInt) => false,
+        (svod_dtype::ScalarDType::Index, _) | (_, svod_dtype::ScalarDType::Index) => false,
+        _ if s.is_signed() && d.is_signed() => s.bytes() < d.bytes(),
+        _ if s.is_unsigned() && d.is_unsigned() => s.bytes() < d.bytes(),
+        _ if s.is_unsigned() && d.is_signed() => s.bytes() < d.bytes(),
+        _ => false,
+    }
+}
+
+fn signed_affine_terms(expr: &Arc<UOp>, sign: i8, varying: &mut SmallVec<[(u64, i8); 4]>) -> Option<i128> {
+    match expr.op() {
+        Op::Binary(BinaryOp::Add, lhs, rhs) => {
+            signed_affine_terms(lhs, sign, varying)?.checked_add(signed_affine_terms(rhs, sign, varying)?)
+        }
+        Op::Binary(BinaryOp::Mul, lhs, rhs) => {
+            if const_leaf(lhs) == Some(-1) {
+                return signed_affine_terms(rhs, sign.checked_neg()?, varying);
+            }
+            if const_leaf(rhs) == Some(-1) {
+                return signed_affine_terms(lhs, sign.checked_neg()?, varying);
+            }
+            match const_leaf(expr) {
+                Some(c) => c.checked_mul(sign as i128),
+                None => {
+                    varying.push((expr.id, sign));
+                    Some(0)
+                }
+            }
+        }
+        Op::Unary(crate::UnaryOp::Neg, inner) => signed_affine_terms(inner, sign.checked_neg()?, varying),
+        Op::Cast(ops::Cast { src, .. }) if is_lossless_int_cast(&src.dtype(), &expr.dtype()) => {
+            signed_affine_terms(src, sign, varying)
+        }
+        _ => match const_leaf(expr) {
+            Some(c) => c.checked_mul(sign as i128),
+            None => {
+                varying.push((expr.id, sign));
+                Some(0)
+            }
+        },
+    }
+}
+
+/// Constant sum when every varying term in `a + b` cancels (e.g. `l + (C - l)`).
+fn affine_sum(a: &Arc<UOp>, b: &Arc<UOp>) -> Option<i128> {
+    let is_compound = |uop: &Arc<UOp>| {
+        matches!(
+            uop.op(),
+            Op::Binary(BinaryOp::Add | BinaryOp::Mul, ..) | Op::Unary(crate::UnaryOp::Neg, ..) | Op::Cast(..)
+        )
+    };
+    if !is_compound(a) && !is_compound(b) {
+        return None;
+    }
+    let mut terms = SmallVec::<[(u64, i8); 4]>::new();
+    let constant = signed_affine_terms(a, 1, &mut terms)?.checked_add(signed_affine_terms(b, 1, &mut terms)?)?;
+    terms.sort_unstable_by_key(|&(id, _)| id);
+    let mut i = 0;
+    while i < terms.len() {
+        let id = terms[i].0;
+        let mut net: i32 = 0;
+        while i < terms.len() && terms[i].0 == id {
+            net = net.checked_add(terms[i].1 as i32)?;
+            i += 1;
+        }
+        if net != 0 {
+            return None;
+        }
+    }
+    Some(constant)
 }
 
 /// Symbolic Integer - either a concrete value or a symbolic UOp expression.
@@ -373,9 +456,73 @@ macro_rules! impl_sint_binop {
     };
 }
 
-impl_sint_binop!(Add, add, +, try_add);
 impl_sint_binop!(Mul, mul, *, try_mul);
 impl_sint_binop!(Div, div, /, try_div);
+
+impl std::ops::Add for &SInt {
+    type Output = SInt;
+    fn add(self, rhs: &SInt) -> SInt {
+        match (self, rhs) {
+            (SInt::Infer, _) | (_, SInt::Infer) => {
+                panic!("arithmetic on SInt::Infer — resolve -1 before computing")
+            }
+            (SInt::Const(a), SInt::Const(b)) => SInt::Const(a + b),
+            (_, SInt::Const(0)) => self.clone(),
+            (SInt::Const(0), _) => rhs.clone(),
+            _ => {
+                let (a, b) = self.arithmetic_pair(rhs);
+                if let Some(sum) = affine_sum(&a, &b)
+                    && let Ok(val) = usize::try_from(sum)
+                {
+                    return SInt::Const(val);
+                }
+                SInt::Symbolic(a.try_add(&b).unwrap())
+            }
+        }
+    }
+}
+impl std::ops::Add for SInt {
+    type Output = SInt;
+    fn add(self, rhs: SInt) -> SInt {
+        (&self).add(&rhs)
+    }
+}
+impl std::ops::Add<&SInt> for SInt {
+    type Output = SInt;
+    fn add(self, rhs: &SInt) -> SInt {
+        (&self).add(rhs)
+    }
+}
+impl std::ops::Add<SInt> for &SInt {
+    type Output = SInt;
+    fn add(self, rhs: SInt) -> SInt {
+        self.add(&rhs)
+    }
+}
+impl std::ops::Add<usize> for &SInt {
+    type Output = SInt;
+    fn add(self, rhs: usize) -> SInt {
+        self.add(&SInt::Const(rhs))
+    }
+}
+impl std::ops::Add<usize> for SInt {
+    type Output = SInt;
+    fn add(self, rhs: usize) -> SInt {
+        (&self).add(&SInt::Const(rhs))
+    }
+}
+impl std::ops::Add<SInt> for usize {
+    type Output = SInt;
+    fn add(self, rhs: SInt) -> SInt {
+        (&SInt::Const(self)).add(&rhs)
+    }
+}
+impl std::ops::Add<&SInt> for usize {
+    type Output = SInt;
+    fn add(self, rhs: &SInt) -> SInt {
+        (&SInt::Const(self)).add(rhs)
+    }
+}
 
 // Sub is implemented separately to guard against usize underflow.
 // SInt represents non-negative dimension sizes; concrete a - b must have a >= b.

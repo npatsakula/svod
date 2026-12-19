@@ -69,11 +69,20 @@ impl Tensor {
             .collect();
         let x = self.try_shrink(shrink)?.try_unsqueeze(-1)?.try_transpose(-1, dim as isize)?;
 
-        // The gather axis is materialized as an arange, so it must be concrete.
-        let dim_size = self_shape[dim].as_const().ok_or_else(|| crate::error::ErrorKind::SymbolicShapeUnsupported {
-            operation: "gather along a symbolic dim".to_string(),
-        })?;
-        let arange = Tensor::index_arange(dim_size, &index.uop().dtype())?;
+        // The gather axis is materialized as an arange. For a bounded symbolic
+        // axis, shrink a capacity-sized arange to the live extent instead of
+        // padding `x`, keeping `x` free of a nested `WHERE` so gated-load
+        // collapse can still fold the reduction into an indexed load.
+        let arange = match self_shape[dim].as_const() {
+            Some(n) => Tensor::index_arange(n, &index.uop().dtype())?,
+            None => {
+                let cap = self_shape[dim].vmax().ok_or_else(|| crate::error::ErrorKind::SymbolicShapeUnsupported {
+                    operation: "gather along a symbolic dim".to_string(),
+                })?;
+                Tensor::index_arange(cap, &index.uop().dtype())?
+                    .try_shrink([Some((svod_ir::SInt::Const(0), self_shape[dim].clone()))])?
+            }
+        };
         let mask = index.try_unsqueeze(-1)?.try_eq(&arange)?;
 
         x.where_(&mask, Self::new(x.uop().const_like(0)))?.sum_with().axes(-1).dtype(self.uop().dtype()).call()
@@ -163,10 +172,6 @@ impl Tensor {
         let ndim = self_shape.len();
         let dim = Self::normalize_axis(dim, ndim)?;
 
-        let self_dims = svod_ir::shape::to_vec_usize(&self_shape).context(UOpSnafu)?;
-        let index_dims = svod_ir::shape::to_vec_usize(&index_shape).context(UOpSnafu)?;
-        let src_dims = svod_ir::shape::to_vec_usize(&src_shape).context(UOpSnafu)?;
-
         snafu::ensure!(
             index_shape.len() == ndim && src_shape.len() == ndim,
             ShapeMismatchSnafu {
@@ -175,37 +180,52 @@ impl Tensor {
                 actual: format!("index={}D, src={}D", index_shape.len(), src_shape.len())
             }
         );
+        let dim_size = self_shape[dim].as_const().ok_or_else(|| crate::error::ErrorKind::SymbolicShapeUnsupported {
+            operation: "scatter along a symbolic dim".to_string(),
+        })?;
         snafu::ensure!(
-            self_dims
-                .iter()
-                .zip(&index_dims)
-                .zip(&src_dims)
-                .enumerate()
-                .all(|(d, ((s, i), sr))| { (d == dim || s >= i) && sr >= i }),
+            self_shape.iter().zip(&index_shape).zip(&src_shape).enumerate().all(|(d, ((s, i), sr))| {
+                let s_ok =
+                    d == dim || s == i || matches!((s.as_const(), i.as_const()), (Some(sv), Some(iv)) if sv >= iv);
+                let sr_ok = sr == i || matches!((sr.as_const(), i.as_const()), (Some(srv), Some(iv)) if srv >= iv);
+                s_ok && sr_ok
+            }),
             ShapeMismatchSnafu {
                 context: "scatter",
                 expected: "valid scatter shape constraints".to_string(),
-                actual: format!("self={self_dims:?}, index={index_dims:?}, src={src_dims:?}")
+                actual: format!("self={self_shape:?}, index={index_shape:?}, src={src_shape:?}")
             }
         );
 
         // Shrink src to index shape
-        let shrink_ranges: Vec<(isize, isize)> = index_dims.iter().map(|&d| (0, d as isize)).collect();
-        let src = src.try_shrink(&shrink_ranges)?;
+        let shrink_ranges: Vec<(svod_ir::SInt, svod_ir::SInt)> =
+            index_shape.iter().map(|d| (svod_ir::SInt::Const(0), d.clone())).collect();
+        let src = src.try_shrink(shrink_ranges)?;
 
         // src: unsqueeze(-1) → expand(... self.shape[dim]) → transpose(-1, dim)
-        let mut expand_shape: Vec<isize> = index_dims.iter().map(|&d| d as isize).collect();
-        expand_shape.push(self_dims[dim] as isize);
-        let src = src.try_unsqueeze(-1)?.try_expand(&expand_shape)?.try_transpose(-1, dim as isize)?;
+        let mut expand_shape: Vec<svod_ir::SInt> = index_shape.to_vec();
+        expand_shape.push(svod_ir::SInt::Const(dim_size));
+        let src = src.try_unsqueeze(-1)?.try_expand(expand_shape)?.try_transpose(-1, dim as isize)?;
 
         // mask: one_hot_along_dim(self.shape[dim]) → transpose(-1, dim)
-        let mask = index.try_unsqueeze(-1)?.one_hot_along_dim(self_dims[dim], -1)?.try_transpose(-1, dim as isize)?;
+        let mask = index.try_unsqueeze(-1)?.one_hot_along_dim(dim_size, -1)?.try_transpose(-1, dim as isize)?;
 
         // Pad both to self.shape on non-dim axes
         let src_cur = src.shape()?;
-        let src_cur_dims = svod_ir::shape::to_vec_usize(&src_cur).context(UOpSnafu)?;
-        let padding: Vec<(isize, isize)> =
-            (0..ndim).map(|d| (0, (self_dims[d] as isize - src_cur_dims[d] as isize).max(0))).collect();
+        let padding: Vec<(isize, isize)> = (0..ndim)
+            .map(|d| {
+                if self_shape[d] == src_cur[d] {
+                    Ok((0, 0))
+                } else {
+                    let s =
+                        self_shape[d].as_const().context(SymbolicShapeUnsupportedSnafu { operation: "scatter pad" })?
+                            as isize;
+                    let c = src_cur[d].as_const().context(SymbolicShapeUnsupportedSnafu { operation: "scatter pad" })?
+                        as isize;
+                    Ok((0, (s - c).max(0)))
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
         let needs_pad = padding.iter().any(|&(_, e)| e > 0);
         let src = if needs_pad { src.try_pad(&padding)? } else { src };
         let mask = if needs_pad { mask.try_pad(&padding)? } else { mask };

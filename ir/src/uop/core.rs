@@ -302,6 +302,15 @@ impl UOp {
             let sources: Vec<Arc<Self>> = children.iter().map(|child| rebuilt[&child.id].clone()).collect();
             let moved = children.iter().zip(&sources).any(|(old, new)| !Arc::ptr_eq(old, new));
             let stripped = if moved { node.with_sources(sources) } else { node.clone() };
+            let stripped = if let Op::Program(ops::Program { sink, info, linear, source, binary }) = stripped.op() {
+                let mut clean_info = (**info).clone();
+                clean_info.global_size = clean_info.global_size.map(|u| u.without_origins());
+                clean_info.local_size = clean_info.local_size.map(|ls| ls.map(|u| u.without_origins()));
+                clean_info.vars = clean_info.vars.iter().map(|u| u.without_origins()).collect();
+                UOp::program(sink.clone(), clean_info, linear.clone(), source.clone(), binary.clone())
+            } else {
+                stripped
+            };
             rebuilt.insert(node.id, stripped.rorigin(None));
         }
         rebuilt.remove(&self.id).expect("toposort ends at the root")

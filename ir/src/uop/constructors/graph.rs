@@ -236,11 +236,94 @@ impl UOp {
         }
     }
 
+    /// Whether a reshape from `src` to `dst` preserves capacity-strided memory
+    /// layout: concrete runs between symbolic dimensions keep identical
+    /// products and every symbolic dimension maps 1-to-1 without merging across
+    /// a symbolic boundary.
+    fn reshape_preserves_capacity_strides(src: &[crate::SInt], dst: &[crate::SInt]) -> bool {
+        let (mut si, mut di) = (0, 0);
+        loop {
+            let mut s_prod = 1usize;
+            while si < src.len() {
+                let Some(c) = src[si].as_const() else { break };
+                s_prod = s_prod.saturating_mul(c);
+                si += 1;
+            }
+            let mut d_prod = 1usize;
+            while di < dst.len() {
+                let Some(c) = dst[di].as_const() else { break };
+                d_prod = d_prod.saturating_mul(c);
+                di += 1;
+            }
+            if s_prod != d_prod {
+                return false;
+            }
+            match (src.get(si), dst.get(di)) {
+                (None, None) => return true,
+                (Some(s), Some(d)) if s == d => {
+                    si += 1;
+                    di += 1;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    /// Source of a zero-based capacity-prefix `SHRINK` (every axis starts at 0
+    /// and its `vmax` matches the source axis's `vmax`).
+    fn capacity_prefix_shrink_src(x: &Arc<Self>) -> Option<&Arc<Self>> {
+        let Op::Shrink(ops::Shrink { src, .. }) = x.op() else { return None };
+        let ranges = crate::shape::shrink_ranges(x)?;
+        let src_shape = src.shape().ok()??;
+        if ranges.len() != src_shape.len() {
+            return None;
+        }
+        let is_prefix = ranges
+            .iter()
+            .zip(src_shape.iter())
+            .all(|((off, size), cap)| off.as_const() == Some(0) && size.vmax().is_some() && size.vmax() == cap.vmax());
+        is_prefix.then_some(src)
+    }
+
+    /// Walk capacity-stride-preserving `SHRINK` and `RESHAPE` views until
+    /// `stop` accepts a base node.
+    fn walk_capacity_base(x: &Arc<Self>, stop: impl Fn(&Arc<Self>) -> bool + Copy) -> Option<Arc<Self>> {
+        if stop(x) {
+            return Some(x.clone());
+        }
+        if let Some(src) = Self::capacity_prefix_shrink_src(x) {
+            return Self::walk_capacity_base(src, stop);
+        }
+        if let Op::Reshape(ops::Reshape { src, .. }) = x.op() {
+            let src_shape = src.shape().ok()??;
+            let dst_shape = x.shape().ok()??;
+            if Self::reshape_preserves_capacity_strides(src_shape, dst_shape) {
+                return Self::walk_capacity_base(src, stop);
+            }
+        }
+        None
+    }
+
+    /// The `AFTER` node behind a chain of capacity-stride-preserving reshapes
+    /// and zero-based capacity-prefix shrinks, so a custom kernel (or channel
+    /// window) binds the capacity-strided storage directly instead of copying.
+    pub fn realized_capacity_base(x: &Arc<Self>) -> Option<Arc<Self>> {
+        Self::realized_base(x).or_else(|| Self::walk_capacity_base(x, |n| matches!(n.op(), Op::After(..))))
+    }
+
+    /// The buffer-identity node behind a chain of capacity-stride-preserving
+    /// reshapes and zero-based capacity-prefix shrinks.
+    pub fn capacity_buffer_base(x: &Arc<Self>) -> Option<Arc<Self>> {
+        Self::walk_capacity_base(x, |n| n.has_buffer_identity())
+    }
+
     /// Build a custom kernel callable and return `AFTER(callable)` outputs for all inputs.
     ///
-    /// Input sources are made contiguous (except AFTER nodes and reshapes of them,
-    /// which bind the realized node itself), placeholders are built from the
-    /// caller's sources, and the closure returns the kernel body UOp.
+    /// Input sources are made contiguous (except capacity-strided realized
+    /// `AFTER` or buffer-identity views, which bind their underlying storage
+    /// directly), placeholders are built at capacity from the caller's sources,
+    /// and the closure returns the kernel body UOp. Returned nodes preserve each
+    /// operand's logical (possibly symbolic) shape at capacity strides.
     ///
     /// Body dispatch mirrors tinygrad's `_OPAQUE_CALL_BODIES` set:
     /// - Opaque bodies (`Sink`, `Program`, `Linear`, `Copy`, `Slice`,
@@ -256,17 +339,23 @@ impl UOp {
         // Materialising an input is the producer's work, not the caller's: the copy
         // takes the source's origin so every scope that hands over the same node
         // shares one materialisation instead of minting one per call site. A
-        // reshape of an already-realized source is the same bytes, so the kernel
-        // is handed that source instead of a copy; the placeholder keeps the
-        // caller's shape.
+        // capacity-strided view of an already-realized source or buffer is the
+        // same bytes, so the kernel is handed its base instead of a copy; the
+        // placeholder keeps the caller's capacity shape.
         let placeholders: Vec<Arc<Self>> = srcs
             .iter()
             .enumerate()
             .map(|(i, s)| UOp::placeholder_at_capacity(s, i, svod_dtype::AddrSpace::Global))
             .collect::<Result<_>>()?;
+        let orig_shapes: Vec<Option<crate::shape::Shape>> =
+            srcs.iter().map(|s| Ok(s.shape()?.cloned())).collect::<Result<_>>()?;
         let contig_srcs: Vec<Arc<Self>> = srcs
             .into_iter()
-            .map(|x| Self::realized_base(&x).unwrap_or_else(|| x.contiguous().rorigin(x.origin())))
+            .map(|x| {
+                Self::realized_capacity_base(&x)
+                    .or_else(|| Self::capacity_buffer_base(&x))
+                    .unwrap_or_else(|| x.contiguous().rorigin(x.origin()))
+            })
             .collect();
 
         let mut body = fxn(placeholders);
@@ -295,6 +384,32 @@ impl UOp {
             body.function(args, info)
         };
 
-        Ok(contig_srcs.into_iter().map(|s| s.after(SmallVec::from_vec(vec![callable.clone()]))).collect())
+        contig_srcs
+            .into_iter()
+            .zip(orig_shapes)
+            .map(|(s, orig_shape)| {
+                let after = s.after(SmallVec::from_vec(vec![callable.clone()]));
+                let Some(orig_shape) = orig_shape else {
+                    return Ok(after);
+                };
+                if orig_shape.iter().all(crate::SInt::is_const)
+                    || after.shape()?.is_some_and(|cur| cur.as_slice() == orig_shape.as_slice())
+                {
+                    return Ok(after);
+                }
+                let cap_shape: crate::shape::Shape = orig_shape
+                    .iter()
+                    .map(|d| {
+                        d.vmax()
+                            .map(crate::SInt::Const)
+                            .ok_or(Error::SymbolicShapeUnsupported { operation: "custom_kernel" })
+                    })
+                    .collect::<Result<_>>()?;
+                let reshaped = after.try_reshape(&cap_shape)?;
+                let ranges: Vec<(crate::SInt, crate::SInt)> =
+                    orig_shape.iter().map(|d| (crate::SInt::Const(0), d.clone())).collect();
+                reshaped.try_shrink(&ranges)
+            })
+            .collect()
     }
 }

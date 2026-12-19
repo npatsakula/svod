@@ -11,7 +11,6 @@ use smallvec::smallvec;
 use snafu::{OptionExt, ResultExt};
 use svod_dtype::DType;
 use svod_dtype::ext::HasDType;
-use svod_ir::ops;
 use svod_ir::{CallInfo, ConstValue, ConstValueHash, DeviceSpec, Op, SInt, UOp, UOpKey, shape::Shape};
 
 /// Extract max value from an SInt for buffer allocation.
@@ -22,26 +21,7 @@ use svod_ir::{CallInfo, ConstValue, ConstValueHash, DeviceSpec, Op, SInt, UOp, U
 fn sint_vmax(s: &SInt) -> usize {
     match s {
         SInt::Const(v) => *v,
-        SInt::Symbolic(uop) => match uop.op() {
-            Op::DefineVar(ops::DefineVar { max_val, .. }) => *max_val as usize,
-            Op::Param(ops::Param { arg, .. }) if arg.addrspace.is_none() => arg
-                .vmin_vmax
-                .as_ref()
-                .and_then(|(_, max)| max.0.try_int())
-                .and_then(|max| usize::try_from(max).ok())
-                .unwrap_or(1),
-            Op::Bind(ops::Bind { var, .. }) => match var.op() {
-                Op::DefineVar(ops::DefineVar { max_val, .. }) => *max_val as usize,
-                Op::Param(ops::Param { arg, .. }) if arg.addrspace.is_none() => arg
-                    .vmin_vmax
-                    .as_ref()
-                    .and_then(|(_, max)| max.0.try_int())
-                    .and_then(|max| usize::try_from(max).ok())
-                    .unwrap_or(1),
-                _ => 1,
-            },
-            _ => 1,
-        },
+        SInt::Symbolic(_) => s.vmax().unwrap_or(1),
         SInt::Infer => panic!("cannot compute vmax of SInt::Infer"),
     }
 }
@@ -127,6 +107,22 @@ impl CumReduceOp {
                     i64::MIN as f64
                 } else {
                     f64::NEG_INFINITY
+                }
+            }
+        }
+    }
+
+    /// Typed identity element for this operation, used as pad fill value.
+    fn identity_const(&self, dtype: &DType) -> ConstValue {
+        let sdtype = dtype.scalar().expect("cumreduce requires scalar dtype");
+        match self {
+            CumReduceOp::Add => ConstValue::zero(sdtype),
+            CumReduceOp::Mul => ConstValue::one(sdtype),
+            CumReduceOp::Max => {
+                if sdtype.is_float() {
+                    ConstValue::Float(f64::NEG_INFINITY)
+                } else {
+                    ConstValue::min(sdtype)
                 }
             }
         }
@@ -441,16 +437,36 @@ impl Tensor {
     /// `_split_cumalu`: the axis in chunks of 256 reduced on their own, then
     /// each chunk combined with the running total of the chunks before it, so
     /// a long axis costs O(n·256) elements where one stage costs O(n²) (and
-    /// its pool's repeat count no longer overflows). A symbolic axis takes
-    /// the one stage.
+    /// its pool's repeat count no longer overflows). A bounded symbolic axis
+    /// pads to its `vmax`, runs the concrete path, and shrinks back.
     fn _split_cumalu(&self, axis: isize, reduce: CumReduceOp) -> Result<Self> {
         const SPLIT: usize = 256;
         let shape = self.shape()?;
         let ndim = shape.len();
         let axis_idx = Self::normalize_axis(axis, ndim)?;
-        let Some(n) = shape[axis_idx].as_const().filter(|&n| n > 2 * SPLIT) else {
-            return self._cumalu(axis, reduce);
+        let dim = &shape[axis_idx];
+        let Some(n) = dim.as_const() else {
+            let Some(max_n) = dim.vmax() else {
+                return Err(ErrorKind::SymbolicShapeUnsupported {
+                    operation: "cumsum/cumprod over a symbolic axis".to_string(),
+                }
+                .into());
+            };
+            if max_n <= 1 {
+                return Ok(self.clone());
+            }
+            let identity = reduce.identity_const(&self.uop().dtype());
+            let mut padding = vec![(SInt::Const(0), SInt::Const(0)); ndim];
+            padding[axis_idx] = (SInt::Const(0), SInt::Const(max_n) - dim);
+            let padded = self.pad_const_sint(&padding, identity)?;
+            let reduced = padded._split_cumalu(axis, reduce)?;
+            let mut shrink = vec![None; ndim];
+            shrink[axis_idx] = Some((SInt::Const(0), dim.clone()));
+            return reduced.try_shrink(shrink);
         };
+        if n <= 2 * SPLIT {
+            return self._cumalu(axis, reduce);
+        }
         let identity = reduce.identity_value(self.uop().dtype());
         let x = if axis_idx != ndim - 1 { self.try_transpose(axis_idx as isize, -1)? } else { self.clone() };
         let (chunks, padded) = (n.div_ceil(SPLIT), n.div_ceil(SPLIT) * SPLIT);
