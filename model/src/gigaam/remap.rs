@@ -1,166 +1,110 @@
+//! Checkpoint keys to the model's own layout: the `model.` prefix off, the
+//! checkpoint's redundant nesting flattened, and what the model keeps once
+//! left single. Strict: a key this does not place is an error, never a skip.
+
 use crate::state::StateDict;
 
 use super::GigaAmConfig;
-use super::error::Result;
+use super::error::{Error, Result};
 
-use super::ConvNormType;
-
-/// Rename a PyTorch GigaAM checkpoint's keys to svod's layout. Pure renaming:
-/// the BatchNorm affine is folded into the depthwise conv in the graph, by
-/// `ConvModule`'s loader, so `running_var` passes through untouched.
-pub fn remap_pytorch(sd: StateDict, config: &GigaAmConfig) -> Result<StateDict> {
-    Ok(sd.into_iter().filter_map(|(key, tensor)| Some((remap_key(&key, config)?, tensor))).collect())
+/// Every key of a GigaAM checkpoint to where the model keeps it.
+pub fn remap_checkpoint(sd: StateDict, config: &GigaAmConfig) -> Result<StateDict> {
+    // Where each stack's layers begin, counted over every stack: the FiLM
+    // projections are keyed by such a layer index in the checkpoint.
+    let mut bounds = Vec::with_capacity(config.encoder.stacks.len());
+    let mut first = 0;
+    for stack in &config.encoder.stacks {
+        bounds.push((first, first + stack.layers));
+        first += stack.layers;
+    }
+    // The rotary tables by head width, in the order the stacks first name one.
+    let mut widths: Vec<usize> = Vec::new();
+    for width in config.encoder.stacks.iter().map(|stack| stack.head_dim) {
+        if !widths.contains(&width) {
+            widths.push(width);
+        }
+    }
+    let mut out = StateDict::new();
+    for (key, tensor) in sd {
+        if let Some(key) = remap_key(&key, &bounds, &widths)? {
+            out.insert(key, tensor);
+        }
+    }
+    Ok(out)
 }
 
-fn remap_key(key: &str, config: &GigaAmConfig) -> Option<String> {
-    let key = key.strip_prefix("model.").unwrap_or(key);
-    let parts: Vec<&str> = key.split('.').collect();
-
-    if parts.len() == 5 && parts[..3] == ["encoder", "pre_encode", "conv"] {
-        let idx = parts[3];
-        let param = parts[4];
-        let conv_map = match idx {
-            "0" => "conv1",
-            "2" => "conv2",
-            _ => return None,
-        };
-        return Some(format!("subsampling.{conv_map}_{param}"));
-    }
-
-    if parts.len() == 4 && parts[..3] == ["encoder", "pre_encode", "out"] {
-        return Some(format!("subsampling.linear_{}", parts[3]));
-    }
-
-    if parts.len() >= 4 && parts[..2] == ["encoder", "layers"] {
-        let i = parts[2];
-        let rest = &parts[3..];
-        return remap_encoder_layer(i, rest, config);
-    }
-
-    if parts.len() >= 4 && parts[..2] == ["head", "decoder_layers"] {
-        return Some(format!("head.{}", parts[3..].join(".")));
-    }
-
-    // RNN-T predictor: head.decoder.embed.weight, head.decoder.lstm.{w,b}_{ih,hh}_l{N}.
-    if parts.len() >= 3 && parts[..2] == ["head", "decoder"] {
-        if parts[2] == "embed" && parts.len() == 4 && parts[3] == "weight" {
-            return Some("head.predictor.embed".to_string());
+/// Where one checkpoint key lives, or `None` for what the model derives itself.
+fn remap_key(key: &str, stack_bounds: &[(usize, usize)], widths: &[usize]) -> Result<Option<String>> {
+    let name = key.strip_prefix("model.").ok_or_else(|| unknown(key))?;
+    let parts: Vec<&str> = name.split('.').collect();
+    Ok(Some(match parts.as_slice() {
+        // The front end's filterbank and window: derived.
+        ["preprocessor", ..] => return Ok(None),
+        // The rotary tables every stack reads are the encoder's own bank; a
+        // stack's copy of it is the same table saved again.
+        ["encoder", "encoder", "rope_bank", "tables", table, param @ ("cos" | "sin")] => {
+            let width = table
+                .strip_prefix("ed")
+                .and_then(|rest| rest.split_once('_'))
+                .and_then(|(width, _)| width.parse().ok());
+            let rope = widths.iter().position(|&d| Some(d) == width).ok_or_else(|| unknown(key))?;
+            format!("encoder.rope.{rope}.{param}")
         }
-        if parts[2] == "lstm" && parts.len() == 4 {
-            return remap_rnnt_lstm_param(parts[3]);
+        ["encoder", "encoder", "encoders", _, "rope_bank", ..] => return Ok(None),
+        ["encoder", "encoder_embed", rest @ ..] => format!("encoder.frontend.{}", rest.join(".")),
+        ["encoder", "encoder", "out_norm", param] => format!("encoder.out_norm.{param}"),
+        ["encoder", "language_film", "projections", layer, param] => {
+            let layer: usize = layer.parse().map_err(|_| unknown(key))?;
+            let (stack, local) = stack_of(layer, stack_bounds).ok_or_else(|| unknown(key))?;
+            format!("encoder.stacks.{stack}.film.{local}.{param}")
         }
-        return None;
-    }
-
-    // RNN-T joint: head.joint.{enc,pred}.{weight,bias},
-    // head.joint.joint_net.1.{weight,bias} (joint_net.0 = ReLU, no params).
-    if parts.len() >= 4 && parts[..2] == ["head", "joint"] {
-        let sub = parts[2];
-        let last = parts.last().unwrap();
-        if (sub == "enc" || sub == "pred") && parts.len() == 4 {
-            let suffix = match *last {
-                "weight" => "w",
-                "bias" => "b",
-                _ => return None,
-            };
-            return Some(format!("head.joint.{sub}_{suffix}"));
-        }
-        if sub == "joint_net" && parts.len() == 5 && parts[3] == "1" {
-            let suffix = match *last {
-                "weight" => "out_w",
-                "bias" => "out_b",
-                _ => return None,
-            };
-            return Some(format!("head.joint.{suffix}"));
-        }
-        return None;
-    }
-
-    None
+        ["encoder", "encoder", "encoders", stack, rest @ ..] => format!("encoder.stacks.{stack}.{}", rest.join(".")),
+        ["heads", head, rest @ ..] => format!("heads.{head}.{}", head_key(rest).ok_or_else(|| unknown(key))?),
+        ["language_embedding", "weight"] => "language.embedding.weight".to_string(),
+        ["language_fusion", "kernel", "0", param] => format!("language.fusion.in_proj.{param}"),
+        ["language_fusion", "kernel", "3", param] => format!("language.fusion.out_proj.{param}"),
+        _ => return Err(unknown(key)),
+    }))
 }
 
-/// Encoder-layer key remapping. The 7 "passthrough" sub-modules (4 norms + 2
-/// feed-forwards + final_norm) all share the same rename shape: replace the
-/// `rest[0]` prefix with the svod target prefix and keep the remaining
-/// path segments verbatim. `self_attn` and `conv` need bespoke logic.
-fn remap_encoder_layer(i: &str, rest: &[&str], config: &GigaAmConfig) -> Option<String> {
-    // (rest[0] prefix → svod target prefix)
-    const PASSTHROUGH: &[(&str, &str)] = &[
-        ("norm_feed_forward1", "ffn1.norm"),
-        ("feed_forward1", "ffn1"),
-        ("norm_self_att", "mhsa.norm"),
-        ("norm_conv", "conv.norm"),
-        ("norm_feed_forward2", "ffn2.norm"),
-        ("feed_forward2", "ffn2"),
-        ("norm_out", "final_norm"),
-    ];
-    if let Some(&(_, target)) = PASSTHROUGH.iter().find(|(src, _)| *src == rest[0]) {
-        return Some(format!("layers.{i}.{target}.{}", rest[1..].join(".")));
-    }
-
-    if rest[0] == "self_attn" && rest.len() == 3 {
-        let base = match rest[1] {
-            "linear_q" => "q",
-            "linear_k" => "k",
-            "linear_v" => "v",
-            "linear_out" => "out",
-            _ => return None,
-        };
-        let suffix = match rest[2] {
-            "weight" => "proj",
-            "bias" => "bias",
-            "weight_scale" => "weight_scale",
-            _ => return None,
-        };
-        return Some(format!("layers.{i}.mhsa.{base}_{suffix}"));
-    }
-
-    if rest[0] == "conv" && rest.len() == 3 {
-        let param = rest[2];
-        return match rest[1] {
-            "pointwise_conv1" => Some(format!("layers.{i}.conv.pw1_{param}")),
-            "depthwise_conv" => Some(format!("layers.{i}.conv.dw_{param}")),
-            "pointwise_conv2" => Some(format!("layers.{i}.conv.pw2_{param}")),
-            "batch_norm" => remap_bn_key(i, param, config),
-            _ => None,
-        };
-    }
-
-    None
+/// The stack a layer counted over every stack is in, and its index there, where
+/// `bounds` are the layers `[first, last)` of every stack in turn.
+fn stack_of(layer: usize, stack_bounds: &[(usize, usize)]) -> Option<(usize, usize)> {
+    let stack = stack_bounds.iter().rposition(|&(first, _)| first <= layer)?;
+    (layer < stack_bounds[stack].1).then_some((stack, layer - stack_bounds[stack].0))
 }
 
-/// Decode a PyTorch LSTM parameter token like `weight_ih_l0` or `bias_hh_l2`
-/// into svod's `head.predictor.lstm.{layer}.{w_ih,w_hh,b_ih,b_hh}` shape.
-fn remap_rnnt_lstm_param(token: &str) -> Option<String> {
-    // Strip `_l{N}` suffix.
-    let (base, layer) = token.rsplit_once("_l")?;
-    if !layer.chars().all(|c| c.is_ascii_digit()) {
+/// The rest of a head's key: the CTC projection's own, or an RNN-T predictor's
+/// and joint's. `joint_net.0` is the ReLU and holds nothing.
+fn head_key(parts: &[&str]) -> Option<String> {
+    Some(match parts {
+        ["decoder_layers", "0", param] => (*param).to_string(),
+        ["decoder", "embed", "weight"] => "predictor.embed".to_string(),
+        ["decoder", "lstm", param] => format!("predictor.{}", lstm_param(param)?),
+        ["joint", sub @ ("enc" | "pred"), "weight"] => format!("joint.{sub}_w"),
+        ["joint", sub @ ("enc" | "pred"), "bias"] => format!("joint.{sub}_b"),
+        ["joint", "joint_net", "1", "weight"] => "joint.out_w".to_string(),
+        ["joint", "joint_net", "1", "bias"] => "joint.out_b".to_string(),
+        _ => return None,
+    })
+}
+
+/// A PyTorch LSTM parameter, `weight_ih_l0`, to the predictor's `lstm.0.w_ih`.
+fn lstm_param(token: &str) -> Option<String> {
+    let (name, layer) = token.rsplit_once("_l")?;
+    if layer.is_empty() || !layer.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let mapped = match base {
+    let name = match name {
         "weight_ih" => "w_ih",
         "weight_hh" => "w_hh",
         "bias_ih" => "b_ih",
         "bias_hh" => "b_hh",
         _ => return None,
     };
-    Some(format!("head.predictor.lstm.{layer}.{mapped}"))
+    Some(format!("lstm.{layer}.{name}"))
 }
 
-fn remap_bn_key(layer: &str, param: &str, config: &GigaAmConfig) -> Option<String> {
-    match &config.conv_norm_type {
-        ConvNormType::LayerNorm => match param {
-            "weight" => Some(format!("layers.{layer}.conv.conv_norm.weight")),
-            "bias" => Some(format!("layers.{layer}.conv.conv_norm.bias")),
-            _ => None,
-        },
-        ConvNormType::BatchNorm => match param {
-            "weight" => Some(format!("layers.{layer}.conv.bn_scale")),
-            "bias" => Some(format!("layers.{layer}.conv.bn_bias")),
-            "running_mean" => Some(format!("layers.{layer}.conv.bn_mean")),
-            "running_var" => Some(format!("layers.{layer}.conv.bn_var")),
-            "num_batches_tracked" => None,
-            _ => None,
-        },
-    }
+fn unknown(key: &str) -> Error {
+    Error::CheckpointConfig { message: format!("checkpoint key {key:?} is no GigaAM one this model knows") }
 }

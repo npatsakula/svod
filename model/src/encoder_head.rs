@@ -39,8 +39,7 @@ use snafu::{ResultExt, Snafu, ensure};
 use svod_arch::pipelines::text::{Encoding, RunProfile};
 use svod_dtype::default_device::{default_device, with_default_device};
 use svod_dtype::{DType, DeviceSpec};
-use svod_runtime::{KernelProfile, StageProfile};
-use svod_tensor::jit::rt::HostWrite;
+use svod_runtime::StageProfile;
 use svod_tensor::{PrepareConfig, Tensor};
 
 use crate::hub::HubRepo;
@@ -308,18 +307,13 @@ pub(crate) fn dense_id2label(raw: &Option<HashMap<String, String>>) -> Vec<Strin
     out
 }
 
-/// The JIT interface the `jit_wrapper!`-generated head types share. The macro
-/// emits inherent methods (no trait), so [`HeadPlans`] is bounded on this
-/// trait — implemented once per wrapper by [`head_jit!`] as straight
-/// delegations.
-pub(crate) trait HeadJit: Sized {
+/// What the `jit_wrapper!`-generated head types add to every plan
+/// ([`jit::JitPlan`], which the macro gives them: the inputs by name and the
+/// run): their model, their two-input `prepare`, and their one output read as f32.
+pub(crate) trait HeadJit: jit::JitPlan + Sized {
     type Model: Clone;
     fn new(model: Self::Model) -> Self;
     fn prepare_with_config(&mut self, ids: InputSpec, mask: InputSpec, config: &PrepareConfig) -> jit::Result<()>;
-    fn input_ids_host_write(&mut self) -> jit::Result<HostWrite<'_, i64>>;
-    fn attention_mask_host_write(&mut self) -> jit::Result<HostWrite<'_, i64>>;
-    fn execute(&mut self) -> jit::Result<()>;
-    fn execute_profiled(&mut self) -> jit::Result<Vec<KernelProfile>>;
     /// The declared output, as f32.
     fn read_output(&self) -> jit::Result<Vec<f32>>;
 }
@@ -340,18 +334,6 @@ macro_rules! head_jit {
                 config: &::svod_tensor::PrepareConfig,
             ) -> $crate::jit::Result<()> {
                 <$jit>::prepare_with_config(self, ids, mask, config)
-            }
-            fn input_ids_host_write(&mut self) -> $crate::jit::Result<$crate::jit::rt::HostWrite<'_, i64>> {
-                <$jit>::input_ids_host_write(self)
-            }
-            fn attention_mask_host_write(&mut self) -> $crate::jit::Result<$crate::jit::rt::HostWrite<'_, i64>> {
-                <$jit>::attention_mask_host_write(self)
-            }
-            fn execute(&mut self) -> $crate::jit::Result<()> {
-                <$jit>::execute(self)
-            }
-            fn execute_profiled(&mut self) -> $crate::jit::Result<Vec<::svod_runtime::KernelProfile>> {
-                <$jit>::execute_profiled(self)
             }
             fn read_output(&self) -> $crate::jit::Result<Vec<f32>> {
                 <$jit>::$read::<f32>(self)
@@ -480,8 +462,8 @@ impl<J: HeadJit> HeadPlans<J> {
             }
         };
 
-        pack_ids(jit.input_ids_host_write().context(JitSnafu)?.as_mut_slice(), batch, len, pad_id);
-        pack_mask(jit.attention_mask_host_write().context(JitSnafu)?.as_mut_slice(), batch, len);
+        pack_ids(jit.input_host_write::<i64>("input_ids").context(JitSnafu)?.as_mut_slice(), batch, len, pad_id);
+        pack_mask(jit.input_host_write::<i64>("attention_mask").context(JitSnafu)?.as_mut_slice(), batch, len);
 
         let started = Instant::now();
         let profile = if profile {

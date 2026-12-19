@@ -59,29 +59,28 @@ impl FireRedVadSplitter {
         /// Silero splitter's knob for symmetry.
         #[builder(default = std::env::var("SVOD_VAD_PREROLL_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0))]
         preroll_secs: f32,
-    ) -> VadSplitter<FireRedVadProbs> {
-        // Resolve the soft target: explicit override > SVOD_VAD_TARGET_CHUNK_SECS.
-        // `None` defers to the model recommendation, which `chunker_opts` ORs in
-        // from `bounds.recommended_target_secs`.
+    ) -> Result<VadSplitter<FireRedVadProbs>, FireRedVadSplitterError> {
         let target_duration =
             target_duration.or_else(|| std::env::var("SVOD_VAD_TARGET_CHUNK_SECS").ok().and_then(|s| s.parse().ok()));
-        let opts = bounds.chunker_opts(
-            vad.samples_per_prob(),
-            ChunkerKnobs {
-                threshold,
-                min_duration,
-                max_duration,
-                target_duration,
-                strict_limit_duration,
-                min_speech_probs,
-                min_silence_probs,
-                merge_gap_probs,
-                trough_search_probs,
-                pad_samples,
-                preroll_samples: (preroll_secs.max(0.0) * bounds.sample_rate as f32).round() as usize,
-            },
-        );
-        VadSplitter::new(vad, opts)
+        let config = bounds
+            .chunker_config(
+                vad.samples_per_prob(),
+                ChunkerKnobs {
+                    threshold,
+                    min_duration,
+                    max_duration,
+                    target_duration,
+                    strict_limit_duration,
+                    min_speech_probs,
+                    min_silence_probs,
+                    merge_gap_probs,
+                    trough_search_probs,
+                    pad_samples,
+                    preroll_samples: (preroll_secs.max(0.0) * bounds.sample_rate.get() as f32).round() as usize,
+                },
+            )
+            .context(ChunkerSnafu)?;
+        Ok(VadSplitter::new(vad, config))
     }
 
     /// Convenience: download the converted FireRedVAD weights from HF Hub,
@@ -106,7 +105,7 @@ impl FireRedVadSplitter {
         bounds: &EncoderBounds,
     ) -> Result<VadSplitter<FireRedVadProbs>, FireRedVadSplitterError> {
         let vad = FireRedVadProbs::new(model, DEFAULT_SMOOTH_WINDOW).context(InferenceSnafu)?;
-        Ok(Self::builder().vad(vad).bounds(*bounds).build())
+        Self::builder().vad(vad).bounds(*bounds).build()
     }
 }
 
@@ -123,4 +122,6 @@ pub enum FireRedVadSplitterError {
         #[snafu(source(from(crate::jit::JitError, Box::new)))]
         source: Box<crate::jit::JitError>,
     },
+    #[snafu(display("invalid chunker configuration: {source}"))]
+    Chunker { source: svod_arch::vad::Error },
 }

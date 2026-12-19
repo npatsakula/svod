@@ -1,8 +1,6 @@
 mod audio;
-mod batch;
 mod bgem3;
 mod bounds;
-mod config;
 mod diarizen;
 mod encoder_head;
 mod firered_vad;
@@ -13,20 +11,21 @@ mod jit;
 mod mel;
 mod modernbert;
 mod nemotron_diar;
-mod origin;
 mod qwen3;
-mod remap;
 mod resnet;
 mod silero_vad;
 mod simd;
 mod state;
-mod state_dict;
-mod transcribe;
 mod wavlm;
 mod wespeaker;
 mod whisper;
 mod xlm_roberta;
 mod yolo;
+
+use std::collections::BTreeSet;
+
+use svod_ir::origin::{self, OriginFrame};
+use svod_tensor::Tensor;
 
 use crate::state::StateDict;
 
@@ -47,4 +46,47 @@ fn load_golden_vec<T: svod_dtype::ext::HasDType + Default + Clone>(sd: &StateDic
     let t = sd.get(key).unwrap_or_else(|| panic!("golden key {key}")).clone();
     t.realize().expect("realize golden");
     t.as_vec::<T>().expect("golden readout")
+}
+
+/// Every module path reachable from the tensor's cone, including the partial
+/// paths of the enclosing scopes. Call frames are dropped: they are the
+/// file:line layer beneath the module path, not part of it.
+fn module_paths(tensor: &Tensor) -> BTreeSet<String> {
+    let mut paths = BTreeSet::new();
+    let leaves: BTreeSet<_> = tensor.uop().toposort().iter().filter_map(|node| node.origin()).collect();
+    for leaf in leaves {
+        let mut path = String::new();
+        for frame in origin::chain(leaf).into_iter().filter_map(origin::get) {
+            if let OriginFrame::Module { name } = frame.frame {
+                if !path.is_empty() {
+                    path.push('.');
+                }
+                path.push_str(&name);
+                paths.insert(path.clone());
+            }
+        }
+    }
+    paths
+}
+
+/// Every scope opened during a forward names a module that owns weights, and
+/// every weight is built under the scope that owns it.
+fn assert_paths_are_state_dict_prefixes(paths: &BTreeSet<String>, keys: &BTreeSet<String>) {
+    assert!(!paths.is_empty(), "the forward opened no module scope");
+    for path in paths {
+        assert!(
+            keys.iter().any(|key| key.starts_with(&format!("{path}."))),
+            "scope {path} owns no state-dict key; scopes are {paths:?}"
+        );
+    }
+    for key in keys {
+        assert!(
+            paths.iter().any(|path| key.starts_with(&format!("{path}."))),
+            "weight {key} is built outside any module scope; scopes are {paths:?}"
+        );
+    }
+}
+
+fn keys(state_dict: &StateDict) -> BTreeSet<String> {
+    state_dict.keys().cloned().collect()
 }

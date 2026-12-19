@@ -3,7 +3,7 @@
 //! The heavy tests (marked `#[ignore]`) load real `whisper-tiny` weights. Run
 //! them with `cargo test -- --ignored`.
 
-use svod_arch::pipelines::audio::{RunOptions, Transcriber};
+use svod_arch::pipelines::audio::{RunOptions, Transcribed, Transcriber};
 
 use crate::whisper::{
     DecodeOptions, DecodeStrategy, ModelDimensions, N_TEXT_CTX, WhisperAlignedTranscriber, WhisperPlan, WhisperSize,
@@ -68,7 +68,7 @@ fn generalized_scheduler_runs_greedy_with_slot_refill() {
         .expect("concurrent greedy transcribe");
     assert_eq!(refilled.len(), concurrent.len());
     for (index, (refilled, concurrent)) in refilled.iter().zip(concurrent).enumerate() {
-        assert_eq!(refilled.text, concurrent.text, "window {index}: slot geometry changed greedy output");
+        assert_eq!(refilled.text(), concurrent.text(), "window {index}: slot geometry changed greedy output");
     }
     let profile = profile.unwrap();
     let decode = profile.stage("decoder_step").unwrap();
@@ -201,7 +201,7 @@ fn alignment_runs_only_when_words_are_requested() {
     let (plain, profile) =
         transcriber.transcribe_windows(&refs, RunOptions { profile: true, ..Default::default() }).unwrap();
     assert!(profile.expect("profiled run").stage("alignment_graph").is_none(), "aligner ran without words");
-    assert!(plain.iter().all(|t| t.words.is_empty()));
+    assert!(plain.iter().all(|t| t.words().is_empty()));
 
     let (_, profile) =
         transcriber.transcribe_windows(&refs, RunOptions { profile: true, words: true, ..Default::default() }).unwrap();

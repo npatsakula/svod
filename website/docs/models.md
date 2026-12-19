@@ -12,7 +12,8 @@ CTC / RN-T decoders, VAD chunking and the long-form audio pipeline.
 
 | Domain | Model | Module | Weights |
 |---|---|---|---|
-| Speech recognition | GigaAM v3 (CTC, RN-T) | `gigaam` | `vpermilp/GigaAM-v3` |
+| Speech recognition | GigaAM v4 (CTC or RN-T, an `e2e` and a `raw` head) | `gigaam` | `ai-sage/GigaAM-v4` |
+| Speech recognition | GigaAM Multilingual v2 (RN-T, 21 languages) | `gigaam` | `ai-sage/GigaAM-Multilingual-v2` |
 | Speech recognition | Whisper (tiny … large-v3, turbo) | `whisper` | `vpermilp/whisper` |
 | Voice activity | FireRedVAD (batch, streaming) | `firered_vad` | `vpermilp/firered_vad` |
 | Voice activity | Silero VAD 16k | `silero_vad` | `vpermilp/silero-vad` |
@@ -65,7 +66,7 @@ and is the best starting point for the model it drives. All audio examples
 expect 16 kHz mono WAV.
 
 ```bash
-cargo run -p svod-model --release --example gigaam_infer   -- audio.wav [--rnnt] [--timestamps]
+cargo run -p svod-model --release --example gigaam_infer   -- audio.wav [--revision rnnt|ctc] [--language ru] [--timestamps]
 cargo run -p svod-model --release --example whisper_infer  -- audio.wav [--size base] [--language auto] [--timestamps]
 cargo run -p svod-model --release --example vad_stream     -- audio.wav                # streaming VAD events
 cargo run -p svod-model --release --example vad_bench      -- audio.wav                # Silero vs FireRedVAD
@@ -96,46 +97,63 @@ SVOD_ORIGIN=1 cargo run -p svod-model --release --example gigaam_infer -- \
 
 ### GigaAM
 
+GigaAM v4 is one encoder under two heads: `e2e`, whose text is punctuated and
+cased, and `raw`, normalized to lowercase without punctuation. A checkpoint
+carries both, so one pass over the encoder yields both transcripts — `e2e` is
+the primary transcript and `raw` rides beside it as the alternative named
+`"raw"`. The head *kind* follows the weights revision (`rnnt`, the default, or
+`ctc`); the Multilingual-v2 checkpoint, 21 languages, takes a language tag.
+v4 transcribes offline, over whole chunks; the v3 streamer is not carried over.
+
 Long-form transcription is a pipeline: a VAD splits the waveform into
 speech chunks sized to the encoder, each chunk is transcribed, and the pieces
 are stitched back with timestamps. `Asr::assemble` wires the two halves so the
 transcriber's JIT is prepared once at the chunk size the splitter can emit:
 
 ```rust
-use svod_arch::pipelines::audio::{Asr, RunOptions};
-use svod_model::audio::EncoderBounds;
+use svod_arch::pipelines::audio::{Asr, RunOptions, Transcribed};
 use svod_model::firered_vad::FireRedVadSplitter;
-use svod_model::gigaam::{GigaAm, GigaAmTranscriber, TranscribeOpts};
+use svod_model::gigaam::{GigaAm, GigaAmTranscriber, HeadName, TranscribeOpts};
 
-let model = GigaAm::from_hub_with_revision("vpermilp/GigaAM-v3", "ctc")?;   // "e2e_rnnt" for RN-T
-let bounds = EncoderBounds {
-    sample_rate: model.config.sample_rate as u32,
-    hop_length: model.config.hop_length,
-    subsampling_factor: model.config.subsampling_factor,
-    max_mel_frames: model.config.max_mel_frames,
-    recommended_target_secs: model.recommended_chunk_secs(),
-};
+// "ctc" loads the CTC revision; the Multilingual checkpoint takes a language:
+// GigaAm::from_hub_with_revision("ai-sage/GigaAM-Multilingual-v2", "rnnt")?.with_language("ru")?
+let model = GigaAm::from_hub_with_revision("ai-sage/GigaAM-v4", "rnnt")?;
+let bounds = model.encoder_bounds();
 let splitter = FireRedVadSplitter::from_hub(&bounds)?;
 let opts = TranscribeOpts::default();
 let mut asr = Asr::assemble(splitter, |max_chunk| GigaAmTranscriber::new(model, opts, max_chunk))?;
 
 let result = asr.transcribe(&waveform, RunOptions { words: true, ..Default::default() })?;
-println!("{}", result.text);
-for chunk in &result.chunks {
-    for word in chunk.words.iter().flatten() {
-        println!("[{:.2} - {:.2}] {}", chunk.start_sec + word.start, chunk.start_sec + word.end, word.text);
+println!("{}", result.text());                                    // the e2e head
+println!("{}", result.alternative(HeadName::Raw).unwrap().text()); // the raw head
+for chunk in result.chunks() {
+    for word in chunk.words() {
+        println!("[{:.2} - {:.2}] {}", chunk.start_sec() + word.start, chunk.start_sec() + word.end, word.text);
     }
 }
 ```
 
-The head (CTC or RN-T) follows the weights revision. `TranscribeOpts` holds
-the structural choices — `beam_decode` and the SDPA scores budget
-`max_scores_mib` — while `RunOptions` (`words`, `segments`, `profile`) is a
-per-call switch, so one `Asr` serves every mode. `FireRedVadSplitter::builder()`
+`TranscribeOpts` holds the structural choices — `beam_decode` and the SDPA
+scores budget `max_scores_mib` — while `RunOptions` (`words`, `segments`,
+`profile`) is a per-call switch, so one `Asr` serves every mode. `FireRedVadSplitter::builder()`
 exposes the chunking knobs (`threshold`, `min_duration`, `max_duration`,
 `target_duration`, …); `SVOD_VAD_THRESHOLD` and `SVOD_VAD_TARGET_CHUNK_SECS`
 override the defaults from the environment. Swap in `FixedLengthSplitter` or
 `SileroVadSplitter` without touching the transcriber.
+
+For caller-owned batching, build the window geometries, decode them together,
+check the returned count, and finish the chunks yourself:
+
+```rust
+use svod_arch::pipelines::audio::{ChunkWindow, Transcription, Transcriber, WindowDecodes};
+
+let metas: Vec<_> = chunks.iter().map(|chunk| ChunkWindow::new(chunk, waveform.len(), transcriber.sample_rate())).collect();
+let windows: Vec<_> = metas.iter().map(|meta| &waveform[meta.decode_range()]).collect();
+let (decodes, profile) = transcriber.transcribe_windows(&windows, RunOptions::default())?;
+let decodes = WindowDecodes::parse(metas.len(), decodes)?;
+let chunks = decodes.into_iter().zip(&metas).map(|(decode, meta)| meta.finish(decode)).collect();
+let result = Transcription::from_chunks(chunks, profile);
+```
 
 ### Whisper
 
@@ -144,7 +162,8 @@ Whisper decodes fixed 30-second windows, so the splitter is a
 decoding with temperature fallback, then DTW word alignment on request:
 
 ```rust
-use svod_arch::pipelines::audio::{Asr, FixedLengthSplitter, RunOptions};
+use std::num::NonZeroUsize;
+use svod_arch::pipelines::audio::{Asr, FixedLengthSplitter, RunOptions, Transcribed};
 use svod_model::whisper::{
     CHUNK_LENGTH, DecodeOptions, DecodeStrategy, ModelDimensions, SAMPLE_RATE, Whisper,
     WhisperAlignedTranscriber, WhisperSize, WhisperTokenizer,
@@ -162,10 +181,11 @@ let options = DecodeOptions {
 };
 let window = CHUNK_LENGTH * SAMPLE_RATE;
 let transcriber = WhisperAlignedTranscriber::new(model, tokenizer, options, size, window)?;
-let mut asr = Asr::new(FixedLengthSplitter::new(window, SAMPLE_RATE), transcriber);
+let splitter = FixedLengthSplitter::new(NonZeroUsize::new(window).unwrap(), NonZeroUsize::new(SAMPLE_RATE).unwrap());
+let mut asr = Asr::new(splitter, transcriber);
 
 let result = asr.transcribe(&waveform, RunOptions::default())?;
-println!("{}", result.text);
+println!("{}", result.text());
 ```
 
 `WhisperSize::from_name("large-v3")` parses the CLI spelling, and

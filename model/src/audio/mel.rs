@@ -114,18 +114,19 @@ impl MelSpectrogram {
         if self.config.center { self.config.n_fft / 2 } else { 0 }
     }
 
-    /// Host framing for rows of differing lengths: `waveform` pre-emphasized
-    /// and padded (under `center`) into the head of `out`, the rest zeroed. A
-    /// row of `(num_frames - 1) · hop + n_fft` samples already covers every
-    /// frame, so padding past the end of a shorter `out` is dropped.
-    pub fn frame_into(&self, waveform: &[f32], out: &mut [f32]) {
+    /// Fallible variant of [`frame_into`](Self::frame_into).
+    pub fn try_frame_into(&self, waveform: &[f32], out: &mut [f32]) -> Result<()> {
+        let pad = self.center_pad();
+        if self.config.pad_mode != PadMode::Zero && pad >= waveform.len().max(1) {
+            return Err(svod_tensor::error::ErrorKind::ParamRange {
+                op: "MelSpectrogram::try_frame_into",
+                param: "waveform.len()",
+                value: waveform.len().to_string(),
+                constraint: "greater than center pad (n_fft / 2) for reflect padding",
+            }
+            .into());
+        }
         let n = self.framed_len(waveform.len()).min(out.len());
-        assert!(
-            self.config.pad_mode == PadMode::Zero || self.center_pad() < waveform.len().max(1),
-            "reflect padding requires pad ({}) < signal length ({}); multi-bounce reflection is not supported",
-            self.center_pad(),
-            waveform.len(),
-        );
         let emphasized = self.config.preemphasis.map(|_| {
             let mut cursor = self.cursor();
             cursor.push(waveform);
@@ -133,8 +134,18 @@ impl MelSpectrogram {
         });
         let samples = emphasized.as_deref().unwrap_or(waveform);
         let signal = Signal { samples, start: 0, len: Some(samples.len()), mode: self.config.pad_mode };
-        signal.stage(-(self.center_pad() as isize), &mut out[..n]);
+        signal.stage(-(pad as isize), &mut out[..n]);
         out[n..].fill(0.0);
+        Ok(())
+    }
+
+    /// Host framing for rows of differing lengths: `waveform` pre-emphasized
+    /// and padded (under `center`) into the head of `out`, the rest zeroed. A
+    /// row of `(num_frames - 1) · hop + n_fft` samples already covers every
+    /// frame, so padding past the end of a shorter `out` is dropped.
+    pub fn frame_into(&self, waveform: &[f32], out: &mut [f32]) {
+        self.try_frame_into(waveform, out)
+            .expect("reflect padding requires pad < signal length; multi-bounce reflection is not supported");
     }
 
     /// An incremental stager of one signal whose frames match the frames

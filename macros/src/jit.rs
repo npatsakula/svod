@@ -376,8 +376,7 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
     // Per variable: override the upper bound, the lower bound, or pin both
     // (making the variable a JIT-time constant). All three panic on an empty
     // `[min, max]` so misuse fails at construction instead of at execute time.
-    // Must be chained before `prepare` — the plan captures the bounds when the
-    // build closure runs.
+    // Changing a bound invalidates any prepared plan; prepare must run again.
     let with_var_bound_methods = jit.vars.iter().zip(&var_fields).flat_map(|(var, field)| {
         let var_name = &var.name;
         let (max_setter, min_setter, fixed_setter) = (
@@ -385,7 +384,9 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
             format_ident!("with_{}_min_bound", var_name),
             format_ident!("with_{}_fixed", var_name),
         );
-        let doc = |what: &str| format!("{what} for `{var_name}`. Must be called before `prepare`.");
+        let doc = |what: &str| {
+            format!("{what} for `{var_name}`. Invalidates prepared state; call `prepare` again before executing.")
+        };
         let (max_doc, min_doc, fixed_doc) = (
             doc("Override the upper bound"),
             doc("Override the lower bound"),
@@ -400,6 +401,7 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
                     let max = max as i64;
                     assert!(max >= min, "{}: with_{}_bound({max}) creates empty range (min={min})", #var_str, #var_str);
                     self.#field = #tensor::Variable::new(stringify!(#var_name), min, max);
+                    self.state = None;
                     self
                 }
             },
@@ -410,6 +412,7 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
                     let min = min as i64;
                     assert!(min <= max, "{}: with_{}_min_bound({min}) exceeds max={max}", #var_str, #var_str);
                     self.#field = #tensor::Variable::new(stringify!(#var_name), min, max);
+                    self.state = None;
                     self
                 }
             },
@@ -419,6 +422,7 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
                     assert!(value > 0, "{}: with_{}_fixed(0) is not allowed", #var_str, #var_str);
                     let v = value as i64;
                     self.#field = #tensor::Variable::new(stringify!(#var_name), v, v);
+                    self.state = None;
                     self
                 }
             },
@@ -664,7 +668,7 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
                 .get(&#ast)
                 .copied()
                 .or_else(|| plan.buffers().iter().position(|b| b.id() == #buf))
-                .ok_or(#jit_path::JitError::InputBufferNotFound { name: #label })?;
+                .ok_or(#jit_path::JitError::InputBufferNotFound { name: ::std::string::String::from(#label) })?;
         }
     });
 
@@ -744,7 +748,7 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
                 quote! {
                     let __jit_idx = match index {
                         #(#arms)*
-                        _ => return Err(#jit_path::JitError::InputBufferNotFound { name: #label }),
+                        _ => return Err(#jit_path::JitError::InputBufferNotFound { name: ::std::string::String::from(#label) }),
                     };
                 }
             }
@@ -773,7 +777,7 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
                     #resolve
                     let buffer = self.plan
                         .buffer_at_mut(__jit_idx)
-                        .ok_or(#jit_path::JitError::InputBufferNotFound { name: #label })?;
+                        .ok_or(#jit_path::JitError::InputBufferNotFound { name: ::std::string::String::from(#label) })?;
                     #jit_path::host_write::<T>(buffer)
                 }
             }
@@ -781,7 +785,7 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
         quote! {
             fn #accessor(&mut self #params) -> #jit_path::Result<&mut #rt::Buffer> {
                 #resolve
-                self.plan.buffer_at_mut(__jit_idx).ok_or(#jit_path::JitError::InputBufferNotFound { name: #label })
+                self.plan.buffer_at_mut(__jit_idx).ok_or(#jit_path::JitError::InputBufferNotFound { name: ::std::string::String::from(#label) })
             }
             #view
         }
@@ -871,7 +875,7 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
             quote! {
                 let buffer = self.plan
                     .buffer_at_mut(self.#idx)
-                    .ok_or(#jit_path::JitError::InputBufferNotFound { name: #label })?;
+                    .ok_or(#jit_path::JitError::InputBufferNotFound { name: ::std::string::String::from(#label) })?;
                 #jit_path::zero_fill(buffer)?;
             }
         });
@@ -1040,6 +1044,46 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
         quote! { #buf: plan.buffers()[self.#idx].id(), }
     });
 
+    // The pipeline-facing surface, as a trait every wrapper shares whatever
+    // crate expands it: the inputs by name, and the run. Array inputs are
+    // indexed rather than named, and stay off it.
+    let named = jit.inputs.iter().filter(|slot| slot.count.is_none());
+    let (input_names, input_accessors, input_host_writes): (Vec<_>, Vec<_>, Vec<_>) =
+        named.fold((Vec::new(), Vec::new(), Vec::new()), |(mut n, mut a, mut w), slot| {
+            n.push(slot.name.to_string());
+            a.push(format_ident!("{}_mut", slot.name));
+            w.push(format_ident!("{}_host_write", slot.name));
+            (n, a, w)
+        });
+    let plan_impl = quote! {
+        impl #impl_generics #jit_path::JitPlan for #name #ty_generics #where_clause {
+            fn input_mut(&mut self, name: &str) -> #jit_path::Result<&mut #rt::Buffer> {
+                match name {
+                    #(#input_names => #name::#input_accessors(self),)*
+                    _ => Err(#jit_path::JitError::InputBufferNotFound { name: name.to_string() }),
+                }
+            }
+
+            fn input_host_write<T: #rt::HasDType + Copy>(
+                &mut self,
+                name: &str,
+            ) -> #jit_path::Result<#rt::HostWrite<'_, T>> {
+                match name {
+                    #(#input_names => #name::#input_host_writes::<T>(self),)*
+                    _ => Err(#jit_path::JitError::InputBufferNotFound { name: name.to_string() }),
+                }
+            }
+
+            fn execute(&mut self) -> #jit_path::Result<()> {
+                #name::execute(self)
+            }
+
+            fn execute_profiled(&mut self) -> #jit_path::Result<Vec<#rt::KernelProfile>> {
+                #name::execute_profiled(self)
+            }
+        }
+    };
+
     let expanded = quote! {
         pub struct #name #impl_generics #where_clause {
             /// `Arc` so `replicate` can return `Self` without an `M: Clone`
@@ -1146,6 +1190,8 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
         }
 
         impl #impl_generics #name #ty_generics #where_clause {
+            pub const INPUTS: &'static [&'static str] = &[#(#input_names),*];
+
             pub fn new(model: #model_ty) -> Self {
                 #(#var_inits)*
                 Self {
@@ -1207,6 +1253,8 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
 
             #(#wrapper_api)*
         }
+
+        #plan_impl
     };
 
     Ok(expanded)

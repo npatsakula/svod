@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
 
-use svod_arch::pipelines::audio::{Asr, FixedLengthSplitter, RunOptions};
+use svod_arch::pipelines::audio::{Asr, FixedLengthSplitter, RunOptions, Transcribed};
 use svod_model::whisper::{
     CHUNK_LENGTH, DecodeOptions, DecodeStrategy, SAMPLE_RATE, Whisper, WhisperAlignedTranscriber, WhisperPlan,
     WhisperSize, WhisperTask, WhisperTokenizer,
@@ -168,7 +168,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Fixed-length 30s windows (no VAD dependency)
     let window_samples = CHUNK_LENGTH * SAMPLE_RATE;
-    let splitter = FixedLengthSplitter::new(window_samples, SAMPLE_RATE);
+    let splitter = FixedLengthSplitter::new(
+        std::num::NonZeroUsize::new(window_samples).expect("window_samples > 0"),
+        std::num::NonZeroUsize::new(SAMPLE_RATE).expect("SAMPLE_RATE > 0"),
+    );
 
     // The fixed-length splitter under `Asr` hands over one window at a time.
     let mut plan = WhisperPlan::sequential(&model.dims, size);
@@ -208,7 +211,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("\nRunning separate profiling pass (excluded from RTF)...");
         let profiled =
             asr.transcribe(&waveform, RunOptions { words: args.timestamps, profile: true, ..Default::default() })?;
-        if let Some(profile) = &profiled.profile {
+        if let Some(profile) = profiled.profile() {
             println!("\n--- Profile ---\n{}", profile.render_table());
             for stage in &profile.stages {
                 if !stage.meta.is_empty() {
@@ -222,25 +225,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if args.timestamps {
-        for chunk in &result.chunks {
-            for word in chunk.words.as_deref().unwrap_or_default() {
+        for chunk in result.chunks() {
+            for word in chunk.words() {
                 println!(
                     "  [{:>6.2}s - {:>6.2}s] {}",
-                    chunk.start_sec + word.start,
-                    chunk.start_sec + word.end,
+                    chunk.start_sec() + word.start,
+                    chunk.start_sec() + word.end,
                     word.text.trim(),
                 );
             }
         }
     } else {
-        for chunk in &result.chunks {
-            if !chunk.text.is_empty() {
-                println!("  [{:>6.1}s] {}", chunk.start_sec, chunk.text);
+        for chunk in result.chunks() {
+            if !chunk.text().is_empty() {
+                println!("  [{:>6.1}s] {}", chunk.start_sec(), chunk.text());
             }
         }
     }
 
-    println!("\n--- Transcript ---\n{}", result.text);
+    println!("\n--- Transcript ---\n{}", result.text());
     let min = durations.iter().copied().min().unwrap_or(Duration::ZERO);
     let max = durations.iter().copied().max().unwrap_or(Duration::ZERO);
     let avg = durations.iter().sum::<Duration>() / durations.len() as u32;

@@ -30,12 +30,14 @@
 //! entirely; that is out of scope here — the host drives the block loop on the
 //! `active_any` flag.
 
+use std::num::NonZeroUsize;
+
 use svod_dtype::DType;
 use svod_tensor::Tensor;
 
 use crate::gigaam::Result;
 
-use crate::gigaam::model::GigaAm;
+use super::head::RnntHead;
 use crate::state::scoped;
 
 /// Decode steps per block execute. Amortizes the per-block readback; bounds
@@ -46,6 +48,14 @@ pub(crate) const BLOCK_STEPS: usize = 16;
 /// defaults to. Any `W >= 1` decodes identically, so this is tuned, not
 /// load-bearing.
 pub const DECODE_WINDOW: usize = 4;
+
+/// One RNN-T head under its greedy search: what the block plan is built from.
+#[derive(Clone)]
+pub(crate) struct RnntBlock {
+    pub head: RnntHead,
+    /// The most tokens one encoder frame may emit before the search moves on.
+    pub max_symbols: NonZeroUsize,
+}
 
 /// `RnntBlockJit`'s build tuple: the four read-back tapes/flag followed by the
 /// five carried-state values, in the order its `outputs { .. }` and
@@ -59,7 +69,7 @@ pub(crate) type BlockOutputs = (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, 
 /// carried state recycles without a device→device copy.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn forward_block<const W: usize>(
-    model: &GigaAm,
+    block: &RnntBlock,
     enc_proj: &Tensor,
     time: &Tensor,
     prev: &Tensor,
@@ -69,13 +79,13 @@ pub(crate) fn forward_block<const W: usize>(
     c: &Tensor,
 ) -> Result<BlockOutputs> {
     const { assert!(W >= 1, "WIND window W must be >= 1") };
-    let (head, runtime) = model.head.expect_rnnt("RnntBlockJit")?;
-    let max_symbols = runtime.max_symbols_per_step.max(1);
+    let head = &block.head;
+    let max_symbols = block.max_symbols.get();
     let blank = head.predictor.blank_id as i64;
     let (l, p) = (head.pred_rnn_layers as isize, head.pred_hidden as isize);
     let (b, j) = (enc_proj.dim_const(0)? as isize, enc_proj.dim_const(2)? as isize);
     let valid64 = valid.cast(DType::Int64);
-    let last = valid64.try_sub(1i64)?;
+    let last = valid64.try_sub(1i64)?.maximum(0i64)?;
     // Window offsets `[0, W)` as a row vector, broadcast onto each lane's frame
     // cursor. At `W == 1` the window collapses to the single current frame and
     // every step below reduces to the per-frame greedy update.

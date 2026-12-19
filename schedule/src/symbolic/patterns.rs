@@ -1708,6 +1708,12 @@ fn where_on_load_index_transform(
     // Step 1: Split condition into AND clauses
     let c1_clauses = split_and_clauses(cond);
 
+    // An index that is INVALID throughout — a crop that reads nothing but padding —
+    // has no valid element to carry a condition: the load is masked already.
+    if UOp::is_invalid_marker(&indices[0]) {
+        return None;
+    }
+
     // Step 2: Get existing validity clauses from indices[0] (handles re-application)
     let existing_valid = indices.first()?.get_valid();
     let c2_clauses: Vec<Arc<UOp>> = if matches!(existing_valid.op(), Op::Const(cv) if cv.0 == ConstValue::Bool(true)) {

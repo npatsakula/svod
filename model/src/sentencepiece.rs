@@ -5,14 +5,23 @@
 use std::path::{Path, PathBuf};
 
 use snafu::{ResultExt, Snafu};
+pub use svod_arch::rnnt::{Piece, PieceKind, Vocabulary};
 
-/// Partial decode of `ModelProto` — only the `pieces` array. prost skips
-/// unknown tags. Tag source of truth: upstream `google/sentencepiece`
+/// Partial decode of `ModelProto` — `pieces` and `normalizer_spec`. prost
+/// skips unknown tags. Tag source of truth: upstream `google/sentencepiece`
 /// repo's `src/sentencepiece_model.proto`.
 #[derive(prost::Message)]
 struct SpModelProto {
     #[prost(message, repeated, tag = "1")]
     pieces: Vec<SpPiece>,
+    #[prost(message, optional, tag = "3")]
+    normalizer_spec: Option<SpNormalizerSpec>,
+}
+
+#[derive(prost::Message)]
+struct SpNormalizerSpec {
+    #[prost(bool, optional, tag = "3")]
+    add_dummy_prefix: Option<bool>,
 }
 
 #[derive(prost::Message)]
@@ -37,23 +46,61 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Read a SentencePiece `.model` file and return per-id raw pieces.
-///
-/// Special tokens (UNKNOWN=2, CONTROL=3, BYTE=6, UNUSED=5) are mapped to the
-/// empty string so they elide from the transcript on the (rare) chance the
-/// model emits one.
-pub fn load_vocab(path: &Path) -> Result<Vec<String>> {
+/// Read a SentencePiece `.model` file, retaining each piece's type for
+/// sequence-level detokenization. In particular, BYTE pieces remain available
+/// so adjacent tokens can be assembled into UTF-8.
+pub fn load_vocab(path: &Path) -> Result<Vocabulary> {
     use prost::Message;
     let bytes = std::fs::read(path).context(IoSnafu { path: path.to_path_buf() })?;
     let proto = SpModelProto::decode(&*bytes).context(DecodeSnafu { path: path.to_path_buf() })?;
-    let mut pieces = Vec::with_capacity(proto.pieces.len());
-    for p in proto.pieces {
-        let kind = p.r#type.unwrap_or(1);
-        // Type 1 = NORMAL, 4 = USER_DEFINED. Everything else (UNKNOWN,
-        // CONTROL, BYTE, UNUSED) is non-emittable: store empty so the
-        // transcript stays clean if the predictor accidentally lands there.
-        let s = if kind == 1 || kind == 4 { p.piece.unwrap_or_default() } else { String::new() };
-        pieces.push(s);
+    let add_dummy_prefix = proto.normalizer_spec.and_then(|s| s.add_dummy_prefix).unwrap_or(true);
+    let pieces = proto
+        .pieces
+        .into_iter()
+        .map(|piece| {
+            let kind = match piece.r#type.unwrap_or(1) {
+                1 => PieceKind::Normal,
+                2 => PieceKind::Unknown,
+                3 => PieceKind::Control,
+                4 => PieceKind::UserDefined,
+                5 => PieceKind::Unused,
+                6 => PieceKind::Byte,
+                _ => PieceKind::Control,
+            };
+            Piece::new(piece.piece.unwrap_or_default(), kind)
+        })
+        .collect();
+    Ok(Vocabulary::new(pieces).with_dummy_prefix(add_dummy_prefix))
+}
+
+#[cfg(test)]
+mod tests {
+    use prost::Message;
+
+    use super::*;
+
+    fn write_proto(name: &str, add_dummy_prefix: Option<bool>) -> PathBuf {
+        let proto = SpModelProto {
+            pieces: vec![SpPiece { piece: Some("▁hi".into()), r#type: Some(1) }],
+            normalizer_spec: add_dummy_prefix.map(|flag| SpNormalizerSpec { add_dummy_prefix: Some(flag) }),
+        };
+        let dir = std::env::temp_dir().join(format!("svod-sp-test-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tok.model");
+        std::fs::write(&path, proto.encode_to_vec()).unwrap();
+        path
     }
-    Ok(pieces)
+
+    #[test]
+    fn load_vocab_respects_add_dummy_prefix() {
+        let default_path = write_proto("default", None);
+        let default_vocab = load_vocab(&default_path).unwrap();
+        assert!(default_vocab.dummy_prefix());
+        let _ = std::fs::remove_dir_all(default_path.parent().unwrap());
+
+        let false_path = write_proto("false", Some(false));
+        let false_vocab = load_vocab(&false_path).unwrap();
+        assert!(!false_vocab.dummy_prefix());
+        let _ = std::fs::remove_dir_all(false_path.parent().unwrap());
+    }
 }

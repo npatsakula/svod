@@ -1,0 +1,168 @@
+{
+  "architectures": [
+    "GigaAMModel"
+  ],
+  "auto_map": {
+    "AutoConfig": "modeling_gigaam.GigaAMConfig",
+    "AutoModel": "modeling_gigaam.GigaAMModel"
+  },
+  "cfg": {
+    "decodings": {
+      "e2e": {
+        "_target_": "gigaam.decoding.RNNTGreedyDecoding",
+        "max_symbols_per_step": 3,
+        "model_path": "e2e_tokenizer.model"
+      },
+      "raw": {
+        "_target_": "gigaam.decoding.RNNTGreedyDecoding",
+        "max_symbols_per_step": 3,
+        "model_path": "raw_tokenizer.model"
+      }
+    },
+    "encoder": {
+      "_target_": "gigaam.encoder.ZapformerEncoder",
+      "causal_frontend": true,
+      "chunk_size": [
+        -1,
+        4,
+        8,
+        16
+      ],
+      "conv_params": "5,3,5",
+      "downsampling_factor": "1,2,1",
+      "dropout": 0.05,
+      "dual_mode": true,
+      "encoder_dim": "1024,1280,1024",
+      "feedforward_multiple": "4,3,4",
+      "frontend_channels": "16,64,128",
+      "in_channels": 64,
+      "num_encoder_layers": "7,12,6",
+      "num_heads": "16,20,16",
+      "query_head_dim": "64,64,64",
+      "value_head_dim": "64,64,64",
+      "window_size": [
+        [
+          -1,
+          -1
+        ],
+        [
+          32,
+          0
+        ],
+        [
+          32,
+          0
+        ],
+        [
+          32,
+          0
+        ]
+      ]
+    },
+    "encoder_autocast_dtype": "float32",
+    "heads": {
+      "e2e": {
+        "_target_": "gigaam.decoder.RNNTHead",
+        "decoder": {
+          "num_classes": 4027,
+          "pred_hidden": 320,
+          "pred_rnn_layers": 1
+        },
+        "joint": {
+          "enc_hidden": 1024,
+          "joint_hidden": 320,
+          "num_classes": 4027,
+          "pred_hidden": 320
+        }
+      },
+      "raw": {
+        "_target_": "gigaam.decoder.RNNTHead",
+        "decoder": {
+          "num_classes": 2027,
+          "pred_hidden": 320,
+          "pred_rnn_layers": 1
+        },
+        "joint": {
+          "enc_hidden": 1024,
+          "joint_hidden": 320,
+          "num_classes": 2027,
+          "pred_hidden": 320
+        }
+      }
+    },
+    "language_conditioning": {
+      "default_tag": null,
+      "embedding_dim": 128,
+      "film": {
+        "enabled": true,
+        "every_n": 4,
+        "layers": null,
+        "placement": "every_n"
+      },
+      "init": "normal",
+      "languages": [
+        "ru",
+        "en",
+        "kk",
+        "ky",
+        "uz",
+        "be",
+        "fr",
+        "es",
+        "ba",
+        "ka",
+        "hy",
+        "ro",
+        "tk",
+        "az",
+        "tg",
+        "de",
+        "it",
+        "nl",
+        "pl",
+        "pt",
+        "tt"
+      ],
+      "late_fusion": {
+        "activation": "relu",
+        "dropout": 0.0,
+        "enabled": true,
+        "fusion": "mlp",
+        "hidden": 2048
+      },
+      "num_slots": 32,
+      "unknown_policy": "raise"
+    },
+    "model_name": "rnnt",
+    "preprocessor": {
+      "_target_": "gigaam.preprocess.FeatureExtractor",
+      "center": false,
+      "features": 64,
+      "hop_length": 160,
+      "mel_norm": null,
+      "mel_scale": "htk",
+      "n_fft": 320,
+      "sample_rate": 16000,
+      "win_length": 320
+    },
+    "streaming": {
+      "contexts": [
+        {
+          "future_context_ms": 160,
+          "left_context": 32
+        },
+        {
+          "future_context_ms": 320,
+          "left_context": 32
+        },
+        {
+          "future_context_ms": 640,
+          "left_context": 32
+        }
+      ]
+    }
+  },
+  "dtype": "float32",
+  "model_type": "gigaam",
+  "transformers_version": "4.57.1"
+}
