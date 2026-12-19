@@ -1,6 +1,6 @@
 use proptest::prelude::*;
 
-use crate::vad::{AudioChunk, ChunkerOpts, Error, chunks_from_probs};
+use crate::vad::{AudioChunk, ChunkerConfig, ChunkerOpts, Error, chunks_from_probs};
 
 /// Trivial coordinate system: 1 prob = 1 sample = 1 second. Lets us write
 /// assertions in human units. Real ASR uses 31.25 probs/sec via
@@ -344,6 +344,115 @@ fn test_chunker_validates_zero_samples_per_prob() {
 }
 
 #[test]
+fn test_chunker_validates_zero_sample_rate() {
+    let opts = ChunkerOpts { sample_rate: 0, ..ChunkerOpts::default() };
+    match chunks_from_probs(&[], &opts) {
+        Err(Error::ZeroSampleRate) => {}
+        other => panic!("expected ZeroSampleRate, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_chunker_validates_invalid_duration_and_threshold() {
+    let nan_threshold = ChunkerOpts { threshold: f32::NAN, ..ChunkerOpts::default() };
+    assert!(matches!(ChunkerConfig::parse(nan_threshold), Err(Error::InvalidDuration { field: "threshold", .. })));
+
+    let neg_min = ChunkerOpts { min_duration: -0.5, ..ChunkerOpts::default() };
+    assert!(matches!(ChunkerConfig::parse(neg_min), Err(Error::InvalidDuration { field: "min_duration", .. })));
+
+    let zero_strict =
+        ChunkerOpts { min_duration: 0.0, max_duration: 0.0, strict_limit_duration: 0.0, ..ChunkerOpts::default() };
+    assert!(matches!(
+        ChunkerConfig::parse(zero_strict),
+        Err(Error::InvalidDuration { field: "strict_limit_duration", .. })
+    ));
+
+    let inf_target = ChunkerOpts { target_duration: Some(f32::INFINITY), ..ChunkerOpts::default() };
+    assert!(matches!(ChunkerConfig::parse(inf_target), Err(Error::InvalidDuration { field: "target_duration", .. })));
+
+    let nan_trough = ChunkerOpts { trough_threshold: Some(f32::NAN), ..ChunkerOpts::default() };
+    assert!(matches!(ChunkerConfig::parse(nan_trough), Err(Error::InvalidDuration { field: "trough_threshold", .. })));
+}
+
+#[test]
+fn test_chunker_trough_threshold_never_exceeds_strict_limit() {
+    // 60s run (1 prob = 1s) with strict_limit = 30s and a single early dip at
+    // index 16 under trough_threshold. Without constraining lo_wide to
+    // end - pieces_left * strict_limit_probs, the split would land at 16 and
+    // leave a 44s tail (> strict_limit = 30s).
+    let mut probs = vec![1.0f32; 60];
+    probs[16] = 0.05;
+    let opts = ChunkerOpts {
+        sample_rate: 1,
+        samples_per_prob: 1,
+        threshold: 0.5,
+        min_duration: 5.0,
+        max_duration: 20.0,
+        target_duration: None,
+        strict_limit_duration: 30.0,
+        min_speech_probs: 1,
+        min_silence_probs: 4,
+        merge_gap_probs: 4,
+        trough_search_probs: Some(0),
+        trough_threshold: Some(0.1),
+        pad_samples: 0,
+        preroll_samples: 0,
+        align_to: 1,
+        max_total_samples: None,
+    };
+    let cfg = ChunkerConfig::parse(opts).unwrap();
+    let chunks = cfg.chunk(&probs, None);
+    let max_len = cfg.max_chunk_samples();
+    assert!(!chunks.is_empty());
+    for c in &chunks {
+        assert!(c.core_len() <= 30, "chunk {c:?} core_len {} exceeds strict_limit 30", c.core_len());
+        assert!(
+            c.decode_len() <= max_len,
+            "chunk {c:?} decode_len {} exceeds max_chunk_samples {max_len}",
+            c.decode_len()
+        );
+    }
+}
+
+#[test]
+fn test_chunker_preroll_with_target_duration_respects_bound() {
+    // At 16kHz / 512 spp (31.25 probs/s), target_duration = 5.7s produces a
+    // tighter cap than strict_limit_duration = 30s. With large preroll_samples
+    // and preceding silence, preroll headroom must be computed against the
+    // active cap_probs, not strict_limit_duration.
+    let opts = ChunkerOpts {
+        sample_rate: 16_000,
+        samples_per_prob: 512,
+        threshold: 0.5,
+        min_duration: 1.0,
+        max_duration: 22.0,
+        target_duration: Some(5.7),
+        strict_limit_duration: 30.0,
+        min_speech_probs: 1,
+        min_silence_probs: 2,
+        merge_gap_probs: 0,
+        trough_search_probs: Some(0),
+        trough_threshold: None,
+        pad_samples: 0,
+        preroll_samples: 8_000,
+        align_to: 1,
+        max_total_samples: None,
+    };
+    let cfg = ChunkerConfig::parse(opts).unwrap();
+    let probs = cat(&[silence(40), speech(180), silence(40)]);
+    let chunks = cfg.chunk(&probs, None);
+    let max_len = cfg.max_chunk_samples();
+    assert!(!chunks.is_empty());
+    for c in &chunks {
+        assert!(
+            c.decode_len() <= max_len,
+            "chunk {c:?} decode_len {} exceeds max_chunk_samples {max_len}",
+            c.decode_len()
+        );
+    }
+}
+
+#[test]
 fn test_chunker_validates_zero_align_to() {
     let opts = ChunkerOpts { align_to: 0, ..ChunkerOpts::default() };
     match chunks_from_probs(&[], &opts) {
@@ -557,6 +666,58 @@ proptest! {
             prop_assert!(
                 c.decode_len() <= bound,
                 "chunk {c:?} decode_len {} exceeds target split bound {bound} (split_cap={split_cap})",
+                c.decode_len()
+            );
+        }
+    }
+
+    #[test]
+    fn prop_chunker_combined_bound_with_trough_target_and_preroll(
+        probs in prop::collection::vec(0.0f32..=1.0f32, 0..400),
+        sample_rate in prop::sample::select(vec![8_000u32, 16_000, 48_000]),
+        samples_per_prob in prop::sample::select(vec![128usize, 512, 1024]),
+        threshold in 0.2f32..0.8,
+        min_dur in 0.1f32..=2.0,
+        max_extra in 0.5f32..=5.0,
+        strict_extra in 0.0f32..=10.0,
+        target_frac in prop::option::of(0.15f32..=1.2),
+        min_speech in 1usize..=8,
+        min_silence in 1usize..=8,
+        merge_gap in 0usize..=8,
+        trough_search_probs in prop::option::of(prop::sample::select(vec![0usize, 1, 2, 4, 8])),
+        trough_threshold in prop::option::of(0.05f32..=0.5),
+        pad_samples in 0usize..=4096,
+        preroll_samples in 0usize..=8192,
+        align_to in prop::sample::select(vec![1usize, 64, 256, 640, 1024]),
+    ) {
+        let max_dur = min_dur + max_extra;
+        let strict_dur = max_dur + strict_extra;
+        let target_duration = target_frac.map(|f| (max_dur * f).max(0.05));
+        let opts = ChunkerOpts {
+            sample_rate,
+            samples_per_prob,
+            threshold,
+            min_duration: min_dur,
+            max_duration: max_dur,
+            target_duration,
+            strict_limit_duration: strict_dur,
+            min_speech_probs: min_speech,
+            min_silence_probs: min_silence,
+            merge_gap_probs: merge_gap,
+            trough_search_probs,
+            trough_threshold,
+            pad_samples,
+            preroll_samples,
+            align_to,
+            max_total_samples: None,
+        };
+        let cfg = ChunkerConfig::parse(opts).unwrap();
+        let chunks = cfg.chunk(&probs, None);
+        let max_len = cfg.max_chunk_samples();
+        for c in &chunks {
+            prop_assert!(
+                c.decode_len() <= max_len,
+                "chunk {c:?} decode_len {} exceeds ChunkerConfig::max_chunk_samples() {max_len}",
                 c.decode_len()
             );
         }

@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use clap::Parser;
 
-use svod_arch::pipelines::audio::{Asr, FixedLengthSplitter, RunOptions};
+use svod_arch::pipelines::audio::{Asr, FixedLengthSplitter, RunOptions, Transcribed};
 use svod_model::whisper::{
     CHUNK_LENGTH, DecodeOptions, DecodeStrategy, SAMPLE_RATE, Whisper, WhisperAlignedTranscriber, WhisperPlan,
     WhisperSize, WhisperTask, WhisperTokenizer,
@@ -84,7 +84,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The fixed-length splitter under `Asr` hands over one window at a time.
     let plan = WhisperPlan::sequential(&model.dims, size);
     let transcriber = WhisperAlignedTranscriber::new_with_plan(model, tokenizer, options, size, window, plan)?;
-    let mut asr = Asr::new(FixedLengthSplitter::new(window, SAMPLE_RATE), transcriber);
+    let mut asr = Asr::new(
+        FixedLengthSplitter::new(
+            std::num::NonZeroUsize::new(window).expect("window > 0"),
+            std::num::NonZeroUsize::new(SAMPLE_RATE).expect("SAMPLE_RATE > 0"),
+        ),
+        transcriber,
+    );
 
     let started = Instant::now();
     let mut audio_seconds = 0.0f64;
@@ -92,7 +98,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let waveform = load_wav(&entry.wav)?;
         audio_seconds += waveform.len() as f64 / SAMPLE_RATE as f64;
         let result = asr.transcribe(&waveform, RunOptions::default())?;
-        println!("{index}\t{}", result.text.trim());
+        println!("{index}\t{}", result.text().trim());
     }
     let elapsed = started.elapsed().as_secs_f64();
     eprintln!(

@@ -32,10 +32,14 @@
 //! batch item. `valid_frames` clamps padding from JIT static shapes — only
 //! frames `0..valid_frames` are consumed.
 
+use std::num::NonZeroUsize;
+
 use snafu::{IntoError, Snafu};
 
 #[cfg(feature = "serde")]
 use serde::Deserialize;
+
+pub use crate::pipelines::audio::{Segment, Word};
 
 // ─── Errors ───────────────────────────────────────────────────────────────
 
@@ -61,16 +65,158 @@ where
 pub struct RnntOpts {
     /// Maximum non-blank tokens emitted per encoder frame. Caps a runaway
     /// inner loop if the joint never emits blank.
-    pub max_symbols_per_step: usize,
+    pub max_symbols_per_step: NonZeroUsize,
 }
 
 impl Default for RnntOpts {
     fn default() -> Self {
-        Self { max_symbols_per_step: 10 }
+        Self { max_symbols_per_step: NonZeroUsize::new(10).expect("10 is non-zero") }
     }
 }
 
 // ─── Token emissions / words ──────────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Deserialize))]
+pub enum PieceKind {
+    Normal,
+    UserDefined,
+    Byte,
+    Control,
+    Unknown,
+    Unused,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Deserialize))]
+pub struct Piece {
+    pub text: String,
+    pub kind: PieceKind,
+}
+
+impl Piece {
+    pub fn new(text: impl Into<String>, kind: PieceKind) -> Self {
+        Self { text: text.into(), kind }
+    }
+
+    pub fn byte(text: impl Into<String>) -> Self {
+        Self::new(text, PieceKind::Byte)
+    }
+}
+
+/// Parsed token metadata. String-only callers get ordinary pieces; model-file
+/// loaders retain BYTE and control types instead of inferring them from text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Deserialize), serde(from = "Vec<String>"))]
+pub struct Vocabulary {
+    pieces: Vec<Piece>,
+    dummy_prefix: bool,
+}
+
+impl Default for Vocabulary {
+    fn default() -> Self {
+        Self { pieces: Vec::new(), dummy_prefix: true }
+    }
+}
+
+impl Vocabulary {
+    pub fn new(pieces: Vec<Piece>) -> Self {
+        Self { pieces, dummy_prefix: true }
+    }
+
+    pub fn with_dummy_prefix(mut self, dummy_prefix: bool) -> Self {
+        self.dummy_prefix = dummy_prefix;
+        self
+    }
+
+    pub fn dummy_prefix(&self) -> bool {
+        self.dummy_prefix
+    }
+
+    pub fn pieces(&self) -> &[Piece] {
+        &self.pieces
+    }
+
+    pub fn len(&self) -> usize {
+        self.pieces.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pieces.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.pieces.clear();
+    }
+
+    pub fn get(&self, token_id: usize) -> Option<&Piece> {
+        self.pieces.get(token_id)
+    }
+
+    pub fn detokenize(&self, token_ids: impl IntoIterator<Item = usize>) -> String {
+        self.detokenize_inner(token_ids, true)
+    }
+
+    fn detokenize_inner(&self, token_ids: impl IntoIterator<Item = usize>, strip_dummy_prefix: bool) -> String {
+        let mut text = String::new();
+        let mut bytes = Vec::new();
+        let mut at_start = true;
+        let flush_bytes = |text: &mut String, bytes: &mut Vec<u8>, at_start: &mut bool| {
+            if !bytes.is_empty() {
+                text.push_str(&String::from_utf8_lossy(bytes));
+                bytes.clear();
+                *at_start = false;
+            }
+        };
+        for token_id in token_ids {
+            let Some(piece) = self.get(token_id) else { continue };
+            match piece.kind {
+                PieceKind::Byte => {
+                    if let Some(byte) = parse_byte(&piece.text) {
+                        bytes.push(byte);
+                    }
+                }
+                PieceKind::Normal | PieceKind::UserDefined => {
+                    flush_bytes(&mut text, &mut bytes, &mut at_start);
+                    if piece.text.is_empty() {
+                        continue;
+                    }
+                    let raw = if at_start && strip_dummy_prefix && self.dummy_prefix {
+                        piece.text.strip_prefix('\u{2581}').unwrap_or(&piece.text)
+                    } else {
+                        piece.text.as_str()
+                    };
+                    text.push_str(&raw.replace('\u{2581}', " "));
+                    at_start = false;
+                }
+                PieceKind::Control | PieceKind::Unknown | PieceKind::Unused => {
+                    flush_bytes(&mut text, &mut bytes, &mut at_start);
+                }
+            }
+        }
+        flush_bytes(&mut text, &mut bytes, &mut at_start);
+        text
+    }
+}
+
+impl From<Vec<String>> for Vocabulary {
+    fn from(pieces: Vec<String>) -> Self {
+        Self::new(pieces.into_iter().map(|text| Piece::new(text, PieceKind::Normal)).collect())
+    }
+}
+
+impl From<Vec<Piece>> for Vocabulary {
+    fn from(pieces: Vec<Piece>) -> Self {
+        Self::new(pieces)
+    }
+}
+
+fn parse_byte(text: &str) -> Option<u8> {
+    text.strip_prefix("<0x")
+        .and_then(|hex| hex.strip_suffix('>'))
+        .filter(|hex| hex.len() == 2)
+        .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+}
 
 /// One non-blank token emitted by the greedy decoder. `frame` is the
 /// encoder-frame index (`t` in the outer search loop) at which the joint
@@ -81,44 +227,10 @@ pub struct TokenEmission {
     pub frame: usize,
 }
 
-/// An exact transcript fragment and its `[start, end)` time span in seconds.
-///
-/// `text` retains tokenizer-provided boundary whitespace and punctuation.
-/// Concatenate fragments directly, then trim only the complete transcript or
-/// chunk boundary. Whitespace-only fragments are not emitted.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Word {
-    pub text: String,
-    pub start: f32,
-    pub end: f32,
-}
-
-/// A phrase-level segment of a transcript with `[start, end)` time in seconds.
-/// Produced by timestamp-token splitting (e.g. Whisper's `<|t0|> text <|t1|>`
-/// pairs). The containing result defines the time origin: decode-window-relative
-/// in `Transcript`, core-relative in `ChunkResult`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Segment {
-    pub text: String,
-    pub start: f32,
-    pub end: f32,
-}
-
 struct PendingWord {
-    text: String,
+    tokens: Vec<usize>,
     first_frame: usize,
     last_frame: usize,
-}
-
-fn flush_pending(pending: &mut Option<PendingWord>, frame_shift: f32, words: &mut Vec<Word>) {
-    let Some(p) = pending.take() else { return };
-    if !p.text.trim().is_empty() {
-        words.push(Word {
-            text: p.text,
-            start: p.first_frame as f32 * frame_shift,
-            end: (p.last_frame + 1) as f32 * frame_shift,
-        });
-    }
 }
 
 // ─── JointStep trait ──────────────────────────────────────────────────────
@@ -282,17 +394,17 @@ pub trait BatchBlockStep {
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(Deserialize))]
 pub struct RnntDecoder {
-    vocabulary: Vec<String>,
+    vocabulary: Vocabulary,
     #[cfg_attr(feature = "serde", serde(default))]
     opts: RnntOpts,
 }
 
 impl RnntDecoder {
-    pub fn new(vocabulary: Vec<String>, opts: RnntOpts) -> Self {
-        Self { vocabulary, opts }
+    pub fn new(vocabulary: impl Into<Vocabulary>, opts: RnntOpts) -> Self {
+        Self { vocabulary: vocabulary.into(), opts }
     }
 
-    pub fn vocabulary(&self) -> &[String] {
+    pub fn vocabulary(&self) -> &Vocabulary {
         &self.vocabulary
     }
 
@@ -325,36 +437,46 @@ impl RnntDecoder {
 
         let mut words: Vec<Word> = Vec::new();
         let mut pending: Option<PendingWord> = None;
-        let mut separator = String::new();
+        let mut separator = Vec::new();
+        let flush = |pending: &mut Option<PendingWord>, words: &mut Vec<Word>, separator: &mut Vec<usize>| {
+            let Some(p) = pending.take() else { return };
+            let text = self.vocabulary.detokenize_inner(p.tokens.iter().copied(), words.is_empty());
+            if !text.trim().is_empty() {
+                words.push(Word {
+                    text,
+                    start: p.first_frame as f32 * frame_shift,
+                    end: (p.last_frame + 1) as f32 * frame_shift,
+                });
+            } else {
+                separator.extend(p.tokens);
+            }
+        };
 
         for e in emissions {
-            let piece = match self.vocabulary.get(e.token_id) {
-                Some(p) => p.as_str(),
-                None => continue,
-            };
-            if let Some(stripped) = piece.strip_prefix(SP_MARK) {
-                flush_pending(&mut pending, frame_shift, &mut words);
-                separator.clear();
-                let text = if words.is_empty() { stripped.to_string() } else { format!(" {stripped}") };
-                pending = Some(PendingWord { text, first_frame: e.frame, last_frame: e.frame });
-            } else if piece == " " {
-                flush_pending(&mut pending, frame_shift, &mut words);
-                separator.push(' ');
+            let Some(piece) = self.vocabulary.get(e.token_id) else { continue };
+            if matches!(piece.kind, PieceKind::Normal | PieceKind::UserDefined) && piece.text.starts_with(SP_MARK) {
+                flush(&mut pending, &mut words, &mut separator);
+                let mut tokens = std::mem::take(&mut separator);
+                tokens.push(e.token_id);
+                pending = Some(PendingWord { tokens, first_frame: e.frame, last_frame: e.frame });
+            } else if matches!(piece.kind, PieceKind::Normal | PieceKind::UserDefined) && piece.text == " " {
+                flush(&mut pending, &mut words, &mut separator);
+                separator.push(e.token_id);
             } else {
                 match &mut pending {
                     Some(p) => {
-                        p.text.push_str(piece);
+                        p.tokens.push(e.token_id);
                         p.last_frame = e.frame;
                     }
                     None => {
-                        let mut text = std::mem::take(&mut separator);
-                        text.push_str(piece);
-                        pending = Some(PendingWord { text, first_frame: e.frame, last_frame: e.frame });
+                        let mut tokens = std::mem::take(&mut separator);
+                        tokens.push(e.token_id);
+                        pending = Some(PendingWord { tokens, first_frame: e.frame, last_frame: e.frame });
                     }
                 }
             }
         }
-        flush_pending(&mut pending, frame_shift, &mut words);
+        flush(&mut pending, &mut words, &mut separator);
         words
     }
 
@@ -368,8 +490,7 @@ impl RnntDecoder {
         enc_hidden: usize,
         step: &mut S,
     ) -> Result<String, RnntDecodeError<S::Error>> {
-        let (text, _emissions) =
-            self.decode_inner(encoder_frames, stride_frames, valid_frames, enc_hidden, step, false)?;
+        let (text, _emissions) = self.decode_inner(encoder_frames, stride_frames, valid_frames, enc_hidden, step)?;
         Ok(text)
     }
 
@@ -385,7 +506,7 @@ impl RnntDecoder {
         enc_hidden: usize,
         step: &mut S,
     ) -> Result<(String, Vec<TokenEmission>), RnntDecodeError<S::Error>> {
-        self.decode_inner(encoder_frames, stride_frames, valid_frames, enc_hidden, step, true)
+        self.decode_inner(encoder_frames, stride_frames, valid_frames, enc_hidden, step)
     }
 
     fn decode_inner<S: JointStep>(
@@ -395,7 +516,6 @@ impl RnntDecoder {
         valid_frames: usize,
         enc_hidden: usize,
         step: &mut S,
-        keep_emissions: bool,
     ) -> Result<(String, Vec<TokenEmission>), RnntDecodeError<S::Error>> {
         if self.vocabulary.is_empty() || valid_frames == 0 {
             return Ok((String::new(), Vec::new()));
@@ -405,15 +525,14 @@ impl RnntDecoder {
 
         step.reset();
 
-        let mut text = String::new();
-        let mut emissions = if keep_emissions { Vec::with_capacity(n_frames) } else { Vec::new() };
+        let mut emissions = Vec::with_capacity(n_frames);
         let mut prev_token: Option<usize> = None;
 
         for t in 0..n_frames {
             let base = t * enc_hidden;
             let enc_t = &encoder_frames[base..base + enc_hidden];
 
-            for _ in 0..self.opts.max_symbols_per_step {
+            for _ in 0..self.opts.max_symbols_per_step.get() {
                 let k = step.step(enc_t, prev_token).map_err(|e| BackendSnafu { frame: t }.into_error(e))?;
                 if k == blank_id {
                     break;
@@ -421,15 +540,13 @@ impl RnntDecoder {
                 // Non-blank: emit and commit. The commit advances the
                 // backend's committed predictor state to the post-step
                 // state we just produced.
-                text.push_str(&self.vocabulary[k]);
-                if keep_emissions {
-                    emissions.push(TokenEmission { token_id: k, frame: t });
-                }
+                emissions.push(TokenEmission { token_id: k, frame: t });
                 prev_token = Some(k);
                 step.commit();
             }
         }
 
+        let text = self.vocabulary.detokenize(emissions.iter().map(|emission| emission.token_id));
         Ok((text, emissions))
     }
 
@@ -448,10 +565,9 @@ impl RnntDecoder {
         let lanes = step.batch();
         assert!(b <= lanes, "decode_batch: {b} items exceed the backend's {lanes} lanes");
         let blank_id = self.blank_id();
-        let mut texts = vec![String::new(); b];
         let mut emissions = vec![Vec::new(); b];
         if self.vocabulary.is_empty() {
-            return Ok(texts.into_iter().zip(emissions).collect());
+            return Ok(vec![(String::new(), Vec::new()); b]);
         }
         let max_t = valid_frames.iter().copied().max().unwrap_or(0);
 
@@ -465,7 +581,7 @@ impl RnntDecoder {
             for i in 0..lanes {
                 active[i] = i < b && t < valid_frames[i];
             }
-            for _ in 0..self.opts.max_symbols_per_step {
+            for _ in 0..self.opts.max_symbols_per_step.get() {
                 if !active.iter().any(|&a| a) {
                     break;
                 }
@@ -481,7 +597,6 @@ impl RnntDecoder {
                         active[i] = false;
                         commit_lanes[i] = false;
                     } else {
-                        texts[i].push_str(&self.vocabulary[k]);
                         emissions[i].push(TokenEmission { token_id: k, frame: t });
                         prev[i] = k;
                         commit_lanes[i] = true;
@@ -494,7 +609,7 @@ impl RnntDecoder {
             }
         }
 
-        Ok(texts.into_iter().zip(emissions).collect())
+        Ok(self.detokenize_lanes(emissions))
     }
 
     /// Label-looping batched greedy decode (NeMo arXiv 2406.06220 adapted to
@@ -513,11 +628,10 @@ impl RnntDecoder {
         let lanes = step.batch();
         assert!(b <= lanes, "decode_batch_labels: {b} items exceed the backend's {lanes} lanes");
         let blank_id = self.blank_id();
-        let max_symbols = self.opts.max_symbols_per_step.max(1);
-        let mut texts = vec![String::new(); b];
+        let max_symbols = self.opts.max_symbols_per_step.get();
         let mut emissions = vec![Vec::new(); b];
         if self.vocabulary.is_empty() {
-            return Ok(texts.into_iter().zip(emissions).collect());
+            return Ok(vec![(String::new(), Vec::new()); b]);
         }
 
         step.reset();
@@ -552,7 +666,6 @@ impl RnntDecoder {
                     time[i] += 1;
                     symbols[i] = 0;
                 } else {
-                    texts[i].push_str(&self.vocabulary[k]);
                     emissions[i].push(TokenEmission { token_id: k, frame: time[i] });
                     prev[i] = k;
                     commit_lanes[i] = true;
@@ -574,7 +687,7 @@ impl RnntDecoder {
             }
         }
 
-        Ok(texts.into_iter().zip(emissions).collect())
+        Ok(self.detokenize_lanes(emissions))
     }
 
     /// Device-block greedy decode: the entire label-looping loop runs on the
@@ -613,6 +726,16 @@ impl RnntDecoder {
         self.run_blocks(valid_frames, step)
     }
 
+    fn detokenize_lanes(&self, emissions: Vec<Vec<TokenEmission>>) -> Vec<LaneDecode> {
+        emissions
+            .into_iter()
+            .map(|emissions| {
+                let text = self.vocabulary.detokenize(emissions.iter().map(|emission| emission.token_id));
+                (text, emissions)
+            })
+            .collect()
+    }
+
     fn run_blocks<S: BatchBlockStep>(
         &self,
         valid_frames: &[usize],
@@ -620,7 +743,6 @@ impl RnntDecoder {
     ) -> Result<Vec<LaneDecode>, RnntDecodeError<S::Error>> {
         let b = valid_frames.len();
         let k = step.block_steps();
-        let mut texts = vec![String::new(); b];
         let mut emissions = vec![Vec::new(); b];
         loop {
             let tapes = step.run_block().map_err(|e| BackendSnafu { frame: 0usize }.into_error(e))?;
@@ -629,7 +751,6 @@ impl RnntDecoder {
                     let j = i * k + s;
                     if tapes.emit[j] != 0 && (tapes.frames[j] as usize) < valid_frames[i] {
                         let tok = tapes.tokens[j] as usize;
-                        texts[i].push_str(&self.vocabulary[tok]);
                         emissions[i].push(TokenEmission { token_id: tok, frame: tapes.frames[j] as usize });
                     }
                 }
@@ -639,6 +760,6 @@ impl RnntDecoder {
             }
         }
 
-        Ok(texts.into_iter().zip(emissions).collect())
+        Ok(self.detokenize_lanes(emissions))
     }
 }

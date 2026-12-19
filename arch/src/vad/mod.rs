@@ -33,6 +33,8 @@
 
 pub(crate) mod segment;
 
+use std::num::{NonZeroU32, NonZeroUsize};
+
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 use snafu::{Snafu, ensure};
@@ -205,10 +207,14 @@ impl AudioChunk {
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub))]
 pub enum Error {
+    #[snafu(display("sample_rate must be > 0"))]
+    ZeroSampleRate,
     #[snafu(display("samples_per_prob must be > 0"))]
     ZeroSamplesPerProb,
     #[snafu(display("align_to must be > 0"))]
     ZeroAlignTo,
+    #[snafu(display("invalid duration or threshold: {field} = {value}"))]
+    InvalidDuration { field: &'static str, value: f32 },
     #[snafu(display("min_duration ({min}) must be ≤ max_duration ({max})"))]
     MinExceedsMax { min: f32, max: f32 },
     #[snafu(display("max_duration ({max}) must be ≤ strict_limit_duration ({strict})"))]
@@ -218,6 +224,240 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Validated configuration for VAD-aware chunking.
+///
+/// Parse from [`ChunkerOpts`] via [`ChunkerConfig::parse`] (or [`TryFrom`]).
+/// Once constructed, [`ChunkerConfig::chunk`] is infallible and
+/// [`ChunkerConfig::max_chunk_samples`] is the single source of truth for the
+/// upper bound on any emitted chunk's `decode_len()`.
+#[derive(Clone, Debug)]
+pub struct ChunkerConfig {
+    sample_rate: NonZeroU32,
+    samples_per_prob: NonZeroUsize,
+    threshold: f32,
+    min_duration: f32,
+    max_duration: f32,
+    target_duration: Option<f32>,
+    strict_limit_duration: f32,
+    min_speech_probs: usize,
+    min_silence_probs: usize,
+    merge_gap_probs: usize,
+    trough_search_probs: Option<usize>,
+    trough_threshold: Option<f32>,
+    pad_samples: usize,
+    preroll_samples: usize,
+    align_to: NonZeroUsize,
+}
+
+impl TryFrom<ChunkerOpts> for ChunkerConfig {
+    type Error = Error;
+
+    fn try_from(opts: ChunkerOpts) -> Result<Self> {
+        Self::parse(opts)
+    }
+}
+
+impl ChunkerConfig {
+    pub fn parse(opts: ChunkerOpts) -> Result<Self> {
+        let sample_rate = NonZeroU32::new(opts.sample_rate).ok_or(Error::ZeroSampleRate)?;
+        let samples_per_prob = NonZeroUsize::new(opts.samples_per_prob).ok_or(Error::ZeroSamplesPerProb)?;
+        let align_to = NonZeroUsize::new(opts.align_to).ok_or(Error::ZeroAlignTo)?;
+        ensure!(opts.threshold.is_finite(), InvalidDurationSnafu { field: "threshold", value: opts.threshold });
+        ensure!(
+            opts.min_duration.is_finite() && opts.min_duration >= 0.0,
+            InvalidDurationSnafu { field: "min_duration", value: opts.min_duration }
+        );
+        ensure!(
+            opts.max_duration.is_finite() && opts.max_duration >= 0.0,
+            InvalidDurationSnafu { field: "max_duration", value: opts.max_duration }
+        );
+        ensure!(
+            opts.strict_limit_duration.is_finite() && opts.strict_limit_duration > 0.0,
+            InvalidDurationSnafu { field: "strict_limit_duration", value: opts.strict_limit_duration }
+        );
+        ensure!(
+            opts.min_duration <= opts.max_duration,
+            MinExceedsMaxSnafu { min: opts.min_duration, max: opts.max_duration }
+        );
+        ensure!(
+            opts.max_duration <= opts.strict_limit_duration,
+            MaxExceedsStrictSnafu { max: opts.max_duration, strict: opts.strict_limit_duration }
+        );
+        if let Some(t) = opts.target_duration {
+            ensure!(t.is_finite(), InvalidDurationSnafu { field: "target_duration", value: t });
+            ensure!(t > 0.0, TargetNonPositiveSnafu { target: t });
+        }
+        if let Some(t) = opts.trough_threshold {
+            ensure!(t.is_finite(), InvalidDurationSnafu { field: "trough_threshold", value: t });
+        }
+        Ok(Self {
+            sample_rate,
+            samples_per_prob,
+            threshold: opts.threshold,
+            min_duration: opts.min_duration,
+            max_duration: opts.max_duration,
+            target_duration: opts.target_duration,
+            strict_limit_duration: opts.strict_limit_duration,
+            min_speech_probs: opts.min_speech_probs,
+            min_silence_probs: opts.min_silence_probs,
+            merge_gap_probs: opts.merge_gap_probs,
+            trough_search_probs: opts.trough_search_probs,
+            trough_threshold: opts.trough_threshold,
+            pad_samples: opts.pad_samples,
+            preroll_samples: opts.preroll_samples,
+            align_to,
+        })
+    }
+
+    pub fn sample_rate(&self) -> NonZeroU32 {
+        self.sample_rate
+    }
+
+    pub fn samples_per_prob(&self) -> NonZeroUsize {
+        self.samples_per_prob
+    }
+
+    pub fn threshold(&self) -> f32 {
+        self.threshold
+    }
+
+    pub fn min_duration(&self) -> f32 {
+        self.min_duration
+    }
+
+    pub fn max_duration(&self) -> f32 {
+        self.max_duration
+    }
+
+    pub fn target_duration(&self) -> Option<f32> {
+        self.target_duration
+    }
+
+    pub fn strict_limit_duration(&self) -> f32 {
+        self.strict_limit_duration
+    }
+
+    pub fn min_speech_probs(&self) -> usize {
+        self.min_speech_probs
+    }
+
+    pub fn min_silence_probs(&self) -> usize {
+        self.min_silence_probs
+    }
+
+    pub fn merge_gap_probs(&self) -> usize {
+        self.merge_gap_probs
+    }
+
+    pub fn trough_search_probs(&self) -> Option<usize> {
+        self.trough_search_probs
+    }
+
+    pub fn trough_threshold(&self) -> Option<f32> {
+        self.trough_threshold
+    }
+
+    pub fn pad_samples(&self) -> usize {
+        self.pad_samples
+    }
+
+    pub fn preroll_samples(&self) -> usize {
+        self.preroll_samples
+    }
+
+    pub fn align_to(&self) -> NonZeroUsize {
+        self.align_to
+    }
+
+    fn probs_per_sec(&self) -> f32 {
+        self.sample_rate.get() as f32 / self.samples_per_prob.get() as f32
+    }
+
+    fn trough_radius(&self) -> usize {
+        self.trough_search_probs.unwrap_or(self.min_silence_probs)
+    }
+
+    fn active_cap_probs(&self) -> usize {
+        let pps = self.probs_per_sec();
+        let strict_limit_probs = (self.strict_limit_duration * pps).ceil() as usize;
+        let max_probs = (self.max_duration * pps).ceil() as usize;
+        self.target_duration
+            .map(|d| (d * pps).ceil() as usize)
+            .filter(|&t| t > 0 && t < max_probs)
+            .map(|t| (t + t / 2).min(max_probs))
+            .unwrap_or(strict_limit_probs)
+    }
+
+    /// Upper bound (in samples) on the longest chunk [`Self::chunk`] can emit.
+    pub fn max_chunk_samples(&self) -> usize {
+        strict_chunk_sample_bound(
+            self.active_cap_probs(),
+            self.trough_radius(),
+            self.samples_per_prob.get(),
+            self.pad_samples,
+            self.align_to.get(),
+        )
+    }
+
+    /// Pack VAD speech probabilities into bounded-length chunks.
+    pub fn chunk(&self, probs: &[f32], max_total_samples: Option<usize>) -> Vec<AudioChunk> {
+        if probs.is_empty() {
+            return Vec::new();
+        }
+
+        let probs_per_sec = self.probs_per_sec();
+        let strict_limit_probs = (self.strict_limit_duration * probs_per_sec).ceil() as usize;
+        let min_probs = (self.min_duration * probs_per_sec).ceil() as usize;
+        let max_probs = (self.max_duration * probs_per_sec).ceil() as usize;
+
+        let trough_radius = self.trough_radius();
+        let trough_threshold = self.trough_threshold;
+
+        let mut adapted = ChunkerOpts {
+            sample_rate: self.sample_rate.get(),
+            samples_per_prob: self.samples_per_prob.get(),
+            threshold: self.threshold,
+            min_duration: self.min_duration,
+            max_duration: self.max_duration,
+            target_duration: self.target_duration,
+            strict_limit_duration: self.strict_limit_duration,
+            min_speech_probs: self.min_speech_probs,
+            min_silence_probs: self.min_silence_probs,
+            merge_gap_probs: self.merge_gap_probs,
+            trough_search_probs: self.trough_search_probs,
+            trough_threshold: self.trough_threshold,
+            pad_samples: self.pad_samples,
+            preroll_samples: self.preroll_samples,
+            align_to: self.align_to.get(),
+            max_total_samples,
+        };
+        let segments = loop {
+            let segs = threshold_segments(probs, &adapted);
+            let any_over = segs.iter().any(|&(s, e)| e - s > strict_limit_probs);
+            if !any_over || adapted.min_silence_probs <= 2 {
+                break segs;
+            }
+            adapted.min_silence_probs = (adapted.min_silence_probs / 2).max(2);
+            adapted.merge_gap_probs = (adapted.merge_gap_probs / 2).max(1);
+        };
+        let segments = split_long_runs(segments, probs, trough_radius, trough_threshold, strict_limit_probs);
+
+        let target_probs =
+            self.target_duration.map(|d| (d * probs_per_sec).ceil() as usize).filter(|&t| t > 0 && t < max_probs);
+        let (chunks, cap_probs) = match target_probs {
+            Some(t) => {
+                let pack_cap = t.min(max_probs);
+                let split_cap = (t + t / 2).min(max_probs);
+                let packed = pack_segments(&segments, min_probs.min(pack_cap), pack_cap, strict_limit_probs);
+                (split_long_runs(packed, probs, trough_radius, None, split_cap), split_cap)
+            }
+            None => (pack_segments(&segments, min_probs, max_probs, strict_limit_probs), strict_limit_probs),
+        };
+
+        post_process(&chunks, probs.len(), cap_probs, max_total_samples, self)
+    }
+}
 
 /// Upper bound (in samples) on any chunk [`chunks_from_probs`] can emit:
 /// `strict_limit + 2·trough_radius` (split_long_runs slack) `+ 2·pad +
@@ -246,81 +486,11 @@ pub fn strict_chunk_sample_bound(
 /// coverage is preserved). Adjacent chunks that overlap after padding are
 /// merged.
 pub fn chunks_from_probs(probs: &[f32], opts: &ChunkerOpts) -> Result<Vec<AudioChunk>> {
-    validate(opts)?;
-    if probs.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let probs_per_sec = opts.sample_rate as f32 / opts.samples_per_prob as f32;
-    let strict_limit_probs = (opts.strict_limit_duration * probs_per_sec).ceil() as usize;
-    let min_probs = (opts.min_duration * probs_per_sec).ceil() as usize;
-    let max_probs = (opts.max_duration * probs_per_sec).ceil() as usize;
-
-    let trough_radius = opts.trough_search_probs.unwrap_or(opts.min_silence_probs);
-    let trough_threshold = opts.trough_threshold;
-
-    // Halve the silence-sensitivity knobs and retry if `threshold_segments`
-    // produced any segment exceeding `strict_limit_probs` — gives `split_long_runs`
-    // less work / more silence to cut at. Floor at 2 because a single
-    // sub-threshold prob is reliably a VAD micro-dip mid-word, not silence.
-    let mut adapted = opts.clone();
-    let segments = loop {
-        let segs = threshold_segments(probs, &adapted);
-        let any_over = segs.iter().any(|&(s, e)| e - s > strict_limit_probs);
-        if !any_over || adapted.min_silence_probs <= 2 {
-            break segs;
-        }
-        adapted.min_silence_probs = (adapted.min_silence_probs / 2).max(2);
-        adapted.merge_gap_probs = (adapted.merge_gap_probs / 2).max(1);
-    };
-    let segments = split_long_runs(segments, probs, trough_radius, trough_threshold, strict_limit_probs);
-
-    // With a soft `target_duration`, pack chunks toward the target then re-split
-    // any still exceeding 1.5·target at the silence nearest their midpoint
-    // (reusing `split_long_runs` with narrow argmin — bound-safe since the cap
-    // stays below `max ≤ strict`). Short, silence-aligned contexts stop an
-    // autoregressive RN-T decoder from "skipping" (deleting) earlier tokens on
-    // long chunks. `None` keeps the greedy fill-to-max behaviour.
-    // Engage only for a real soft target below max; `>= max` clamps to nothing,
-    // so it stays the greedy default.
-    let target_probs =
-        opts.target_duration.map(|d| (d * probs_per_sec).ceil() as usize).filter(|&t| t > 0 && t < max_probs);
-    let chunks = match target_probs {
-        Some(t) => {
-            // Pack toward `t`, cap the re-split at 1.5·t (never above max). The
-            // pack floor is min(min_duration, t): a target below min_duration
-            // lowers the floor so chunks can actually reach the smaller target.
-            let pack_cap = t.min(max_probs);
-            let split_cap = (t + t / 2).min(max_probs);
-            let packed = pack_segments(&segments, min_probs.min(pack_cap), pack_cap, strict_limit_probs);
-            split_long_runs(packed, probs, trough_radius, None, split_cap)
-        }
-        None => pack_segments(&segments, min_probs, max_probs, strict_limit_probs),
-    };
-
-    Ok(post_process(&chunks, probs.len(), opts))
+    let max_total = opts.max_total_samples;
+    ChunkerConfig::parse(opts.clone()).map(|cfg| cfg.chunk(probs, max_total))
 }
 
 // ─── Internals ────────────────────────────────────────────────────────────
-
-fn validate(opts: &ChunkerOpts) -> Result<()> {
-    ensure!(opts.samples_per_prob != 0, ZeroSamplesPerProbSnafu);
-    ensure!(opts.align_to != 0, ZeroAlignToSnafu);
-    ensure!(
-        opts.min_duration <= opts.max_duration,
-        MinExceedsMaxSnafu { min: opts.min_duration, max: opts.max_duration }
-    );
-    ensure!(
-        opts.max_duration <= opts.strict_limit_duration,
-        MaxExceedsStrictSnafu { max: opts.max_duration, strict: opts.strict_limit_duration }
-    );
-    // A target >= max is a no-op (clamped in chunks_from_probs), but a
-    // non-positive target is a config error rather than a silent no-op.
-    if let Some(t) = opts.target_duration {
-        ensure!(t > 0.0, TargetNonPositiveSnafu { target: t });
-    }
-    Ok(())
-}
 
 /// Break any speech segment whose length exceeds `strict_limit_probs` into
 /// `ceil(len / strict_limit)` near-equal pieces, choosing each split point
@@ -365,10 +535,11 @@ fn split_long_runs(
 
             // With `trough_threshold`: prefer a real silence frame anywhere
             // in the legal range (closest to target for balance) over the
-            // narrow-radius argmin which may land inside speech.
+            // narrow-radius argmin which may land inside speech, while keeping
+            // every piece within `strict_limit_probs`.
             let trough_split = trough_threshold.and_then(|t| {
-                let lo_wide = cur + min_piece;
-                let hi_wide = hi_floor.saturating_sub(1);
+                let lo_wide = (cur + min_piece).max(end.saturating_sub(pieces_left.saturating_mul(strict_limit_probs)));
+                let hi_wide = hi_floor.saturating_sub(1).min(cur.saturating_add(strict_limit_probs));
                 if hi_wide < lo_wide {
                     return None;
                 }
@@ -455,24 +626,20 @@ fn pack_segments(
 /// are both capped at half the gap to the neighbour, so cores stay disjoint
 /// and adjacent decode windows overlap by at most `align_to - 1` samples
 /// (filtered downstream by the core-crop, never duplicating text).
-fn post_process(chunks: &[(usize, usize)], probs_len: usize, opts: &ChunkerOpts) -> Vec<AudioChunk> {
-    // The prob grid overshoots the real audio (final window zero-padded). Clamp
-    // to the true waveform length when the caller provided it.
-    let grid = probs_len * opts.samples_per_prob;
-    let max_sample = opts.max_total_samples.unwrap_or(grid).min(grid);
-    let pad = opts.pad_samples;
-    let align = opts.align_to;
-    let spp = opts.samples_per_prob;
+fn post_process(
+    chunks: &[(usize, usize)],
+    probs_len: usize,
+    cap_probs: usize,
+    max_total_samples: Option<usize>,
+    cfg: &ChunkerConfig,
+) -> Vec<AudioChunk> {
+    let spp = cfg.samples_per_prob.get();
+    let align = cfg.align_to.get();
+    let pad = cfg.pad_samples;
+    let grid = probs_len * spp;
+    let max_sample = max_total_samples.unwrap_or(grid).min(grid);
+    let cap_samples = cap_probs * spp;
 
-    // Hard cap on core length (incl. pre-roll): the strict-limit budget the
-    // chunker packed to, so pre-roll never pushes a core past the
-    // decode-buffer bound.
-    let probs_per_sec = opts.sample_rate as f32 / spp as f32;
-    let strict_limit_samples = (opts.strict_limit_duration * probs_per_sec).ceil() as usize * spp;
-
-    // Pre-rolled core start for chunk `i`. Core ends are never moved, so each
-    // adjusted start depends only on its own raw core and the previous core's
-    // (clamped) end — independent of other chunks' pre-roll.
     let core_start_adj = |i: usize| -> usize {
         let (s, e) = chunks[i];
         let raw_start = s * spp;
@@ -483,8 +650,8 @@ fn post_process(chunks: &[(usize, usize)], probs_len: usize, opts: &ChunkerOpts)
             let prev_core_end = (chunks[i - 1].1 * spp).min(max_sample);
             raw_start.saturating_sub(prev_core_end) / 2
         };
-        let headroom = strict_limit_samples.saturating_sub(core_end.saturating_sub(raw_start));
-        raw_start - opts.preroll_samples.min(gap_room).min(headroom)
+        let headroom = cap_samples.saturating_sub(core_end.saturating_sub(raw_start));
+        raw_start - cfg.preroll_samples.min(gap_room).min(headroom)
     };
 
     let mut out: Vec<AudioChunk> = Vec::with_capacity(chunks.len());

@@ -1,11 +1,18 @@
 use std::cmp::Ordering;
 use std::convert::Infallible;
+use std::num::NonZeroUsize;
 
 use proptest::prelude::*;
 
+use crate::pipelines::audio::words_to_text;
 use crate::rnnt::{
-    BatchBlockStep, BatchJointStep, BatchLabelStep, BlockTapes, JointStep, RnntDecoder, RnntOpts, TokenEmission, Word,
+    BatchBlockStep, BatchJointStep, BatchLabelStep, BlockTapes, JointStep, Piece, PieceKind, RnntDecoder, RnntOpts,
+    TokenEmission, Vocabulary, Word,
 };
+
+fn nz(n: usize) -> NonZeroUsize {
+    NonZeroUsize::new(n).expect("test constant must be non-zero")
+}
 
 /// NaN-safe argmax — the device backend computes the joint argmax on-GPU and
 /// returns the index; the mock mirrors that over its scripted logits. NaN is
@@ -25,6 +32,70 @@ fn argmax_nan_safe(frame: &[f32]) -> usize {
         }
     }
     best
+}
+
+// ─── Parsed vocabulary / detokenization ─────────────────────────────────────
+
+fn byte_vocabulary() -> Vocabulary {
+    Vocabulary::new(vec![
+        Piece::new("▁caf", PieceKind::Normal),
+        Piece::byte("<0x41>"),
+        Piece::byte("<0xC3>"),
+        Piece::byte("<0xA9>"),
+        Piece::new("▁", PieceKind::Normal),
+        Piece::byte("<0xD0>"),
+        Piece::byte("<0xBC>"),
+        Piece::byte("<0xD0>"),
+        Piece::byte("<0xB8>"),
+        Piece::byte("<0xD1>"),
+        Piece::byte("<0x80>"),
+        Piece::new("!", PieceKind::Normal),
+        Piece::byte("<0x28>"),
+    ])
+}
+
+#[test]
+fn byte_pieces_detokenize_as_complete_sequences() {
+    let vocab = byte_vocabulary();
+    assert_eq!(vocab.detokenize([1]), "A");
+    assert_eq!(vocab.detokenize([2, 3]), "é");
+    assert_eq!(vocab.detokenize([5, 6, 7, 8, 9, 10]), "мир");
+    assert_eq!(vocab.detokenize([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]), "cafAé мир!");
+    assert_eq!(vocab.detokenize([2, 12]), "�(");
+}
+
+#[test]
+fn rnnt_text_and_words_detokenize_bytes_without_losing_timestamps() {
+    let decoder = RnntDecoder::new(byte_vocabulary(), RnntOpts { max_symbols_per_step: nz(11) });
+    let emissions = [
+        TokenEmission { token_id: 0, frame: 2 },
+        TokenEmission { token_id: 2, frame: 3 },
+        TokenEmission { token_id: 3, frame: 5 },
+        TokenEmission { token_id: 4, frame: 7 },
+        TokenEmission { token_id: 5, frame: 8 },
+        TokenEmission { token_id: 6, frame: 9 },
+        TokenEmission { token_id: 7, frame: 10 },
+        TokenEmission { token_id: 8, frame: 11 },
+        TokenEmission { token_id: 9, frame: 12 },
+        TokenEmission { token_id: 10, frame: 13 },
+        TokenEmission { token_id: 11, frame: 15 },
+    ];
+    let script = emissions
+        .iter()
+        .map(|emission| {
+            (0..=decoder.blank_id()).map(|token| if token == emission.token_id { 1.0 } else { 0.0 }).collect()
+        })
+        .chain(std::iter::once(vec![0.0; decoder.total_vocab()]))
+        .collect();
+    let mut backend = MockJointStep::new(script);
+    let (text, decoded) = decoder.decode_with_timestamps(&[0.0], 1, 1, 1, &mut backend).unwrap();
+    assert_eq!(text, "café мир!");
+    assert_eq!(decoded.iter().map(|emission| emission.token_id).collect::<Vec<_>>(), emissions.map(|e| e.token_id));
+    assert!(decoded.iter().all(|emission| emission.frame == 0));
+    assert_eq!(
+        decoder.frames_to_words(&emissions, 0.04),
+        [Word { text: "café".into(), start: 0.08, end: 0.24 }, Word { text: " мир!".into(), start: 0.28, end: 0.64 },]
+    );
 }
 
 // ─── Mock backend ─────────────────────────────────────────────────────────
@@ -388,7 +459,7 @@ fn linspace_encoder(n_frames: usize) -> Vec<f32> {
 }
 
 fn decoder_with(vocab: Vec<String>, max_symbols: usize) -> RnntDecoder {
-    RnntDecoder::new(vocab, RnntOpts { max_symbols_per_step: max_symbols })
+    RnntDecoder::new(vocab, RnntOpts { max_symbols_per_step: nz(max_symbols) })
 }
 
 // ─── Unit tests ───────────────────────────────────────────────────────────
@@ -595,10 +666,12 @@ fn test_rnnt_backend_error_surfaces_with_frame_index() {
 #[test]
 fn test_rnnt_opts_serde_default_roundtrip() {
     let opts: RnntOpts = serde_json::from_str("{}").unwrap();
-    assert_eq!(opts.max_symbols_per_step, 10);
+    assert_eq!(opts.max_symbols_per_step, nz(10));
 
     let opts: RnntOpts = serde_json::from_str(r#"{"max_symbols_per_step": 5}"#).unwrap();
-    assert_eq!(opts.max_symbols_per_step, 5);
+    assert_eq!(opts.max_symbols_per_step, nz(5));
+
+    assert!(serde_json::from_str::<RnntOpts>(r#"{"max_symbols_per_step": 0}"#).is_err());
 }
 
 // ─── decode_batch ─────────────────────────────────────────────────────────
@@ -790,14 +863,42 @@ fn test_frames_to_words_literal_space_separator() {
 }
 
 #[test]
-fn test_frames_to_words_bare_marker_collapses_to_single_space() {
-    // A bare marker is whitespace-only and is dropped, while the following
-    // fragment retains its own SentencePiece boundary.
+fn test_frames_to_words_bare_marker_preserves_separator() {
+    // A bare marker is whitespace-only and carries its separator into the next
+    // word so `words_to_text` matches `detokenize(...).trim()` exactly.
     let decoder = decoder_with(vec!["\u{2581}hi".into(), "\u{2581}".into(), "\u{2581}mom".into()], 10);
     let emissions = vec![em(0, 0), em(1, 1), em(2, 2)];
     let words = decoder.frames_to_words(&emissions, 0.04);
-    assert_words(&words, &[("hi", 0.0, 0.04), (" mom", 0.08, 0.12)]);
-    assert_eq!(crate::pipelines::audio::words_to_text(&words), "hi mom");
+    assert_words(&words, &[("hi", 0.0, 0.04), ("  mom", 0.08, 0.12)]);
+    assert_eq!(words_to_text(&words), decoder.vocabulary().detokenize(emissions.iter().map(|e| e.token_id)).trim());
+}
+
+#[test]
+fn test_vocabulary_dummy_prefix_semantics() {
+    // Leading Control token does not consume position 0: SentencePiece marker is still stripped.
+    let vocab = Vocabulary::new(vec![
+        Piece::new("<s>", PieceKind::Control),
+        Piece::new("\u{2581}hello", PieceKind::Normal),
+        Piece::new("\u{2581}", PieceKind::Normal),
+        Piece::new(" ", PieceKind::Normal),
+        Piece::byte("<0x20>"),
+        Piece::byte("<0xE2>"),
+        Piece::byte("<0x96>"),
+        Piece::byte("<0x81>"),
+        Piece::new("a", PieceKind::Normal),
+        Piece::new("b", PieceKind::Normal),
+    ]);
+    assert!(vocab.dummy_prefix());
+    assert_eq!(vocab.detokenize([0, 1]), "hello");
+    assert_eq!(vocab.detokenize([2, 1]), " hello");
+    assert_eq!(vocab.detokenize([3, 8, 9]), " ab");
+    assert_eq!(vocab.detokenize([4, 8]), " a");
+    assert_eq!(vocab.detokenize([5, 6, 7]), "\u{2581}");
+
+    let no_strip = vocab.with_dummy_prefix(false);
+    assert!(!no_strip.dummy_prefix());
+    assert_eq!(no_strip.detokenize([0, 1]), " hello");
+    assert_eq!(no_strip.detokenize([2, 1]), "  hello");
 }
 
 // ─── Property tests ───────────────────────────────────────────────────────
@@ -937,6 +1038,44 @@ proptest! {
         for e in &emissions {
             prop_assert!(e.frame < n_frames);
         }
+    }
+
+    #[test]
+    fn prop_frames_to_words_matches_detokenize_trimmed(
+        dummy_prefix in any::<bool>(),
+        token_indices in prop::collection::vec(0usize..12, 0..24),
+        frame_deltas in prop::collection::vec(0usize..3, 0..24),
+    ) {
+        let pieces = vec![
+            Piece::new("\u{2581}", PieceKind::Normal),
+            Piece::new(" ", PieceKind::Normal),
+            Piece::new("\u{2581}word", PieceKind::Normal),
+            Piece::new("\u{2581}hi", PieceKind::UserDefined),
+            Piece::new("sub", PieceKind::Normal),
+            Piece::new("!", PieceKind::Normal),
+            Piece::new("", PieceKind::Normal),
+            Piece::byte("<0x20>"),
+            Piece::byte("<0xC3>"),
+            Piece::byte("<0xA9>"),
+            Piece::new("<s>", PieceKind::Control),
+            Piece::new("<unk>", PieceKind::Unknown),
+        ];
+        let vocab = Vocabulary::new(pieces).with_dummy_prefix(dummy_prefix);
+        let decoder = RnntDecoder::new(vocab, RnntOpts::default());
+        let mut frame = 0usize;
+        let emissions: Vec<TokenEmission> = token_indices
+            .into_iter()
+            .enumerate()
+            .map(|(i, token_id)| {
+                if let Some(&d) = frame_deltas.get(i) {
+                    frame += d;
+                }
+                TokenEmission { token_id, frame }
+            })
+            .collect();
+        let expected = decoder.vocabulary().detokenize(emissions.iter().map(|e| e.token_id));
+        let got = words_to_text(&decoder.frames_to_words(&emissions, 0.04));
+        prop_assert_eq!(got, expected.trim());
     }
 }
 
