@@ -93,9 +93,8 @@ jit_wrapper! {
         }
     }
 }
-// let mut jit = GigaAmEncoderJit::new(model);
-// jit.prepare(..)?;   // trace, schedule and compile once
-// jit.execute()?;     // replay on every chunk
+// let mut jit = GigaAmEncoderJit::prepare(model, ..)?;  // trace, schedule and compile once
+// jit.execute()?;                                       // replay on every chunk
 ```
 
 ### Перезаписи, проверенные Z3
