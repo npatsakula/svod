@@ -303,3 +303,40 @@ fn test_sint_add_overflow_and_exceeding_usize_max_stay_symbolic() {
     let res = lhs_ovf + rhs_ovf;
     assert!(res.is_symbolic(), "overflowing constant leaf must fall back to symbolic");
 }
+
+#[test]
+fn test_sint_sub_const_from_add_preserves_identity_and_folds() {
+    let t_q = SInt::from(UOp::define_var("t_q".to_string(), 1, 200));
+    let scaled = 4usize * &t_q;
+    let shifted_left = 12usize + &scaled;
+    let shifted_right = &scaled + 12usize;
+
+    assert_eq!(&shifted_left - 12usize, scaled);
+    assert_eq!(&shifted_right - 12usize, scaled);
+    assert_eq!(&shifted_left - 5usize, &scaled + 7usize);
+    assert_eq!(&shifted_right - 5usize, &scaled + 7usize);
+    assert_eq!((&shifted_left - 12usize).vmax(), Some(800));
+}
+
+#[test]
+fn test_sint_mul_folds_nested_const_factors() {
+    let t_q = SInt::from(UOp::define_var("t_q".to_string(), 1, 200));
+    let a = 2usize * &(4usize * &t_q);
+    let b = (&t_q * 4usize) * 2usize;
+    let c = 8usize * &t_q;
+
+    assert_eq!(a.vmax(), Some(1600));
+    assert_eq!(b.vmax(), Some(1600));
+    assert_eq!(c.vmax(), Some(1600));
+
+    for expr in [&a, &b] {
+        let u = expr.as_symbolic().expect("expected symbolic");
+        let crate::Op::Binary(crate::BinaryOp::Mul, lhs, rhs) = u.op() else {
+            panic!("expected single Mul node, got {:?}", u.op());
+        };
+        let one_const = matches!(lhs.op(), crate::Op::Const(..)) || matches!(rhs.op(), crate::Op::Const(..));
+        let one_var = matches!(lhs.op(), crate::Op::DefineVar(..) | crate::Op::Param(..))
+            || matches!(rhs.op(), crate::Op::DefineVar(..) | crate::Op::Param(..));
+        assert!(one_const && one_var, "expected flat Mul(const, var), got ({:?}, {:?})", lhs.op(), rhs.op());
+    }
+}

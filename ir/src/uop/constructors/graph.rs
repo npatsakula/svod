@@ -236,37 +236,77 @@ impl UOp {
         }
     }
 
-    /// Whether a reshape from `src` to `dst` preserves capacity-strided memory
-    /// layout: concrete runs between symbolic dimensions keep identical
-    /// products and every symbolic dimension maps 1-to-1 without merging across
-    /// a symbolic boundary.
-    fn reshape_preserves_capacity_strides(src: &[crate::SInt], dst: &[crate::SInt]) -> bool {
-        let (mut si, mut di) = (0, 0);
+    fn factor_symbolic_scale(dim: &crate::SInt) -> Option<(usize, Arc<UOp>)> {
+        let crate::SInt::Symbolic(u) = dim else { return None };
+        let orig_vmax = dim.vmax();
+        let mut scale = 1usize;
+        let mut cur = u;
         loop {
-            let mut s_prod = 1usize;
-            while si < src.len() {
-                let Some(c) = src[si].as_const() else { break };
-                s_prod = s_prod.saturating_mul(c);
-                si += 1;
-            }
-            let mut d_prod = 1usize;
-            while di < dst.len() {
-                let Some(c) = dst[di].as_const() else { break };
-                d_prod = d_prod.saturating_mul(c);
-                di += 1;
-            }
-            if s_prod != d_prod {
-                return false;
-            }
-            match (src.get(si), dst.get(di)) {
-                (None, None) => return true,
-                (Some(s), Some(d)) if s == d => {
-                    si += 1;
-                    di += 1;
+            let inner = crate::sint::strip_lossless_int_casts(cur);
+            if let Op::Binary(crate::BinaryOp::Mul, lhs, rhs) = inner.op() {
+                let const_pos =
+                    |n: &Arc<UOp>| crate::sint::const_leaf(n).and_then(|v| usize::try_from(v).ok()).filter(|&v| v > 0);
+                let factored =
+                    if let Some(k) = const_pos(lhs) { Some((k, rhs)) } else { const_pos(rhs).map(|k| (k, lhs)) };
+                if let Some((k, next)) = factored
+                    && let Some(new_scale) = scale.checked_mul(k)
+                {
+                    scale = new_scale;
+                    cur = next;
+                    continue;
                 }
-                _ => return false,
+            }
+            break;
+        }
+        let base = crate::sint::strip_lossless_int_casts(cur);
+        if scale > 1 {
+            let base_vmax = crate::SInt::Symbolic(base.clone()).vmax()?;
+            if orig_vmax != scale.checked_mul(base_vmax) {
+                return Some((1, crate::sint::strip_lossless_int_casts(u).clone()));
             }
         }
+        Some((scale, base.clone()))
+    }
+
+    /// Whether a reshape from `src` to `dst` preserves capacity-strided memory
+    /// layout: concrete runs between symbolic dimensions keep identical
+    /// products (allowing constant factors to move between a symbolic dim and
+    /// its trailing concrete run) and every symbolic base maps 1-to-1 without
+    /// merging across a symbolic boundary.
+    pub(crate) fn reshape_preserves_capacity_strides(src: &[crate::SInt], dst: &[crate::SInt]) -> bool {
+        type SymbolicRun = (usize, Arc<UOp>, usize);
+        let split = |dims: &[crate::SInt]| -> Option<(usize, Vec<SymbolicRun>)> {
+            let mut i = 0;
+            let mut leading = 1usize;
+            while i < dims.len() {
+                let Some(c) = dims[i].as_const() else { break };
+                leading = leading.checked_mul(c)?;
+                i += 1;
+            }
+            let mut runs = Vec::new();
+            while i < dims.len() {
+                let (scale, base) = Self::factor_symbolic_scale(&dims[i])?;
+                i += 1;
+                let mut trailing = 1usize;
+                while i < dims.len() {
+                    let Some(c) = dims[i].as_const() else { break };
+                    trailing = trailing.checked_mul(c)?;
+                    i += 1;
+                }
+                runs.push((scale, base, trailing));
+            }
+            Some((leading, runs))
+        };
+
+        let (Some((s_lead, s_runs)), Some((d_lead, d_runs))) = (split(src), split(dst)) else {
+            return false;
+        };
+        if s_lead != d_lead || s_runs.len() != d_runs.len() {
+            return false;
+        }
+        s_runs.iter().zip(d_runs.iter()).all(|((sk, sv, sc), (dk, dv, dc))| {
+            sv.id == dv.id && sk.checked_mul(*sc).is_some() && sk.checked_mul(*sc) == dk.checked_mul(*dc)
+        })
     }
 
     /// Source of a zero-based capacity-prefix `SHRINK` (every axis starts at 0

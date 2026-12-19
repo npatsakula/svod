@@ -1038,6 +1038,48 @@ fn test_custom_kernel_capacity_strided_symbolic_views() {
 }
 
 #[test]
+fn test_reshape_preserves_capacity_strides_scaled_symbolic() {
+    let b = SInt::from(UOp::define_var("b".to_string(), 1, 4));
+    let t_q = SInt::from(UOp::define_var("t_q".to_string(), 1, 200));
+
+    // Positive cases
+    assert!(UOp::reshape_preserves_capacity_strides(
+        &[b.clone(), 2usize * &t_q, SInt::Const(768)],
+        &[b.clone(), t_q.clone(), SInt::Const(1536)],
+    ));
+    assert!(UOp::reshape_preserves_capacity_strides(
+        &[b.clone(), t_q.clone(), SInt::Const(1536)],
+        &[b.clone(), 2usize * &t_q, SInt::Const(768)],
+    ));
+    assert!(UOp::reshape_preserves_capacity_strides(
+        &[b.clone(), 4usize * &t_q, SInt::Const(31), SInt::Const(16)],
+        &[b.clone(), 124usize * &t_q, SInt::Const(16)],
+    ));
+    assert!(UOp::reshape_preserves_capacity_strides(
+        &[b.clone(), 124usize * &t_q, SInt::Const(16)],
+        &[b.clone(), 4usize * &t_q, SInt::Const(31), SInt::Const(16)],
+    ));
+    assert!(UOp::reshape_preserves_capacity_strides(
+        &[b.clone(), 2usize * &t_q, SInt::Const(384)],
+        &[b.clone(), 2usize * &t_q, SInt::Const(12), SInt::Const(32)],
+    ));
+
+    // Negative cases
+    assert!(!UOp::reshape_preserves_capacity_strides(
+        &[b.clone(), 2usize * &t_q, SInt::Const(4)],
+        &[2usize * &b, t_q.clone(), SInt::Const(4)],
+    ));
+    assert!(!UOp::reshape_preserves_capacity_strides(
+        &[SInt::Const(2), t_q.clone(), SInt::Const(4)],
+        &[SInt::Const(1), 2usize * &t_q, SInt::Const(4)],
+    ));
+    assert!(!UOp::reshape_preserves_capacity_strides(
+        &[b.clone(), SInt::Const(2), t_q.clone(), SInt::Const(4)],
+        &[b, 2usize * &t_q, SInt::Const(4)],
+    ));
+}
+
+#[test]
 fn test_custom_kernel_value_body_wraps_in_function() {
     // A value-producing body (here a binary Add) routes through Op::Function
     // with a TUPLE-wrapped body, while opaque bodies (Sink, Program, ...)

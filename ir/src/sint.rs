@@ -41,11 +41,45 @@ fn symbolic_contains_max_term(expr: &Arc<UOp>, needle: &Arc<UOp>) -> bool {
 }
 
 /// Value of a constant leaf, folding `Mul` of constants (`neg` spells `-c` as `c * -1`).
-fn const_leaf(uop: &UOp) -> Option<i128> {
+pub(crate) fn const_leaf(uop: &UOp) -> Option<i128> {
     match uop.op() {
         Op::Const(c) => const_to_i128(&c.0),
         Op::Binary(BinaryOp::Mul, lhs, rhs) => const_leaf(lhs)?.checked_mul(const_leaf(rhs)?),
         _ => None,
+    }
+}
+
+pub(crate) fn strip_lossless_int_casts(mut u: &Arc<UOp>) -> &Arc<UOp> {
+    while let Op::Cast(ops::Cast { src, .. }) = u.op() {
+        if !is_lossless_int_cast(&src.dtype(), &u.dtype()) {
+            break;
+        }
+        u = src;
+    }
+    u
+}
+
+fn peel_pos_const_mul(mut u: &Arc<UOp>) -> (usize, &Arc<UOp>) {
+    let mut scale = 1usize;
+    loop {
+        let inner = strip_lossless_int_casts(u);
+        if let Op::Binary(BinaryOp::Mul, lhs, rhs) = inner.op() {
+            if let Some(k) = const_leaf(lhs).and_then(|v| usize::try_from(v).ok()).filter(|&v| v > 0)
+                && let Some(next) = scale.checked_mul(k)
+            {
+                scale = next;
+                u = rhs;
+                continue;
+            }
+            if let Some(k) = const_leaf(rhs).and_then(|v| usize::try_from(v).ok()).filter(|&v| v > 0)
+                && let Some(next) = scale.checked_mul(k)
+            {
+                scale = next;
+                u = lhs;
+                continue;
+            }
+        }
+        return (scale, u);
     }
 }
 
@@ -77,7 +111,7 @@ fn affine_difference(a: &Arc<UOp>, b: &Arc<UOp>) -> Option<i128> {
     (terms_a == terms_b).then_some(c_a - c_b)
 }
 
-fn is_lossless_int_cast(src: &svod_dtype::DType, dst: &svod_dtype::DType) -> bool {
+pub(crate) fn is_lossless_int_cast(src: &svod_dtype::DType, dst: &svod_dtype::DType) -> bool {
     let (Some(s), Some(d)) = (src.scalar(), dst.scalar()) else {
         return false;
     };
@@ -456,7 +490,78 @@ macro_rules! impl_sint_binop {
     };
 }
 
-impl_sint_binop!(Mul, mul, *, try_mul);
+impl std::ops::Mul for &SInt {
+    type Output = SInt;
+    fn mul(self, rhs: &SInt) -> SInt {
+        match (self, rhs) {
+            (SInt::Infer, _) | (_, SInt::Infer) => {
+                panic!("arithmetic on SInt::Infer — resolve -1 before computing")
+            }
+            (SInt::Const(a), SInt::Const(b)) => SInt::Const(a * b),
+            (_, SInt::Const(0)) | (SInt::Const(0), _) => SInt::Const(0),
+            (_, SInt::Const(1)) => self.clone(),
+            (SInt::Const(1), _) => rhs.clone(),
+            (SInt::Const(c), SInt::Symbolic(u)) | (SInt::Symbolic(u), SInt::Const(c)) => {
+                let (k, base) = peel_pos_const_mul(u);
+                if k > 1
+                    && let Some(total) = c.checked_mul(k)
+                {
+                    let (a, b) = SInt::Symbolic(base.clone()).arithmetic_pair(&SInt::Const(total));
+                    return SInt::Symbolic(a.try_mul(&b).unwrap());
+                }
+                let (a, b) = self.arithmetic_pair(rhs);
+                SInt::Symbolic(a.try_mul(&b).unwrap())
+            }
+            _ => {
+                let (a, b) = self.arithmetic_pair(rhs);
+                SInt::Symbolic(a.try_mul(&b).unwrap())
+            }
+        }
+    }
+}
+impl std::ops::Mul for SInt {
+    type Output = SInt;
+    fn mul(self, rhs: SInt) -> SInt {
+        (&self).mul(&rhs)
+    }
+}
+impl std::ops::Mul<&SInt> for SInt {
+    type Output = SInt;
+    fn mul(self, rhs: &SInt) -> SInt {
+        (&self).mul(rhs)
+    }
+}
+impl std::ops::Mul<SInt> for &SInt {
+    type Output = SInt;
+    fn mul(self, rhs: SInt) -> SInt {
+        self.mul(&rhs)
+    }
+}
+impl std::ops::Mul<usize> for &SInt {
+    type Output = SInt;
+    fn mul(self, rhs: usize) -> SInt {
+        self.mul(&SInt::Const(rhs))
+    }
+}
+impl std::ops::Mul<usize> for SInt {
+    type Output = SInt;
+    fn mul(self, rhs: usize) -> SInt {
+        (&self).mul(&SInt::Const(rhs))
+    }
+}
+impl std::ops::Mul<SInt> for usize {
+    type Output = SInt;
+    fn mul(self, rhs: SInt) -> SInt {
+        (&SInt::Const(self)).mul(&rhs)
+    }
+}
+impl std::ops::Mul<&SInt> for usize {
+    type Output = SInt;
+    fn mul(self, rhs: &SInt) -> SInt {
+        (&SInt::Const(self)).mul(rhs)
+    }
+}
+
 impl_sint_binop!(Div, div, /, try_div);
 
 impl std::ops::Add for &SInt {
@@ -539,6 +644,29 @@ impl std::ops::Sub for &SInt {
             }
             (_, SInt::Const(0)) => self.clone(),
             _ if self == rhs => SInt::Const(0),
+            (SInt::Symbolic(sym), SInt::Const(c2)) => {
+                if let Op::Binary(BinaryOp::Add, lhs, rhs_add) = strip_lossless_int_casts(sym).op() {
+                    let folded = if let Some(c1) = const_leaf(lhs) {
+                        Some((rhs_add, c1))
+                    } else {
+                        const_leaf(rhs_add).map(|c1| (lhs, c1))
+                    };
+                    if let Some((x, c1)) = folded
+                        && let Ok(c1) = usize::try_from(c1)
+                        && c1 >= *c2
+                    {
+                        let base = SInt::Symbolic(x.clone());
+                        return if c1 == *c2 { base } else { base + SInt::Const(c1 - *c2) };
+                    }
+                }
+                let (a, b) = self.arithmetic_pair(rhs);
+                // A provably negative extent is the same caller bug as in the concrete arm.
+                if let Some(diff) = affine_difference(&a, &b) {
+                    assert!(diff >= 0, "SInt subtraction underflow: {self} - {rhs} = {diff}");
+                    return SInt::Const(diff as usize);
+                }
+                SInt::Symbolic(a.try_sub(&b).unwrap())
+            }
             _ => {
                 let (a, b) = self.arithmetic_pair(rhs);
                 // A provably negative extent is the same caller bug as in the concrete arm.
