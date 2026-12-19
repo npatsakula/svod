@@ -44,6 +44,8 @@ or, from this directory, `uv run --with torchaudio --with huggingface-hub --with
 omegaconf --with soundfile --with sentencepiece scripts/generate_gigaam_golden.py`.
 """
 
+from __future__ import annotations
+
 import argparse
 import importlib.util
 import json
@@ -65,7 +67,7 @@ MODELS = {
     "v4-ctc": ("ai-sage/GigaAM-v4", "5b81216afa29c8b5a1a3e64c424c8416e18c1e5b", False),
     "multilingual-v2": ("ai-sage/GigaAM-Multilingual-v2", "c21483b5e185ff32f6fb2e2c801f92f4e7fbfee8", True),
 }
-FILES = ("config.json", "model.safetensors", "modeling_gigaam.py", "e2e_tokenizer.model", "raw_tokenizer.model")
+BASE_FILES = ("model.safetensors", "modeling_gigaam.py")
 
 
 def parse_args() -> argparse.Namespace:
@@ -89,8 +91,17 @@ def load_audio(path: Path) -> torch.Tensor:
 
 
 def snapshot(repo: str, revision: str) -> Path:
-    """The hub's snapshot directory for `revision`: the files the model needs, cached or fetched."""
-    return Path(hf_hub_download(repo, "config.json", revision=revision)).parent
+    """Fetch the base files and only the tokenizers declared by this config."""
+    config_path = Path(hf_hub_download(repo, "config.json", revision=revision))
+    snap = config_path.parent
+    for filename in BASE_FILES:
+        hf_hub_download(repo, filename, revision=revision)
+    cfg = json.loads(config_path.read_text())["cfg"]
+    for decoding in cfg["decodings"].values():
+        model_path = decoding.get("model_path")
+        if model_path:
+            hf_hub_download(repo, Path(model_path).name, revision=revision)
+    return snap
 
 
 def load_module(snap: Path):
