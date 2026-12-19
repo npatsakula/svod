@@ -849,6 +849,45 @@ fn test_chunker_decoupled_trough_search_radius() {
     assert_eq!(chunks, vec![AudioChunk::new(0, 14), AudioChunk::new(14, 30)]);
 }
 
+#[test]
+fn test_chunker_trough_threshold_fallback_respects_bound() {
+    // Regression for CI seed where an early `trough_threshold` split shifts
+    // `cur` well before the geometric target and the next split falls back to
+    // narrow argmin: every emitted piece must still fit `max_chunk_samples`.
+    let mut probs = vec![0.9f32; 93];
+    probs[9] = 0.0;
+    probs[39] = 0.8;
+    let opts = ChunkerOpts {
+        sample_rate: 8_000,
+        samples_per_prob: 1_024,
+        threshold: 0.3,
+        min_duration: 0.2,
+        max_duration: 1.75,
+        target_duration: None,
+        strict_limit_duration: 2.85,
+        min_speech_probs: 4,
+        min_silence_probs: 2,
+        merge_gap_probs: 8,
+        trough_search_probs: None,
+        trough_threshold: Some(0.35),
+        pad_samples: 932,
+        preroll_samples: 5_946,
+        align_to: 640,
+        max_total_samples: None,
+    };
+    let cfg = ChunkerConfig::parse(opts).unwrap();
+    let max_len = cfg.max_chunk_samples();
+    let chunks = cfg.chunk(&probs, None);
+    assert!(!chunks.is_empty());
+    for c in &chunks {
+        assert!(
+            c.decode_len() <= max_len,
+            "chunk {c:?} decode_len {} exceeds max_chunk_samples {max_len}",
+            c.decode_len()
+        );
+    }
+}
+
 #[cfg(feature = "serde")]
 #[test]
 fn test_chunker_serde_partial_overrides() {
