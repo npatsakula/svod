@@ -191,13 +191,7 @@ GigaAM, segmented by FireRedVAD:
 
 ```rust
 let model = GigaAm::from_hub_with_revision("ai-sage/GigaAM-v4", "rnnt")?;   // "ctc" for the CTC revision
-let bounds = EncoderBounds {
-    sample_rate: model.config.sample_rate as u32,
-    hop_length: model.config.hop_length,
-    subsampling_factor: model.config.subsampling_factor,
-    max_mel_frames: model.config.max_mel_frames,
-    recommended_target_secs: model.recommended_chunk_secs(),
-};
+let bounds = model.encoder_bounds();
 let splitter = FireRedVadSplitter::from_hub(&bounds)?;
 let mut asr = Asr::assemble(splitter, |max_chunk| GigaAmTranscriber::new(model, opts, max_chunk))?;
 let result = asr.transcribe(&waveform, RunOptions::default())?;

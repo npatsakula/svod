@@ -112,30 +112,23 @@ transcriber's JIT is prepared once at the chunk size the splitter can emit:
 
 ```rust
 use svod_arch::pipelines::audio::{Asr, RunOptions, Transcribed};
-use svod_model::audio::EncoderBounds;
 use svod_model::firered_vad::FireRedVadSplitter;
-use svod_model::gigaam::{GigaAm, GigaAmTranscriber, TranscribeOpts};
+use svod_model::gigaam::{GigaAm, GigaAmTranscriber, HeadName, TranscribeOpts};
 
 // "ctc" loads the CTC revision; the Multilingual checkpoint takes a language:
 // GigaAm::from_hub_with_revision("ai-sage/GigaAM-Multilingual-v2", "rnnt")?.with_language("ru")?
 let model = GigaAm::from_hub_with_revision("ai-sage/GigaAM-v4", "rnnt")?;
-let bounds = EncoderBounds {
-    sample_rate: model.config.sample_rate as u32,
-    hop_length: model.config.hop_length,
-    subsampling_factor: model.config.subsampling_factor,
-    max_mel_frames: model.config.max_mel_frames,
-    recommended_target_secs: model.recommended_chunk_secs(),
-};
+let bounds = model.encoder_bounds();
 let splitter = FireRedVadSplitter::from_hub(&bounds)?;
 let opts = TranscribeOpts::default();
 let mut asr = Asr::assemble(splitter, |max_chunk| GigaAmTranscriber::new(model, opts, max_chunk))?;
 
 let result = asr.transcribe(&waveform, RunOptions { words: true, ..Default::default() })?;
-println!("{}", result.text());                              // the e2e head
-println!("{}", result.alternative("raw").unwrap().text);    // the raw head
-for chunk in &result.chunks {
+println!("{}", result.text());                                    // the e2e head
+println!("{}", result.alternative(HeadName::Raw).unwrap().text()); // the raw head
+for chunk in result.chunks() {
     for word in chunk.words() {
-        println!("[{:.2} - {:.2}] {}", chunk.start_sec + word.start, chunk.start_sec + word.end, word.text);
+        println!("[{:.2} - {:.2}] {}", chunk.start_sec() + word.start, chunk.start_sec() + word.end, word.text);
     }
 }
 ```
@@ -148,6 +141,20 @@ exposes the chunking knobs (`threshold`, `min_duration`, `max_duration`,
 override the defaults from the environment. Swap in `FixedLengthSplitter` or
 `SileroVadSplitter` without touching the transcriber.
 
+For caller-owned batching, build the window geometries, decode them together,
+check the returned count, and finish the chunks yourself:
+
+```rust
+use svod_arch::pipelines::audio::{ChunkWindow, Transcription, Transcriber, WindowDecodes};
+
+let metas: Vec<_> = chunks.iter().map(|chunk| ChunkWindow::new(chunk, waveform.len(), transcriber.sample_rate())).collect();
+let windows: Vec<_> = metas.iter().map(|meta| &waveform[meta.decode_range()]).collect();
+let (decodes, profile) = transcriber.transcribe_windows(&windows, RunOptions::default())?;
+let decodes = WindowDecodes::parse(metas.len(), decodes)?;
+let chunks = decodes.into_iter().zip(&metas).map(|(decode, meta)| meta.finish(decode)).collect();
+let result = Transcription::from_chunks(chunks, profile);
+```
+
 ### Whisper
 
 Whisper decodes fixed 30-second windows, so the splitter is a
@@ -155,7 +162,8 @@ Whisper decodes fixed 30-second windows, so the splitter is a
 decoding with temperature fallback, then DTW word alignment on request:
 
 ```rust
-use svod_arch::pipelines::audio::{Asr, FixedLengthSplitter, RunOptions};
+use std::num::NonZeroUsize;
+use svod_arch::pipelines::audio::{Asr, FixedLengthSplitter, RunOptions, Transcribed};
 use svod_model::whisper::{
     CHUNK_LENGTH, DecodeOptions, DecodeStrategy, ModelDimensions, SAMPLE_RATE, Whisper,
     WhisperAlignedTranscriber, WhisperSize, WhisperTokenizer,
@@ -173,10 +181,11 @@ let options = DecodeOptions {
 };
 let window = CHUNK_LENGTH * SAMPLE_RATE;
 let transcriber = WhisperAlignedTranscriber::new(model, tokenizer, options, size, window)?;
-let mut asr = Asr::new(FixedLengthSplitter::new(window, SAMPLE_RATE), transcriber);
+let splitter = FixedLengthSplitter::new(NonZeroUsize::new(window).unwrap(), NonZeroUsize::new(SAMPLE_RATE).unwrap());
+let mut asr = Asr::new(splitter, transcriber);
 
 let result = asr.transcribe(&waveform, RunOptions::default())?;
-println!("{}", result.text);
+println!("{}", result.text());
 ```
 
 `WhisperSize::from_name("large-v3")` parses the CLI spelling, and
