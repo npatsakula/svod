@@ -5,8 +5,8 @@
 //! GELU**: `head_pred_act: gelu` and `normalization: layernorm` in the pretrain
 //! YAML (HF's `modeling_modernbert.py` also hardcodes GELU). RMSNorm + SiLU is
 //! only the FlexBERT *code default*, overridden for the released checkpoints,
-//! so this reuses [`svod_tensor::nn::LayerNorm`] and [`Tensor::gelu_exact`] with no new
-//! normalization/activation ops.
+//! so this uses [`svod_tk::ops::linear`] (with `Act::Gelu`) and
+//! [`svod_tk::ops::layer_norm`], matching `ClassifierHead`.
 //!
 //! **Weight tying.** When `config.tie_word_embeddings` is `true` (the published
 //! checkpoints), the decoder weight is the token embedding table. The head
@@ -18,7 +18,8 @@
 use std::path::Path;
 
 use svod_tensor::Tensor;
-use svod_tensor::nn::{Layer, LayerNorm, Module, StateDict, get_tensor, prefixed};
+use svod_tensor::nn::{LayerNorm, Module, StateDict, get_tensor, prefixed};
+use svod_tk::ops::{self, Act};
 
 use crate::init::{fan_in_uniform, zeros};
 use crate::state;
@@ -66,13 +67,13 @@ impl MlmHead {
     /// The decoder weight is owned by the head (tied or standalone), so this is
     /// self-contained — no external tensor argument, mirroring `CTCHead`.
     pub fn forward(&self, hidden: &Tensor) -> Result<Tensor> {
-        let h = hidden.linear().weight(&self.dense_weight).call()?;
-        let h = self.norm.forward(&h.gelu_exact()?)?;
-        let logits = h.linear().weight(&self.decoder_weight).call()?;
-        match &self.decoder_bias {
-            Some(b) => Ok(logits.try_add(b)?),
-            None => Ok(logits),
-        }
+        let h = ops::linear(hidden, &self.dense_weight, ops::Linear { act: Act::Gelu, ..Default::default() })?;
+        let h = ops::layer_norm(&h, &self.norm.weight, self.norm.bias.as_ref(), self.norm.eps)?;
+        Ok(ops::linear(
+            &h,
+            &self.decoder_weight,
+            ops::Linear { bias: self.decoder_bias.as_ref(), ..Default::default() },
+        )?)
     }
 }
 

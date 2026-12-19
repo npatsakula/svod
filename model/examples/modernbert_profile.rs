@@ -31,9 +31,12 @@ struct Args {
     /// Batch size; the JIT's batch variable is pinned to it unless `--dynamic-batch`.
     #[arg(long, default_value_t = 1)]
     batch: usize,
-    /// Sequence length.
+    /// Sequence length; the JIT's sequence-length variable is pinned to it unless `--dynamic-seq`.
     #[arg(long, default_value_t = 512)]
     seq: usize,
+    /// Upper bound for the sequence-length variable when `--dynamic-seq` is set (defaults to `--seq`).
+    #[arg(long, value_name = "N")]
+    max_seq: Option<usize>,
     /// Timed forwards (and profiled ones, merged by minimum).
     #[arg(long, default_value_t = 5)]
     iters: usize,
@@ -65,6 +68,9 @@ struct Args {
     /// Leave the batch variable free over `1..=batch` instead of pinning it.
     #[arg(long)]
     dynamic_batch: bool,
+    /// Leave the sequence-length variable free over `1..=max_seq` instead of pinning it.
+    #[arg(long)]
+    dynamic_seq: bool,
 }
 
 fn parse_device(spec: &str) -> Result<DeviceSpec, Box<dyn std::error::Error>> {
@@ -103,6 +109,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     set_default_device(device.clone());
 
     let (b, l) = (args.batch, args.seq);
+    let max_seq = args.max_seq.unwrap_or(l).max(l);
     let mut cfg = ModernBertConfig { max_batch_size: b, ..Default::default() };
     if args.f32 {
         cfg.dtype = DType::Float32;
@@ -112,9 +119,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (vocab, pad_id, dtype) = (model.config.vocab_size, model.config.pad_token_id, model.config.dtype.clone());
     let hidden = model.config.hidden_size;
     println!(
-        "=== ModernBERT profile: {} B={b} L={l} dtype {dtype:?} pad {} BEAM={:?} ===",
+        "=== ModernBERT profile: {} B={b} L={l} max_seq={max_seq} dtype {dtype:?} pad {} dyn_b={} dyn_l={} BEAM={:?} ===",
         args.hub,
         args.pad,
+        args.dynamic_batch,
+        args.dynamic_seq,
         std::env::var("BEAM").ok()
     );
     println!("load: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
@@ -124,42 +133,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !args.dynamic_batch {
         jit = jit.with_b_fixed(b);
     }
+    if args.dynamic_seq {
+        jit = jit.with_l_bound(max_seq);
+    } else {
+        jit = jit.with_l_fixed(l);
+    }
+    let cap_seq = if args.dynamic_seq { max_seq } else { l };
     jit.prepare_with_config(
-        InputSpec::i64(&[b, l]).device_local(),
-        InputSpec::i64(&[b, l]).device_local(),
+        InputSpec::i64(&[b, cap_seq]).device_local(),
+        InputSpec::i64(&[b, cap_seq]).device_local(),
         &PrepareConfig::device_local(),
     )?;
     println!("prepare+compile: {:.1} s", t.elapsed().as_secs_f64());
 
     // Deterministic in-vocab ids (LCG), clear of the special tokens at the top.
     let mut state = 0x2545_f491_4f6c_dd1du64;
-    let mut ids: Vec<i64> = (0..b * l)
-        .map(|_| {
+    let mut ids = vec![pad_id as i64; b * cap_seq];
+    let mut mask = vec![0i64; b * cap_seq];
+    for row in 0..b {
+        let keep = if args.pad { l * (b - row) / b } else { l };
+        for pos in 0..keep {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            1000 + ((state >> 33) % (vocab as u64 - 2000)) as i64
-        })
-        .collect();
-    let mut mask = vec![1i64; b * l];
-    if args.pad {
-        for row in 0..b {
-            let keep = l * (b - row) / b;
-            for pos in keep..l {
-                ids[row * l + pos] = pad_id as i64;
-                mask[row * l + pos] = 0;
-            }
+            ids[row * cap_seq + pos] = 1000 + ((state >> 33) % (vocab as u64 - 2000)) as i64;
+            mask[row * cap_seq + pos] = 1;
         }
     }
     jit.input_ids_mut()?.copyin(bytemuck::cast_slice(&ids))?;
     jit.attention_mask_mut()?.copyin(bytemuck::cast_slice(&mask))?;
 
     for _ in 0..args.warmup {
-        jit.execute_bound(b as i64)?;
+        jit.execute_bound(b as i64, l as i64)?;
         jit.hidden()?.synchronize()?;
     }
     let mut forward = Vec::with_capacity(args.iters);
     for _ in 0..args.iters {
         let t = Instant::now();
-        jit.execute_bound(b as i64)?;
+        jit.execute_bound(b as i64, l as i64)?;
         jit.hidden()?.synchronize()?;
         forward.push(t.elapsed());
     }
@@ -197,7 +206,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut profile = None::<RunProfile>;
     for _ in 0..args.iters {
         let t = Instant::now();
-        let kernels = jit.execute_profiled_static()?;
+        let kernels = jit.execute_with_vars_profiled(&[("b", b as i64), ("l", l as i64)])?;
         let run = RunProfile {
             stages: vec![StageProfile::gpu("forward", t.elapsed(), kernels)],
             origin_depth: args.origin_depth,

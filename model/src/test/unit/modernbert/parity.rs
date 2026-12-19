@@ -280,14 +280,14 @@ fn bf16_drift_tracks_pytorch_bf16(length: usize) {
         out.as_vec::<f32>().expect("read")
     };
     let jit = |pinned: bool| -> Vec<f32> {
-        let mut jit = ModernBertJit::new(model.clone());
+        let mut jit = ModernBertJit::new(model.clone()).with_l_fixed(l);
         if pinned {
             jit = jit.with_b_fixed(b);
         }
         jit.prepare(InputSpec::i64(&[b, l]), InputSpec::i64(&[b, l])).expect("prepare");
         jit.input_ids_mut().unwrap().copyin(bytemuck::cast_slice(&ids)).unwrap();
         jit.attention_mask_mut().unwrap().copyin(bytemuck::cast_slice(&mask)).unwrap();
-        jit.execute_bound(b as i64).expect("execute");
+        jit.execute_bound(b as i64, l as i64).expect("execute");
         // bf16 is the top half of an f32.
         let mut raw = vec![0u8; want.len() * 2];
         jit.hidden().expect("hidden").copyout_prefix(&mut raw).expect("read");

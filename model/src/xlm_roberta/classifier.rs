@@ -18,6 +18,7 @@ use svod_arch::pipelines::text::{Classification, Classify, EncoderHead, Encoding
 use svod_dtype::DType;
 use svod_tensor::Tensor;
 use svod_tensor::nn::Module;
+use svod_tk::ops;
 
 use super::config::XlmRobertaConfig;
 use super::error::{HeadSnafu, Result};
@@ -60,8 +61,14 @@ impl ClassificationHead {
     /// `hidden` `(B, L, D)` → logits `(B, num_labels)` from the `<s>` state.
     fn forward(&self, hidden: &Tensor) -> Result<Tensor> {
         let cls = hidden.take_index(1, 0)?;
-        let h = cls.linear().weight(&self.dense_weight).bias(&self.dense_bias).call()?.tanh()?;
-        Ok(h.linear().weight(&self.out_proj_weight).bias(&self.out_proj_bias).call()?)
+        let h =
+            ops::linear(&cls, &self.dense_weight, ops::Linear { bias: Some(&self.dense_bias), ..Default::default() })?
+                .tanh()?;
+        Ok(ops::linear(
+            &h,
+            &self.out_proj_weight,
+            ops::Linear { bias: Some(&self.out_proj_bias), ..Default::default() },
+        )?)
     }
 }
 
@@ -97,8 +104,8 @@ impl XlmRobertaClassificationModel {
     }
 }
 
-/// Finished sequence-classifier model. Construction is cheap; each batch shape
-/// compiles on first use, for the device the classifier was built on.
+/// Finished sequence-classifier model. Construction eagerly prepares the single
+/// symbolic plan for the device the classifier was built on.
 /// Implements [`EncoderHead`] (with [`Classify`] fixing the output kinds) for
 /// drop-in use with
 /// [`EncoderPipeline`](svod_arch::pipelines::text::EncoderPipeline).

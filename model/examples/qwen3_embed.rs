@@ -1,7 +1,7 @@
 //! Qwen3 embedding throughput benchmark: tokenize a text set with the
-//! reference tokenizer, then for each batch size compile the plans the set
-//! needs and time whole passes over it. Ends with a per-batch-size table in
-//! kilotokens per second (real tokens only, padding excluded).
+//! reference tokenizer, then for each batch size compile the symbolic plan and
+//! time whole passes over it. Ends with a per-batch-size table in kilotokens
+//! per second (real tokens only, padding excluded).
 //!
 //!   cargo run -p svod-model --release --example qwen3_embed -- --texts texts.txt
 //!   qwen3_embed --repo <model dir> --texts texts.txt --device amd --dtype f16 --batches 1,8,32
@@ -155,7 +155,7 @@ fn main() -> Result<(), Error> {
     };
     say!("loaded in {:.1} s", started.elapsed().as_secs_f64());
 
-    let max_len = Qwen3Embedder::new(model.clone(), 1, args.max_len).max_len();
+    let max_len = Qwen3Embedder::round_max_len(args.max_len);
     say!("tokenizing {} (max_len {max_len}) ...", args.texts.display());
     let corpus = tokenize(&tokenizer, &args.texts, max_len)?;
 
@@ -229,10 +229,17 @@ fn tokenize(tokenizer: &Tokenizer, path: &Path, max_len: usize) -> Result<Corpus
     Ok(Corpus { rows, tokens })
 }
 
-/// Compile every plan the text set needs at `batch` rows, run one untimed
-/// pass, then the timed ones.
+/// Compile the single symbolic plan at `batch` rows, run one untimed pass,
+/// then the timed ones.
 fn bench_batch(model: &Qwen3Embedding, corpus: &Corpus, batch: usize, args: &Args) -> Result<Outcome, Error> {
-    let mut embedder = Qwen3Embedder::new(model.clone(), batch, args.max_len);
+    let started = Instant::now();
+    let max_len = Qwen3Embedder::round_max_len(args.max_len);
+    let what = format!("compiling plan up to {batch}×{max_len}");
+    say!("{what} ...");
+    let mut embedder = with_heartbeat(&what, || Qwen3Embedder::new(model.clone(), batch, args.max_len))?;
+    let compile = started.elapsed();
+    say!("plan ready in {:.1} s", compile.as_secs_f64());
+
     let buckets = embedder.buckets(&corpus.rows);
     let mut runs_per_bucket = BTreeMap::new();
     for &bucket in &buckets {
@@ -241,21 +248,14 @@ fn bench_batch(model: &Qwen3Embedding, corpus: &Corpus, batch: usize, args: &Arg
     let fill = corpus.tokens as f64 / buckets.iter().map(|b| b * batch).sum::<usize>() as f64;
     let split: Vec<String> = runs_per_bucket.iter().rev().map(|(b, n)| format!("{n}×{b}")).collect();
     say!(
-        "batch {batch}: {} plan runs a pass ({} tokens each), {:.1}% of plan tokens are text",
+        "batch {batch}: {} plan runs a pass ({} buckets), {:.1}% of bucket tokens are text",
         buckets.len(),
         split.join(" + "),
         fill * 100.0
     );
 
-    let started = Instant::now();
-    for (i, &bucket) in runs_per_bucket.keys().rev().enumerate() {
-        let what = format!("compiling plan {batch}×{bucket} ({}/{})", i + 1, runs_per_bucket.len());
-        say!("{what} ...");
-        let t = Instant::now();
-        with_heartbeat(&what, || embedder.warm_up(bucket))?;
-        say!("plan {batch}×{bucket} ready in {:.1} s", t.elapsed().as_secs_f64());
-    }
-    let compile = started.elapsed();
+    let warm_len = runs_per_bucket.keys().next_back().copied().unwrap_or(1);
+    embedder.warm_up(warm_len)?;
 
     say!("batch {batch}: untimed pass ...");
     let t = Instant::now();
@@ -281,7 +281,7 @@ fn bench_batch(model: &Qwen3Embedding, corpus: &Corpus, batch: usize, args: &Arg
         let (_, profile) = embedder.embed_profiled(&corpus.rows)?;
         println!("\n--- Profile, batch {batch} ---\n{}", profile.render_table());
     }
-    Ok(Outcome { batch, plans: runs_per_bucket.len(), runs: buckets.len(), fill, compile, passes })
+    Ok(Outcome { batch, plans: 1, runs: buckets.len(), fill, compile, passes })
 }
 
 /// Run `work`, saying every [`HEARTBEAT`] that `what` is still going.

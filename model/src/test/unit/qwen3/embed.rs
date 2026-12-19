@@ -25,7 +25,7 @@ fn tiny_cfg() -> Qwen3Config {
 }
 
 fn embedder_of(model: &Qwen3Embedding, max_batch: usize, max_len: usize) -> Qwen3Embedder {
-    Qwen3Embedder::new(model.clone(), max_batch, max_len)
+    Qwen3Embedder::new(model.clone(), max_batch, max_len).unwrap()
 }
 
 /// A row of `len` ids ending in the end-of-text token, distinct per `seed`.
@@ -68,7 +68,8 @@ fn rows_that_do_not_fit_spill_to_the_next_batch() {
     // Three long rows and a 20-token one: two plan rows take two long rows and
     // the 3-token row, the third long row and the 20-token one wait.
     assert_eq!(profile.stages.len(), 2);
-    assert!(profile.stages.iter().all(|s| s.name == format!("embed[2x{TILE}]")));
+    assert_eq!(profile.stages[0].name, format!("embed[2x{}]", long + 3));
+    assert_eq!(profile.stages[1].name, format!("embed[2x{long}]"));
     for (i, row) in rows.iter().enumerate() {
         let alone = &embedder_of(&model, 1, TILE).embed(&[row]).unwrap()[0];
         let c = cosine(alone, &out[i]);
@@ -107,13 +108,13 @@ fn profiled_run_records_one_stage_per_batch() {
     let (out, profile) = embedder_of(&model, 2, TILE).embed_profiled(&rows).unwrap();
     assert_eq!(out.len(), rows.len());
     assert_eq!(profile.stages.len(), 2);
-    assert_eq!(profile.stages[0].name, format!("embed[2x{TILE}]"));
+    assert_eq!(profile.stages[0].name, format!("embed[2x{}]", 2 * (TILE / 16)));
+    assert_eq!(profile.stages[1].name, "embed[1x2]");
 }
 
-/// `buckets` names the bucket of every plan execution `embed` makes, in order:
-/// a row past `max_len` counts truncated, an empty one as one token. Here the
-/// truncated row fills a plan row alone, the next two (and the empty row)
-/// share one, and the 20-token row runs in the smaller bucket.
+/// `buckets` names the packing bucket of every plan execution `embed` makes,
+/// in order: a row past `max_len` counts truncated, an empty one as one token.
+/// Each execution runs at its live `(rows, len, slots)` on the single plan.
 #[test]
 fn buckets_name_each_execution() {
     let model = Qwen3Embedding::empty(tiny_cfg()).unwrap();
@@ -123,7 +124,7 @@ fn buckets_name_each_execution() {
     assert_eq!(buckets, [2 * TILE, 2 * TILE, TILE]);
     let (_, profile) = e.embed_profiled(&rows).unwrap();
     let ran: Vec<&str> = profile.stages.iter().map(|s| s.name.as_str()).collect();
-    let named: Vec<String> = buckets.iter().map(|b| format!("embed[1x{b}]")).collect();
+    let named = [format!("embed[1x{}]", 2 * TILE), format!("embed[1x{}]", 2 * TILE - 4), "embed[1x20]".to_string()];
     assert_eq!(ran, named);
 }
 
@@ -149,5 +150,47 @@ fn warm_up_leaves_the_plan_clean() {
     for (i, (a, b)) in cold.iter().zip(&warm.embed(&rows).unwrap()).enumerate() {
         let c = cosine(a, b);
         assert!(c > 1.0 - 1e-4, "row {i} differs after warm-up: cosine {c}");
+    }
+}
+
+/// One symbolic plan serves mixed short/medium/long batches and tail batches
+/// (`live_rows < max_batch`) with parity against eager `Qwen3Embedding::encode`.
+#[test]
+fn single_plan_matches_eager_across_mixed_and_tail_batches() {
+    use svod_tensor::Tensor;
+
+    let model = Qwen3Embedding::empty(tiny_cfg()).unwrap();
+    let max_batch = 3;
+    let max_len = 2 * TILE;
+    let mut embedder = embedder_of(&model, max_batch, max_len);
+
+    // Mixed sets: single short row (tail 1 < 3), medium batch (tail 2 < 3),
+    // and a full multi-length batch that packs multiple rows per plan row.
+    let sets: Vec<Vec<Vec<u32>>> = vec![
+        vec![row(1, 5)],
+        vec![row(2, 19), row(3, 3)],
+        vec![row(4, TILE + 7), row(5, TILE - 4), row(6, 25), row(7, 9), row(8, 2), row(9, 13)],
+        vec![row(10, 2 * TILE), row(11, 1)],
+    ];
+
+    for (set_idx, rows) in sets.iter().enumerate() {
+        let got = embedder.embed(rows).unwrap();
+        assert_eq!(got.len(), rows.len());
+        for (i, r) in rows.iter().enumerate() {
+            let ids = Tensor::from_slice(r.iter().map(|&id| id as i32).collect::<Vec<_>>())
+                .try_reshape([1isize, r.len() as isize])
+                .unwrap();
+            let lengths = Tensor::from_slice([r.len() as i32]);
+            let want_t = model.encode(&ids, &lengths).unwrap().contiguous();
+            want_t.realize().unwrap();
+            let want = want_t.as_vec::<f32>().unwrap();
+            let max_diff = got[i].iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let c = cosine(&got[i], &want);
+            assert!(
+                c > 1.0 - 1e-4 && max_diff < 1e-3,
+                "set {set_idx} row {i} (len {}) mismatch: cosine {c}, max_diff {max_diff}",
+                r.len()
+            );
+        }
     }
 }

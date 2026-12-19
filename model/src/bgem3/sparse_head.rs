@@ -11,6 +11,7 @@
 //! `weight` / `bias` keys).
 
 use svod_dtype::DType;
+use svod_ir::SInt;
 use svod_tensor::Tensor;
 use svod_tensor::indexing::ScatterReduction;
 use svod_tensor::nn::Module;
@@ -57,13 +58,14 @@ impl SparseHead {
     /// Forward. `hidden`: `(B, L, D)`, `input_ids`: `(B, L)` int.
     /// Returns `(B, vocab_size)` sparse embedding with special-token positions zeroed.
     pub fn forward(&self, hidden: &Tensor, input_ids: &Tensor) -> Result<Tensor> {
-        let b = hidden.dim_const(0)?;
+        let b = hidden.dim(0)?;
 
         let token_weights = hidden.linear().weight(&self.weight).bias(&self.bias).call()?.relu()?;
 
         let token_weights = token_weights.try_squeeze(Some(-1))?;
 
-        let zeros = Tensor::zeros(&[b, self.vocab_size], hidden.dtype());
+        let zeros =
+            Tensor::zeros(&[1, self.vocab_size], hidden.dtype()).try_expand([b, SInt::Const(self.vocab_size)])?;
         let sparse = zeros.scatter_reduce(-1, input_ids, &token_weights, ScatterReduction::Amax, true)?;
 
         let mask = self.unused_token_mask(hidden.dtype())?;

@@ -2,10 +2,11 @@
 //! per-layer RoPE. No internal embeddings or final norm — those live on the
 //! root [`super::model::ModernBert`].
 //!
-//! Per-layer rotary tables are rebuilt on each forward (the sequence length is
-//! concrete per call); global vs local theta is selected via
-//! [`ModernBertConfig::rope_theta`].
+//! Per-layer rotary tables are built on each forward (concrete or bounded
+//! symbolic sequence length, shrunk from `vmax` when symbolic); global vs local
+//! theta is selected via [`ModernBertConfig::rope_theta`].
 
+use svod_ir::SInt;
 use svod_tensor::Tensor;
 use svod_tensor::nn::Module;
 
@@ -31,7 +32,7 @@ impl Encoder {
     /// `padding_mask`: optional bool `(B, L)` where `true` = real token,
     /// `false` = padding — the polarity SDPA's `key_padding_mask` wants.
     pub fn forward(&self, x: &Tensor, padding_mask: Option<&Tensor>) -> Result<Tensor> {
-        let seq_len = x.dim_const(1)?;
+        let seq_len = x.dim(1)?;
         let head_dim = self.config.head_dim();
         let dtype = self.config.dtype.clone();
 
@@ -39,8 +40,9 @@ impl Encoder {
         // before the loop and select per layer; every global layer shares one,
         // every local layer the other.
         let table = |theta: f64| -> Result<(Tensor, Tensor)> {
-            let (cos, sin) = Tensor::rope_table(theta, seq_len, head_dim, dtype.clone())?;
-            let seq_major = |t: Tensor| t.try_reshape([1, seq_len, 1, head_dim / 2]);
+            let (cos, sin) = Tensor::rope_table_dynamic(theta, &seq_len, head_dim, dtype.clone())?;
+            let seq_major =
+                |t: Tensor| t.try_reshape([SInt::Const(1), seq_len.clone(), SInt::Const(1), SInt::Const(head_dim / 2)]);
             Ok((seq_major(cos)?, seq_major(sin)?))
         };
         let (global, local) = (table(self.config.global_rope_theta)?, table(self.config.local_rope_theta)?);

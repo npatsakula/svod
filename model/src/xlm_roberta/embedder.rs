@@ -53,8 +53,8 @@ impl XlmRobertaEmbeddingModel {
 }
 
 /// Finished-embeddings model over an [`XlmRobertaModel`] backbone.
-/// Construction is cheap; each batch shape compiles on first use, for the
-/// device the embedder was built on.
+/// Construction eagerly prepares the single symbolic plan for the device the
+/// embedder was built on.
 pub struct XlmRobertaEmbedder {
     plans: HeadPlans<XlmRobertaEmbedderJit>,
     hidden_size: usize,

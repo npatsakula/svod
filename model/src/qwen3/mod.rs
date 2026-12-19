@@ -5,7 +5,8 @@
 //! stack (GQA, per-head Q/K RMSNorm, SwiGLU) → final RMSNorm.
 //!
 //! The embedding model adds last-token pooling + L2 normalization;
-//! [`Qwen3Embedder`] runs token rows through per-length JIT plans.
+//! [`Qwen3Embedder`] eagerly prepares a single symbolic JIT plan at
+//! construction and runs token rows through it.
 //! Tokenization is the caller's (`examples/qwen3_embed.rs` carries the
 //! reference tokenizer). Computes in [`crate::default_compute_dtype`]; f32
 //! for CPU parity.

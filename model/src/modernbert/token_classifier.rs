@@ -66,8 +66,8 @@ impl ModernBertTokenClassificationModel {
 
 // ─── runtime (owns JIT, impl EncoderHead + ClassifyTokens) ──────────────────────────
 
-/// Finished token-classifier model. Construction is cheap; each batch shape
-/// compiles on first use, for the device the classifier was built on.
+/// Finished token-classifier model. Construction eagerly prepares the single
+/// symbolic plan for the device the classifier was built on.
 /// Implements [`EncoderHead`] (with [`ClassifyTokens`]
 /// fixing the output kinds) for drop-in use with
 /// [`EncoderPipeline`](svod_arch::pipelines::text::EncoderPipeline).

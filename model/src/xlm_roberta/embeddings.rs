@@ -12,6 +12,7 @@
 use svod_dtype::DType;
 use svod_tensor::Tensor;
 use svod_tensor::nn::{Embedding, Layer, LayerNorm, Module};
+use svod_tk::ops;
 
 use crate::init::embedding;
 
@@ -59,6 +60,6 @@ impl XlmRobertaEmbeddings {
         let tok_type = self.token_type_embeddings.weight.try_unsqueeze(0)?;
 
         let h = word.try_add(&pos)?.try_add(&tok_type)?;
-        Ok(self.norm.forward(&h)?)
+        Ok(ops::layer_norm(&h, &self.norm.weight, self.norm.bias.as_ref(), self.norm.eps)?)
     }
 }

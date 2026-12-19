@@ -20,6 +20,10 @@ impl WhisperAlignmentModel {
         Self { model, alignment_heads }
     }
 
+    pub fn n_text_ctx(&self) -> usize {
+        self.model.dims.n_text_ctx
+    }
+
     fn forward(
         &self,
         cross_k: &svod_tensor::Tensor,
@@ -41,16 +45,22 @@ jit_wrapper! {
     }
 }
 
-// Static teacher-forced alignment replay. The graph shape and selected heads
-// are fixed at construction; valid token/audio lengths are host metadata.
+// Teacher-forced alignment replay with symbolic batch (`b`) and sequence
+// length (`l`). Selected heads are fixed at construction; valid audio lengths
+// are host metadata for DTW.
 jit_wrapper! {
     WhisperAlignmentJit(WhisperAlignmentModel) {
         cross_k: Tensor,
         cross_v: Tensor,
         tokens: Tensor,
 
-        build(cross_k, cross_v, tokens) {
-            model.forward(cross_k, cross_v, tokens)
+        batch_var b: (1, 1),
+        vars { l: (1, model.n_text_ctx()) },
+        outputs { qk }
+
+        build(cross_k, cross_v, tokens, l) {
+            let tokens = svod_tensor::jit::shrink_axis(tokens, 1, &l)?;
+            model.forward(cross_k, cross_v, &tokens)
         }
     }
 }

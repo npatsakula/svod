@@ -8,7 +8,6 @@
 use std::path::Path;
 
 use svod_dtype::DType;
-use svod_ir::SInt;
 use svod_tensor::Tensor;
 use svod_tensor::nn::Module;
 
@@ -43,8 +42,8 @@ impl Qwen3Embedding {
     /// `(B·S, D)` of the tokens at `pool_idx` `(B, S)`, each sequence's last.
     pub fn encode_packed(&self, input_ids: &Tensor, packing: &Packing, pool_idx: &Tensor) -> Result<Tensor> {
         let pooled = self.model.forward_packed_at(input_ids, packing, pool_idx)?;
-        let d = pooled.dim(2)?;
-        self.pool(pooled.try_reshape([SInt::from(-1isize), d])?)
+        let (b, s, d) = (pooled.dim(0)?, pooled.dim(1)?, pooled.dim(2)?);
+        self.pool(pooled.try_reshape([b * s, d])?)
     }
 
     fn pool(&self, pooled: Tensor) -> Result<Tensor> {

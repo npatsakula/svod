@@ -82,7 +82,7 @@ impl MultiHeadAttention {
     }
 
     /// `[B, S, D]` projections split into sequence-major `[B, S, H, Dh]` heads.
-    fn attend(&self, q: &Tensor, k: &Tensor, v: &Tensor, opts: Attn) -> Result<Tensor> {
+    pub(crate) fn attend(&self, q: &Tensor, k: &Tensor, v: &Tensor, opts: Attn) -> Result<Tensor> {
         let split = |t: &Tensor| -> Result<Tensor> {
             Ok(t.try_reshape([t.dim(0)?, t.dim(1)?, self.n_head.into(), (t.dim_const(2)? / self.n_head).into()])?)
         };

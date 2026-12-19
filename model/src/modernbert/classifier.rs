@@ -127,8 +127,8 @@ impl ModernBertClassificationModel {
 
 // ─── runtime (owns JIT, impl EncoderHead + Classify) ───────────────────────────
 
-/// Finished-classifier model. Construction is cheap; each batch shape compiles
-/// on first use, for the device the classifier was built on. Implements [`EncoderHead`] (with [`Classify`] fixing the
+/// Finished-classifier model. Construction eagerly prepares the single symbolic
+/// plan for the device the classifier was built on. Implements [`EncoderHead`] (with [`Classify`] fixing the
 /// output kinds) for drop-in use with
 /// [`EncoderPipeline`](svod_arch::pipelines::text::EncoderPipeline).
 pub struct ModernBertClassifier {
