@@ -5,9 +5,11 @@
 //! - A symbolic runtime expression (`Arc<UOp>`)
 //! - An inference placeholder (`-1` in reshape)
 //!
-//! Arithmetic via `std::ops` traits matches Tinygrad's approach: concrete values fold
-//! inline via native arithmetic, symbolic values produce UOp graph nodes. No
-//! simplification at construction time — the pipeline handles it.
+//! Arithmetic via `std::ops` traits folds concrete values inline via native arithmetic
+//! and performs eager constant/affine folding on symbolic expressions (e.g. combining
+//! positive constant scales in `Mul`, cancelling matching terms in `Add`/`Sub`, and
+//! folding `(x + c1) - c2` when dtype and wrap safety are preserved). Remaining
+//! simplification is deferred to the pipeline.
 //!
 //! `SInt::Infer` panics on any arithmetic — it must be resolved at the API boundary
 //! (e.g. `try_reshape`) before computing.
@@ -59,10 +61,10 @@ pub(crate) fn strip_lossless_int_casts(mut u: &Arc<UOp>) -> &Arc<UOp> {
     u
 }
 
-fn peel_pos_const_mul(mut u: &Arc<UOp>) -> (usize, &Arc<UOp>) {
+pub(crate) fn peel_pos_const_mul(mut u: &Arc<UOp>, strip_casts: bool) -> (usize, &Arc<UOp>) {
     let mut scale = 1usize;
     loop {
-        let inner = strip_lossless_int_casts(u);
+        let inner = if strip_casts { strip_lossless_int_casts(u) } else { u };
         if let Op::Binary(BinaryOp::Mul, lhs, rhs) = inner.op() {
             if let Some(k) = const_leaf(lhs).and_then(|v| usize::try_from(v).ok()).filter(|&v| v > 0)
                 && let Some(next) = scale.checked_mul(k)
@@ -83,15 +85,57 @@ fn peel_pos_const_mul(mut u: &Arc<UOp>) -> (usize, &Arc<UOp>) {
     }
 }
 
-/// Split an `Add` chain into its constant addend and the ids of its varying terms.
-fn affine_terms(expr: &Arc<UOp>, varying: &mut SmallVec<[u64; 4]>) -> i128 {
-    if let Op::Binary(BinaryOp::Add, lhs, rhs) = expr.op() {
-        return affine_terms(lhs, varying) + affine_terms(rhs, varying);
+fn dtype_int_range(dtype: &svod_dtype::DType) -> Option<(i128, i128)> {
+    if dtype.is_vector() {
+        return None;
     }
-    const_leaf(expr).unwrap_or_else(|| {
+    use svod_dtype::ScalarDType;
+    match dtype.scalar()? {
+        ScalarDType::Int8 => Some((i8::MIN as i128, i8::MAX as i128)),
+        ScalarDType::Int16 => Some((i16::MIN as i128, i16::MAX as i128)),
+        ScalarDType::Int32 => Some((i32::MIN as i128, i32::MAX as i128)),
+        ScalarDType::Int64 | ScalarDType::Index | ScalarDType::WeakInt => Some((i64::MIN as i128, i64::MAX as i128)),
+        ScalarDType::UInt8 => Some((0, u8::MAX as i128)),
+        ScalarDType::UInt16 => Some((0, u16::MAX as i128)),
+        ScalarDType::UInt32 => Some((0, u32::MAX as i128)),
+        ScalarDType::UInt64 => Some((0, u64::MAX as i128)),
+        _ => None,
+    }
+}
+
+fn fits_in_dtype(val: i128, dtype: &svod_dtype::DType) -> bool {
+    dtype_int_range(dtype).is_some_and(|(lo, hi)| (lo..=hi).contains(&val))
+}
+
+fn can_fold_add_sub(inner: &Arc<UOp>, x: &Arc<UOp>, c1: i128, c2: usize) -> bool {
+    let dtype = inner.dtype();
+    if !fits_in_dtype(c1, &dtype) {
+        return false;
+    }
+    let Ok(c2_i128) = i128::try_from(c2) else {
+        return false;
+    };
+    if !fits_in_dtype(c2_i128, &dtype) {
+        return false;
+    }
+    let (Some(x_min), Some(x_max)) = (const_to_i128(x.vmin()), const_to_i128(x.vmax())) else {
+        return false;
+    };
+    let (Some(lo), Some(hi)) = (x_min.checked_add(c1), x_max.checked_add(c1)) else {
+        return false;
+    };
+    fits_in_dtype(lo, &dtype) && fits_in_dtype(hi, &dtype)
+}
+
+/// Split an `Add` chain into its constant addend and the ids of its varying terms.
+fn affine_terms(expr: &Arc<UOp>, varying: &mut SmallVec<[u64; 4]>) -> Option<i128> {
+    if let Op::Binary(BinaryOp::Add, lhs, rhs) = expr.op() {
+        return affine_terms(lhs, varying)?.checked_add(affine_terms(rhs, varying)?);
+    }
+    Some(const_leaf(expr).unwrap_or_else(|| {
         varying.push(expr.id);
         0
-    })
+    }))
 }
 
 /// `c1 - c2` when `a = terms + c1` and `b = terms + c2` over the same multiset
@@ -105,13 +149,20 @@ fn affine_difference(a: &Arc<UOp>, b: &Arc<UOp>) -> Option<i128> {
         return None;
     }
     let (mut terms_a, mut terms_b) = (SmallVec::new(), SmallVec::new());
-    let (c_a, c_b) = (affine_terms(a, &mut terms_a), affine_terms(b, &mut terms_b));
+    let (c_a, c_b) = (affine_terms(a, &mut terms_a)?, affine_terms(b, &mut terms_b)?);
     terms_a.sort_unstable();
     terms_b.sort_unstable();
-    (terms_a == terms_b).then_some(c_a - c_b)
+    if terms_a != terms_b {
+        return None;
+    }
+    let diff = c_a.checked_sub(c_b)?;
+    fits_in_dtype(diff, &a.dtype()).then_some(diff)
 }
 
 pub(crate) fn is_lossless_int_cast(src: &svod_dtype::DType, dst: &svod_dtype::DType) -> bool {
+    if src.is_vector() || dst.is_vector() {
+        return false;
+    }
     let (Some(s), Some(d)) = (src.scalar(), dst.scalar()) else {
         return false;
     };
@@ -152,7 +203,10 @@ fn signed_affine_terms(expr: &Arc<UOp>, sign: i8, varying: &mut SmallVec<[(u64, 
             }
         }
         Op::Unary(crate::UnaryOp::Neg, inner) => signed_affine_terms(inner, sign.checked_neg()?, varying),
-        Op::Cast(ops::Cast { src, .. }) if is_lossless_int_cast(&src.dtype(), &expr.dtype()) => {
+        Op::Cast(ops::Cast { src, .. })
+            if is_lossless_int_cast(&src.dtype(), &expr.dtype())
+                && matches!(src.op(), Op::DefineVar(..) | Op::Const(..) | Op::Cast(..)) =>
+        {
             signed_affine_terms(src, sign, varying)
         }
         _ => match const_leaf(expr) {
@@ -178,6 +232,9 @@ fn affine_sum(a: &Arc<UOp>, b: &Arc<UOp>) -> Option<i128> {
     }
     let mut terms = SmallVec::<[(u64, i8); 4]>::new();
     let constant = signed_affine_terms(a, 1, &mut terms)?.checked_add(signed_affine_terms(b, 1, &mut terms)?)?;
+    if !fits_in_dtype(constant, &a.dtype()) {
+        return None;
+    }
     terms.sort_unstable_by_key(|&(id, _)| id);
     let mut i = 0;
     while i < terms.len() {
@@ -329,6 +386,36 @@ impl SInt {
         }
     }
 
+    /// Factor a symbolic dimension into `(scale, base)` where `scale` is a
+    /// positive constant multiplier peeled through lossless integer casts and
+    /// `base` is the canonical inner symbolic node (verified against `vmax`).
+    pub fn factor_positive_scale(&self) -> Option<(usize, Arc<UOp>)> {
+        let SInt::Symbolic(u) = self else { return None };
+        let orig_vmax = self.vmax();
+        let (scale, cur) = peel_pos_const_mul(u, true);
+        let base = strip_lossless_int_casts(cur);
+        if matches!(base.op(), Op::Const(..)) || const_leaf(base).is_some() {
+            return None;
+        }
+        if scale > 1 {
+            let base_vmax = SInt::Symbolic(base.clone()).vmax()?;
+            if orig_vmax != scale.checked_mul(base_vmax) {
+                return Some((1, strip_lossless_int_casts(u).clone()));
+            }
+        }
+        Some((scale, base.clone()))
+    }
+
+    fn sub_fallback(&self, rhs: &SInt) -> SInt {
+        let (a, b) = self.arithmetic_pair(rhs);
+        // A provably negative extent is the same caller bug as in the concrete arm.
+        if let Some(diff) = affine_difference(&a, &b) {
+            assert!(diff >= 0, "SInt subtraction underflow: {self} - {rhs} = {diff}");
+            return SInt::Const(diff as usize);
+        }
+        SInt::Symbolic(a.try_sub(&b).unwrap())
+    }
+
     /// Convert to UOp (const or passthrough). Panics on Infer.
     pub fn to_uop(&self, dtype: svod_dtype::DType) -> Arc<UOp> {
         match self {
@@ -436,9 +523,55 @@ impl SInt {
 // std::ops arithmetic
 // =========================================================================
 
+macro_rules! impl_sint_binop_forwards {
+    ($trait:ident, $method:ident) => {
+        impl std::ops::$trait for SInt {
+            type Output = SInt;
+            fn $method(self, rhs: SInt) -> SInt {
+                (&self).$method(&rhs)
+            }
+        }
+        impl std::ops::$trait<&SInt> for SInt {
+            type Output = SInt;
+            fn $method(self, rhs: &SInt) -> SInt {
+                (&self).$method(rhs)
+            }
+        }
+        impl std::ops::$trait<SInt> for &SInt {
+            type Output = SInt;
+            fn $method(self, rhs: SInt) -> SInt {
+                self.$method(&rhs)
+            }
+        }
+        impl std::ops::$trait<usize> for &SInt {
+            type Output = SInt;
+            fn $method(self, rhs: usize) -> SInt {
+                self.$method(&SInt::Const(rhs))
+            }
+        }
+        impl std::ops::$trait<usize> for SInt {
+            type Output = SInt;
+            fn $method(self, rhs: usize) -> SInt {
+                (&self).$method(&SInt::Const(rhs))
+            }
+        }
+        impl std::ops::$trait<SInt> for usize {
+            type Output = SInt;
+            fn $method(self, rhs: SInt) -> SInt {
+                (&SInt::Const(self)).$method(&rhs)
+            }
+        }
+        impl std::ops::$trait<&SInt> for usize {
+            type Output = SInt;
+            fn $method(self, rhs: &SInt) -> SInt {
+                (&SInt::Const(self)).$method(rhs)
+            }
+        }
+    };
+}
+
 macro_rules! impl_sint_binop {
     ($trait:ident, $method:ident, $concrete_op:tt, $uop_method:ident) => {
-        // Primary: &SInt op &SInt
         impl std::ops::$trait for &SInt {
             type Output = SInt;
             fn $method(self, rhs: &SInt) -> SInt {
@@ -456,37 +589,7 @@ macro_rules! impl_sint_binop {
                 }
             }
         }
-        // Forward: owned variants
-        impl std::ops::$trait for SInt {
-            type Output = SInt;
-            fn $method(self, rhs: SInt) -> SInt { (&self).$method(&rhs) }
-        }
-        impl std::ops::$trait<&SInt> for SInt {
-            type Output = SInt;
-            fn $method(self, rhs: &SInt) -> SInt { (&self).$method(rhs) }
-        }
-        impl std::ops::$trait<SInt> for &SInt {
-            type Output = SInt;
-            fn $method(self, rhs: SInt) -> SInt { self.$method(&rhs) }
-        }
-        // Convenience: SInt op usize
-        impl std::ops::$trait<usize> for &SInt {
-            type Output = SInt;
-            fn $method(self, rhs: usize) -> SInt { self.$method(&SInt::Const(rhs)) }
-        }
-        impl std::ops::$trait<usize> for SInt {
-            type Output = SInt;
-            fn $method(self, rhs: usize) -> SInt { (&self).$method(&SInt::Const(rhs)) }
-        }
-        // Convenience: usize op SInt
-        impl std::ops::$trait<SInt> for usize {
-            type Output = SInt;
-            fn $method(self, rhs: SInt) -> SInt { (&SInt::Const(self)).$method(&rhs) }
-        }
-        impl std::ops::$trait<&SInt> for usize {
-            type Output = SInt;
-            fn $method(self, rhs: &SInt) -> SInt { (&SInt::Const(self)).$method(rhs) }
-        }
+        impl_sint_binop_forwards!($trait, $method);
     };
 }
 
@@ -502,9 +605,13 @@ impl std::ops::Mul for &SInt {
             (_, SInt::Const(1)) => self.clone(),
             (SInt::Const(1), _) => rhs.clone(),
             (SInt::Const(c), SInt::Symbolic(u)) | (SInt::Symbolic(u), SInt::Const(c)) => {
-                let (k, base) = peel_pos_const_mul(u);
+                let target_dtype = u.dtype();
+                let (k, base) = peel_pos_const_mul(u, false);
                 if k > 1
                     && let Some(total) = c.checked_mul(k)
+                    && let Ok(total_i128) = i128::try_from(total)
+                    && i64::try_from(total).is_ok()
+                    && fits_in_dtype(total_i128, &target_dtype)
                 {
                     let (a, b) = SInt::Symbolic(base.clone()).arithmetic_pair(&SInt::Const(total));
                     return SInt::Symbolic(a.try_mul(&b).unwrap());
@@ -519,48 +626,7 @@ impl std::ops::Mul for &SInt {
         }
     }
 }
-impl std::ops::Mul for SInt {
-    type Output = SInt;
-    fn mul(self, rhs: SInt) -> SInt {
-        (&self).mul(&rhs)
-    }
-}
-impl std::ops::Mul<&SInt> for SInt {
-    type Output = SInt;
-    fn mul(self, rhs: &SInt) -> SInt {
-        (&self).mul(rhs)
-    }
-}
-impl std::ops::Mul<SInt> for &SInt {
-    type Output = SInt;
-    fn mul(self, rhs: SInt) -> SInt {
-        self.mul(&rhs)
-    }
-}
-impl std::ops::Mul<usize> for &SInt {
-    type Output = SInt;
-    fn mul(self, rhs: usize) -> SInt {
-        self.mul(&SInt::Const(rhs))
-    }
-}
-impl std::ops::Mul<usize> for SInt {
-    type Output = SInt;
-    fn mul(self, rhs: usize) -> SInt {
-        (&self).mul(&SInt::Const(rhs))
-    }
-}
-impl std::ops::Mul<SInt> for usize {
-    type Output = SInt;
-    fn mul(self, rhs: SInt) -> SInt {
-        (&SInt::Const(self)).mul(&rhs)
-    }
-}
-impl std::ops::Mul<&SInt> for usize {
-    type Output = SInt;
-    fn mul(self, rhs: &SInt) -> SInt {
-        (&SInt::Const(self)).mul(rhs)
-    }
-}
+impl_sint_binop_forwards!(Mul, mul);
 
 impl_sint_binop!(Div, div, /, try_div);
 
@@ -586,48 +652,7 @@ impl std::ops::Add for &SInt {
         }
     }
 }
-impl std::ops::Add for SInt {
-    type Output = SInt;
-    fn add(self, rhs: SInt) -> SInt {
-        (&self).add(&rhs)
-    }
-}
-impl std::ops::Add<&SInt> for SInt {
-    type Output = SInt;
-    fn add(self, rhs: &SInt) -> SInt {
-        (&self).add(rhs)
-    }
-}
-impl std::ops::Add<SInt> for &SInt {
-    type Output = SInt;
-    fn add(self, rhs: SInt) -> SInt {
-        self.add(&rhs)
-    }
-}
-impl std::ops::Add<usize> for &SInt {
-    type Output = SInt;
-    fn add(self, rhs: usize) -> SInt {
-        self.add(&SInt::Const(rhs))
-    }
-}
-impl std::ops::Add<usize> for SInt {
-    type Output = SInt;
-    fn add(self, rhs: usize) -> SInt {
-        (&self).add(&SInt::Const(rhs))
-    }
-}
-impl std::ops::Add<SInt> for usize {
-    type Output = SInt;
-    fn add(self, rhs: SInt) -> SInt {
-        (&SInt::Const(self)).add(&rhs)
-    }
-}
-impl std::ops::Add<&SInt> for usize {
-    type Output = SInt;
-    fn add(self, rhs: &SInt) -> SInt {
-        (&SInt::Const(self)).add(rhs)
-    }
-}
+impl_sint_binop_forwards!(Add, add);
 
 // Sub is implemented separately to guard against usize underflow.
 // SInt represents non-negative dimension sizes; concrete a - b must have a >= b.
@@ -645,82 +670,38 @@ impl std::ops::Sub for &SInt {
             (_, SInt::Const(0)) => self.clone(),
             _ if self == rhs => SInt::Const(0),
             (SInt::Symbolic(sym), SInt::Const(c2)) => {
-                if let Op::Binary(BinaryOp::Add, lhs, rhs_add) = strip_lossless_int_casts(sym).op() {
+                let inner = strip_lossless_int_casts(sym);
+                if let Op::Binary(BinaryOp::Add, lhs, rhs_add) = inner.op() {
                     let folded = if let Some(c1) = const_leaf(lhs) {
                         Some((rhs_add, c1))
                     } else {
                         const_leaf(rhs_add).map(|c1| (lhs, c1))
                     };
-                    if let Some((x, c1)) = folded
-                        && let Ok(c1) = usize::try_from(c1)
+                    if let Some((x, c1_i128)) = folded
+                        && let Ok(c1) = usize::try_from(c1_i128)
                         && c1 >= *c2
+                        && can_fold_add_sub(inner, x, c1_i128, *c2)
                     {
-                        let base = SInt::Symbolic(x.clone());
-                        return if c1 == *c2 { base } else { base + SInt::Const(c1 - *c2) };
+                        if let Some(xv) = const_leaf(x) {
+                            if let Some(val) = xv.checked_add((c1 - *c2) as i128).and_then(|v| usize::try_from(v).ok())
+                            {
+                                return SInt::Const(val);
+                            }
+                        } else {
+                            let outer_dtype = sym.dtype();
+                            let x_typed = if x.dtype() != outer_dtype { x.cast(outer_dtype) } else { x.clone() };
+                            let base = SInt::from(x_typed);
+                            return if c1 == *c2 { base } else { base + SInt::Const(c1 - *c2) };
+                        }
                     }
                 }
-                let (a, b) = self.arithmetic_pair(rhs);
-                // A provably negative extent is the same caller bug as in the concrete arm.
-                if let Some(diff) = affine_difference(&a, &b) {
-                    assert!(diff >= 0, "SInt subtraction underflow: {self} - {rhs} = {diff}");
-                    return SInt::Const(diff as usize);
-                }
-                SInt::Symbolic(a.try_sub(&b).unwrap())
+                self.sub_fallback(rhs)
             }
-            _ => {
-                let (a, b) = self.arithmetic_pair(rhs);
-                // A provably negative extent is the same caller bug as in the concrete arm.
-                if let Some(diff) = affine_difference(&a, &b) {
-                    assert!(diff >= 0, "SInt subtraction underflow: {self} - {rhs} = {diff}");
-                    return SInt::Const(diff as usize);
-                }
-                SInt::Symbolic(a.try_sub(&b).unwrap())
-            }
+            _ => self.sub_fallback(rhs),
         }
     }
 }
-impl std::ops::Sub for SInt {
-    type Output = SInt;
-    fn sub(self, rhs: SInt) -> SInt {
-        (&self).sub(&rhs)
-    }
-}
-impl std::ops::Sub<&SInt> for SInt {
-    type Output = SInt;
-    fn sub(self, rhs: &SInt) -> SInt {
-        (&self).sub(rhs)
-    }
-}
-impl std::ops::Sub<SInt> for &SInt {
-    type Output = SInt;
-    fn sub(self, rhs: SInt) -> SInt {
-        self.sub(&rhs)
-    }
-}
-impl std::ops::Sub<usize> for &SInt {
-    type Output = SInt;
-    fn sub(self, rhs: usize) -> SInt {
-        self.sub(&SInt::Const(rhs))
-    }
-}
-impl std::ops::Sub<usize> for SInt {
-    type Output = SInt;
-    fn sub(self, rhs: usize) -> SInt {
-        (&self).sub(&SInt::Const(rhs))
-    }
-}
-impl std::ops::Sub<SInt> for usize {
-    type Output = SInt;
-    fn sub(self, rhs: SInt) -> SInt {
-        (&SInt::Const(self)).sub(&rhs)
-    }
-}
-impl std::ops::Sub<&SInt> for usize {
-    type Output = SInt;
-    fn sub(self, rhs: &SInt) -> SInt {
-        (&SInt::Const(self)).sub(rhs)
-    }
-}
+impl_sint_binop_forwards!(Sub, sub);
 
 // =========================================================================
 // Conversions

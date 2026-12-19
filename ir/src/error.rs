@@ -108,10 +108,6 @@ pub enum Error {
     #[snafu(display("cannot broadcast shapes {lhs:?} and {rhs:?}"))]
     BroadcastShapeMismatch { lhs: Box<Shape>, rhs: Box<Shape> },
 
-    /// Symbolic padding unsupported.
-    #[snafu(display("symbolic padding is not supported: padding dimensions must be concrete values"))]
-    SymbolicPaddingUnsupported,
-
     /// Symbolic shrinking unsupported.
     #[snafu(display("symbolic shrinking is not supported: shrink ranges must be concrete values"))]
     SymbolicShrinkingUnsupported,

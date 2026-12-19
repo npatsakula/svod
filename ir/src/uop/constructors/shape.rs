@@ -221,12 +221,11 @@ impl UOp {
         Ok(Self::new(Op::Pad(ops::Pad { src: self.clone(), begin_pads, end_pads }), dtype))
     }
 
-    /// Shrink (slice) with strict validation.
+    /// Shrink (slice) with validation.
     ///
-    /// Validates:
-    /// - Range values are concrete (not symbolic)
-    /// - begin <= end for each dimension
-    /// - 0 <= begin, end <= dimension_size
+    /// Symbolic shrink ranges are allowed; concrete ranges are bounds-checked to satisfy:
+    /// - `begin <= end` for each dimension
+    /// - `0 <= begin, end <= dimension_size`
     pub fn try_shrink(self: &Arc<Self>, ranges: &[(crate::SInt, crate::SInt)]) -> Result<Arc<Self>> {
         use crate::error::ShrinkBoundsViolationSnafu;
         use crate::shape::ranges_to_uops;

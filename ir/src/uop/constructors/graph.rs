@@ -236,38 +236,6 @@ impl UOp {
         }
     }
 
-    fn factor_symbolic_scale(dim: &crate::SInt) -> Option<(usize, Arc<UOp>)> {
-        let crate::SInt::Symbolic(u) = dim else { return None };
-        let orig_vmax = dim.vmax();
-        let mut scale = 1usize;
-        let mut cur = u;
-        loop {
-            let inner = crate::sint::strip_lossless_int_casts(cur);
-            if let Op::Binary(crate::BinaryOp::Mul, lhs, rhs) = inner.op() {
-                let const_pos =
-                    |n: &Arc<UOp>| crate::sint::const_leaf(n).and_then(|v| usize::try_from(v).ok()).filter(|&v| v > 0);
-                let factored =
-                    if let Some(k) = const_pos(lhs) { Some((k, rhs)) } else { const_pos(rhs).map(|k| (k, lhs)) };
-                if let Some((k, next)) = factored
-                    && let Some(new_scale) = scale.checked_mul(k)
-                {
-                    scale = new_scale;
-                    cur = next;
-                    continue;
-                }
-            }
-            break;
-        }
-        let base = crate::sint::strip_lossless_int_casts(cur);
-        if scale > 1 {
-            let base_vmax = crate::SInt::Symbolic(base.clone()).vmax()?;
-            if orig_vmax != scale.checked_mul(base_vmax) {
-                return Some((1, crate::sint::strip_lossless_int_casts(u).clone()));
-            }
-        }
-        Some((scale, base.clone()))
-    }
-
     /// Whether a reshape from `src` to `dst` preserves capacity-strided memory
     /// layout: concrete runs between symbolic dimensions keep identical
     /// products (allowing constant factors to move between a symbolic dim and
@@ -285,7 +253,7 @@ impl UOp {
             }
             let mut runs = Vec::new();
             while i < dims.len() {
-                let (scale, base) = Self::factor_symbolic_scale(&dims[i])?;
+                let (scale, base) = dims[i].factor_positive_scale()?;
                 i += 1;
                 let mut trailing = 1usize;
                 while i < dims.len() {
@@ -305,7 +273,10 @@ impl UOp {
             return false;
         }
         s_runs.iter().zip(d_runs.iter()).all(|((sk, sv, sc), (dk, dv, dc))| {
-            sv.id == dv.id && sk.checked_mul(*sc).is_some() && sk.checked_mul(*sc) == dk.checked_mul(*dc)
+            sv.id == dv.id
+                && (*sc > 0 && *dc > 0 || (*sc == 0 && *dc == 0 && sk == dk))
+                && sk.checked_mul(*sc).is_some()
+                && sk.checked_mul(*sc) == dk.checked_mul(*dc)
         })
     }
 
@@ -348,7 +319,7 @@ impl UOp {
     /// and zero-based capacity-prefix shrinks, so a custom kernel (or channel
     /// window) binds the capacity-strided storage directly instead of copying.
     pub fn realized_capacity_base(x: &Arc<Self>) -> Option<Arc<Self>> {
-        Self::realized_base(x).or_else(|| Self::walk_capacity_base(x, |n| matches!(n.op(), Op::After(..))))
+        Self::walk_capacity_base(x, |n| matches!(n.op(), Op::After(..)))
     }
 
     /// The buffer-identity node behind a chain of capacity-stride-preserving
