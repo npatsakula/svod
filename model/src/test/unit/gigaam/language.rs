@@ -290,7 +290,7 @@ fn the_encoder_jit_carries_the_tag() {
     let rows = [lane(&signal(2, config.n_mels, 100), config.n_mels, 0, cap)];
     let mel = mel_tensor(&rows, config.n_mels, cap);
     let mut jit = prepared_encoder_jit(&ru, 1, cap);
-    let frames = run_encoder_jit(&mut jit, &rows, &[100]).remove(0);
+    let frames = run_encoder_jit(&mut jit, quantum, &rows, &[100]).remove(0);
     let lengths = lens(&[100]);
     let (ru, auto) = (
         lanes(&ru.encode(&mel, &lengths).expect("encode")).remove(0),

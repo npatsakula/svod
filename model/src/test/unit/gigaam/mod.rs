@@ -604,22 +604,29 @@ pub(super) fn lanes(out: &Tensor) -> Vec<Vec<f32>> {
 pub(super) fn prepared_encoder_jit(model: &GigaAm, batch: usize, frames: usize) -> GigaAmEncoderJit {
     let quantum = model.time_quantum();
     assert_eq!(frames % quantum, 0, "JIT mel capacity {frames} must be a multiple of time_quantum {quantum}");
-    let mut jit = GigaAmEncoderJit::new(model.clone()).with_b_bound(batch).with_t_q_bound(frames / quantum);
-    jit.prepare_with_config(
-        InputSpec::f32(&[batch, model.config.n_mels, frames]).device_local(),
-        InputSpec::i32(&[batch]),
-        &PrepareConfig::device_local(),
-    )
-    .expect("prepare the encoder");
-    jit
+    let batch_nz = NonZeroUsize::new(batch).expect("batch must be > 0");
+    let t_q_nz = NonZeroUsize::new(frames / quantum).expect("frames / quantum must be > 0");
+    GigaAmEncoderJit::builder(model.clone())
+        .with_b_bound(batch_nz)
+        .with_t_q_bound(t_q_nz)
+        .prepare_with_config(
+            InputSpec::f32(&[batch, model.config.n_mels, frames]).device_local(),
+            InputSpec::i32(&[batch]),
+            &PrepareConfig::device_local(),
+        )
+        .expect("prepare the encoder")
 }
 
 /// Run the prepared `jit` over `rows` — `[n_mels, frames]` each, at most its
 /// batch, the slots past them empty and counted as no frames — and read its
 /// frames per lane, `[frame * d_model + channel]`.
-pub(super) fn run_encoder_jit(jit: &mut GigaAmEncoderJit, rows: &[Vec<f32>], lengths: &[usize]) -> Vec<Vec<f32>> {
-    let [batch, n_mels, frames]: [usize; 3] =
-        jit.mel_mut().expect("the mel slot").shape().try_into().expect("[B, n_mels, frames]");
+pub(super) fn run_encoder_jit(
+    jit: &mut GigaAmEncoderJit,
+    quantum: usize,
+    rows: &[Vec<f32>],
+    lengths: &[usize],
+) -> Vec<Vec<f32>> {
+    let [batch, n_mels, frames]: [usize; 3] = jit.mel_mut().shape().try_into().expect("[B, n_mels, frames]");
     assert!(
         rows.len() <= batch && rows.len() == lengths.len(),
         "{} rows, {} lengths, in a batch of {batch}",
@@ -631,7 +638,7 @@ pub(super) fn run_encoder_jit(jit: &mut GigaAmEncoderJit, rows: &[Vec<f32>], len
         assert_eq!(row.len(), n_mels * frames, "a lane's rows are padded to the JIT's frames");
         mel[slot * n_mels * frames..][..n_mels * frames].copy_from_slice(row);
     }
-    jit.mel_mut().expect("the mel slot").copyin(bytemuck::cast_slice(&mel)).expect("copy the mel in");
+    jit.mel_mut().copyin(bytemuck::cast_slice(&mel)).expect("copy the mel in");
     let mut lengths_slot = jit.lengths_host_write::<i32>().expect("the lengths slot");
     lengths_slot.as_mut_slice().fill(0);
     for (dst, &len) in lengths_slot.as_mut_slice().iter_mut().zip(lengths) {
@@ -639,7 +646,7 @@ pub(super) fn run_encoder_jit(jit: &mut GigaAmEncoderJit, rows: &[Vec<f32>], len
     }
     drop(lengths_slot);
     let live_b = rows.len().max(1);
-    let live_t_q = frames / jit.time_quantum();
+    let live_t_q = frames / quantum;
     jit.execute_bound(live_b as i64, live_t_q as i64).expect("execute");
 
     let out = jit.frames_to_vec::<f32>().expect("read the frames");

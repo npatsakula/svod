@@ -6,7 +6,7 @@ sidebar_label: JIT ग्राफ़
 
 एक streaming ASR pipeline वही encoder सैकड़ों बार call करती है। हर call पर tensor graph बनाना, उसे optimize करना, kernel source generate करना, उसे backend के [JIT loader](../backends/jit-loader.md) के ज़रिए compile करना और device buffers allocate करना — यह सब वह काम है जो input पर निर्भर नहीं करता, और हर बार दोहराना बर्बादी है।
 
-`jit_wrapper!` macro उस build-once / run-many pattern को **एक typed Rust struct** में बदल देता है। आप inputs और graph declare करते हैं; macro एक wrapper generate करता है जो `prepare()` के दौरान graph को एक बार compile करता है और हर `execute()` पर device buffers को उनकी जगह पर रखते हुए उसे replay करता है।
+`jit_wrapper!` macro उस build-once / run-many pattern को **दो typed Rust structs की जोड़ी** में बदल देता है: symbolic variable bounds configure करने के लिए एक builder (`FooJitBuilder`), और एक तैयार wrapper (`FooJit`) जो `prepare()` के दौरान graph को एक बार compile करता है और हर `execute()` पर device buffers को उनकी जगह पर रखते हुए उसे replay करता है।
 
 ```mermaid
 flowchart TD
@@ -58,16 +58,16 @@ jit_wrapper! {
 
 | Section | मतलब | ज़रूरी |
 |---|---|---|
-| `WrapperName<generics>(ModelType) { ... }` | generate होने वाले struct का नाम (generic parameters की अनुमति है, जैसे `RnntBlockJit<const W: usize>`) और उस model का type जो build closure को मिलता है | हाँ |
+| `WrapperName<generics>(ModelType) { ... }` | `WrapperNameBuilder` (unprepared) और `WrapperName` (prepared) generate करता है; generic parameters की अनुमति है, जैसे `RnntBlockJit<const W: usize>` | हाँ |
 | `name: Tensor` / `name: [Tensor; N]` lines | wrapper के हर exposed input के लिए एक; type annotation सिर्फ़ जानकारी के लिए है, `N > 0` | optional (आमतौर पर एक या अधिक) |
 | `inputs { ... }` | वही slots एक block के अंदर, जहाँ `#[unbatched]` की भी अनुमति है | optional |
-| `vars { name: (min, max), ... }` | bounds वाले symbolic shape variables; bound expressions `new(model)` के अंदर चलते हैं और `model` पढ़ सकते हैं | optional |
+| `vars { name: (min, max), ... }` | bounds वाले symbolic shape variables; bound expressions `WrapperName::builder(model)` / `WrapperNameBuilder::new(model)` के अंदर चलते हैं और `model` पढ़ सकते हैं | optional |
 | `batch_var name: (min, max)` | एक var जो हर batched input के dim 0 को भी अपने तक shrink करता है | optional |
 | `state { name, ... }` | वे inputs जिन्हें plan लिखता भी है, calls के बीच उसी जगह recycle होते हैं; `outputs` block ज़रूरी है | optional |
 | `outputs { name, ... }` | हर output के लिए एक named buffer accessor; तब `build` closure इतने ही tensors का tuple, इसी क्रम में, लौटाता है | optional |
 | `build(args...) { ... }` | closure जो inputs, state और vars से output tensor(s) बनाता है; `model` scope में है | हाँ |
 
-Macro expansion के समय ही इन्हें reject कर देता है: ऐसा `build` argument जो किसी declared चीज़ का नाम न हो, inputs / state / outputs / vars में दोहराए गए नाम, किसी generated method के नाम वाला output, state पर या बिना `batch_var` के `#[unbatched]`, और बिना `outputs` के `state`। Block के अंदर हर input या state slot एक `&Tensor` है — array slot के लिए `[&Tensor; N]` — जिसके पीछे एक zero-initialized placeholder है जिसे macro `prepare()` चलने पर default device पर allocate करता है; हर var एक `svod_tensor::BoundVariable` है जो पहले से अपने upper bound पर bound है — इसे `&name` के रूप में आगे पास करें; और `model` wrapper की अपनी model value का shared reference है। Closure किसी भी `E: std::error::Error + Send + Sync + 'static` के लिए `Result<Tensor, E>` लौटाता है; failures `JitError::Build` के रूप में सामने आती हैं। पूरा build `OriginScope::label("WrapperName")` के नीचे चलता है, इसीलिए profiles इसके kernels को wrapper के नाम के खाते में डालते हैं।
+Macro expansion के समय ही इन्हें reject कर देता है: ऐसा `build` argument जो किसी declared चीज़ का नाम न हो, inputs / state / outputs / vars में दोहराए गए नाम, किसी generated method के नाम वाला output, state पर या बिना `batch_var` के `#[unbatched]`, और बिना `outputs` के `state`। Block के अंदर हर input या state slot एक `&Tensor` है — array slot के लिए `[&Tensor; N]` — जिसके पीछे एक zero-initialized placeholder है जिसे macro `prepare()` चलने पर default device पर allocate करता है; हर var एक `svod_tensor::BoundVariable` है जो पहले से अपने upper bound पर bound है — इसे `&name` के रूप में आगे पास करें; और `model` builder की अपनी model value का shared reference है, जो `prepare()` के दौरान consume हो जाती है। Closure किसी भी `E: std::error::Error + Send + Sync + 'static` के लिए `Result<Tensor, E>` लौटाता है; failures `JitError::Build` के रूप में सामने आती हैं। पूरा build `OriginScope::label("WrapperName")` के नीचे चलता है, इसीलिए profiles इसके kernels को wrapper के नाम के खाते में डालते हैं।
 
 `outputs` block के बिना closure एक अकेला `Tensor` लौटाता है, जो `output()` से मिलता है। इसके साथ, वह ठीक उतने ही tensors का tuple लौटाता है, और हर एक को declaration order के हिसाब से अपना named `&Buffer` accessor मिलता है। अगर scheduler उनमें से किसी को fuse या elide कर दे तो positional accessors चुपचाप ग़लत जगह इशारा करने लगेंगे, इसलिए उसकी जगह `prepare()` `JitError::OutputCountMismatch` के साथ fail होता है।
 
@@ -97,7 +97,7 @@ jit_wrapper! {
 }
 ```
 
-**`[Tensor; N]` slots** एक नाम के पीछे N buffers रखते हैं: `prepare` `[InputSpec; N]` लेता है, build closure को `[&Tensor; N]` मिलता है, और generated accessors एक leaf index लेते हैं — `jit.taps_host_write::<f32>(1)?`। Outputs भी arrays हो सकते हैं। Range से बाहर input index `JitError::InputBufferNotFound` है; range से बाहर output index panic करता है।
+**`[Tensor; N]` slots** एक नाम के पीछे N buffers रखते हैं: `prepare` `[InputSpec; N]` लेता है, build closure को `[&Tensor; N]` मिलता है, और generated accessors एक leaf index लेते हैं — `jit.taps_host_write::<f32>(1)?`। Outputs भी arrays हो सकते हैं। Range से बाहर input या output array index `JitError::SlotIndexOutOfRange` लौटाता है।
 
 **`batch_var b: (min, max)`** एक symbolic variable declare करता है *और* placeholders realize होते ही हर batched input के dim 0 को उस तक shrink कर देता है, ताकि एक plan batch sizes की पूरी range सँभाल सके। `#[unbatched]` किसी input को इससे बाहर रखता है — जैसे shared bias, या ऐसी table जिसकी leading axis batch नहीं है — और state slots कभी shrink नहीं होते। इसे हर call पर generated `execute_bound(4)` से bind करें।
 
@@ -111,15 +111,16 @@ Build tuple में हर declared output slot के लिए एक elemen
 
 `vars { ... }` block ऐसी values declare करता है जो graph में shape या index expressions के रूप में हिस्सा लेती हैं, लेकिन जिनकी सटीक value execute के समय दी जाती है। इनसे एक prepared plan बिना recompile किए input shapes की पूरी range सँभाल लेता है।
 
-हर entry `name: (min, max)` wrapper पर तीन configuration setters generate करती है:
+हर entry `name: (min, max)` builder (`FooJitBuilder`) पर चार configuration setters generate करती है:
 
 | Setter | असर |
 |---|---|
-| `with_<name>_bound(max)` | सिर्फ़ upper bound override करता है; `max < min` पर panic |
-| `with_<name>_min_bound(min)` | सिर्फ़ lower bound override करता है; `min > max` पर panic |
-| `with_<name>_fixed(value)` | दोनों bounds को `value` पर pin करता है, जिससे var JIT-time constant बन जाता है; `value == 0` पर panic |
+| `with_<name>_bound(max: NonZeroUsize)` | सिर्फ़ upper bound override करता है |
+| `with_<name>_min_bound(min: NonZeroUsize)` | सिर्फ़ lower bound override करता है |
+| `with_<name>_fixed(value: NonZeroUsize)` | दोनों bounds को `value` पर pin करता है, जिससे var JIT-time constant बन जाता है |
+| `with_<name>_bounds(bounds: VarBounds)` | दोनों bounds एक साथ बदलता है |
 
-तीनों `Self` लौटाते हैं (builder style) और `prepare()` से पहले call होने चाहिए, क्योंकि build closure चलते समय bounds capture कर लेता है।
+चारों `Self` लौटाते हैं (builder style) और consuming `prepare()` से पहले `FooJitBuilder` पर call किए जाते हैं। Bound ग़लतियाँ (`min < 1`, `min > max`, `max > i64::MAX`) setters पर panic करने की बजाय `prepare()` या `VarBounds::try_new` से `Err(JitError::InvalidVarBounds)` के रूप में लौटाई जाती हैं।
 
 चौड़ी range एक ज़्यादा general kernel बनाती है जिसे range की हर shape सँभालनी पड़ती है; तंग range optimizer को specialize करने देती है। जब value कभी नहीं बदलती तो var को `with_<name>_fixed` से pin करें, और जब कोई बाहरी caller model की hard ceiling से छोटा maximum बताए तो upper bound घटा दें।
 
@@ -136,18 +137,18 @@ jit.execute_bound(batch as i64, time as i64)?;   // same thing, positionally
 
 ## Generated runtime API {#generated-runtime-api}
 
-Macro wrapper के life cycle के हर phase के लिए methods का एक group emit करता है:
+Macro दो public structs emit करता है — `FooJitBuilder` (unprepared) और `FooJit` (हमेशा prepared) — जिनमें life cycle के हर phase के लिए methods का एक group होता है:
 
 | Method | Phase | Notes |
 |---|---|---|
-| `new(model)` | construction | model को by value लेता है; var bounds evaluate करता है; अभी कोई kernel compile नहीं |
-| `with_<var>_bound` / `with_<var>_min_bound` / `with_<var>_fixed` | `new` और `prepare` के बीच | shape envelope configure करते हैं |
-| `prepare(input1: InputSpec, ..., state1: InputSpec, ...)` | एक बार | graph बनाना, patterns चलाना, kernels compile करना, buffers allocate करना; `PrepareConfig::from_env()` पढ़ता है |
-| `prepare_with_config(..., &PrepareConfig)` | एक बार | `prepare` जैसा ही, explicit config के साथ |
-| `<input>_mut([i]) -> Result<&mut Buffer>` | हर step | हर declared input या state slot का raw buffer (array slots के लिए `i`) |
+| `FooJit::builder(model)` / `FooJitBuilder::new(model)` | construction | unprepared `FooJitBuilder` लौटाता है; model को by value लेता है; var bounds evaluate करता है; अभी कोई kernel compile नहीं |
+| `with_<var>_bound` / `with_<var>_min_bound` / `with_<var>_fixed` / `with_<var>_bounds` | `FooJitBuilder` पर | shape envelope configure करते हैं (`NonZeroUsize` / `VarBounds` लेते हैं) |
+| `prepare(self, input1: InputSpec, ..., state1: InputSpec, ...) -> Result<FooJit>` | एक बार | `FooJitBuilder` पर consuming, या default bounds के साथ static `FooJit::prepare(model, ...)`; bounds validate करना, graph बनाना, patterns चलाना, kernels compile करना, buffers allocate करना; `PrepareConfig::from_env()` पढ़ता है |
+| `prepare_with_config(self, ..., &PrepareConfig) -> Result<FooJit>` | एक बार | `prepare` जैसा ही, explicit config के साथ (static `FooJit::prepare_with_config(model, ..., &PrepareConfig)` के रूप में भी उपलब्ध) |
+| `<input>_mut() -> &mut Buffer` / `<input>_mut(i) -> Result<&mut Buffer>` | हर step | हर declared input या state slot का raw buffer (scalar slots के लिए infallible; array slots के लिए `SlotIndexOutOfRange` वाला `Result`) |
 | `<input>_host_write::<T>([i]) -> Result<HostWrite<T>>` | हर step | host-visible input buffer पर exclusive typed host write guard, dtype-checked; drop होने पर उसकी stores publish होती हैं, और जब तक वह जीवित है `execute*` fail होता है |
-| `output() -> Result<&Buffer>` | हर step | plan का पहला output |
-| `<output>([i])` / `<output>_shape()` / `_view::<T>()` / `_to_vec::<T>()` | हर step | named output buffer, उसकी live shape और reads, मौजूदा variable bindings के हिसाब से resolve |
+| `output() -> &Buffer` | हर step | plan का पहला output (infallible) |
+| `<output>() -> &Buffer` / `<output>(i) -> Result<&Buffer>` / `<output>_shape()` / `_view::<T>()` / `_to_vec::<T>()` | हर step | named output buffer (scalar slots के लिए infallible; array slots के लिए `Result`), और मौजूदा variable bindings के हिसाब से resolve होने वाली `Result` लौटाने वाली live shape व reads |
 | `reset() -> Result<()>` | हर step | हर `state` slot को zero करता है (सिर्फ़ `state` होने पर generate) |
 | `execute() -> Result<()>` | हर step | मौजूदा input buffers के साथ replay |
 | `execute_bound(v1, v2, ...) -> Result<()>` | हर step | replay, हर declared variable को positionally bind करते हुए (सिर्फ़ vars होने पर generate) |
@@ -157,18 +158,18 @@ Macro wrapper के life cycle के हर phase के लिए methods क
 | `copy_output_to_<input>([i,] out_pos, dst_off, src_off, len)` | हर step | किसी output region की input buffer में on-device copy; host round-trip नहीं; दोनों storage साझा करें तो fail |
 | `replicate() -> Result<Self>` | optional | concurrent execution के लिए prepared JIT की deep copy (नीचे देखें) |
 
-चार निचले स्तर के accessors tooling के लिए plan के details खोलते हैं:
+चार निचले स्तर के infallible accessors tooling के लिए plan के details खोलते हैं:
 
 | Accessor | लौटाता है |
 |---|---|
-| `buffers()` | plan के मालिकाना हक़ वाला हर buffer |
-| `output_buffers()` | plan के declared output buffers |
-| `input_buffer_ids()` | device buffer ids जिनमें wrapper लिखता है |
-| `prepared_kernels()` | compiled kernels |
+| `buffers() -> &[Buffer]` | plan के मालिकाना हक़ वाला हर buffer |
+| `output_buffers() -> Vec<&Buffer>` | plan के declared output buffers |
+| `input_buffer_ids() -> Vec<BufferId>` | device buffer ids जिनमें wrapper लिखता है |
+| `prepared_kernels() -> Vec<&PreparedKernel>` | compiled kernels |
 
-ज़्यादातर callers को इनकी ज़रूरत नहीं होती। `prepare()` से पहले कोई भी per-step method call करने पर `JitError::NotPrepared` मिलता है।
+ज़्यादातर callers को इनकी ज़रूरत नहीं होती। `prepare()` से पहले कोई भी per-step method call करना compile error है, क्योंकि वे methods सिर्फ़ `FooJit` पर मौजूद होते हैं।
 
-`replicate()` model (`Arc`) और compiled kernels साझा करता है, हर input और state buffer के bytes का snapshot लेता है, plan जिस storage में लिखता है (intermediates, outputs) उसे copy किए बिना fork करता है, arena views को फिर से mint करता है ताकि aliasing बनी रहे, और replica को नई queue, graph और timelines देता है। Replicate तब करें जब source plan idle हो: snapshot चल रहे काम के साथ synchronized नहीं है।
+`replicate()` compiled kernels और weights साझा करता है (`prepare()` के बाद कोई `Arc<Model>` नहीं रखा जाता), हर input और state buffer के bytes का snapshot लेता है, plan जिस storage में लिखता है (intermediates, outputs) उसे copy किए बिना fork करता है, arena views को फिर से mint करता है ताकि aliasing बनी रहे, और replica को नई queue, graph और timelines देता है। Replicate तब करें जब source plan idle हो: snapshot चल रहे काम के साथ synchronized नहीं है।
 
 ---
 
@@ -262,7 +263,7 @@ jit_wrapper! {
 }
 ```
 
-Wrapper एक mel-spectrogram input और per-batch length vector लेता है और `frames: [B, T_sub, d_model]` बनाता है, जिसे RN-T decoder `frames()?.copyout_prefix(..)` से पढ़ता है। (CTC head एक sibling, `GigaAmCtcJit`, इस्तेमाल करता है, जिसका अकेला output `log_probs` है।) `GigaAmTranscriber` plan का size एक बार तय करता है: mel length को अगली power of two तक round up किया जाता है ताकि codegen को साफ़ factorisation मिले, और `config.max_mel_frames` पर clamp किया जाता है; batch को cap किया जाता है ताकि live SDPA score tiles `max_scores_mib` (`SVOD_MAX_SCORES_MIB`, default 256) के अंदर रहें। Mel input `InputSpec::f32(..).device_local()` है और mel JIT के output से `mel_mut()?.copy_from(..)` के ज़रिए on-device भरा जाता है; plan `PrepareConfig::device_local()` के साथ prepare होता है। फिर हर chunk `execute()` से वही plan replay करता है।
+Wrapper एक mel-spectrogram input और per-batch length vector लेता है और `frames: [B, T_sub, d_model]` बनाता है, जिसे RN-T decoder `frames().copyout_prefix(..)` से पढ़ता है। (CTC head एक sibling, `GigaAmCtcJit`, इस्तेमाल करता है, जिसका अकेला output `log_probs` है।) `GigaAmTranscriber` plan का size एक बार तय करता है: mel length को अगली power of two तक round up किया जाता है ताकि codegen को साफ़ factorisation मिले, और `config.max_mel_frames` पर clamp किया जाता है; batch को cap किया जाता है ताकि live SDPA score tiles `max_scores_mib` (`SVOD_MAX_SCORES_MIB`, default 256) के अंदर रहें। Mel input `InputSpec::f32(..).device_local()` है और mel JIT के output से `mel_mut().copy_from(..)` के ज़रिए on-device भरा जाता है; plan `PrepareConfig::device_local()` के साथ prepare होता है। फिर हर chunk `execute()` से वही plan replay करता है।
 
 `cast` infallible है, इसलिए उसे `?` नहीं चाहिए, और model का error type tensor error को सादे `?` से समेट लेता है — build closure किसी भी `E: std::error::Error + Send + Sync + 'static` के लिए `Result<_, E>` लौटाता है।
 
@@ -294,8 +295,8 @@ jit_wrapper! {
 Leading dimension var की जगह एक fixed `FEATURE_BATCH` (4096) है: front-end row-independent है, इसलिए अधूरा batch बस कम rows भरता है, और symbolic leading dim reflect-pad lowering को तोड़ देता है। Preparation device-local output माँगता है, क्योंकि 8 MiB का gate readback host mapping की जगह copy engine पर होना चाहिए:
 
 ```rust
-let mut jit = SileroVadFeatureJit::new(vad);
-jit.prepare_with_config(
+let mut jit = SileroVadFeatureJit::prepare_with_config(
+    vad,
     InputSpec::f32(&[FEATURE_BATCH, CHUNK_LEN]),
     &svod_tensor::PrepareConfig::device_local(),
 )?;
@@ -325,8 +326,9 @@ Contract तोड़ने से दो में से एक failure mode �
 
 | Variant | किससे होता है |
 |---|---|
-| `NotPrepared` | `prepare` से पहले per-step method call हुआ, या output buffer उपलब्ध नहीं |
-| `InputBufferNotFound` | prepared plan के अंदर input index resolve नहीं हुआ, या array-slot index range से बाहर |
+| `InvalidVarBounds` | `prepare` या `VarBounds::try_new` के दौरान variable bounds validation fail हुई (`min < 1`, `min > max`, या `max > i64::MAX`) |
+| `SlotIndexOutOfRange` | array input या output slot index range से बाहर था |
+| `InputBufferNotFound` | prepared plan के अंदर input index resolve नहीं हुआ |
 | `DuplicateInputBuffer` | `prepare` के समय दो declared inputs एक ही device buffer पर map होते हैं |
 | `InputAliased` | कोई input किसी पराए plan buffer पर resolve हुआ — किसी concurrent `prepare` ने उसकी graph identity बिगाड़ दी |
 | `Build` | build closure ने `Err` लौटाया; अंदर का error `Box<dyn Error + Send + Sync>` के रूप में सुरक्षित रहता है |
@@ -338,18 +340,18 @@ Contract तोड़ने से दो में से एक failure mode �
 | `InferredOutputDim` | किसी output shape में `-1` dimension थी, जिसकी जगह रखने के लिए कोई live value नहीं |
 | `Runtime` | kernel execution fail हुआ, कोई variable अपने `[min, max]` के बाहर bind हुआ, या plan buffer पर कोई host write guard अभी भी जीवित था |
 
-Symbolic-variable setters (`with_<var>_*`) पर configuration ग़लतियाँ error लौटाने की बजाय call site पर panic करती हैं, क्योंकि वे किसी plan के बनने से पहले होती हैं।
+Variable bound ग़लतियाँ setters पर panic करने की बजाय `prepare` या `VarBounds::try_new` से `Err(JitError::InvalidVarBounds)` के रूप में लौटाई जाती हैं।
 
 ---
 
 ## यह क्यों मायने रखता है {#why-this-matters}
 
-**Lifecycle स्पष्ट है।** Prepared state में जाने का एकमात्र रास्ता `prepare` है, और हर per-step accessor उसी से होकर जाता है। Wrapper plan को एक `Option` के पीछे रखता है, इसलिए ग़लत क्रम में call करने पर आधे बने plan को पढ़ने की बजाय तुरंत `JitError::NotPrepared` के साथ failure मिलता है।
+**Lifecycle compile time पर लागू होता है।** `FooJitBuilder` → `FooJit` type split सुनिश्चित करता है कि prepared state में जाने का एकमात्र रास्ता `prepare` है। `FooJit` में कोई `Option` नहीं होता और कोई `JitError::NotPrepared` नहीं है: preparation से पहले per-step method call करने पर compiler उसे रोक देता है।
 
 **Replay सस्ता है।** एक graph build, एक kernel compile, allocations का एक set — एक ही बार चुकाया जाता है। हर बाद वाला call बस buffer writes और एक graph launch है।
 
 **Contract स्थानीय है।** Data-independence नियम वह अकेला invariant है जो wrapper को per-call झंझट सुरक्षित रूप से छोड़ने देता है। बाक़ी हर गारंटी इसी से निकलती है।
 
-**Errors स्पष्ट हैं।** Runtime failures `JitError` variants के रूप में सामने आती हैं; सिर्फ़ variable setters पर configuration-time misuse अब भी panic करता है।
+**Errors स्पष्ट हैं।** Runtime और bound-validation failures variable setters पर panic करने की बजाय `JitError` variants के रूप में सामने आती हैं।
 
 Wrapper कोई नए primitives नहीं गढ़ता। यह build / prepare / execute cycle को ऐसा आकार देता है जिसे type system थाम सके, ताकि streaming inference per-call overhead के बिना one-shot evaluation की गति से चले।

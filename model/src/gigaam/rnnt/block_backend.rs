@@ -78,12 +78,21 @@ impl<const W: usize> RnntBlockBackend<W> {
         let enc_hidden = head.joint.enc_w.dim_const(1).boxed().context(BuildSnafu)?;
 
         let config = svod_tensor::PrepareConfig::device_local();
-        let mut proj = RnntEncProjJit::new(head.clone()).with_b_bound(batch).with_t_bound(max_t);
-        proj.prepare_with_config(InputSpec::f32(&[batch, max_t, enc_hidden]).device_local(), &config)?;
+        let (Some(batch_nz), Some(max_t_nz)) = (NonZeroUsize::new(batch), NonZeroUsize::new(max_t)) else {
+            return Err(crate::jit::JitError::Build {
+                source: Box::new(super::super::error::Error::EncoderConfig {
+                    message: format!("batch ({batch}) and max_t ({max_t}) must be > 0"),
+                }),
+            });
+        };
+        let proj = RnntEncProjJit::builder(head.clone())
+            .with_b_bound(batch_nz)
+            .with_t_bound(max_t_nz)
+            .prepare_with_config(InputSpec::f32(&[batch, max_t, enc_hidden]).device_local(), &config)?;
 
         // Inputs first, then the `state { .. }` slots (always device-local).
-        let mut jit = RnntBlockJit::new(RnntBlock { head, max_symbols });
-        jit.prepare_with_config(
+        let jit = RnntBlockJit::prepare_with_config(
+            RnntBlock { head, max_symbols },
             InputSpec::f32(&[lanes, max_t, joint_hidden]).device_local(),
             InputSpec::i32(&[lanes, 1]),
             InputSpec::i64(&[lanes, 1]),
@@ -113,8 +122,8 @@ impl<const W: usize> RnntBlockBackend<W> {
     /// Entry points of the block plan's kernels in dispatch order (structural
     /// test pins).
     #[cfg(test)]
-    pub(crate) fn kernel_names(&self) -> crate::jit::Result<Vec<String>> {
-        Ok(self.jit.prepared_kernels()?.iter().map(|k| k.kernel.entry_point.clone()).collect())
+    pub(crate) fn kernel_names(&self) -> Vec<String> {
+        self.jit.prepared_kernels().iter().map(|k| k.kernel.entry_point.clone()).collect()
     }
 
     /// Project encoder frames `[active_batch, max_t, d_model]` from device buffer
@@ -147,11 +156,11 @@ impl<const W: usize> RnntBlockBackend<W> {
         })?;
         debug_assert!(end_lane <= self.lanes);
         let in_row = self.max_t * self.enc_hidden * std::mem::size_of::<f32>();
-        self.proj.enc_mut()?.copy_region_from(0, frames, 0, active_batch * in_row)?;
+        self.proj.enc_mut().copy_region_from(0, frames, 0, active_batch * in_row)?;
         self.proj.execute_bound(active_batch as i64, live_t as i64)?;
         // Projected rows -> the block's lanes, device->device (drains the projection).
         let out_row = self.max_t * self.joint_hidden * std::mem::size_of::<f32>();
-        Ok(self.jit.enc_mut()?.copy_region_from(lane * out_row, self.proj.output()?, 0, active_batch * out_row)?)
+        Ok(self.jit.enc_mut().copy_region_from(lane * out_row, self.proj.output(), 0, active_batch * out_row)?)
     }
 
     /// How many frames each lane of the next decode holds; 0 for a lane
@@ -180,10 +189,10 @@ impl<const W: usize> RnntBlockBackend<W> {
             staged[lane * row..lane * row + frames.len()].copy_from_slice(frames);
         }
         let live_t = rows.iter().map(|r| r.len() / self.enc_hidden).max().unwrap_or(1).max(1);
-        self.proj.enc_mut()?.copyin_at(0, bytemuck::cast_slice(&staged))?;
+        self.proj.enc_mut().copyin_at(0, bytemuck::cast_slice(&staged))?;
         self.proj.execute_bound(active_batch as i64, live_t as i64)?;
         let projected = active_batch * self.max_t * self.joint_hidden * std::mem::size_of::<f32>();
-        Ok(self.jit.enc_mut()?.copy_region_from(0, self.proj.output()?, 0, projected)?)
+        Ok(self.jit.enc_mut().copy_region_from(0, self.proj.output(), 0, projected)?)
     }
 }
 
@@ -207,9 +216,9 @@ impl<const W: usize> BatchBlockStep for RnntBlockBackend<W> {
         self.jit.execute()?;
         let t1 = std::time::Instant::now();
 
-        self.jit.tape()?.copyout_prefix(bytemuck::cast_slice_mut(&mut self.tokens))?;
-        self.jit.emit()?.copyout_prefix(bytemuck::cast_slice_mut(&mut self.emit))?;
-        self.jit.frame()?.copyout_prefix(bytemuck::cast_slice_mut(&mut self.frames_tape))?;
+        self.jit.tape().copyout_prefix(bytemuck::cast_slice_mut(&mut self.tokens))?;
+        self.jit.emit().copyout_prefix(bytemuck::cast_slice_mut(&mut self.emit))?;
+        self.jit.frame().copyout_prefix(bytemuck::cast_slice_mut(&mut self.frames_tape))?;
         let active_any = self.jit.active_any_to_vec::<i32>()?[0] != 0;
         let t2 = std::time::Instant::now();
 
@@ -226,7 +235,7 @@ impl<const W: usize> BatchBlockStep for RnntBlockBackend<W> {
     fn reset(&mut self) -> Result<(), Self::Error> {
         self.jit.reset()?;
         let blanks: Vec<i64> = vec![self.blank_id as i64; self.lanes];
-        self.jit.prev_mut()?.copyin(bytemuck::cast_slice(&blanks))?;
+        self.jit.prev_mut().copyin(bytemuck::cast_slice(&blanks))?;
         Ok(())
     }
 }

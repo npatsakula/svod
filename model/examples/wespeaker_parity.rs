@@ -137,10 +137,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // -----------------------------------------------------------------------
     // Prepare JIT plan
     // -----------------------------------------------------------------------
-    let mut jit = WeSpeakerResNet34Jit::new(model);
     println!("Preparing JIT plan [max_b={}, T={t}, F={f}] / [max_b, T_w={t_w}]...", args.max_batch);
     let t_prepare = Instant::now();
-    jit.prepare(InputSpec::f32(&[args.max_batch, t, f]), InputSpec::f32(&[args.max_batch, t_w]))?;
+    let mut jit = WeSpeakerResNet34Jit::prepare(
+        model,
+        InputSpec::f32(&[args.max_batch, t, f]),
+        InputSpec::f32(&[args.max_batch, t_w]),
+    )?;
     println!("  prepared in {:.2}s", t_prepare.elapsed().as_secs_f64());
 
     // -----------------------------------------------------------------------
@@ -158,8 +161,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let flat = row.as_standard_layout();
         weights_pad[off..off + t_w].copy_from_slice(flat.as_slice().expect("standard layout"));
     }
-    jit.feats_mut()?.copyin(bytemuck::cast_slice(&fbank_pad))?;
-    jit.weights_mut()?.copyin(bytemuck::cast_slice(&weights_pad))?;
+    jit.feats_mut().copyin(bytemuck::cast_slice(&fbank_pad))?;
+    jit.weights_mut().copyin(bytemuck::cast_slice(&weights_pad))?;
 
     // -----------------------------------------------------------------------
     // Execute and read out

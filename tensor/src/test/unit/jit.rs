@@ -6,8 +6,8 @@ use svod_dtype::DType;
 use test_case::test_case;
 
 use crate::jit::{
-    Dim, InputSpec, JitError, OutputLayout, OutputShape, host_write, shrink_axis, shrink_batch, to_vec, to_vec_layout,
-    view, view_layout, zero_fill,
+    Dim, InputSpec, JitError, OutputLayout, OutputShape, VarBounds, host_write, shrink_axis, shrink_batch, to_vec,
+    to_vec_layout, validate_var_bounds, view, view_layout, zero_fill,
 };
 use crate::{PrepareConfig, Tensor, Variable};
 
@@ -276,4 +276,48 @@ fn a_plan_refuses_to_launch_while_a_host_write_into_its_input_is_live() {
     x.with_host_write::<f32, _>(|w| w.copy_from(&[1.5, -2.0])).unwrap();
     plan.execute().expect("the refusal does not poison the plan");
     assert_eq!(double.as_vec::<f32>().unwrap(), [3.0, -4.0]);
+}
+
+#[test]
+fn var_bounds_validates_inclusive_range() {
+    let bounds = VarBounds::try_new(1, 8).unwrap();
+    assert_eq!(bounds.min().get(), 1);
+    assert_eq!(bounds.max().get(), 8);
+    assert_eq!(bounds.as_i64_pair(), (1, 8));
+
+    let fixed = VarBounds::try_fixed(std::num::NonZeroUsize::new(4).unwrap()).unwrap();
+    assert_eq!(fixed.as_i64_pair(), (4, 4));
+
+    assert!(matches!(VarBounds::try_new(0, 4), Err(JitError::InvalidVarBounds { name: None, min: 0, max: 4 })));
+    assert!(matches!(VarBounds::try_new(5, 4), Err(JitError::InvalidVarBounds { name: None, min: 5, max: 4 })));
+    assert!(matches!(
+        VarBounds::try_new(1, (i64::MAX as usize) + 1),
+        Err(JitError::InvalidVarBounds { name: None, min: 1, max }) if max == i64::MAX as i128 + 1
+    ));
+    assert!(matches!(
+        VarBounds::try_fixed(std::num::NonZeroUsize::new((i64::MAX as usize) + 1).unwrap()),
+        Err(JitError::InvalidVarBounds { name: None, .. })
+    ));
+}
+
+#[test]
+fn validate_var_bounds_checks_i128_domain() {
+    assert_eq!(validate_var_bounds("n", 1, 1).unwrap(), (1, 1));
+    assert_eq!(validate_var_bounds("n", 1, i64::MAX as i128).unwrap(), (1, i64::MAX));
+    assert!(matches!(
+        validate_var_bounds("n", -1, 4),
+        Err(JitError::InvalidVarBounds { name: Some("n"), min: -1, max: 4 })
+    ));
+    assert!(matches!(
+        validate_var_bounds("n", 0, 4),
+        Err(JitError::InvalidVarBounds { name: Some("n"), min: 0, max: 4 })
+    ));
+    assert!(matches!(
+        validate_var_bounds("n", 5, 4),
+        Err(JitError::InvalidVarBounds { name: Some("n"), min: 5, max: 4 })
+    ));
+    assert!(matches!(
+        validate_var_bounds("n", 1, i64::MAX as i128 + 1),
+        Err(JitError::InvalidVarBounds { name: Some("n"), min: 1, max }) if max == i64::MAX as i128 + 1
+    ));
 }

@@ -1,3 +1,5 @@
+use std::num::NonZeroUsize;
+
 use svod_dtype::DType;
 use svod_macros::jit_wrapper;
 use svod_tensor::{PrepareConfig, Tensor};
@@ -43,8 +45,9 @@ fn tiny_cfg() -> ModernBertConfig {
 fn jit_mask_changes_output() {
     let cfg = tiny_cfg();
     let seq_len = 8usize;
-    let mut jit = ModernBertJit::new(ModernBert::empty(cfg.clone())).with_l_fixed(seq_len);
-    jit.prepare(InputSpec::i64(&[cfg.max_batch_size, seq_len]), InputSpec::i64(&[cfg.max_batch_size, seq_len]))
+    let mut jit = ModernBertJit::builder(ModernBert::empty(cfg.clone()))
+        .with_l_fixed(NonZeroUsize::new(seq_len).unwrap())
+        .prepare(InputSpec::i64(&[cfg.max_batch_size, seq_len]), InputSpec::i64(&[cfg.max_batch_size, seq_len]))
         .expect("prepare");
 
     let ids: Vec<i64> = (1..=(cfg.max_batch_size * seq_len) as i64).collect();
@@ -76,8 +79,10 @@ fn jit_rebinds_batch_without_reprepare() {
     let cfg = tiny_cfg();
     let max_batch = cfg.max_batch_size;
     let seq_len = 5usize;
-    let mut jit = ModernBertJit::new(ModernBert::empty(cfg.clone())).with_l_fixed(seq_len);
-    jit.prepare(InputSpec::i64(&[max_batch, seq_len]), InputSpec::i64(&[max_batch, seq_len])).expect("prepare");
+    let mut jit = ModernBertJit::builder(ModernBert::empty(cfg.clone()))
+        .with_l_fixed(NonZeroUsize::new(seq_len).unwrap())
+        .prepare(InputSpec::i64(&[max_batch, seq_len]), InputSpec::i64(&[max_batch, seq_len]))
+        .expect("prepare");
 
     // Prep full-batch buffers; only the first `b` rows are live per execute.
     let ids: Vec<i64> = (1..=(max_batch * seq_len) as i64).collect();
@@ -161,9 +166,9 @@ fn jit_rebinds_batch_and_sequence_length() {
     let mut cfg = tiny_cfg();
     cfg.local_attention = 8;
     let model = ModernBert::empty(cfg.clone());
-    let mut jit = LenJit::new(model.clone());
     let (b_cap, l_cap, d) = (4usize, 16usize, cfg.hidden_size);
-    jit.prepare_with_config(
+    let mut jit = LenJit::prepare_with_config(
+        model.clone(),
         InputSpec::i64(&[b_cap, l_cap]),
         InputSpec::i64(&[b_cap, l_cap]),
         &PrepareConfig::default(),
@@ -208,10 +213,14 @@ fn jit_rebinds_sequence_length_with_static_batch() {
     let mut cfg = tiny_cfg();
     cfg.local_attention = 8;
     let model = ModernBert::empty(cfg.clone());
-    let mut jit = StaticBatchLenJit::new(model.clone());
     let (b, l_cap, d) = (2usize, 16usize, cfg.hidden_size);
-    jit.prepare_with_config(InputSpec::i64(&[b, l_cap]), InputSpec::i64(&[b, l_cap]), &PrepareConfig::default())
-        .expect("prepare");
+    let mut jit = StaticBatchLenJit::prepare_with_config(
+        model.clone(),
+        InputSpec::i64(&[b, l_cap]),
+        InputSpec::i64(&[b, l_cap]),
+        &PrepareConfig::default(),
+    )
+    .expect("prepare");
 
     let ids_cap: Vec<i64> = (0..b * l_cap).map(|i| ((i * 5 + 1) % cfg.vocab_size) as i64).collect();
     let mask_cap = vec![1i64; b * l_cap];
@@ -276,9 +285,9 @@ fn jit_rebinds_batch_and_sequence_length_bf16_tk() {
         id2label: vec![],
     };
     let model = ModernBert::empty(cfg.clone());
-    let mut jit = TkLenJit::new(model.clone());
     let (b_cap, l_cap, d) = (4usize, 64usize, cfg.hidden_size);
-    jit.prepare_with_config(
+    let mut jit = TkLenJit::prepare_with_config(
+        model.clone(),
         InputSpec::i64(&[b_cap, l_cap]),
         InputSpec::i64(&[b_cap, l_cap]),
         &PrepareConfig::default(),
@@ -328,9 +337,9 @@ fn symbolic_bl_ignores_poisoned_tail_positions() {
     let mut cfg = tiny_cfg();
     cfg.local_attention = 8;
     let model = ModernBert::empty(cfg.clone());
-    let mut jit = LenJit::new(model.clone());
     let (b_cap, l_cap, d) = (4usize, 16usize, cfg.hidden_size);
-    jit.prepare_with_config(
+    let jit = LenJit::prepare_with_config(
+        model.clone(),
         InputSpec::i64(&[b_cap, l_cap]),
         InputSpec::i64(&[b_cap, l_cap]),
         &PrepareConfig::default(),

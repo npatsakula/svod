@@ -20,7 +20,7 @@ pub use encoder_layer::EncoderLayer;
 pub use error::{Error, Result};
 pub use feature_extractor::{BlockNorm, ConvLayerBlock, FeatureExtractor, GroupNorm};
 pub use feed_forward::FeedForward;
-pub use jit::WavLmJit;
+pub use jit::{WavLmJit, WavLmJitBuilder};
 pub use model::WavLm;
 pub(crate) use model::drop_inert_keys;
 pub use pos_conv::ConvolutionalPositionalEmbedding;

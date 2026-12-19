@@ -29,19 +29,19 @@ pub(crate) use classifier::ClassifierHead;
 #[cfg(test)]
 pub(crate) use classifier::ModernBertClassificationModel;
 pub use classifier::ModernBertClassifier;
-pub use classifier_jit::ModernBertClassifierJit;
+pub use classifier_jit::{ModernBertClassifierJit, ModernBertClassifierJitBuilder};
 pub use config::ModernBertConfig;
 pub use embedder::ModernBertEmbedder;
-pub use embedder_jit::ModernBertEmbedderJit;
+pub use embedder_jit::{ModernBertEmbedderJit, ModernBertEmbedderJitBuilder};
 pub use encoder::Encoder;
 pub use encoder_layer::EncoderLayer;
 pub use error::{Error, Result};
 pub use head::{MlmHead, ModernBertForMaskedLm};
-pub use jit::{ModernBertJit, ModernBertMlmJit};
+pub use jit::{ModernBertJit, ModernBertJitBuilder, ModernBertMlmJit, ModernBertMlmJitBuilder};
 pub use mlp::ModernBertGlu;
 pub use model::ModernBert;
 pub use pipeline::{from_hub, from_hub_classifier, from_hub_token_classification};
 #[cfg(test)]
 pub(crate) use token_classifier::ModernBertTokenClassificationModel;
 pub use token_classifier::ModernBertTokenClassifier;
-pub use token_classifier_jit::ModernBertTokenClassifierJit;
+pub use token_classifier_jit::{ModernBertTokenClassifierJit, ModernBertTokenClassifierJitBuilder};

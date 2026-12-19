@@ -11,6 +11,7 @@
 //! and each batch executes only its live rows, live length, and live slots
 //! (empty tail rows are trimmed).
 
+use std::num::NonZeroUsize;
 use std::time::Instant;
 
 use snafu::ensure;
@@ -90,21 +91,27 @@ impl Qwen3Embedder {
     /// must not exceed the model's `max_position_embeddings`; longer input rows
     /// are truncated to `max_len`.
     pub fn new(model: Qwen3Embedding, max_batch: usize, max_len: usize) -> Result<Self> {
-        ensure!(max_batch > 0 && max_len > 0, EmptyCapacitySnafu { max_batch, max_len });
-        let max_len = Self::round_max_len(max_len);
+        let (Some(max_batch_nz), Some(max_len_raw)) = (NonZeroUsize::new(max_batch), NonZeroUsize::new(max_len)) else {
+            return EmptyCapacitySnafu { max_batch, max_len }.fail();
+        };
+        let max_len = Self::round_max_len(max_len_raw.get());
+        let max_len_nz = NonZeroUsize::new(max_len).expect("rounded max_len is positive");
         let max_position_embeddings = model.model.config.max_position_embeddings;
         ensure!(max_len <= max_position_embeddings, ContextLengthSnafu { seq_len: max_len, max_position_embeddings });
         let max_slots = (max_len / SLOT_TOKENS).max(1);
+        let max_slots_nz = NonZeroUsize::new(max_slots).expect("max_slots is at least 1");
         let pad_id = model.model.config.pad_token_id as i32;
-        let mut plan =
-            Qwen3EmbeddingJit::new(model).with_b_bound(max_batch).with_l_bound(max_len).with_s_bound(max_slots);
-        plan.prepare_with_config(
-            InputSpec::i32(&[max_batch, max_len]),
-            InputSpec::i32(&[max_batch, max_len]),
-            InputSpec::i32(&[max_batch, max_len]),
-            InputSpec::i32(&[max_batch, max_slots]),
-            &PrepareConfig::device_local(),
-        )?;
+        let plan = Qwen3EmbeddingJit::builder(model)
+            .with_b_bound(max_batch_nz)
+            .with_l_bound(max_len_nz)
+            .with_s_bound(max_slots_nz)
+            .prepare_with_config(
+                InputSpec::i32(&[max_batch, max_len]),
+                InputSpec::i32(&[max_batch, max_len]),
+                InputSpec::i32(&[max_batch, max_len]),
+                InputSpec::i32(&[max_batch, max_slots]),
+                &PrepareConfig::device_local(),
+            )?;
         Ok(Self { max_batch, max_len, pad_id, plan })
     }
 

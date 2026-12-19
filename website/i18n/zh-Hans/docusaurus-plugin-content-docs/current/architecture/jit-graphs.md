@@ -6,7 +6,7 @@ sidebar_label: JIT 图
 
 一个流式 ASR 流水线会数百次调用同一个 encoder。每次调用都构建张量图、优化它、生成内核源码、通过后端的 [JIT 加载器](../backends/jit-loader.md) 编译，再分配设备缓冲区——这些工作并不依赖输入，纯属浪费。
 
-`jit_wrapper!` 宏把这种"构建一次 / 多次运行"的模式变成**一个带类型的 Rust 结构体**。你声明输入和图；宏生成的包装器在 `prepare()` 期间编译图一次，并在每次 `execute()` 时保持设备缓冲区就位、重放该图。
+`jit_wrapper!` 宏把这种"构建一次 / 多次运行"的模式变成**一对带类型的 Rust 结构体**：用于配置符号变量边界的构建器（`FooJitBuilder`），以及已准备好的包装器（`FooJit`），后者在 `prepare()` 期间编译图一次，并在每次 `execute()` 时保持设备缓冲区就位、重放该图。
 
 ```mermaid
 flowchart TD
@@ -58,16 +58,16 @@ jit_wrapper! {
 
 | 区段 | 含义 | 是否必需 |
 |---|---|---|
-| `WrapperName<generics>(ModelType) { ... }` | 生成的结构体名（允许泛型参数，例如 `RnntBlockJit<const W: usize>`）以及 build 闭包接收的模型类型 | 是 |
+| `WrapperName<generics>(ModelType) { ... }` | 生成 `WrapperNameBuilder`（未准备）和 `WrapperName`（已准备）；允许泛型参数，例如 `RnntBlockJit<const W: usize>` | 是 |
 | `name: Tensor` / `name: [Tensor; N]` 行 | 包装器暴露的每个输入各一行；类型标注仅作说明，`N > 0` | 可选（通常一个或多个） |
 | `inputs { ... }` | 放在块内的同样的槽位，块内还允许使用 `#[unbatched]` | 可选 |
-| `vars { name: (min, max), ... }` | 带边界的符号化形状变量；边界表达式在 `new(model)` 内求值，可以读取 `model` | 可选 |
+| `vars { name: (min, max), ... }` | 带边界的符号化形状变量；边界表达式在 `WrapperName::builder(model)` / `WrapperNameBuilder::new(model)` 内求值，可以读取 `model` | 可选 |
 | `batch_var name: (min, max)` | 一个变量，同时把每个批处理输入的第 0 维收缩到该变量 | 可选 |
 | `state { name, ... }` | 计划同时会写入的输入，在调用之间就地复用；需要 `outputs` 块 | 可选 |
 | `outputs { name, ... }` | 每个输出对应一个具名缓冲区访问器；此时 `build` 闭包按此顺序返回同样数量张量组成的元组 | 可选 |
 | `build(args...) { ... }` | 由输入、状态和变量构建输出张量的闭包；`model` 在作用域内 | 是 |
 
-宏会在展开时拒绝以下情况：`build` 参数引用了未声明的名字、输入 / 状态 / 输出 / 变量之间存在重名、输出与某个生成方法同名、在状态上或没有 `batch_var` 时使用 `#[unbatched]`，以及有 `state` 却没有 `outputs`。在块内，每个输入或状态槽位都是一个 `&Tensor`（数组槽位则为 `[&Tensor; N]`），背后是宏在 `prepare()` 运行时于默认设备上分配的零初始化占位张量；每个变量是一个已绑定到其上界的 `svod_tensor::BoundVariable`——以 `&name` 的形式传递即可；`model` 是对包装器所拥有模型值的共享引用。闭包对任意 `E: std::error::Error + Send + Sync + 'static` 返回 `Result<Tensor, E>`；失败以 `JitError::Build` 的形式呈现。整个构建在 `OriginScope::label("WrapperName")` 下运行，因此性能剖析会把其内核归属到包装器的名字下。
+宏会在展开时拒绝以下情况：`build` 参数引用了未声明的名字、输入 / 状态 / 输出 / 变量之间存在重名、输出与某个生成方法同名、在状态上或没有 `batch_var` 时使用 `#[unbatched]`，以及有 `state` 却没有 `outputs`。在块内，每个输入或状态槽位都是一个 `&Tensor`（数组槽位则为 `[&Tensor; N]`），背后是宏在 `prepare()` 运行时于默认设备上分配的零初始化占位张量；每个变量是一个已绑定到其上界的 `svod_tensor::BoundVariable`——以 `&name` 的形式传递即可；`model` 是对构建器所拥有模型值的共享引用，该模型在 `prepare()` 期间被消费。闭包对任意 `E: std::error::Error + Send + Sync + 'static` 返回 `Result<Tensor, E>`；失败以 `JitError::Build` 的形式呈现。整个构建在 `OriginScope::label("WrapperName")` 下运行，因此性能剖析会把其内核归属到包装器的名字下。
 
 没有 `outputs` 块时，闭包返回单个 `Tensor`，通过 `output()` 访问。有该块时，闭包返回恰好那么多张量组成的元组，每个张量按声明顺序获得各自的具名 `&Buffer` 访问器。如果调度器融合或省略了其中某个输出，按位置的访问器就会悄无声息地错位，因此 `prepare()` 会改为以 `JitError::OutputCountMismatch` 失败。
 
@@ -97,7 +97,7 @@ jit_wrapper! {
 }
 ```
 
-**`[Tensor; N]` 槽位**把 N 个缓冲区放在一个名字之下：`prepare` 接收 `[InputSpec; N]`，build 闭包接收 `[&Tensor; N]`，生成的访问器接收一个叶子索引——`jit.taps_host_write::<f32>(1)?`。输出同样可以是数组。输入索引越界会返回 `JitError::InputBufferNotFound`；输出索引越界则会 panic。
+**`[Tensor; N]` 槽位**把 N 个缓冲区放在一个名字之下：`prepare` 接收 `[InputSpec; N]`，build 闭包接收 `[&Tensor; N]`，生成的访问器接收一个叶子索引——`jit.taps_host_write::<f32>(1)?`。输出同样可以是数组。输入或输出数组索引越界都会返回 `JitError::SlotIndexOutOfRange`。
 
 **`batch_var b: (min, max)`** 声明一个符号变量，*并且*在占位张量实体化后把每个批处理输入的第 0 维收缩到它，从而让一个计划服务一系列批大小。`#[unbatched]` 让某个输入退出这一行为——例如共享的 bias，或首轴不是批维的表——而状态槽位从不收缩。每次调用通过生成的 `execute_bound(4)` 绑定它。
 
@@ -111,15 +111,16 @@ build 元组中每个声明的输出槽位对应一个元素，每个状态槽�
 
 `vars { ... }` 块声明的值以形状或索引表达式的形式参与图，但其确切值在执行时才提供。它们让一个已准备好的计划无需重新编译即可服务一系列输入形状。
 
-每个条目 `name: (min, max)` 会在包装器上生成三个配置 setter：
+每个条目 `name: (min, max)` 会在构建器（`FooJitBuilder`）上生成四个配置 setter：
 
 | Setter | 作用 |
 |---|---|
-| `with_<name>_bound(max)` | 只覆盖上界；若 `max < min` 则 panic |
-| `with_<name>_min_bound(min)` | 只覆盖下界；若 `min > max` 则 panic |
-| `with_<name>_fixed(value)` | 把上下界都固定为 `value`，使该变量成为 JIT 时常量；`value == 0` 时 panic |
+| `with_<name>_bound(max: NonZeroUsize)` | 只覆盖上界 |
+| `with_<name>_min_bound(min: NonZeroUsize)` | 只覆盖下界 |
+| `with_<name>_fixed(value: NonZeroUsize)` | 把上下界都固定为 `value`，使该变量成为 JIT 时常量 |
+| `with_<name>_bounds(bounds: VarBounds)` | 同时替换上下界 |
 
-三者都返回 `Self`（builder 风格），并且必须在 `prepare()` 之前调用，因为 build 闭包在运行时捕获边界。
+四者都返回 `Self`（builder 风格），并在消费式的 `prepare()` 之前于 `FooJitBuilder` 上调用。边界错误（`min < 1`、`min > max`、`max > i64::MAX`）会在 `prepare()` 或 `VarBounds::try_new` 中以 `Err(JitError::InvalidVarBounds)` 返回，而不是在 setter 上 panic。
 
 更宽的范围会生成更通用的内核，需要处理范围内的每种形状；更窄的范围让优化器得以特化。当值从不改变时，用 `with_<name>_fixed` 固定变量；当外部调用方声明的最大值小于模型的硬上限时，收缩上界。
 
@@ -136,18 +137,18 @@ jit.execute_bound(batch as i64, time as i64)?;   // same thing, positionally
 
 ## 生成的运行时 API
 
-宏为包装器生命周期的每个阶段生成一组方法：
+宏生成两个公开结构体——`FooJitBuilder`（未准备）和 `FooJit`（始终已准备）——并为生命周期的每个阶段提供一组方法：
 
 | 方法 | 阶段 | 说明 |
 |---|---|---|
-| `new(model)` | 构造 | 按值接收模型；求值变量边界；尚未编译任何内核 |
-| `with_<var>_bound` / `with_<var>_min_bound` / `with_<var>_fixed` | 介于 `new` 与 `prepare` 之间 | 配置形状包络 |
-| `prepare(input1: InputSpec, ..., state1: InputSpec, ...)` | 一次性 | 构建图、运行模式、编译内核、分配缓冲区；读取 `PrepareConfig::from_env()` |
-| `prepare_with_config(..., &PrepareConfig)` | 一次性 | 与 `prepare` 相同，但使用显式配置 |
-| `<input>_mut([i]) -> Result<&mut Buffer>` | 每步 | 每个声明的输入或状态槽位的原始缓冲区（数组槽位需 `i`） |
+| `FooJit::builder(model)` / `FooJitBuilder::new(model)` | 构造 | 返回未准备的 `FooJitBuilder`；按值接收模型；求值变量边界；尚未编译任何内核 |
+| `with_<var>_bound` / `with_<var>_min_bound` / `with_<var>_fixed` / `with_<var>_bounds` | 位于 `FooJitBuilder` 上 | 配置形状包络（接收 `NonZeroUsize` / `VarBounds`） |
+| `prepare(self, input1: InputSpec, ..., state1: InputSpec, ...) -> Result<FooJit>` | 一次性 | 在 `FooJitBuilder` 上为消费式调用，或静态调用 `FooJit::prepare(model, ...)` 使用默认边界；校验边界、构建图、运行模式、编译内核、分配缓冲区；读取 `PrepareConfig::from_env()` |
+| `prepare_with_config(self, ..., &PrepareConfig) -> Result<FooJit>` | 一次性 | 与 `prepare` 相同，但使用显式配置（也可静态调用 `FooJit::prepare_with_config(model, ..., &PrepareConfig)`） |
+| `<input>_mut() -> &mut Buffer` / `<input>_mut(i) -> Result<&mut Buffer>` | 每步 | 每个声明的输入或状态槽位的原始缓冲区（标量槽位不会失败；数组槽位返回带 `SlotIndexOutOfRange` 的 `Result`） |
 | `<input>_host_write::<T>([i]) -> Result<HostWrite<T>>` | 每步 | 宿主可见输入缓冲区上的独占类型化宿主写守卫，带 dtype 检查；drop 时发布写入，守卫存活期间 `execute*` 会失败 |
-| `output() -> Result<&Buffer>` | 每步 | 计划的第一个输出 |
-| `<output>([i])` / `<output>_shape()` / `_view::<T>()` / `_to_vec::<T>()` | 每步 | 具名输出缓冲区、其实时形状及读取，按当前变量绑定解析 |
+| `output() -> &Buffer` | 每步 | 计划的第一个输出（不会失败） |
+| `<output>() -> &Buffer` / `<output>(i) -> Result<&Buffer>` / `<output>_shape()` / `_view::<T>()` / `_to_vec::<T>()` | 每步 | 具名输出缓冲区（标量槽位不会失败；数组槽位返回 `Result`），以及按当前变量绑定解析并返回 `Result` 的实时形状与读取 |
 | `reset() -> Result<()>` | 每步 | 将每个 `state` 槽位清零（仅在有 `state` 时生成） |
 | `execute() -> Result<()>` | 每步 | 用当前输入缓冲区重放 |
 | `execute_bound(v1, v2, ...) -> Result<()>` | 每步 | 重放，并按位置绑定每个声明的变量（仅在有 vars 时生成） |
@@ -157,18 +158,18 @@ jit.execute_bound(batch as i64, time as i64)?;   // same thing, positionally
 | `copy_output_to_<input>([i,] out_pos, dst_off, src_off, len)` | 每步 | 在设备上把输出区域复制回输入缓冲区；无主机往返；若两者共享存储则失败 |
 | `replicate() -> Result<Self>` | 可选 | 深拷贝一个已准备好的 JIT 以供并发执行（见下文） |
 
-另有四个底层访问器为工具暴露计划细节：
+另有四个不会失败的底层访问器为工具暴露计划细节：
 
 | 访问器 | 返回 |
 |---|---|
-| `buffers()` | 计划拥有的所有缓冲区 |
-| `output_buffers()` | 计划声明的输出缓冲区 |
-| `input_buffer_ids()` | 包装器写入的设备缓冲区 id |
-| `prepared_kernels()` | 已编译的内核 |
+| `buffers() -> &[Buffer]` | 计划拥有的所有缓冲区 |
+| `output_buffers() -> Vec<&Buffer>` | 计划声明的输出缓冲区 |
+| `input_buffer_ids() -> Vec<BufferId>` | 包装器写入的设备缓冲区 id |
+| `prepared_kernels() -> Vec<&PreparedKernel>` | 已编译的内核 |
 
-大多数调用方不需要它们。在 `prepare()` 之前调用任何每步方法都会返回 `JitError::NotPrepared`。
+大多数调用方不需要它们。在 `prepare()` 之前调用任何每步方法都是**编译错误**，因为这些方法只存在于 `FooJit` 上。
 
-`replicate()` 共享模型（`Arc`）和已编译内核，对每个输入和状态缓冲区的字节做快照，对计划写入的存储（中间结果、输出）进行分叉而不复制，重新生成 arena 视图以保留别名关系，并为副本提供全新的队列、图和时间线。请在源计划空闲时调用 replicate：快照不会与正在进行的工作同步。
+`replicate()` 共享已编译内核和权重（`prepare()` 之后不再保留 `Arc<Model>`），对每个输入和状态缓冲区的字节做快照，对计划写入的存储（中间结果、输出）进行分叉而不复制，重新生成 arena 视图以保留别名关系，并为副本提供全新的队列、图和时间线。请在源计划空闲时调用 replicate：快照不会与正在进行的工作同步。
 
 ---
 
@@ -262,7 +263,7 @@ jit_wrapper! {
 }
 ```
 
-该包装器接收一个 mel 频谱输入和一个逐批的长度向量，产出 `frames: [B, T_sub, d_model]`，RN-T decoder 通过 `frames()?.copyout_prefix(..)` 读取它。（CTC 头使用一个兄弟包装器 `GigaAmCtcJit`，其唯一输出是 `log_probs`。）`GigaAmTranscriber` 只为计划确定一次尺寸：mel 长度向上取整到下一个 2 的幂，使代码生成看到干净的因式分解，并被钳制在 `config.max_mel_frames` 以内；批大小被设置上限，使存活的 SDPA 分数块保持在 `max_scores_mib`（`SVOD_MAX_SCORES_MIB`，默认 256）以内。mel 输入是 `InputSpec::f32(..).device_local()`，通过 `mel_mut()?.copy_from(..)` 在设备上用 mel JIT 的输出填充；计划以 `PrepareConfig::device_local()` 准备。之后每个分块都通过 `execute()` 重放同一个计划。
+该包装器接收一个 mel 频谱输入和一个逐批的长度向量，产出 `frames: [B, T_sub, d_model]`，RN-T decoder 通过 `frames().copyout_prefix(..)` 读取它。（CTC 头使用一个兄弟包装器 `GigaAmCtcJit`，其唯一输出是 `log_probs`。）`GigaAmTranscriber` 只为计划确定一次尺寸：mel 长度向上取整到下一个 2 的幂，使代码生成看到干净的因式分解，并被钳制在 `config.max_mel_frames` 以内；批大小被设置上限，使存活的 SDPA 分数块保持在 `max_scores_mib`（`SVOD_MAX_SCORES_MIB`，默认 256）以内。mel 输入是 `InputSpec::f32(..).device_local()`，通过 `mel_mut().copy_from(..)` 在设备上用 mel JIT 的输出填充；计划以 `PrepareConfig::device_local()` 准备。之后每个分块都通过 `execute()` 重放同一个计划。
 
 `cast` 不会失败，因此不需要 `?`；模型的错误类型通过一个普通的 `?` 吸收张量错误——build 闭包对任意 `E: std::error::Error + Send + Sync + 'static` 返回 `Result<_, E>`。
 
@@ -294,8 +295,8 @@ jit_wrapper! {
 首维是固定的 `FEATURE_BATCH`（4096）而不是变量：前端各行相互独立，因此不满的批只是填充较少的行；而符号化的首维会让 reflect-pad 的 lowering 出错。准备时请求设备本地输出，因为 8 MiB 的门值回读应当交给复制引擎，而不是走主机映射：
 
 ```rust
-let mut jit = SileroVadFeatureJit::new(vad);
-jit.prepare_with_config(
+let mut jit = SileroVadFeatureJit::prepare_with_config(
+    vad,
     InputSpec::f32(&[FEATURE_BATCH, CHUNK_LEN]),
     &svod_tensor::PrepareConfig::device_local(),
 )?;
@@ -325,8 +326,9 @@ jit.prepare_with_config(
 
 | 变体 | 触发条件 |
 |---|---|
-| `NotPrepared` | 在 `prepare` 之前调用了每步方法，或输出缓冲区不可用 |
-| `InputBufferNotFound` | 在已准备的计划中解析输入索引失败，或数组槽位索引越界 |
+| `InvalidVarBounds` | 变量边界在 `prepare` 或 `VarBounds::try_new` 中未通过校验（`min < 1`、`min > max` 或 `max > i64::MAX`） |
+| `SlotIndexOutOfRange` | 数组输入或输出槽位索引越界 |
+| `InputBufferNotFound` | 在已准备的计划中解析输入索引失败 |
 | `DuplicateInputBuffer` | 两个声明的输入在 `prepare` 时映射到同一个设备缓冲区 |
 | `InputAliased` | 某个输入解析到了另一个计划的缓冲区——并发的 `prepare` 破坏了其图标识 |
 | `Build` | build 闭包返回了 `Err`；内部错误以 `Box<dyn Error + Send + Sync>` 形式保留 |
@@ -338,18 +340,18 @@ jit.prepare_with_config(
 | `InferredOutputDim` | 某个输出形状带有 `-1` 维度，没有可替换的实时值 |
 | `Runtime` | 内核执行失败、某个变量被绑定到其 `[min, max]` 之外，或计划缓冲区上的宿主写守卫仍然存活 |
 
-符号变量 setter（`with_<var>_*`）上的配置错误会在调用处直接 panic 而不是返回错误，因为它们发生在任何计划存在之前。
+变量边界错误会在 `prepare` 或 `VarBounds::try_new` 中以 `Err(JitError::InvalidVarBounds)` 返回，而不是在 setter 上 panic。
 
 ---
 
 ## 为什么这很重要
 
-**生命周期是显式的。** `prepare` 是进入已准备状态的唯一途径，每个每步访问器都要经过它。包装器把计划放在一个 `Option` 后面，因此调用顺序错误会立即以 `JitError::NotPrepared` 失败，而不是读取一个半成品计划。
+**生命周期在编译期强制执行。** `FooJitBuilder` → `FooJit` 的类型拆分保证 `prepare` 是进入已准备状态的唯一途径。`FooJit` 不包含 `Option`，也不再有 `JitError::NotPrepared`：在准备之前调用每步方法会被编译器直接拒绝。
 
 **重放很廉价。** 一次图构建、一次内核编译、一组分配——只付出一次。之后的每次调用只是缓冲区写入加一次图启动。
 
 **契约是局部的。** 数据无关性规则是让包装器能够安全跳过逐次调用流程的唯一不变量。其他所有保证都由它推出。
 
-**错误是显式的。** 运行时失败以 `JitError` 变体的形式呈现；只有变量 setter 上配置期的误用仍会 panic。
+**错误是显式的。** 运行时和边界校验失败都以 `JitError` 变体的形式呈现，而不会在变量 setter 上 panic。
 
 包装器并没有发明新的原语。它把 build / prepare / execute 循环赋予一种类型系统能够承载的形态，使流式推理以一次性求值的速度运行，而没有逐次调用的开销。

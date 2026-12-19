@@ -30,7 +30,7 @@ fn the_jits_frames_are_the_eager_encodings() {
     let eager = encode(&model, &rows, &lengths, CAPACITY);
 
     let mut jit = prepared_encoder_jit(&model, 2, CAPACITY);
-    let frames = run_encoder_jit(&mut jit, &rows, &lengths);
+    let frames = run_encoder_jit(&mut jit, model.time_quantum(), &rows, &lengths);
     for (slot, (&len, lane)) in lengths.iter().zip(&frames).enumerate() {
         let valid = config.d_model * subsampled_len(3, len);
         let drift = max_abs_delta(&lane[..valid], &eager[slot][..valid]);
@@ -54,8 +54,9 @@ fn batch_isolation_holds_through_the_jit() {
     let (lengths, rows): (Vec<usize>, Vec<Vec<f32>>) =
         (0..SIGNALS.len()).map(|which| (SIGNALS[which], lane(&signal_of(which, n_mels), n_mels, 0, CAPACITY))).unzip();
     let mut jit = prepared_encoder_jit(&model, 2, CAPACITY);
+    let quantum = model.time_quantum();
     let alone: Vec<Vec<f32>> = (0..rows.len())
-        .map(|which| run_encoder_jit(&mut jit, &[rows[which].clone()], &[lengths[which]]).remove(0))
+        .map(|which| run_encoder_jit(&mut jit, quantum, &[rows[which].clone()], &[lengths[which]]).remove(0))
         .collect();
     let valid = |which: usize| config.d_model * subsampled_len(3, lengths[which]);
     let assert_same = |what: &str, which: usize, lane: &[f32]| {
@@ -71,6 +72,7 @@ fn batch_isolation_holds_through_the_jit() {
     ] {
         let batch = run_encoder_jit(
             &mut jit,
+            quantum,
             &[rows[slots[0]].clone(), rows[slots[1]].clone()],
             &[lengths[slots[0]], lengths[slots[1]]],
         );
@@ -87,13 +89,13 @@ fn batch_isolation_holds_through_the_jit() {
         ("a signal", rows[1].clone()),
         ("a large constant", vec![1.0e3; n_mels * CAPACITY]),
     ] {
-        let batch = run_encoder_jit(&mut jit, &[rows[0].clone(), idle], &[lengths[0], 0]);
+        let batch = run_encoder_jit(&mut jit, quantum, &[rows[0].clone(), idle], &[lengths[0], 0]);
         assert_same(&format!("a lane without frames, holding {what}, beside a long one"), 0, &batch[0]);
         assert!(batch[1].iter().all(|value| value.is_finite()), "a lane without frames: a non-finite frame");
     }
     // The short lane's valid frames, then another signal where its padding is.
     let padded = short_lane_padded(n_mels, CAPACITY, Padding::Signal);
-    let batch = run_encoder_jit(&mut jit, &[rows[0].clone(), padded], &[lengths[0], lengths[1]]);
+    let batch = run_encoder_jit(&mut jit, quantum, &[rows[0].clone(), padded], &[lengths[0], lengths[1]]);
     assert_same("a lane whose padding holds another signal", 1, &batch[1]);
 }
 
@@ -120,7 +122,7 @@ fn the_symbolic_jit_rebinds_batch_and_time_quanta() {
             live_lens.push(lengths[slot].min(live_mel));
             eager_rows.push(rows[slot].clone());
         }
-        jit.mel_mut().expect("mel slot").copyin(bytemuck::cast_slice(&staged)).expect("copy mel");
+        jit.mel_mut().copyin(bytemuck::cast_slice(&staged)).expect("copy mel");
         let mut lens_slot = jit.lengths_host_write::<i32>().expect("lengths slot");
         lens_slot.as_mut_slice().fill(0);
         for (dst, &len) in lens_slot.as_mut_slice().iter_mut().zip(&live_lens) {
@@ -157,8 +159,8 @@ fn an_f16_encoder_jit_outputs_f32_frames() {
     );
 
     let mut jit = prepared_encoder_jit(&half, 2, CAPACITY);
-    let frames = run_encoder_jit(&mut jit, &rows, &lengths);
-    assert_eq!(jit.frames().expect("the frames").dtype(), DType::Float32);
+    let frames = run_encoder_jit(&mut jit, half.time_quantum(), &rows, &lengths);
+    assert_eq!(jit.frames().dtype(), DType::Float32);
     let eager = encode(&half, &rows, &lengths, CAPACITY);
     for (lane, want) in frames.iter().zip(&eager) {
         assert_eq!(lane, want, "the f16 JIT's frames are not its eager frames");
@@ -221,7 +223,7 @@ proptest::proptest! {
             eager_rows.push(row);
         }
 
-        jit.mel_mut().expect("mel slot").copyin(bytemuck::cast_slice(&staged)).expect("copy mel");
+        jit.mel_mut().copyin(bytemuck::cast_slice(&staged)).expect("copy mel");
         let mut lens_slot = jit.lengths_host_write::<i32>().expect("lengths slot");
         lens_slot.as_mut_slice().fill(0);
         for (dst, &len) in lens_slot.as_mut_slice().iter_mut().zip(&live_lens) {

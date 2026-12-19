@@ -10,6 +10,7 @@
 //! - the production decode of the golden's own input: the reference's tokens, at its frames;
 //! - the transcriber over the clip: the reference's texts, both heads.
 
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use svod_arch::pipelines::audio::{RunOptions, Transcriber};
@@ -353,8 +354,12 @@ fn encoded_lane(model: &GigaAm, mel: &[f32], mels: usize, frames: usize) -> (Gig
     for c in 0..mels {
         padded[c * cap..][..frames].copy_from_slice(&mel[c * frames..][..frames]);
     }
-    let mut jit = GigaAmEncoderJit::new(model.clone()).with_b_bound(1).with_t_q_bound(t_q);
-    jit.prepare(InputSpec::f32(&[1, mels, cap]), InputSpec::i32(&[1])).expect("the encoder's plan");
+    let t_q_nz = NonZeroUsize::new(t_q).expect("t_q must be > 0");
+    let mut jit = GigaAmEncoderJit::builder(model.clone())
+        .with_b_bound(NonZeroUsize::MIN)
+        .with_t_q_bound(t_q_nz)
+        .prepare(InputSpec::f32(&[1, mels, cap]), InputSpec::i32(&[1]))
+        .expect("the encoder's plan");
     jit.mel_host_write::<f32>().expect("the mel input").copy_from(&padded).expect("the golden's mel");
     jit.lengths_host_write::<i32>().expect("the lengths").copy_from(&[frames as i32]).expect("the golden's length");
     jit.execute_bound(1, t_q as i64).expect("the encoder runs");
@@ -382,9 +387,7 @@ fn rnnt_decode(model: &GigaAm, mel: &[f32], mels: usize, frames: usize) -> Vec<D
             let symbols = transducer.max_symbols_per_step;
             let mut backend: RnntBlockBackend =
                 RnntBlockBackend::from_head(weights, symbols, 4, 1, cap_t_sub).expect("the head's backend");
-            backend
-                .bind_frames(0, 1, cap_t_sub, jit.frames().expect("the encoder's frames"))
-                .expect("the frames on the device");
+            backend.bind_frames(0, 1, cap_t_sub, jit.frames()).expect("the frames on the device");
             backend.set_valid(&valid).expect("the lane's length");
             let decoder = RnntDecoder::new(
                 transducer.vocabulary().expect("resolved vocab").clone(),
@@ -407,26 +410,28 @@ fn ctc_decode(model: &GigaAm, mel: &[f32], mels: usize, frames: usize) -> Vec<(H
     for c in 0..mels {
         padded[c * cap..][..frames].copy_from_slice(&mel[c * frames..][..frames]);
     }
-    let mut jit = GigaAmCtcJit::new(model.clone()).with_b_bound(1).with_t_q_bound(t_q);
-    jit.prepare(InputSpec::f32(&[1, mels, cap]), InputSpec::i32(&[1])).expect("the fused plan");
+    let t_q_nz = NonZeroUsize::new(t_q).expect("t_q must be > 0");
+    let mut jit = GigaAmCtcJit::builder(model.clone())
+        .with_b_bound(NonZeroUsize::MIN)
+        .with_t_q_bound(t_q_nz)
+        .prepare(InputSpec::f32(&[1, mels, cap]), InputSpec::i32(&[1]))
+        .expect("the fused plan");
     jit.mel_host_write::<f32>().expect("the mel input").copy_from(&padded).expect("the golden's mel");
     jit.lengths_host_write::<i32>().expect("the lengths").copy_from(&[frames as i32]).expect("the golden's length");
     jit.execute_bound(1, t_q as i64).expect("the encoder and the heads run");
     let cap_t_sub = subsampled_len(3, cap);
     let valid = subsampled_len(3, frames);
-    [
-        (HeadName::E2e, jit.e2e().expect("the e2e log-probabilities")),
-        (HeadName::Raw, jit.raw().expect("the raw log-probabilities")),
-    ]
-    .into_iter()
-    .map(|(head, buffer)| {
-        let mut decoder = model.config.heads.decoder(head).expect("a CTC model's head has a CTC decoder").clone();
-        let mut log_probs = vec![0f32; cap_t_sub * decoder.total_vocab()];
-        buffer.copyout_prefix(bytemuck::cast_slice_mut(&mut log_probs)).expect("the log-probabilities");
-        let (text, token_frames) = decoder.decode_with_timestamps(&log_probs, cap_t_sub, valid).expect("the decode");
-        (head, text, token_frames)
-    })
-    .collect()
+    [(HeadName::E2e, jit.e2e()), (HeadName::Raw, jit.raw())]
+        .into_iter()
+        .map(|(head, buffer)| {
+            let mut decoder = model.config.heads.decoder(head).expect("a CTC model's head has a CTC decoder").clone();
+            let mut log_probs = vec![0f32; cap_t_sub * decoder.total_vocab()];
+            buffer.copyout_prefix(bytemuck::cast_slice_mut(&mut log_probs)).expect("the log-probabilities");
+            let (text, token_frames) =
+                decoder.decode_with_timestamps(&log_probs, cap_t_sub, valid).expect("the decode");
+            (head, text, token_frames)
+        })
+        .collect()
 }
 
 /// `mine` against the reference's emissions: the same tokens, each at a frame within

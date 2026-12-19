@@ -460,9 +460,9 @@ impl GigaAmTranscriber {
         let lang_dim = language_vec.as_ref().map(Vec::len);
         // Framed rows long enough for exactly `max_t_mel` frames.
         let framed_len = (max_t_mel - 1) * cfg.hop_length + cfg.n_fft;
-        let mut mel_jit = MelJit::new(mel.clone()).with_b_bound(max_batch);
-        scoped("mel", || {
-            mel_jit.prepare_with_config(
+        let max_batch_nz = NonZeroUsize::new(max_batch).expect("max_batch is clamped to >= 1");
+        let mel_jit = scoped("mel", || {
+            MelJit::builder(mel.clone()).with_b_bound(max_batch_nz).prepare_with_config(
                 InputSpec::f32(&[max_batch, framed_len]).device_local(),
                 InputSpec::i32(&[max_batch]),
                 &PrepareConfig::device_local(),
@@ -680,8 +680,8 @@ impl HeadDecoder {
                 clock.capture("encoder", kernels);
                 let (_, wall) = timed(|| {
                     let frames = match jit {
-                        EncoderJit::Plain(jit) => jit.frames()?,
-                        EncoderJit::Lang(jit) => jit.frames()?,
+                        EncoderJit::Plain(jit) => jit.frames(),
+                        EncoderJit::Lang(jit) => jit.frames(),
                     };
                     for backend in backends.iter_mut() {
                         backend.bind_frames(wave.windows.len(), live_b, live_t_sub, frames)?;
@@ -708,8 +708,8 @@ impl HeadDecoder {
         match self {
             Self::Ctc { jit, decoders } => {
                 let (e2e_buf, raw_buf) = match jit {
-                    CtcJit::Plain(jit) => (jit.e2e()?, jit.raw()?),
-                    CtcJit::Lang(jit) => (jit.e2e()?, jit.raw()?),
+                    CtcJit::Plain(jit) => (jit.e2e(), jit.raw()),
+                    CtcJit::Lang(jit) => (jit.e2e(), jit.raw()),
                 };
                 for (head, (log_probs, decoder)) in [e2e_buf, raw_buf].into_iter().zip(decoders.iter_mut()).enumerate()
                 {
@@ -833,10 +833,10 @@ fn log_mel<'a>(
     for (row, window) in framed.chunks_mut(framed_len).zip(windows) {
         mel.try_frame_into(window, row)?;
     }
-    mel_jit.framed_mut()?.copyin_at(0, bytemuck::cast_slice(&framed[..windows.len() * framed_len]))?;
+    mel_jit.framed_mut().copyin_at(0, bytemuck::cast_slice(&framed[..windows.len() * framed_len]))?;
     pack_lengths_buffer(mel_jit.frames_host_write::<i32>()?, lens);
     mel_jit.execute_bound(windows.len() as i64)?;
-    Ok(mel_jit.output()?)
+    Ok(mel_jit.output())
 }
 
 impl Transcriber for GigaAmTranscriber {

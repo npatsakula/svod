@@ -261,11 +261,11 @@ fn batch_jit_matches_solo_runs(batch: usize, dtype: DType, pinned: bool) {
 
     let mut model = model;
     model.config.max_batch_size = batch;
-    let jit = Yolo26DetectJit::new(model);
-    let mut jit = if pinned { jit.with_b_fixed(batch) } else { jit };
-    jit.prepare(InputSpec::f32(&[batch, 3, SIDE, SIDE])).expect("batched prepare");
+    let builder = Yolo26DetectJit::builder(model);
+    let builder = if pinned { builder.with_b_fixed(std::num::NonZeroUsize::new(batch).unwrap()) } else { builder };
+    let mut jit = builder.prepare(InputSpec::f32(&[batch, 3, SIDE, SIDE])).expect("batched prepare");
     let batched: Vec<f32> = slots.iter().flat_map(|&k| image(SIDE, k)).collect();
-    jit.images_mut().expect("images slot").copyin(bytemuck::cast_slice(&batched)).expect("copy the batch in");
+    jit.images_mut().copyin(bytemuck::cast_slice(&batched)).expect("copy the batch in");
     // A free variable also runs below its capacity: the leading images alone.
     let lives = if pinned { vec![batch] } else { vec![batch, batch - 1] };
     for live in lives {

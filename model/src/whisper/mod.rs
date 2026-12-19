@@ -47,9 +47,11 @@ pub use dtw::{WordTiming, dtw, find_alignment_path_selected, median_filter, path
 pub use encoder::{AudioEncoder, EncoderBlock};
 pub use error::{Error, Result};
 pub use jit::{
-    WhisperAlignmentJit, WhisperAlignmentModel, WhisperDecoderStepJit, WhisperEncoderJit, WhisperPrefillJit,
+    WhisperAlignmentJit, WhisperAlignmentJitBuilder, WhisperAlignmentModel, WhisperDecoderStepJit,
+    WhisperDecoderStepJitBuilder, WhisperEncoderJit, WhisperEncoderJitBuilder, WhisperPrefillJit,
+    WhisperPrefillJitBuilder,
 };
-pub use mel::{WhisperMel, WhisperMelJit};
+pub use mel::{WhisperMel, WhisperMelJit, WhisperMelJitBuilder};
 pub use model::Whisper;
 pub use plan::WhisperPlan;
 pub use tokenizer::WhisperTokenizer;

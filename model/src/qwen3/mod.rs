@@ -31,7 +31,7 @@ pub(crate) use embed::{SLOT_TOKENS, pack};
 pub use embedder::Qwen3Embedding;
 pub use error::{Error, Result};
 pub use feed_forward::Qwen3MLP;
-pub use jit::{Qwen3EmbeddingJit, Qwen3RerankerJit};
+pub use jit::{Qwen3EmbeddingJit, Qwen3EmbeddingJitBuilder, Qwen3RerankerJit, Qwen3RerankerJitBuilder};
 pub use model::{Packing, Qwen3Model};
 #[cfg(test)]
 pub(crate) use model::{SEQUENCE_TILE, last_token};

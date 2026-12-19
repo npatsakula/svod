@@ -315,15 +315,14 @@ impl GtcrnStreamJit {
     /// device-local and zeroed. `execute()` then costs one dispatch per frame
     /// and `reset()` starts a new stream.
     pub fn prepared(model: GtcrnStream) -> crate::jit::Result<Self> {
-        let mut jit = Self::new(model);
-        jit.prepare_with_config(
+        Self::prepare_with_config(
+            model,
             InputSpec::f32(&[1, N_FREQ, 1, 2]),
             std::array::from_fn(|i| InputSpec::f32(&GtcrnStream::CONV_CACHE[i])),
             std::array::from_fn(|_| InputSpec::f32(&GtcrnStream::TRA_CACHE)),
             std::array::from_fn(|_| InputSpec::f32(&GtcrnStream::INTER_CACHE)),
             &svod_tensor::PrepareConfig::device_local(),
-        )?;
-        Ok(jit)
+        )
     }
 }
 

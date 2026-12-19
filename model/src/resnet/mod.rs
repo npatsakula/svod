@@ -18,18 +18,17 @@
 //!     OutputMode::Classification { num_classes: 1000 })?;
 //!
 //! let max_batch = 4;
-//! let mut jit = ResNetJit::new(model);
-//! jit.prepare(InputSpec::f32(&[max_batch, 3, 224, 224]))?;
+//! let mut jit = ResNetJit::prepare(model, InputSpec::f32(&[max_batch, 3, 224, 224]))?;
 //!
-//! // copy NCHW fp32 image batch into `jit.images_mut()?`, then:
+//! // copy NCHW fp32 image batch into `jit.images_mut()`, then:
 //! jit.execute_bound(1)?;
 //! let _logits = jit.logits_to_vec::<f32>()?;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
 //! Only the batch dimension is symbolic; the H/W of the image grid are baked
-//! into the plan by [`prepare`](ResNetJit#method.prepare). Re-`prepare` for a
-//! different resolution. See [the JIT graphs page] for the wrapper contract.
+//! into the plan by [`prepare`](ResNetJit#method.prepare). Build a new plan for
+//! a different resolution. See [the JIT graphs page] for the wrapper contract.
 //!
 //! [the JIT graphs page]: https://svod.dev/docs/architecture/jit-graphs
 
@@ -41,5 +40,5 @@ mod model;
 pub use crate::blocks::BlockKind;
 pub use config::{OutputMode, ResNetConfig, ResNetDepth};
 pub use error::{Error, Result};
-pub use jit::ResNetJit;
+pub use jit::{ResNetJit, ResNetJitBuilder};
 pub use model::ResNet;

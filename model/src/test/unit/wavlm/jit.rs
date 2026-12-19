@@ -10,11 +10,10 @@ use crate::wavlm::{WavLm, WavLmConfig, WavLmJit, wavlm_large_s80_md};
 #[ignore = "heavy: CPU JIT prepare of a 2-layer WavLM transformer is ~60s"]
 fn wavlm_jit_prepares_on_tiny_config() {
     let cfg = tiny_cfg();
-    let mut jit = WavLmJit::new(WavLm::empty(cfg.clone()));
     // 4096 samples → at least one feature-extractor output frame even at the
     // full s80-md-v2 stride. Tiny enough that the prepare graph build stays
     // fast (no kernel compile here — that's what `ignored` tests cover).
-    jit.prepare(InputSpec::f32(&[cfg.max_batch_size, 4096])).expect("prepare");
+    WavLmJit::prepare(WavLm::empty(cfg.clone()), InputSpec::f32(&[cfg.max_batch_size, 4096])).expect("prepare");
 }
 
 fn tiny_cfg() -> WavLmConfig {

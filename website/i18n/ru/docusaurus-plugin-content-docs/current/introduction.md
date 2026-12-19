@@ -83,19 +83,26 @@ Svod поставляется с речевыми, текстовыми и ви�
 ```rust
 jit_wrapper! {
     GigaAmEncoderJit(GigaAm) {
-        mel: Tensor,
-        lengths: Tensor,
+        inputs {
+            mel: Tensor,     // [B, n_mels, T]
+            lengths: Tensor, // [B] valid mel-frame counts, i32
+        }
+        batch_var b: (1, model.config.max_batch_size),
+        vars {
+            t_q: (1, (model.config.max_mel_frames / model.time_quantum()).max(1)),
+        }
 
         outputs { frames },
 
-        build(mel, lengths) {
-            model.encoder.forward_batch(mel, lengths)
+        build(mel, lengths, t_q) {
+            // The encoder's frames [B, T, E] in f32, as the heads read them.
+            let mel = shrink_mel_to_quanta(model, mel, &t_q)?;
+            Ok::<_, super::error::Error>(model.encode(&mel, lengths)?.try_transpose(1, 2)?)
         }
     }
 }
-// let mut jit = GigaAmEncoderJit::new(model);
-// jit.prepare(..)?;   // trace, schedule and compile once
-// jit.execute()?;     // replay on every chunk
+// let mut jit = GigaAmEncoderJit::prepare(model, ..)?;  // trace, schedule and compile once
+// jit.execute_bound(batch, t_q)?;                       // replay on every chunk
 ```
 
 ### Перезаписи, проверенные Z3

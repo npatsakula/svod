@@ -514,8 +514,8 @@ impl FireRedVadStreamer {
         #[builder(default)] vad: StreamVadConfig,
     ) -> std::result::Result<Self, FireRedVadStreamError> {
         assert!(chunk_frames >= 1, "chunk_frames must be >= 1");
-        let mut jit = FireRedVadStreamJit::new(model);
-        jit.prepare_with_config(
+        let jit = FireRedVadStreamJit::prepare_with_config(
+            model,
             InputSpec::f32(&[1, chunk_frames, N_MELS]).device_local(),
             std::array::from_fn(|_| InputSpec::f32(&[1, PROJ, STREAM_CACHE])),
             &svod_tensor::PrepareConfig::device_local(),
@@ -653,7 +653,7 @@ impl StreamCore {
         let mut src_row = 0;
         while src_row < rows {
             let n = (rows - src_row).min(self.chunk_frames - self.pending_rows);
-            copy(self.jit.feat_mut()?, self.pending_rows, src_row, n)?;
+            copy(self.jit.feat_mut(), self.pending_rows, src_row, n)?;
             self.pending_rows += n;
             src_row += n;
             if self.pending_rows == self.chunk_frames {
@@ -668,10 +668,10 @@ impl StreamCore {
     fn dispatch(&mut self, n_real: usize, events: &mut Vec<VadEvent>) -> crate::jit::Result<()> {
         if n_real < self.chunk_frames {
             let zeros = vec![0u8; (self.chunk_frames - n_real) * ROW_BYTES];
-            self.jit.feat_mut()?.copyin_at(n_real * ROW_BYTES, &zeros)?;
+            self.jit.feat_mut().copyin_at(n_real * ROW_BYTES, &zeros)?;
         }
         self.jit.execute()?;
-        self.jit.probs()?.copyout_prefix(bytemuck::cast_slice_mut(&mut self.scratch[..n_real]))?;
+        self.jit.probs().copyout_prefix(bytemuck::cast_slice_mut(&mut self.scratch[..n_real]))?;
         self.pending_rows = 0;
 
         self.probs.extend_from_slice(&self.scratch[..n_real]);

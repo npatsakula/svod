@@ -20,6 +20,6 @@ mod sparse_head;
 
 pub use colbert_head::ColbertHead;
 pub use embedder::{BgeM3, BgeM3Output, EncodeOpts};
-pub use jit::BgeM3ColbertJit;
+pub use jit::{BgeM3ColbertJit, BgeM3ColbertJitBuilder};
 pub use scoring::{colbert_score, dense_score, hybrid_score, sparse_score};
 pub use sparse_head::SparseHead;

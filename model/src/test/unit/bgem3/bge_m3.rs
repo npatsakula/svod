@@ -75,8 +75,10 @@ fn colbert_jit_rebinds_batch_and_sequence_length() {
     let cfg = XlmRobertaConfig { max_batch_size: 4, max_position_embeddings: 20, ..tiny_cfg() };
     let model = BgeM3::empty(cfg.clone());
     let (b_cap, l_cap, colbert_dim) = (4usize, 12usize, model.colbert_head.as_ref().expect("colbert_head").colbert_dim);
-    let mut jit = BgeM3ColbertJit::new(model.clone()).with_l_bound(l_cap);
-    jit.prepare(InputSpec::i64(&[b_cap, l_cap]), InputSpec::i64(&[b_cap, l_cap])).expect("prepare");
+    let mut jit = BgeM3ColbertJit::builder(model.clone())
+        .with_l_bound(std::num::NonZeroUsize::new(l_cap).unwrap())
+        .prepare(InputSpec::i64(&[b_cap, l_cap]), InputSpec::i64(&[b_cap, l_cap]))
+        .expect("prepare");
 
     let ids_cap: Vec<i64> = (0..b_cap * l_cap).map(|i| ((i * 7 + 3) % cfg.vocab_size) as i64).collect();
     let mask_cap: Vec<i64> = (0..b_cap * l_cap).map(|i| if (i % l_cap) + 1 == 5 { 0 } else { 1 }).collect();

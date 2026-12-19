@@ -155,9 +155,12 @@ impl FireRedFbank {
             format!("({batch}, {capacity})"),
             "both >= 1",
         )?;
-        let mut jit = KaldiFbankJit::new(KaldiFbank::new());
         let row = KaldiFbank::samples(capacity);
-        jit.prepare_with_config(InputSpec::f32(&[batch, row]).device_local(), &PrepareConfig::device_local())?;
+        let jit = KaldiFbankJit::prepare_with_config(
+            KaldiFbank::new(),
+            InputSpec::f32(&[batch, row]).device_local(),
+            &PrepareConfig::device_local(),
+        )?;
         Ok(Self { jit, staging: vec![0.0; batch * row], row, capacity })
     }
 
@@ -201,9 +204,9 @@ impl FireRedFbank {
             row[tail..].fill(0.0);
         }
         let filled = &self.staging[..windows * self.row];
-        self.jit.samples_mut()?.copyin_at(0, bytemuck::cast_slice(filled))?;
+        self.jit.samples_mut().copyin_at(0, bytemuck::cast_slice(filled))?;
         self.jit.execute()?;
-        self.jit.output()
+        Ok(self.jit.output())
     }
 
     /// Extract `[num_frames * N_MELS]` row-major log-mel features from a

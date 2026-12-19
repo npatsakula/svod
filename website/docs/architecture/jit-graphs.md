@@ -10,9 +10,10 @@ the backend's [JIT loader](../backends/jit-loader.md), and allocating device buf
 every call wastes work that does not depend on the input.
 
 The `jit_wrapper!` macro turns that build-once / run-many pattern into **a
-typed Rust struct**. You declare the inputs and the graph; the macro generates
-a wrapper that compiles the graph once during `prepare()` and replays it on
-every `execute()` with the device buffers held in place.
+pair of typed Rust structs**: a builder (`FooJitBuilder`) for configuring
+symbolic variable bounds and a prepared wrapper (`FooJit`) that compiles the
+graph once during `prepare()` and replays it on every `execute()` with the
+device buffers held in place.
 
 ```mermaid
 flowchart TD
@@ -70,10 +71,10 @@ jit_wrapper! {
 
 | Section | Meaning | Required |
 |---|---|---|
-| `WrapperName<generics>(ModelType) { ... }` | name of the generated struct (generic parameters allowed, e.g. `RnntBlockJit<const W: usize>`) and the type of the model the build closure receives | yes |
+| `WrapperName<generics>(ModelType) { ... }` | generates `WrapperNameBuilder` (unprepared) and `WrapperName` (prepared); generic parameters allowed, e.g. `RnntBlockJit<const W: usize>` | yes |
 | `name: Tensor` / `name: [Tensor; N]` lines | one per input the wrapper exposes; the type annotation is informational, `N > 0` | optional (usually one or more) |
 | `inputs { ... }` | the same slots inside a block, where `#[unbatched]` is also allowed | optional |
-| `vars { name: (min, max), ... }` | symbolic shape variables with bounds; the bound expressions run inside `new(model)` and may read `model` | optional |
+| `vars { name: (min, max), ... }` | symbolic shape variables with bounds; the bound expressions run inside `WrapperName::builder(model)` / `WrapperNameBuilder::new(model)` and may read `model` | optional |
 | `batch_var name: (min, max)` | a var that also shrinks every batched input's dim 0 to it | optional |
 | `state { name, ... }` | inputs the plan also writes, recycled in place between calls; requires an `outputs` block | optional |
 | `outputs { name, ... }` | one named buffer accessor per output; the `build` closure then returns a tuple of that many tensors, in this order | optional |
@@ -86,8 +87,8 @@ after a generated method, `#[unbatched]` on state or without a `batch_var`, and
 `&Tensor` — or a `[&Tensor; N]` for an array slot — backed by a zero-initialized
 placeholder the macro allocates on the default device when `prepare()` runs;
 each var is a `svod_tensor::BoundVariable` already bound to its upper bound —
-pass it on as `&name`; and `model` is a shared reference to the wrapper's owned
-model value. The closure returns `Result<Tensor, E>` for any
+pass it on as `&name`; and `model` is a shared reference to the builder's owned
+model value, which is consumed during `prepare()`. The closure returns `Result<Tensor, E>` for any
 `E: std::error::Error + Send + Sync + 'static`; failures surface as
 `JitError::Build`. The whole build runs under
 `OriginScope::label("WrapperName")`, which is why profiles attribute its kernels
@@ -130,8 +131,8 @@ jit_wrapper! {
 **`[Tensor; N]` slots** put N buffers behind one name: `prepare` takes
 `[InputSpec; N]`, the build closure receives `[&Tensor; N]`, and the generated
 accessors take a leaf index — `jit.taps_host_write::<f32>(1)?`. Outputs may be
-arrays too. An input index out of range is `JitError::InputBufferNotFound`; an
-output index out of range panics.
+arrays too. An out-of-range input or output array index returns
+`JitError::SlotIndexOutOfRange`.
 
 **`batch_var b: (min, max)`** declares a symbolic variable *and* shrinks every
 batched input's dim 0 to it once the placeholders are realized, so one plan
@@ -158,17 +159,20 @@ A `vars { ... }` block declares values that participate in the graph as shape
 or index expressions but whose exact value is supplied at execute time. They
 let one prepared plan serve a range of input shapes without recompiling.
 
-Each entry `name: (min, max)` generates three configuration setters on the
-wrapper:
+Each entry `name: (min, max)` generates four configuration setters on the
+builder (`FooJitBuilder`):
 
 | Setter | Effect |
 |---|---|
-| `with_<name>_bound(max)` | override only the upper bound; panics if `max < min` |
-| `with_<name>_min_bound(min)` | override only the lower bound; panics if `min > max` |
-| `with_<name>_fixed(value)` | pin both bounds to `value`, turning the var into a JIT-time constant; panics on `value == 0` |
+| `with_<name>_bound(max: NonZeroUsize)` | override only the upper bound |
+| `with_<name>_min_bound(min: NonZeroUsize)` | override only the lower bound |
+| `with_<name>_fixed(value: NonZeroUsize)` | pin both bounds to `value`, turning the var into a JIT-time constant |
+| `with_<name>_bounds(bounds: VarBounds)` | replace both bounds at once |
 
-All three return `Self` (builder style) and must be called before `prepare()`
-because the build closure captures the bounds when it runs.
+All four return `Self` (builder style) and are called on `FooJitBuilder` before
+consuming `prepare()`. Bound errors (`min < 1`, `min > max`, `max > i64::MAX`)
+are returned as `Err(JitError::InvalidVarBounds)` from `prepare()` or
+`VarBounds::try_new` instead of panicking on the setters.
 
 A wider range generates a more general kernel that has to handle every shape
 in the range; a tighter range lets the optimizer specialize. Pin a var with
@@ -196,18 +200,19 @@ are ignored.
 
 ## Generated runtime API
 
-The macro emits one method group per phase of the wrapper's life cycle:
+The macro emits two public structs — `FooJitBuilder` (unprepared) and `FooJit`
+(always prepared) — with one method group per phase of the life cycle:
 
 | Method | Phase | Notes |
 |---|---|---|
-| `new(model)` | construction | takes the model by value; evaluates the var bounds; no kernels compiled yet |
-| `with_<var>_bound` / `with_<var>_min_bound` / `with_<var>_fixed` | between `new` and `prepare` | configure shape envelope |
-| `prepare(input1: InputSpec, ..., state1: InputSpec, ...)` | one-time | build graph, run patterns, compile kernels, allocate buffers; reads `PrepareConfig::from_env()` |
-| `prepare_with_config(..., &PrepareConfig)` | one-time | same as `prepare` with an explicit config |
-| `<input>_mut([i]) -> Result<&mut Buffer>` | per step | raw buffer for each declared input or state slot (`i` for array slots) |
+| `FooJit::builder(model)` / `FooJitBuilder::new(model)` | construction | returns unprepared `FooJitBuilder`; takes the model by value; evaluates the var bounds; no kernels compiled yet |
+| `with_<var>_bound` / `with_<var>_min_bound` / `with_<var>_fixed` / `with_<var>_bounds` | on `FooJitBuilder` | configure shape envelope (take `NonZeroUsize` / `VarBounds`) |
+| `prepare(self, input1: InputSpec, ..., state1: InputSpec, ...) -> Result<FooJit>` | one-time | consuming on `FooJitBuilder`, or static `FooJit::prepare(model, ...)` using default bounds; validates bounds, builds graph, runs patterns, compiles kernels, allocates buffers; reads `PrepareConfig::from_env()` |
+| `prepare_with_config(self, ..., &PrepareConfig) -> Result<FooJit>` | one-time | same as `prepare` with an explicit config (also available statically as `FooJit::prepare_with_config(model, ..., &PrepareConfig)`) |
+| `<input>_mut() -> &mut Buffer` / `<input>_mut(i) -> Result<&mut Buffer>` | per step | raw buffer for each declared input or state slot (infallible for scalar slots; `Result` with `SlotIndexOutOfRange` for array slots) |
 | `<input>_host_write::<T>([i]) -> Result<HostWrite<T>>` | per step | exclusive typed host write guard over a host-visible input buffer, dtype-checked; its stores are published when it drops, and `execute*` fails while it is alive |
-| `output() -> Result<&Buffer>` | per step | the plan's first output |
-| `<output>([i])` / `<output>_shape()` / `_view::<T>()` / `_to_vec::<T>()` | per step | named output buffer, its live shape and reads, resolved against the current variable bindings |
+| `output() -> &Buffer` | per step | the plan's first output (infallible) |
+| `<output>() -> &Buffer` / `<output>(i) -> Result<&Buffer>` / `<output>_shape()` / `_view::<T>()` / `_to_vec::<T>()` | per step | named output buffer (infallible for scalar slots; `Result` for array slots), plus live shape and reads returning `Result` resolved against the current variable bindings |
 | `reset() -> Result<()>` | per step | zero every `state` slot (generated only with `state`) |
 | `execute() -> Result<()>` | per step | replay with current input buffers |
 | `execute_bound(v1, v2, ...) -> Result<()>` | per step | replay, binding each declared variable positionally (generated only with vars) |
@@ -217,24 +222,24 @@ The macro emits one method group per phase of the wrapper's life cycle:
 | `copy_output_to_<input>([i,] out_pos, dst_off, src_off, len)` | per step | on-device copy of an output region back into an input buffer; no host round-trip; fails if the two share storage |
 | `replicate() -> Result<Self>` | optional | deep-copy a prepared JIT for concurrent execution (below) |
 
-Four lower-level accessors expose plan details for tooling:
+Four lower-level infallible accessors expose plan details for tooling:
 
 | Accessor | Returns |
 |---|---|
-| `buffers()` | every buffer the plan owns |
-| `output_buffers()` | the plan's declared output buffers |
-| `input_buffer_ids()` | device buffer ids the wrapper writes to |
-| `prepared_kernels()` | the compiled kernels |
+| `buffers() -> &[Buffer]` | every buffer the plan owns |
+| `output_buffers() -> Vec<&Buffer>` | the plan's declared output buffers |
+| `input_buffer_ids() -> Vec<BufferId>` | device buffer ids the wrapper writes to |
+| `prepared_kernels() -> Vec<&PreparedKernel>` | the compiled kernels |
 
 Most callers do not need these. Calling any per-step method before `prepare()`
-returns `JitError::NotPrepared`.
+is a compile error, because those methods exist only on `FooJit`.
 
-`replicate()` shares the model (`Arc`) and the compiled kernels, snapshots the
-bytes of every input and state buffer, forks the storage the plan writes
-(intermediates, outputs) without copying it, re-mints arena views so aliasing is
-preserved, and gives the replica a fresh queue, graph and timelines. Replicate
-while the source plan is idle: the snapshot is not synchronized with in-flight
-work.
+`replicate()` shares the compiled kernels and weights (no `Arc<Model>` is kept
+after `prepare()`), snapshots the bytes of every input and state buffer, forks
+the storage the plan writes (intermediates, outputs) without copying it,
+re-mints arena views so aliasing is preserved, and gives the replica a fresh
+queue, graph and timelines. Replicate while the source plan is idle: the
+snapshot is not synchronized with in-flight work.
 
 ---
 
@@ -370,14 +375,14 @@ jit_wrapper! {
 
 The wrapper takes a mel-spectrogram input and a per-batch length vector and
 produces `frames: [B, T_sub, d_model]`, which the RN-T decoder reads with
-`frames()?.copyout_prefix(..)`. (The CTC revision uses a sibling, `GigaAmCtcJit`,
+`frames().copyout_prefix(..)`. (The CTC revision uses a sibling, `GigaAmCtcJit`,
 the encoder and both heads in one plan, whose outputs are the `e2e` and the
 `raw` head's log-probabilities.) `GigaAmTranscriber` sizes the plan once:
 the mel length is rounded up to the next power of two so codegen sees a clean
 factorisation and clamped to `config.max_mel_frames`, and the batch is capped so
 the live SDPA score tiles stay inside `max_scores_mib` (`SVOD_MAX_SCORES_MIB`,
 default 256). The mel input is `InputSpec::f32(..).device_local()` and is filled
-on-device from the mel JIT's output with `mel_mut()?.copy_from(..)`; the plan is
+on-device from the mel JIT's output with `mel_mut().copy_from(..)`; the plan is
 prepared with `PrepareConfig::device_local()`. Every chunk then replays the same
 plan through `execute()`.
 
@@ -423,8 +428,8 @@ device-local output, because the 8 MiB gate readback belongs on the copy engine
 rather than the host mapping:
 
 ```rust
-let mut jit = SileroVadFeatureJit::new(vad);
-jit.prepare_with_config(
+let mut jit = SileroVadFeatureJit::prepare_with_config(
+    vad,
     InputSpec::f32(&[FEATURE_BATCH, CHUNK_LEN]),
     &svod_tensor::PrepareConfig::device_local(),
 )?;
@@ -478,8 +483,9 @@ unrecoverable and indicate a usage bug rather than a transient condition.
 
 | Variant | Triggered by |
 |---|---|
-| `NotPrepared` | per-step method called before `prepare`, or output buffer unavailable |
-| `InputBufferNotFound` | input index resolution failed inside the prepared plan, or an array-slot index out of range |
+| `InvalidVarBounds` | variable bounds failed validation (`min < 1`, `min > max`, or `max > i64::MAX`) during `prepare` or `VarBounds::try_new` |
+| `SlotIndexOutOfRange` | an array input or output slot index was out of range |
+| `InputBufferNotFound` | input index resolution failed inside the prepared plan |
 | `DuplicateInputBuffer` | two declared inputs map to the same device buffer at `prepare` time |
 | `InputAliased` | an input resolved to a foreign plan buffer — a concurrent `prepare` corrupted its graph identity |
 | `Build` | the build closure returned `Err`; the inner error is preserved as `Box<dyn Error + Send + Sync>` |
@@ -491,18 +497,17 @@ unrecoverable and indicate a usage bug rather than a transient condition.
 | `InferredOutputDim` | an output shape carried a `-1` dimension, which has no live value to substitute |
 | `Runtime` | kernel execution failed, a variable was bound outside its `[min, max]`, or a host write guard into a plan buffer was still alive |
 
-Configuration mistakes on the symbolic-variable setters (`with_<var>_*`)
-panic at the call site instead of returning an error, since they happen
-before any plan exists.
+Variable bound errors are returned as `Err(JitError::InvalidVarBounds)` from
+`prepare` or `VarBounds::try_new` instead of panicking on the setters.
 
 ---
 
 ## Why this matters
 
-**Lifecycle is explicit.** `prepare` is the only way into the prepared state,
-and every per-step accessor goes through it. The wrapper holds the plan behind
-an `Option`, so calling out of order fails immediately with
-`JitError::NotPrepared` rather than reading a half-built plan.
+**Lifecycle is enforced at compile time.** The `FooJitBuilder` → `FooJit` type
+split ensures `prepare` is the only way into the prepared state. `FooJit` holds
+no `Option`, and there is no `JitError::NotPrepared`: calling a per-step method
+before preparation is rejected by the compiler.
 
 **Replay is cheap.** One graph build, one kernel compile, one set of
 allocations — paid once. Every subsequent call is buffer writes plus a graph
@@ -512,8 +517,8 @@ launch.
 that lets the wrapper skip the per-call dance safely. Every other guarantee
 follows from it.
 
-**Errors are explicit.** Runtime failures surface as `JitError` variants;
-only configuration-time misuse on the variable setters still panics.
+**Errors are explicit.** Runtime and bound-validation failures surface as
+`JitError` variants instead of panicking on the variable setters.
 
 The wrapper does not invent new primitives. It takes the build / prepare /
 execute cycle and gives it a shape that the type system can hold, so

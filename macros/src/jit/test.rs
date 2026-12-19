@@ -35,15 +35,24 @@ fn bare_input_lines_and_single_output() {
             }
         }
     });
+    assert!(out.contains("pubstructAddJitBuilder"));
     assert!(out.contains("pubstructAddJit"));
-    assert!(out.contains("pubfnprepare(&mutself,x:::svod_tensor::jit::InputSpec,y:::svod_tensor::jit::InputSpec)"));
-    assert!(out.contains("pubfnx_mut(&mutself)->::svod_tensor::jit::Result<&mut::svod_tensor::jit::rt::Buffer>"));
+    assert!(out.contains("pubfnbuilder(model:AddModel)->AddJitBuilder"));
+    assert!(out.contains("pubfnprepare(self,x:::svod_tensor::jit::InputSpec,y:::svod_tensor::jit::InputSpec)->::svod_tensor::jit::Result<AddJit>"));
+    assert!(out.contains("pubfnprepare(model:AddModel,x:::svod_tensor::jit::InputSpec,y:::svod_tensor::jit::InputSpec)->::svod_tensor::jit::Result<Self>"));
+    assert!(out.contains("pubfnx_mut(&mutself)->&mut::svod_tensor::jit::rt::Buffer"));
+    assert!(out.contains("pubfnoutput(&self)->&::svod_tensor::jit::rt::Buffer"));
+    assert!(out.contains("pubfnbuffers(&self)->&[::svod_tensor::jit::rt::Buffer]"));
+    assert!(out.contains("pubfnoutput_buffers(&self)->Vec<&::svod_tensor::jit::rt::Buffer>"));
+    assert!(out.contains("pubfninput_buffer_ids(&self)->Vec<::svod_tensor::jit::rt::BufferId>"));
+    assert!(out.contains("pubfnprepared_kernels(&self)->Vec<&::svod_tensor::jit::rt::PreparedKernel>"));
     assert!(out.contains("pubfncopy_output_to_x(&mutself,out_pos:usize"));
-    // Single-output form: no tuple destructuring, no output-count check.
     assert!(out.contains("letoutput:::svod_tensor::Tensor="));
-    assert!(!out.contains("OutputCountMismatch"));
-    // No `svod_model` / `svod_device` / `svod_runtime` paths: an invoking crate
-    // needs only `svod-tensor`.
+    assert!(out.contains("ifplan.num_outputs()!=1||plan.output_buffer().is_none()"));
+    assert!(out.contains("declared:1,actual:plan.num_outputs()"));
+    assert!(!out.contains("NotPrepared"));
+    assert!(!out.contains("AddJitState"));
+    assert!(!out.contains("std::sync::Arc"));
     for foreign in ["svod_model", "svod_device::", "svod_runtime::", "svod_dtype::"] {
         assert!(!out.contains(foreign), "expansion still mentions {foreign}");
     }
@@ -65,12 +74,12 @@ fn outputs_block_and_vars_are_unchanged() {
         }
     });
     assert!(out.contains("let(sum,diff,)="));
-    assert!(out.contains("plan.num_outputs()!=2usize"));
-    assert!(out.contains("pubfnwith_b_bound(mutself,max:usize)"));
-    assert!(out.contains("pubfnwith_b_min_bound(mutself,min:usize)"));
-    assert!(out.contains("pubfnwith_b_fixed(mutself,value:usize)"));
-    // A declared variable is cloned into the build closure so the wrapper can
-    // still resolve output shapes against it afterwards.
+    assert!(out.contains("plan.num_outputs()!=2usize||!(0..2usize).all(|i|plan.output_buffer_at(i).is_some())"));
+    assert!(out.contains("pubfnwith_b_bound(mutself,max:::std::num::NonZeroUsize)"));
+    assert!(out.contains("pubfnwith_b_min_bound(mutself,min:::std::num::NonZeroUsize)"));
+    assert!(out.contains("pubfnwith_b_fixed(mutself,value:::std::num::NonZeroUsize)"));
+    assert!(out.contains("pubfnwith_b_bounds(mutself,bounds:::svod_tensor::jit::VarBounds)"));
+    assert!(out.contains("validate_var_bounds(stringify!(b),self.__var_b.0,self.__var_b.1)?"));
     assert!(out.contains("let(x,b)=(x,b.clone());"));
 }
 
@@ -111,8 +120,9 @@ fn batch_var_declares_a_variable_and_shrinks_batched_inputs() {
         }
     });
     // Declared like any other variable …
-    assert!(out.contains("pubfnwith_b_bound(mutself,max:usize)"));
-    assert!(out.contains(r#"::svod_tensor::Variable::new(stringify!(b),(1)asi64,(model.config.max_batch_size)asi64)"#));
+    assert!(out.contains("pubfnwith_b_bound(mutself,max:::std::num::NonZeroUsize)"));
+    assert!(out.contains("let__var_b:(i128,i128)=((1)asi128,(model.config.max_batch_size)asi128);"));
+    assert!(out.contains("::svod_tensor::Variable::new(stringify!(b),__min,__max).bind(__max)?"));
     // … and shrinks every batched input on dim 0 after realization.
     assert!(out.contains("let__jit_shrunk_x=::svod_tensor::jit::shrink_batch(&__jit_input_x,&b)?;"));
     assert!(!out.contains("__jit_shrunk_bias"));
@@ -131,14 +141,21 @@ fn array_slots_expand_to_indexed_accessors() {
             build(xs) { model.forward(xs) }
         }
     });
-    assert!(out.contains("pubfnprepare(&mutself,xs:[::svod_tensor::jit::InputSpec;3usize])"));
+    assert!(out.contains("pubfnprepare(self,xs:[::svod_tensor::jit::InputSpec;3usize])"));
     assert!(out.contains("let[__jit_spec_xs_0,__jit_spec_xs_1,__jit_spec_xs_2]=xs;"));
     assert!(out.contains("letxs:[&::svod_tensor::Tensor;3usize]=[__jit_arg_xs_0,__jit_arg_xs_1,__jit_arg_xs_2];"));
-    assert!(out.contains("pubfnxs_mut(&mutself,index:usize)"));
+    assert!(
+        out.contains(
+            "pubfnxs_mut(&mutself,index:usize)->::svod_tensor::jit::Result<&mut::svod_tensor::jit::rt::Buffer>"
+        )
+    );
+    assert!(out.contains("SlotIndexOutOfRange{name:\"xs\",index,len:3usize}"));
     assert!(out.contains("let[pairs_0,pairs_1]=pairs;"));
-    assert!(out.contains("pubfnpairs(&self,index:usize)"));
-    assert!(out.contains("pubfntotal(&self,)"));
-    assert!(out.contains("plan.num_outputs()!=3usize"));
+    assert!(out.contains("pubfnpairs(&self,index:usize)->::svod_tensor::jit::Result<&::svod_tensor::jit::rt::Buffer>"));
+    assert!(out.contains("SlotIndexOutOfRange{name:\"pairs\",index,len:2usize,}"));
+    assert!(out.contains("pubfntotal(&self)->&::svod_tensor::jit::rt::Buffer"));
+    assert!(!out.contains("assert!"));
+    assert!(out.contains("plan.num_outputs()!=3usize||!(0..3usize).all(|i|plan.output_buffer_at(i).is_some())"));
 }
 
 #[test]
@@ -156,7 +173,7 @@ fn state_slots_assign_back_and_stay_internal() {
     assert!(out.contains("h:::svod_tensor::jit::InputSpec"));
     assert!(out.contains("::svod_tensor::jit::rt::BufferSpec{cpu_access:false,..Default::default()}"));
     // … an input the host can seed, but with no host write guard.
-    assert!(out.contains("pubfnh_mut(&mutself)"));
+    assert!(out.contains("pubfnh_mut(&mutself)->&mut::svod_tensor::jit::rt::Buffer"));
     assert!(!out.contains("h_host_write"));
     assert!(out.contains("pubfnx_host_write"));
     // … whose new value is stored back into its own buffer.
@@ -166,10 +183,10 @@ fn state_slots_assign_back_and_stay_internal() {
     // The build tuple is (declared outputs.., state values..).
     assert!(out.contains("let(y,__jit_state_value_h,__jit_state_value_caches,)="));
     // Declared + state outputs are what the plan must keep …
-    assert!(out.contains("plan.num_outputs()!=4usize"));
+    assert!(out.contains("plan.num_outputs()!=4usize||!(0..4usize).all(|i|plan.output_buffer_at(i).is_some())"));
     // … but only the declared ones are exposed.
-    assert!(out.contains("pubfny(&self,)"));
-    assert!(!out.contains("pubfnh(&self,)"));
+    assert!(out.contains("pubfny(&self)->&::svod_tensor::jit::rt::Buffer"));
+    assert!(!out.contains("pubfnh(&self)"));
     // Zero-fill per state slot.
     assert!(out.contains("pubfnreset(&mutself)"));
     assert!(out.contains("::svod_tensor::jit::zero_fill(buffer)?;"));
@@ -201,9 +218,9 @@ fn declared_outputs_carry_live_shapes_views_and_reads() {
         }
     });
     assert!(out.contains("::svod_tensor::jit::OutputShape::capture(&y,&[&b])?"));
-    assert!(out.contains("pubfny_shape(&self,)->::svod_tensor::jit::Result<Vec<usize>>"));
-    assert!(out.contains("pubfny_view<T:::svod_tensor::jit::rt::HasDType>(&self,)"));
-    assert!(out.contains("pubfny_to_vec<T:::svod_tensor::jit::rt::HasDType+Default+Clone>(&self,)"));
+    assert!(out.contains("pubfny_shape(&self)->::svod_tensor::jit::Result<Vec<usize>>"));
+    assert!(out.contains("pubfny_view<T:::svod_tensor::jit::rt::HasDType>(&self)"));
+    assert!(out.contains("pubfny_to_vec<T:::svod_tensor::jit::rt::HasDType+Default+Clone>(&self)"));
     // Shapes resolve against the last bound values, which every execute path
     // that takes bindings records.
     assert!(out.contains(
@@ -382,6 +399,18 @@ fn malformed_var_bounds_are_rejected() {
 /// `build`, so one wrapper can be instantiated at several compile-time shapes
 /// (`RnntBlockJit<const W: usize>` traces a different decode window per `W`).
 #[test]
+fn empty_outputs_block_is_rejected() {
+    let err = error(quote! {
+        J(M) {
+            inputs { x: Tensor }
+            outputs {}
+            build(x) { model.forward(x) }
+        }
+    });
+    assert!(err.contains("must declare at least one output"), "{err}");
+}
+
+#[test]
 fn wrapper_generics_reach_the_struct_and_impl() {
     let out = expand(quote! {
         WindowJit<const W: usize>(M) {
@@ -389,9 +418,11 @@ fn wrapper_generics_reach_the_struct_and_impl() {
             build(x) { model.forward::<W>(x) }
         }
     });
+    assert!(out.contains("pubstructWindowJitBuilder<constW:usize>"), "{out}");
+    assert!(out.contains("impl<constW:usize>WindowJitBuilder<W>"), "{out}");
     assert!(out.contains("pubstructWindowJit<constW:usize>"), "{out}");
     assert!(out.contains("impl<constW:usize>WindowJit<W>"), "{out}");
+    assert!(out.contains("_marker:::std::marker::PhantomData<fn()->M>"), "{out}");
     assert!(out.contains("model.forward::<W>(x)"), "{out}");
-    // The state struct carries no wrapper generics — it holds only buffers.
-    assert!(out.contains("structWindowJitState{"), "{out}");
+    assert!(!out.contains("WindowJitState"), "{out}");
 }

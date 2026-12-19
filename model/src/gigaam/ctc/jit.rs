@@ -69,15 +69,13 @@ impl GigaAmCtcJit {
         max_t_q: usize,
         config: &PrepareConfig,
     ) -> crate::jit::Result<Self> {
-        let mel_cap = mel_cap_for_quanta(&model, max_batch, max_t_q)?;
+        let (max_batch_nz, max_t_q_nz, mel_cap) = mel_cap_for_quanta(&model, max_batch, max_t_q)?;
         let n_mels = model.config.n_mels;
-        let mut jit = Self::new(model).with_b_bound(max_batch).with_t_q_bound(max_t_q);
-        jit.prepare_with_config(
+        Self::builder(model).with_b_bound(max_batch_nz).with_t_q_bound(max_t_q_nz).prepare_with_config(
             InputSpec::f32(&[max_batch, n_mels, mel_cap]).device_local(),
             InputSpec::i32(&[max_batch]),
             config,
-        )?;
-        Ok(jit)
+        )
     }
 }
 
@@ -92,15 +90,13 @@ impl GigaAmLangCtcJit {
         lang_dim: usize,
         config: &PrepareConfig,
     ) -> crate::jit::Result<Self> {
-        let mel_cap = mel_cap_for_quanta(&model, max_batch, max_t_q)?;
+        let (max_batch_nz, max_t_q_nz, mel_cap) = mel_cap_for_quanta(&model, max_batch, max_t_q)?;
         let n_mels = model.config.n_mels;
-        let mut jit = Self::new(model).with_b_bound(max_batch).with_t_q_bound(max_t_q);
-        jit.prepare_with_config(
+        Self::builder(model).with_b_bound(max_batch_nz).with_t_q_bound(max_t_q_nz).prepare_with_config(
             InputSpec::f32(&[max_batch, n_mels, mel_cap]).device_local(),
             InputSpec::i32(&[max_batch]),
             InputSpec::f32(&[1, lang_dim]),
             config,
-        )?;
-        Ok(jit)
+        )
     }
 }

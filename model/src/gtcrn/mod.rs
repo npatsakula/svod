@@ -9,13 +9,12 @@
 //! use svod_model::jit::InputSpec;
 //!
 //! let model = Gtcrn::from_hub()?;
-//! let mut jit = GtcrnJit::new(model);
 //! // 4 seconds of 16 kHz audio, waveform in and waveform out.
-//! jit.prepare(InputSpec::f32(&[1, 4 * 16000]))?;
+//! let mut jit = GtcrnJit::prepare(model, InputSpec::f32(&[1, 4 * 16000]))?;
 //!
-//! // copy the [1, L] noisy samples into `jit.waveform_mut()?`, then:
+//! // copy the [1, L] noisy samples into `jit.waveform_mut()`, then:
 //! jit.execute()?;
-//! let _enhanced = jit.output()?;
+//! let _enhanced = jit.output();
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
@@ -29,7 +28,7 @@ mod jit;
 pub mod stream;
 
 pub use error::{Error, Result};
-pub use jit::GtcrnJit;
+pub use jit::{GtcrnJit, GtcrnJitBuilder};
 
 use std::f64::consts::TAU;
 use std::path::Path;

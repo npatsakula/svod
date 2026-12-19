@@ -171,8 +171,8 @@ impl WhisperRecognizer {
         // read per row per token on a discrete card.
         let prepare_config = PrepareConfig::device_local();
 
-        let mut mel_jit = WhisperMelJit::new(WhisperMel::new(n_mels));
-        mel_jit.prepare_with_config(
+        let mel_jit = WhisperMelJit::prepare_with_config(
+            WhisperMel::new(n_mels),
             InputSpec::f32(&[max_batch, N_SAMPLES]).device_local(),
             &PrepareConfig::device_local(),
         )?;
@@ -181,8 +181,8 @@ impl WhisperRecognizer {
         // Encoder JIT: [max_batch, n_mels, N_FRAMES], device-local on both
         // sides — the mel input is only ever written by an on-device copy
         // from the mel JIT's output.
-        let mut encoder_jit = WhisperEncoderJit::new(model.clone());
-        encoder_jit.prepare_with_config(
+        let encoder_jit = WhisperEncoderJit::prepare_with_config(
+            model.clone(),
             InputSpec::f32(&[max_batch, n_mels, N_FRAMES]).device_local(),
             &PrepareConfig::device_local(),
         )?;
@@ -190,8 +190,8 @@ impl WhisperRecognizer {
         // The prompt is structural: multilingual [SOT, language, task],
         // English-only [SOT]. Compiled once at that length, reused every window.
         let prompt_len = if model.is_multilingual() { 3 } else { 1 };
-        let mut prefill_jit = WhisperPrefillJit::new(model.clone());
-        prefill_jit.prepare_with_config(
+        let prefill_jit = WhisperPrefillJit::prepare_with_config(
+            model.clone(),
             InputSpec::i32(&[1, prompt_len]),
             InputSpec::new(&[1, N_AUDIO_CTX, n_audio_state], feature_dtype.clone()).device_local(),
             &prepare_config,
@@ -204,8 +204,8 @@ impl WhisperRecognizer {
         let cache = |rows: usize, positions: usize| {
             InputSpec::new(&[rows, positions, layer_heads, d_head], cache_dtype.clone()).device_local()
         };
-        let mut step_jit = WhisperDecoderStepJit::new(model);
-        step_jit.prepare_with_config(
+        let mut step_jit = WhisperDecoderStepJit::prepare_with_config(
+            model,
             InputSpec::i32(&[max_lanes, 1]),
             cache(max_lanes, n_text_ctx),
             cache(max_lanes, n_text_ctx),
@@ -286,13 +286,13 @@ impl WhisperRecognizer {
             WhisperMel::pad_or_trim_into(window, row);
         }
         let src: &[u8] = bytemuck::cast_slice(&self.samples[..b * N_SAMPLES]);
-        let fence = self.mel_jit.samples_mut()?.clone();
+        let fence = self.mel_jit.samples_mut().clone();
         let mel_jit = &mut self.mel_jit;
         copies.h2d("mel_input", 1, src.len(), &fence, || -> Result<()> {
-            Ok(mel_jit.samples_mut()?.copyin_at(0, src)?)
+            Ok(mel_jit.samples_mut().copyin_at(0, src)?)
         })?;
         self.mel_jit.execute()?;
-        self.encoder_jit.mel_mut()?.copy_from(self.mel_jit.output()?)?;
+        self.encoder_jit.mel_mut().copy_from(self.mel_jit.output())?;
         let t_mel = started.elapsed();
 
         // ── Encode: one dispatch for b windows ───────────────────────────
@@ -301,7 +301,7 @@ impl WhisperRecognizer {
             |jit| -> Result<()> { Ok(jit.execute()?) },
             |jit| {
                 let kernels = jit.execute_profiled_static()?;
-                jit.output()?.synchronize()?;
+                jit.output().synchronize()?;
                 Ok(kernels)
             },
         )?;
@@ -313,10 +313,10 @@ impl WhisperRecognizer {
         let mut seeds = Vec::with_capacity(b);
         let mut decode_options = Vec::with_capacity(b);
         for bi in 0..b {
-            let features = self.encoder_jit.output()?.clone();
+            let features = self.encoder_jit.output().clone();
             let prefill_jit = &mut self.prefill_jit;
             copies.d2d("prefill_features", 1, feature_bytes, &features, || -> Result<()> {
-                Ok(prefill_jit.audio_features_mut()?.copy_region_from(
+                Ok(prefill_jit.audio_features_mut().copy_region_from(
                     0,
                     &features,
                     bi * feature_bytes,

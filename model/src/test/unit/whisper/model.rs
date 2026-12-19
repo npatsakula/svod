@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::mem::size_of;
+use std::num::NonZeroUsize;
 
 use svod_dtype::{DType, ScalarDType};
 use svod_ir::{AxisType, ConstValue, Op};
@@ -359,10 +360,9 @@ fn prepared_cross_kv_materializes_each_projection_before_packing() {
     dims.n_text_layer = 3;
     let seed = Whisper::empty(dims.clone());
     let model = Whisper::from_state_dict(&seed.state_dict(""), dims.clone()).unwrap();
-    let mut jit = CrossKvProbeJit::new(model);
-    jit.prepare(InputSpec::f32(&[1, dims.n_audio_ctx, dims.n_text_state])).unwrap();
+    let jit = CrossKvProbeJit::prepare(model, InputSpec::f32(&[1, dims.n_audio_ctx, dims.n_text_state])).unwrap();
 
-    let kernels = jit.prepared_kernels().unwrap();
+    let kernels = jit.prepared_kernels();
     let reduction_counts: Vec<_> = kernels
         .iter()
         .map(|kernel| {
@@ -541,16 +541,15 @@ fn prepared_language_detector_reads_the_sot_row_of_the_prefill_graph() {
     let (sot_prompt, mixed_prompt) = (sot_prompt.as_vec::<f32>().unwrap(), mixed_prompt.as_vec::<f32>().unwrap());
     assert_eq!(sot_prompt[..dims.n_vocab], mixed_prompt[..dims.n_vocab], "row 0 must depend on SOT alone");
 
-    let mut detector = WhisperPrefillJit::new(model);
-    detector
-        .prepare(
-            InputSpec::i32(&[1, prompt_len]),
-            InputSpec::new(&[1, dims.n_audio_ctx, dims.n_text_state], dims.dtype.clone()).device_local(),
-        )
-        .unwrap();
-    assert_eq!(detector.tokens_mut().unwrap().size(), prompt_len * size_of::<i32>());
-    assert_eq!(detector.logits().unwrap().size(), prompt_len * dims.n_vocab * size_of::<f32>());
-    assert!(detector.prepared_kernels().unwrap().iter().all(|kernel| {
+    let mut detector = WhisperPrefillJit::prepare(
+        model,
+        InputSpec::i32(&[1, prompt_len]),
+        InputSpec::new(&[1, dims.n_audio_ctx, dims.n_text_state], dims.dtype.clone()).device_local(),
+    )
+    .unwrap();
+    assert_eq!(detector.tokens_mut().size(), prompt_len * size_of::<i32>());
+    assert_eq!(detector.logits().size(), prompt_len * dims.n_vocab * size_of::<f32>());
+    assert!(detector.prepared_kernels().iter().all(|kernel| {
         kernel.ast.toposort().into_iter().all(|uop| {
             !matches!(uop.op(), Op::Const(value) if matches!(value.0, ConstValue::Int(WHISPER_TEXT_CONTEXT) | ConstValue::UInt(448)))
         })
@@ -570,29 +569,28 @@ fn prefill_cross_kv_seeds_the_decoder_step_device_locally() {
     let cache_bytes = |shape: [usize; 4]| shape.iter().product::<usize>() * dims.cache_dtype().bytes();
     let cache = |shape: [usize; 4]| InputSpec::new(&shape, dims.cache_dtype()).device_local();
 
-    let mut prefill = WhisperPrefillJit::new(model.clone());
-    prefill
-        .prepare(
-            InputSpec::i32(&[1, 3]),
-            InputSpec::new(&[1, dims.n_audio_ctx, dims.n_text_state], dims.dtype.clone()).device_local(),
-        )
-        .unwrap();
-    prefill.tokens_mut().unwrap().copyin(bytemuck::cast_slice(&[1i32, 2, 3])).unwrap();
+    let mut prefill = WhisperPrefillJit::prepare(
+        model.clone(),
+        InputSpec::i32(&[1, 3]),
+        InputSpec::new(&[1, dims.n_audio_ctx, dims.n_text_state], dims.dtype.clone()).device_local(),
+    )
+    .unwrap();
+    prefill.tokens_mut().copyin(bytemuck::cast_slice(&[1i32, 2, 3])).unwrap();
     prefill.execute().unwrap();
 
-    assert_eq!(prefill.logits().unwrap().size(), 3 * dims.n_vocab * size_of::<f32>());
+    assert_eq!(prefill.logits().size(), 3 * dims.n_vocab * size_of::<f32>());
     for (buffer, shape) in [
-        (prefill.self_k().unwrap(), cache_shape(&dims, 1, 3)),
-        (prefill.self_v().unwrap(), cache_shape(&dims, 1, 3)),
-        (prefill.cross_k().unwrap(), cache_shape(&dims, 1, dims.n_audio_ctx)),
-        (prefill.cross_v().unwrap(), cache_shape(&dims, 1, dims.n_audio_ctx)),
+        (prefill.self_k(), cache_shape(&dims, 1, 3)),
+        (prefill.self_v(), cache_shape(&dims, 1, 3)),
+        (prefill.cross_k(), cache_shape(&dims, 1, dims.n_audio_ctx)),
+        (prefill.cross_v(), cache_shape(&dims, 1, dims.n_audio_ctx)),
     ] {
         assert_eq!(buffer.size(), cache_bytes(shape));
     }
 
     // The cross caches prefill produced feed the step graph without a host round trip.
-    let mut step = WhisperDecoderStepJit::new(model);
-    step.prepare(
+    let mut step = WhisperDecoderStepJit::prepare(
+        model,
         InputSpec::i32(&[1, 1]),
         cache(cache_shape(&dims, 1, dims.n_text_ctx)),
         cache(cache_shape(&dims, 1, dims.n_text_ctx)),
@@ -602,13 +600,13 @@ fn prefill_cross_kv_seeds_the_decoder_step_device_locally() {
         InputSpec::i32(&[1]),
     )
     .unwrap();
-    let cross_k = prefill.cross_k().unwrap();
-    step.cross_k_mut().unwrap().copy_region_from(0, cross_k, 0, cross_k.size()).unwrap();
-    let cross_v = prefill.cross_v().unwrap();
-    step.cross_v_mut().unwrap().copy_region_from(0, cross_v, 0, cross_v.size()).unwrap();
-    step.token_mut().unwrap().copyin(bytemuck::cast_slice(&[5i32])).unwrap();
+    let cross_k = prefill.cross_k();
+    step.cross_k_mut().copy_region_from(0, cross_k, 0, cross_k.size()).unwrap();
+    let cross_v = prefill.cross_v();
+    step.cross_v_mut().copy_region_from(0, cross_v, 0, cross_v.size()).unwrap();
+    step.token_mut().copyin(bytemuck::cast_slice(&[5i32])).unwrap();
     step.execute().unwrap();
-    assert_eq!(step.logits().unwrap().size(), dims.n_vocab * size_of::<f32>());
+    assert_eq!(step.logits().size(), dims.n_vocab * size_of::<f32>());
 }
 
 #[test]
@@ -727,30 +725,31 @@ fn recognition_cross_kv_seeds_prefill_and_alignment_device_locally() {
     let model = Whisper::empty(dims.clone());
     let cross_spec = || InputSpec::new(&cache_shape(&dims, 1, dims.n_audio_ctx), dims.cache_dtype()).device_local();
 
-    let mut prefill = WhisperPrefillJit::new(model.clone());
-    prefill
-        .prepare(
-            InputSpec::i32(&[1, 3]),
-            InputSpec::new(&[1, dims.n_audio_ctx, dims.n_text_state], dims.dtype.clone()).device_local(),
-        )
-        .unwrap();
+    let mut prefill = WhisperPrefillJit::prepare(
+        model.clone(),
+        InputSpec::i32(&[1, 3]),
+        InputSpec::new(&[1, dims.n_audio_ctx, dims.n_text_state], dims.dtype.clone()).device_local(),
+    )
+    .unwrap();
     let alignment_model = WhisperAlignmentModel::new(model, vec![(0, 0), (1, 1)]);
-    let mut alignment = WhisperAlignmentJit::new(alignment_model).with_l_bound(3);
-    alignment.prepare(cross_spec(), cross_spec(), InputSpec::i32(&[1, 3])).unwrap();
+    let mut alignment = WhisperAlignmentJit::builder(alignment_model)
+        .with_l_bound(NonZeroUsize::new(3).unwrap())
+        .prepare(cross_spec(), cross_spec(), InputSpec::i32(&[1, 3]))
+        .unwrap();
 
-    prefill.tokens_mut().unwrap().copyin(bytemuck::cast_slice(&[1i32, 2, 3])).unwrap();
+    prefill.tokens_mut().copyin(bytemuck::cast_slice(&[1i32, 2, 3])).unwrap();
     prefill.execute().unwrap();
 
     // Seed the aligner from prefill's own device-local cross caches.
-    let cross_k = prefill.cross_k().unwrap();
-    alignment.cross_k_mut().unwrap().copy_region_from(0, cross_k, 0, cross_k.size()).unwrap();
-    let cross_v = prefill.cross_v().unwrap();
-    alignment.cross_v_mut().unwrap().copy_region_from(0, cross_v, 0, cross_v.size()).unwrap();
-    alignment.tokens_mut().unwrap().copyin(bytemuck::cast_slice(&[1i32, 2, 3])).unwrap();
+    let cross_k = prefill.cross_k();
+    alignment.cross_k_mut().copy_region_from(0, cross_k, 0, cross_k.size()).unwrap();
+    let cross_v = prefill.cross_v();
+    alignment.cross_v_mut().copy_region_from(0, cross_v, 0, cross_v.size()).unwrap();
+    alignment.tokens_mut().copyin(bytemuck::cast_slice(&[1i32, 2, 3])).unwrap();
     alignment.execute_bound(1, 3).unwrap();
 
-    assert_eq!(prefill.logits().unwrap().size(), 3 * dims.n_vocab * size_of::<f32>());
-    assert_eq!(alignment.qk().unwrap().size(), 2 * 3 * dims.n_audio_ctx * size_of::<f32>());
+    assert_eq!(prefill.logits().size(), 3 * dims.n_vocab * size_of::<f32>());
+    assert_eq!(alignment.qk().size(), 2 * 3 * dims.n_audio_ctx * size_of::<f32>());
 }
 
 #[test]

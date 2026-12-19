@@ -151,14 +151,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `prepare` bakes the image size (H, W) into the execution plan. The
     // batch dimension is a symbolic variable bound at runtime via
     // `execute_bound`, so the same plan handles any batch ≤ max_batch_size.
-    let mut jit = Yolo26DetectJit::new(model);
-    jit.prepare_with_config(
+    let mut jit = Yolo26DetectJit::prepare_with_config(
+        model,
         InputSpec::new(&[1, 3, side, side], DType::Float32).device_local(),
         &svod_tensor::PrepareConfig::device_local(),
     )?;
 
     // Copy the NCHW image into the JIT-managed input buffer.
-    jit.images_mut()?.copyin(cast_slice(&input))?;
+    jit.images_mut().copyin(cast_slice(&input))?;
 
     // Execute with batch = 1.
     let t0 = std::time::Instant::now();

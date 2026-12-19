@@ -91,8 +91,10 @@ fn reranker_jit_rebinds_batch_and_length() {
     reranker.yes_loc = 5;
 
     let (b_cap, l_cap) = (4usize, 16usize);
-    let mut jit = Qwen3RerankerJit::new(reranker.clone()).with_b_bound(b_cap).with_l_bound(l_cap);
-    jit.prepare_with_config(InputSpec::i32(&[b_cap, l_cap]), InputSpec::i32(&[b_cap]), &PrepareConfig::default())
+    let mut jit = Qwen3RerankerJit::builder(reranker.clone())
+        .with_b_bound(std::num::NonZeroUsize::new(b_cap).unwrap())
+        .with_l_bound(std::num::NonZeroUsize::new(l_cap).unwrap())
+        .prepare_with_config(InputSpec::i32(&[b_cap, l_cap]), InputSpec::i32(&[b_cap]), &PrepareConfig::default())
         .expect("prepare");
 
     let ids_cap: Vec<i32> = (0..b_cap * l_cap).map(|i| ((i * 7 + 3) % cfg.vocab_size) as i32).collect();

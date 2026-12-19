@@ -227,14 +227,13 @@ use svod_model::gtcrn::{Gtcrn, GtcrnJit, HOP};
 use svod_model::jit::InputSpec;
 
 const CHUNK: usize = 128 * HOP;
-let mut jit = GtcrnJit::new(Gtcrn::from_hub()?);
-jit.prepare(InputSpec::f32(&[1, CHUNK]))?;
+let mut jit = GtcrnJit::prepare(Gtcrn::from_hub()?, InputSpec::f32(&[1, CHUNK]))?;
 
 let mut out = vec![0.0f32; CHUNK];
 for chunk in waveform.chunks(CHUNK) {               // pad the last one to CHUNK
-    jit.waveform_mut()?.copyin(bytemuck::cast_slice(chunk))?;
+    jit.waveform_mut().copyin(bytemuck::cast_slice(chunk))?;
     jit.execute()?;
-    jit.output()?.copyout(bytemuck::cast_slice_mut(&mut out))?;
+    jit.output().copyout(bytemuck::cast_slice_mut(&mut out))?;
 }
 ```
 
@@ -291,10 +290,9 @@ use svod_model::resnet::{OutputMode, ResNet, ResNetDepth, ResNetJit};
 
 let model = ResNet::from_hub("timm/resnet50.a1_in1k", ResNetDepth::R50,
                              OutputMode::Classification { num_classes: 1000 })?;
-let mut jit = ResNetJit::new(model);
-jit.prepare(InputSpec::new(&[1, 3, 224, 224], DType::Float32))?;
+let mut jit = ResNetJit::prepare(model, InputSpec::new(&[1, 3, 224, 224], DType::Float32))?;
 
-jit.images_mut()?.copyin(bytemuck::cast_slice(&nchw_pixels))?;   // [1, 3, 224, 224] f32
+jit.images_mut().copyin(bytemuck::cast_slice(&nchw_pixels))?;   // [1, 3, 224, 224] f32
 jit.execute_bound(1)?;                                            // batch = 1
 let logits = jit.logits_to_vec::<f32>()?;                         // [1000]
 ```
@@ -320,10 +318,12 @@ the top-k selection:
 use svod_model::yolo::{Yolo26Detect, Yolo26DetectJit, YoloConfig, YoloScale, postprocess_raw};
 
 let cfg = YoloConfig::new(YoloScale::Nano, 80);
-let mut jit = Yolo26DetectJit::new(Yolo26Detect::from_hub("ultralytics/yolo26n", cfg)?);
-jit.prepare(InputSpec::f32(&[1, 3, 640, 640]))?;
+let mut jit = Yolo26DetectJit::prepare(
+    Yolo26Detect::from_hub("ultralytics/yolo26n", cfg)?,
+    InputSpec::f32(&[1, 3, 640, 640]),
+)?;
 
-jit.images_mut()?.copyin(bytemuck::cast_slice(&nchw_pixels))?;
+jit.images_mut().copyin(bytemuck::cast_slice(&nchw_pixels))?;
 jit.execute_bound(1)?;
 let detections = postprocess_raw(&jit.predictions_to_vec::<f32>()?, &jit.predictions_shape()?, 80, 300)?;
 for [x1, y1, x2, y2, conf, class] in &detections[0] {

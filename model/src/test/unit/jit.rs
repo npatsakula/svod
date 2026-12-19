@@ -2,10 +2,12 @@
 //! plans, `batch_var` rebinding, array slots and `state { .. }` recurrences.
 //! No `extern crate self as svod_model;` — the expansion is self-contained.
 
+use std::num::NonZeroUsize;
+
 use svod_macros::jit_wrapper;
 use svod_tensor::{PrepareConfig, Tensor};
 
-use crate::jit::{InputSpec, JitError, JitPlan, Result};
+use crate::jit::{InputSpec, JitError, JitPlan, Result, VarBounds};
 
 fn tensor_err(e: svod_tensor::error::Error) -> JitError {
     JitError::Tensor { source: Box::new(e) }
@@ -214,69 +216,63 @@ fn read(buffer: &svod_device::Buffer, len: usize) -> Vec<f32> {
 
 #[test]
 fn test_jit_single_input_prepare_and_execute() {
-    let mut jit = AddJit::new(AddModel);
-
     let cfg = PrepareConfig::default();
-    jit.prepare_with_config(InputSpec::f32(&[3]), InputSpec::f32(&[3]), &cfg).unwrap();
+    let mut jit = AddJit::prepare_with_config(AddModel, InputSpec::f32(&[3]), InputSpec::f32(&[3]), &cfg).unwrap();
 
-    copy_tensor_to_buffer(&Tensor::from_slice([1.0f32, 2.0, 3.0]), jit.x_mut().unwrap());
-    copy_tensor_to_buffer(&Tensor::from_slice([10.0f32, 20.0, 30.0]), jit.y_mut().unwrap());
+    copy_tensor_to_buffer(&Tensor::from_slice([1.0f32, 2.0, 3.0]), jit.x_mut());
+    copy_tensor_to_buffer(&Tensor::from_slice([10.0f32, 20.0, 30.0]), jit.y_mut());
 
     jit.execute().unwrap();
 
-    assert_eq!(read(jit.output().unwrap(), 3), vec![11.0, 22.0, 33.0]);
+    assert_eq!(read(jit.output(), 3), vec![11.0, 22.0, 33.0]);
 }
 
 #[test]
 fn test_jit_typed_input_host_write_writes_in_place() {
-    let mut jit = AddJit::new(AddModel);
-    jit.prepare(InputSpec::f32(&[3]), InputSpec::f32(&[3])).unwrap();
+    let mut jit = AddJit::prepare(AddModel, InputSpec::f32(&[3]), InputSpec::f32(&[3])).unwrap();
 
     jit.x_host_write::<f32>().unwrap().copy_from(&[1.0, 2.0, 3.0]).unwrap();
     jit.y_host_write::<f32>().unwrap().copy_from(&[10.0, 20.0, 30.0]).unwrap();
     jit.execute().unwrap();
 
-    assert_eq!(read(jit.output().unwrap(), 3), vec![11.0, 22.0, 33.0]);
+    assert_eq!(read(jit.output(), 3), vec![11.0, 22.0, 33.0]);
 }
 
 #[test]
 fn test_jit_replay() {
-    let mut jit = AddJit::new(AddModel);
-    jit.prepare(InputSpec::f32(&[3]), InputSpec::f32(&[3])).unwrap();
+    let mut jit = AddJit::prepare(AddModel, InputSpec::f32(&[3]), InputSpec::f32(&[3])).unwrap();
 
-    copy_tensor_to_buffer(&Tensor::from_slice([1.0f32, 2.0, 3.0]), jit.x_mut().unwrap());
-    copy_tensor_to_buffer(&Tensor::from_slice([10.0f32, 20.0, 30.0]), jit.y_mut().unwrap());
+    copy_tensor_to_buffer(&Tensor::from_slice([1.0f32, 2.0, 3.0]), jit.x_mut());
+    copy_tensor_to_buffer(&Tensor::from_slice([10.0f32, 20.0, 30.0]), jit.y_mut());
     jit.execute().unwrap();
 
-    copy_tensor_to_buffer(&Tensor::from_slice([100.0f32, 200.0, 300.0]), jit.x_mut().unwrap());
-    copy_tensor_to_buffer(&Tensor::from_slice([1.0f32, 2.0, 3.0]), jit.y_mut().unwrap());
+    copy_tensor_to_buffer(&Tensor::from_slice([100.0f32, 200.0, 300.0]), jit.x_mut());
+    copy_tensor_to_buffer(&Tensor::from_slice([1.0f32, 2.0, 3.0]), jit.y_mut());
     jit.execute().unwrap();
 
-    assert_eq!(read(jit.output().unwrap(), 3), vec![101.0, 202.0, 303.0]);
+    assert_eq!(read(jit.output(), 3), vec![101.0, 202.0, 303.0]);
 }
 
 #[test]
 fn test_jit_multiple_replays() {
-    let mut jit = AddJit::new(AddModel);
-    jit.prepare(InputSpec::f32(&[3]), InputSpec::f32(&[3])).unwrap();
+    let mut jit = AddJit::prepare(AddModel, InputSpec::f32(&[3]), InputSpec::f32(&[3])).unwrap();
 
     for i in 0..5 {
-        copy_tensor_to_buffer(&Tensor::from_slice([i as f32; 3]), jit.x_mut().unwrap());
-        copy_tensor_to_buffer(&Tensor::from_slice([(i + 1) as f32; 3]), jit.y_mut().unwrap());
+        copy_tensor_to_buffer(&Tensor::from_slice([i as f32; 3]), jit.x_mut());
+        copy_tensor_to_buffer(&Tensor::from_slice([(i + 1) as f32; 3]), jit.y_mut());
 
         jit.execute().unwrap();
 
-        assert_eq!(read(jit.output().unwrap(), 3), vec![(i + i + 1) as f32; 3]);
+        assert_eq!(read(jit.output(), 3), vec![(i + i + 1) as f32; 3]);
     }
 }
 
 #[test]
 fn test_jit_profiled_execution_apis() {
-    let mut jit = AddJit::new(AddModel);
-    jit.prepare(InputSpec::f32(&[3]), InputSpec::f32(&[3])).unwrap();
+    let mut jit = AddJit::prepare(AddModel, InputSpec::f32(&[3]), InputSpec::f32(&[3])).unwrap();
 
-    copy_tensor_to_buffer(&Tensor::from_slice([1.0f32, 2.0, 3.0]), jit.x_mut().unwrap());
-    copy_tensor_to_buffer(&Tensor::from_slice([10.0f32, 20.0, 30.0]), jit.y_mut().unwrap());
+    copy_tensor_to_buffer(&Tensor::from_slice([1.0f32, 2.0, 3.0]), jit.x_mut());
+    copy_tensor_to_buffer(&Tensor::from_slice([10.0f32, 20.0, 30.0]), jit.y_mut());
 
     let profiles = jit.execute_profiled().unwrap();
     assert!(!profiles.is_empty(), "expected at least one kernel profile");
@@ -284,16 +280,15 @@ fn test_jit_profiled_execution_apis() {
     let profiles_with_vars = jit.execute_with_vars_profiled(&[]).unwrap();
     assert!(!profiles_with_vars.is_empty(), "expected at least one kernel profile with vars");
 
-    assert_eq!(read(jit.output().unwrap(), 3), vec![11.0, 22.0, 33.0]);
+    assert_eq!(read(jit.output(), 3), vec![11.0, 22.0, 33.0]);
 }
 
 #[test]
 fn test_jit_multi_output_same_dtype() {
-    let mut jit = SplitJit::new(SplitModel);
-    jit.prepare(InputSpec::f32(&[3]), InputSpec::f32(&[3])).unwrap();
+    let mut jit = SplitJit::prepare(SplitModel, InputSpec::f32(&[3]), InputSpec::f32(&[3])).unwrap();
 
-    copy_tensor_to_buffer(&Tensor::from_slice([10.0f32, 20.0, 30.0]), jit.x_mut().unwrap());
-    copy_tensor_to_buffer(&Tensor::from_slice([1.0f32, 2.0, 3.0]), jit.y_mut().unwrap());
+    copy_tensor_to_buffer(&Tensor::from_slice([10.0f32, 20.0, 30.0]), jit.x_mut());
+    copy_tensor_to_buffer(&Tensor::from_slice([1.0f32, 2.0, 3.0]), jit.y_mut());
     jit.execute().unwrap();
 
     assert_eq!(jit.sum_to_vec::<f32>().unwrap(), vec![11.0, 22.0, 33.0]);
@@ -304,12 +299,11 @@ fn test_jit_multi_output_same_dtype() {
 
 #[test]
 fn test_jit_multi_output_mixed_dtype() {
-    let mut jit = MixedJit::new(MixedModel);
-    jit.prepare(InputSpec::f32(&[4]), InputSpec::f32(&[4])).unwrap();
+    let mut jit = MixedJit::prepare(MixedModel, InputSpec::f32(&[4]), InputSpec::f32(&[4])).unwrap();
 
     // argmax(x) is index 2 (value 9.0); x + y is elementwise.
-    copy_tensor_to_buffer(&Tensor::from_slice([1.0f32, 5.0, 9.0, 3.0]), jit.x_mut().unwrap());
-    copy_tensor_to_buffer(&Tensor::from_slice([10.0f32, 10.0, 10.0, 10.0]), jit.y_mut().unwrap());
+    copy_tensor_to_buffer(&Tensor::from_slice([1.0f32, 5.0, 9.0, 3.0]), jit.x_mut());
+    copy_tensor_to_buffer(&Tensor::from_slice([10.0f32, 10.0, 10.0, 10.0]), jit.y_mut());
     jit.execute().unwrap();
 
     assert_eq!(jit.sum_to_vec::<f32>().unwrap(), vec![11.0, 15.0, 19.0, 13.0]);
@@ -321,12 +315,11 @@ fn test_jit_multi_output_mixed_dtype() {
 
 #[test]
 fn test_jit_batch_var_shrinks_and_rebinds() {
-    let mut jit = BatchJit::new(BatchModel);
-    jit.prepare(InputSpec::f32(&[4, 2]), InputSpec::f32(&[2])).unwrap();
+    let mut jit = BatchJit::prepare(BatchModel, InputSpec::f32(&[4, 2]), InputSpec::f32(&[2])).unwrap();
 
-    copy_tensor_to_buffer(&Tensor::from_slice([100.0f32, 200.0]), jit.bias_mut().unwrap());
+    copy_tensor_to_buffer(&Tensor::from_slice([100.0f32, 200.0]), jit.bias_mut());
     let rows = Tensor::from_slice([1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]).try_reshape([4, 2]).unwrap();
-    copy_tensor_to_buffer(&rows, jit.rows_mut().unwrap());
+    copy_tensor_to_buffer(&rows, jit.rows_mut());
 
     jit.execute_bound(4).unwrap();
     assert_eq!(jit.scaled_shape().unwrap(), vec![4, 2]);
@@ -343,11 +336,10 @@ fn test_jit_batch_var_shrinks_and_rebinds() {
 /// shape keeps reporting the last run that executed.
 #[test]
 fn test_jit_rejected_var_keeps_last_output_shape() {
-    let mut jit = BatchJit::new(BatchModel);
-    jit.prepare(InputSpec::f32(&[4, 2]), InputSpec::f32(&[2])).unwrap();
-    copy_tensor_to_buffer(&Tensor::from_slice([100.0f32, 200.0]), jit.bias_mut().unwrap());
+    let mut jit = BatchJit::prepare(BatchModel, InputSpec::f32(&[4, 2]), InputSpec::f32(&[2])).unwrap();
+    copy_tensor_to_buffer(&Tensor::from_slice([100.0f32, 200.0]), jit.bias_mut());
     let rows = Tensor::from_slice([1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]).try_reshape([4, 2]).unwrap();
-    copy_tensor_to_buffer(&rows, jit.rows_mut().unwrap());
+    copy_tensor_to_buffer(&rows, jit.rows_mut());
 
     jit.execute_bound(3).unwrap();
     assert_eq!(jit.scaled_shape().unwrap(), vec![3, 2]);
@@ -378,14 +370,15 @@ fn test_jit_symbolic_batch_matches_const_batch() {
     let w = ramp(LN_K * LN_N, 0.05).try_reshape([LN_K, LN_N]).unwrap();
     let x_full = ramp(LN_MAX_B * LN_T * LN_K, 0.1).try_reshape([LN_MAX_B, LN_T, LN_K]).unwrap();
 
-    let mut sym = SymBatchJit::new(LinearNormModel);
-    sym.prepare(InputSpec::f32(&[LN_MAX_B, LN_T, LN_K]), InputSpec::f32(&[LN_K, LN_N])).unwrap();
-    copy_tensor_to_buffer(&x_full, sym.x_mut().unwrap());
-    copy_tensor_to_buffer(&w, sym.w_mut().unwrap());
+    let mut sym =
+        SymBatchJit::prepare(LinearNormModel, InputSpec::f32(&[LN_MAX_B, LN_T, LN_K]), InputSpec::f32(&[LN_K, LN_N]))
+            .unwrap();
+    copy_tensor_to_buffer(&x_full, sym.x_mut());
+    copy_tensor_to_buffer(&w, sym.w_mut());
 
     // The batch reaches the kernels as a runtime variable rather than being
     // baked into (or merged away with) a constant axis.
-    let kernels = sym.prepared_kernels().unwrap();
+    let kernels = sym.prepared_kernels();
     assert!(
         kernels.iter().any(|k| k.kernel.var_names.iter().any(|n| n == "b")),
         "no kernel takes `b` as a variable: {:?}",
@@ -397,12 +390,13 @@ fn test_jit_symbolic_batch_matches_const_batch() {
         assert_eq!(sym.y_shape().unwrap(), vec![b, LN_T, LN_N]);
         let got = sym.y_to_vec::<f32>().unwrap();
 
-        let mut fixed = ConstBatchJit::new(LinearNormModel);
-        fixed.prepare(InputSpec::f32(&[b, LN_T, LN_K]), InputSpec::f32(&[LN_K, LN_N])).unwrap();
+        let mut fixed =
+            ConstBatchJit::prepare(LinearNormModel, InputSpec::f32(&[b, LN_T, LN_K]), InputSpec::f32(&[LN_K, LN_N]))
+                .unwrap();
         let rows = x_full.try_shrink([Some((0isize, b as isize)), None, None]).unwrap();
         rows.realize().unwrap();
-        copy_tensor_to_buffer(&rows.contiguous(), fixed.x_mut().unwrap());
-        copy_tensor_to_buffer(&w, fixed.w_mut().unwrap());
+        copy_tensor_to_buffer(&rows.contiguous(), fixed.x_mut());
+        copy_tensor_to_buffer(&w, fixed.w_mut());
         fixed.execute().unwrap();
 
         if b == 1 {
@@ -421,8 +415,8 @@ fn test_jit_symbolic_batch_matches_const_batch() {
                 ks.iter().map(|k| base(&k.kernel.entry_point)).collect::<Vec<_>>()
             };
             let want: Vec<String> =
-                names(fixed.prepared_kernels().unwrap()).iter().map(|n| n.replacen('_', "_3F_", 1)).collect();
-            assert_eq!(names(sym.prepared_kernels().unwrap()), want);
+                names(fixed.prepared_kernels()).iter().map(|n| n.replacen('_', "_3F_", 1)).collect();
+            assert_eq!(names(sym.prepared_kernels()), want);
         }
         let want = fixed.y_to_vec::<f32>().unwrap();
         assert_eq!(got.len(), want.len(), "b={b}");
@@ -434,8 +428,8 @@ fn test_jit_symbolic_batch_matches_const_batch() {
 
 #[test]
 fn test_jit_array_slots() {
-    let mut jit = FanJit::new(FanModel);
-    jit.prepare([InputSpec::f32(&[2]), InputSpec::f32(&[2]), InputSpec::f32(&[2])]).unwrap();
+    let mut jit =
+        FanJit::prepare(FanModel, [InputSpec::f32(&[2]), InputSpec::f32(&[2]), InputSpec::f32(&[2])]).unwrap();
 
     copy_tensor_to_buffer(&Tensor::from_slice([1.0f32, 1.0]), jit.xs_mut(0).unwrap());
     copy_tensor_to_buffer(&Tensor::from_slice([2.0f32, 2.0]), jit.xs_mut(1).unwrap());
@@ -445,17 +439,24 @@ fn test_jit_array_slots() {
     assert_eq!(jit.pairs_to_vec::<f32>(0).unwrap(), vec![3.0, 3.0]);
     assert_eq!(jit.pairs_to_vec::<f32>(1).unwrap(), vec![6.0, 6.0]);
     assert_eq!(jit.total_to_vec::<f32>().unwrap(), vec![9.0, 9.0]);
-    assert!(matches!(jit.xs_mut(3), Err(JitError::InputBufferNotFound { .. })));
+    assert!(matches!(jit.xs_mut(3), Err(JitError::SlotIndexOutOfRange { name: "xs", index: 3, len: 3 })));
+    assert!(matches!(jit.pairs(2), Err(JitError::SlotIndexOutOfRange { name: "pairs", index: 2, len: 2 })));
+    assert!(matches!(jit.pairs_shape(2), Err(JitError::SlotIndexOutOfRange { name: "pairs", index: 2, len: 2 })));
 }
 
 /// The `state { .. }` replacement for the old host-side recurrent wrapper:
 /// state advances on-device across executes and `reset()` clears every slot.
 #[test]
 fn test_jit_state_recurrence_and_reset() {
-    let mut jit = RecurrentJit::new(RecurrentModel);
-    jit.prepare(InputSpec::f32(&[2]), InputSpec::f32(&[2]), [InputSpec::f32(&[2]), InputSpec::f32(&[2])]).unwrap();
+    let mut jit = RecurrentJit::prepare(
+        RecurrentModel,
+        InputSpec::f32(&[2]),
+        InputSpec::f32(&[2]),
+        [InputSpec::f32(&[2]), InputSpec::f32(&[2])],
+    )
+    .unwrap();
 
-    copy_tensor_to_buffer(&Tensor::from_slice([1.0f32, 2.0]), jit.x_mut().unwrap());
+    copy_tensor_to_buffer(&Tensor::from_slice([1.0f32, 2.0]), jit.x_mut());
 
     // h accumulates x, tail[0] accumulates h, emitted = h + tail[0].
     jit.execute().unwrap();
@@ -470,42 +471,46 @@ fn test_jit_state_recurrence_and_reset() {
     assert_eq!(jit.emitted_to_vec::<f32>().unwrap(), vec![2.0, 4.0]);
 
     // Only the declared output is exposed; the state outputs stay internal.
-    assert_eq!(jit.output_buffers().unwrap().len(), 4);
+    assert_eq!(jit.output_buffers().len(), 4);
     assert_eq!(jit.emitted_shape().unwrap(), vec![2]);
 }
 
 #[test]
 fn test_jit_replicate_executes_independently() {
-    let mut jit = AddJit::new(AddModel);
-    jit.prepare(InputSpec::f32(&[3]), InputSpec::f32(&[3])).unwrap();
-    copy_tensor_to_buffer(&Tensor::from_slice([1.0f32, 2.0, 3.0]), jit.x_mut().unwrap());
-    copy_tensor_to_buffer(&Tensor::from_slice([10.0f32, 20.0, 30.0]), jit.y_mut().unwrap());
+    let mut jit = AddJit::prepare(AddModel, InputSpec::f32(&[3]), InputSpec::f32(&[3])).unwrap();
+    copy_tensor_to_buffer(&Tensor::from_slice([1.0f32, 2.0, 3.0]), jit.x_mut());
+    copy_tensor_to_buffer(&Tensor::from_slice([10.0f32, 20.0, 30.0]), jit.y_mut());
     jit.execute().unwrap();
 
     // The replica snapshots the original's inputs, then diverges.
     let mut replica = jit.replicate().unwrap();
-    copy_tensor_to_buffer(&Tensor::from_slice([100.0f32, 200.0, 300.0]), replica.x_mut().unwrap());
-    copy_tensor_to_buffer(&Tensor::from_slice([1.0f32, 1.0, 1.0]), replica.y_mut().unwrap());
+    copy_tensor_to_buffer(&Tensor::from_slice([100.0f32, 200.0, 300.0]), replica.x_mut());
+    copy_tensor_to_buffer(&Tensor::from_slice([1.0f32, 1.0, 1.0]), replica.y_mut());
     replica.execute().unwrap();
-    assert_eq!(read(replica.output().unwrap(), 3), vec![101.0, 201.0, 301.0]);
+    assert_eq!(read(replica.output(), 3), vec![101.0, 201.0, 301.0]);
 
     // The original's inputs and output are untouched by the replica.
     jit.execute().unwrap();
-    assert_eq!(read(jit.output().unwrap(), 3), vec![11.0, 22.0, 33.0]);
+    assert_eq!(read(jit.output(), 3), vec![11.0, 22.0, 33.0]);
 
     // Replicas mint further replicas, snapshotting the replica's state.
     let mut second = replica.replicate().unwrap();
     second.execute().unwrap();
-    assert_eq!(read(second.output().unwrap(), 3), vec![101.0, 201.0, 301.0]);
+    assert_eq!(read(second.output(), 3), vec![101.0, 201.0, 301.0]);
 }
 
 /// A replicated recurrence forks its state: the replica advances from the
 /// snapshot without touching the original's.
 #[test]
 fn test_jit_replicate_forks_state() {
-    let mut jit = RecurrentJit::new(RecurrentModel);
-    jit.prepare(InputSpec::f32(&[2]), InputSpec::f32(&[2]), [InputSpec::f32(&[2]), InputSpec::f32(&[2])]).unwrap();
-    copy_tensor_to_buffer(&Tensor::from_slice([1.0f32, 2.0]), jit.x_mut().unwrap());
+    let mut jit = RecurrentJit::prepare(
+        RecurrentModel,
+        InputSpec::f32(&[2]),
+        InputSpec::f32(&[2]),
+        [InputSpec::f32(&[2]), InputSpec::f32(&[2])],
+    )
+    .unwrap();
+    copy_tensor_to_buffer(&Tensor::from_slice([1.0f32, 2.0]), jit.x_mut());
     jit.execute().unwrap();
 
     let mut replica = jit.replicate().unwrap();
@@ -532,17 +537,16 @@ fn test_concurrent_multi_model_prepare_and_execute() {
                     let x = [(worker * 100 + round) as f32; 3];
                     let y = [(worker + round * 10) as f32 + 0.5; 3];
                     if worker % 2 == 0 {
-                        let mut jit = AddJit::new(AddModel);
-                        jit.prepare(InputSpec::f32(&[3]), InputSpec::f32(&[3])).unwrap();
-                        copy_tensor_to_buffer(&Tensor::from_slice(x), jit.x_mut().unwrap());
-                        copy_tensor_to_buffer(&Tensor::from_slice(y), jit.y_mut().unwrap());
+                        let mut jit = AddJit::prepare(AddModel, InputSpec::f32(&[3]), InputSpec::f32(&[3])).unwrap();
+                        copy_tensor_to_buffer(&Tensor::from_slice(x), jit.x_mut());
+                        copy_tensor_to_buffer(&Tensor::from_slice(y), jit.y_mut());
                         jit.execute().unwrap();
-                        assert_eq!(read(jit.output().unwrap(), 3), vec![x[0] + y[0]; 3]);
+                        assert_eq!(read(jit.output(), 3), vec![x[0] + y[0]; 3]);
                     } else {
-                        let mut jit = SplitJit::new(SplitModel);
-                        jit.prepare(InputSpec::f32(&[3]), InputSpec::f32(&[3])).unwrap();
-                        copy_tensor_to_buffer(&Tensor::from_slice(x), jit.x_mut().unwrap());
-                        copy_tensor_to_buffer(&Tensor::from_slice(y), jit.y_mut().unwrap());
+                        let mut jit =
+                            SplitJit::prepare(SplitModel, InputSpec::f32(&[3]), InputSpec::f32(&[3])).unwrap();
+                        copy_tensor_to_buffer(&Tensor::from_slice(x), jit.x_mut());
+                        copy_tensor_to_buffer(&Tensor::from_slice(y), jit.y_mut());
                         jit.execute().unwrap();
                         assert_eq!(jit.sum_to_vec::<f32>().unwrap(), vec![x[0] + y[0]; 3]);
                         assert_eq!(jit.diff_to_vec::<f32>().unwrap(), vec![x[0] - y[0]; 3]);
@@ -566,13 +570,12 @@ fn feed_and_run(plan: &mut impl JitPlan, x: &[f32], y: &[f32]) {
 fn every_wrapper_is_a_jit_plan_over_its_inputs_by_name() {
     assert_eq!(AddJit::INPUTS, ["x", "y"]);
 
-    let mut jit = AddJit::new(AddModel);
-    jit.prepare(InputSpec::f32(&[3]), InputSpec::f32(&[3])).unwrap();
+    let mut jit = AddJit::prepare(AddModel, InputSpec::f32(&[3]), InputSpec::f32(&[3])).unwrap();
     feed_and_run(&mut jit, &[1.0, 2.0, 3.0], &[10.0, 20.0, 30.0]);
-    assert_eq!(read(jit.output().unwrap(), 3), vec![11.0, 22.0, 33.0]);
+    assert_eq!(read(jit.output(), 3), vec![11.0, 22.0, 33.0]);
 
     // The buffer behind a name is the one the accessor hands out.
-    assert_eq!(jit.input_mut("x").unwrap().id(), jit.x_mut().unwrap().id());
+    assert_eq!(jit.input_mut("x").unwrap().id(), jit.x_mut().id());
     // A name the wrapper does not declare is refused, by name.
     let err = jit.input_host_write::<f32>("z").unwrap_err();
     assert!(matches!(err, JitError::InputBufferNotFound { ref name } if name == "z"), "{err:?}");
@@ -580,20 +583,37 @@ fn every_wrapper_is_a_jit_plan_over_its_inputs_by_name() {
     assert!(matches!(err, JitError::InputBufferNotFound { ref name } if name == "z"), "{err:?}");
 
     let dynamic_name = String::from("x");
-    assert_eq!(jit.input_mut(&dynamic_name).unwrap().id(), jit.x_mut().unwrap().id());
+    assert_eq!(jit.input_mut(&dynamic_name).unwrap().id(), jit.x_mut().id());
     let object: &mut dyn JitPlan = &mut jit;
     object.execute().unwrap();
 }
 
 #[test]
-fn changing_a_variable_bound_invalidates_the_prepared_plan() {
-    let mut jit = BatchJit::new(BatchModel).with_b_bound(4);
-    jit.prepare(InputSpec::f32(&[4, 2]), InputSpec::f32(&[2])).unwrap();
-    jit.execute_bound(1).unwrap();
+fn builder_rejects_inverted_variable_bounds() {
+    let err = BatchJit::builder(BatchModel)
+        .with_b_min_bound(NonZeroUsize::new(4).unwrap())
+        .with_b_bound(NonZeroUsize::new(2).unwrap())
+        .prepare(InputSpec::f32(&[4, 2]), InputSpec::f32(&[2]))
+        .err()
+        .expect("inverted bounds must fail");
+    assert!(matches!(err, JitError::InvalidVarBounds { name: Some("b"), min: 4, max: 2 }), "{err:?}");
+}
 
-    let mut jit = jit.with_b_bound(3);
-    assert!(matches!(jit.execute(), Err(JitError::NotPrepared)));
+#[test]
+fn builder_bound_chaining_is_order_independent() {
+    let mut jit = BatchJit::builder(BatchModel)
+        .with_b_min_bound(NonZeroUsize::new(2).unwrap())
+        .with_b_bound(NonZeroUsize::new(4).unwrap())
+        .prepare(InputSpec::f32(&[4, 2]), InputSpec::f32(&[2]))
+        .unwrap();
+    jit.execute_bound(2).unwrap();
+    assert_eq!(jit.scaled_shape().unwrap(), vec![2, 2]);
 
-    jit.prepare(InputSpec::f32(&[3, 2]), InputSpec::f32(&[2])).unwrap();
-    jit.execute_bound(1).unwrap();
+    let bounds = VarBounds::try_new(2, 4).unwrap();
+    let mut jit = BatchJit::builder(BatchModel)
+        .with_b_bounds(bounds)
+        .prepare(InputSpec::f32(&[4, 2]), InputSpec::f32(&[2]))
+        .unwrap();
+    jit.execute_bound(3).unwrap();
+    assert_eq!(jit.scaled_shape().unwrap(), vec![3, 2]);
 }

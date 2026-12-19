@@ -298,8 +298,8 @@ pub struct FireRedVadInference {
 impl FireRedVadInference {
     pub fn new(model: FireRedVad) -> crate::jit::Result<Self> {
         use crate::jit::InputSpec;
-        let mut jit = FireRedVadJit::new(model);
-        jit.prepare_with_config(
+        let jit = FireRedVadJit::prepare_with_config(
+            model,
             InputSpec::f32(&[BATCH, CHUNK_T, N_MELS]).device_local(),
             InputSpec::f32(&[BATCH, CHUNK_T, 1]),
             &svod_tensor::PrepareConfig::device_local(),
@@ -331,7 +331,7 @@ impl FireRedVadInference {
                 row[dst_lo * N_MELS..(dst_lo + src_hi - src_lo) * N_MELS]
                     .copy_from_slice(&feat[src_lo * N_MELS..src_hi * N_MELS]);
             }
-            Ok(jit.feat_mut()?.copyin_at(0, bytemuck::cast_slice(rows))?)
+            Ok(jit.feat_mut().copyin_at(0, bytemuck::cast_slice(rows))?)
         })
     }
 
@@ -351,7 +351,7 @@ impl FireRedVadInference {
         Self::run(&mut self.jit, n_frames, |jit, done, b| {
             let firsts: Vec<isize> = (0..b).map(|i| Self::span(done + i, n_frames).0).collect();
             let windows = fbank.forward_windows(waveform, &firsts)?;
-            Ok(jit.feat_mut()?.copy_region_from(0, windows, 0, b * CHUNK_T * N_MELS * size_of::<f32>())?)
+            Ok(jit.feat_mut().copy_region_from(0, windows, 0, b * CHUNK_T * N_MELS * size_of::<f32>())?)
         })
     }
 
@@ -387,7 +387,7 @@ impl FireRedVadInference {
                 }
             }
             jit.execute()?;
-            jit.output()?.copyout_prefix(bytemuck::cast_slice_mut(&mut out[..b * CHUNK_T]))?;
+            jit.output().copyout_prefix(bytemuck::cast_slice_mut(&mut out[..b * CHUNK_T]))?;
             for i in 0..b {
                 let core_lo = (done + i) * CORE;
                 let core_len = CORE.min(n_frames - core_lo);

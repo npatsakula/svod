@@ -280,17 +280,17 @@ fn bf16_drift_tracks_pytorch_bf16(length: usize) {
         out.as_vec::<f32>().expect("read")
     };
     let jit = |pinned: bool| -> Vec<f32> {
-        let mut jit = ModernBertJit::new(model.clone()).with_l_fixed(l);
+        let mut builder = ModernBertJit::builder(model.clone()).with_l_fixed(std::num::NonZeroUsize::new(l).unwrap());
         if pinned {
-            jit = jit.with_b_fixed(b);
+            builder = builder.with_b_fixed(std::num::NonZeroUsize::new(b).unwrap());
         }
-        jit.prepare(InputSpec::i64(&[b, l]), InputSpec::i64(&[b, l])).expect("prepare");
-        jit.input_ids_mut().unwrap().copyin(bytemuck::cast_slice(&ids)).unwrap();
-        jit.attention_mask_mut().unwrap().copyin(bytemuck::cast_slice(&mask)).unwrap();
+        let mut jit = builder.prepare(InputSpec::i64(&[b, l]), InputSpec::i64(&[b, l])).expect("prepare");
+        jit.input_ids_mut().copyin(bytemuck::cast_slice(&ids)).unwrap();
+        jit.attention_mask_mut().copyin(bytemuck::cast_slice(&mask)).unwrap();
         jit.execute_bound(b as i64, l as i64).expect("execute");
         // bf16 is the top half of an f32.
         let mut raw = vec![0u8; want.len() * 2];
-        jit.hidden().expect("hidden").copyout_prefix(&mut raw).expect("read");
+        jit.hidden().copyout_prefix(&mut raw).expect("read");
         raw.as_chunks::<2>().0.iter().map(|&h| f32::from_bits(u32::from(u16::from_le_bytes(h)) << 16)).collect()
     };
 

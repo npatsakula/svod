@@ -40,5 +40,5 @@ pub mod pickle;
 mod tstp;
 
 pub use error::{Error, Result};
-pub use jit::WeSpeakerResNet34Jit;
+pub use jit::{WeSpeakerResNet34Jit, WeSpeakerResNet34JitBuilder};
 pub use model::{EMBED_DIM, M_CHANNELS, NUM_BLOCKS, NUM_MEL_BINS, WeSpeakerConfig, WeSpeakerResNet34};
