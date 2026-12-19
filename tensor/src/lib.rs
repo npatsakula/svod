@@ -448,7 +448,7 @@ impl Tensor {
         let Some(n) = dim.as_const() else {
             let Some(max_n) = dim.vmax() else {
                 return Err(ErrorKind::SymbolicShapeUnsupported {
-                    operation: "cumsum/cumprod over a symbolic axis".to_string(),
+                    operation: "cumulative op over a symbolic axis".to_string(),
                 }
                 .into());
             };

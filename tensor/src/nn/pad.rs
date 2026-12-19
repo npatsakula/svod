@@ -172,39 +172,38 @@ impl Tensor {
         padded.try_add(&fill_term)
     }
 
-    pub(crate) fn pad_const_sint(&self, padding: &[(SInt, SInt)], value: ConstValue) -> Result<Tensor> {
-        use snafu::ResultExt;
-        let pad = |t: &Tensor| t.uop().try_pad(padding).map(Tensor::new).context(crate::UOpSnafu);
+    fn pad_const_with(&self, value: ConstValue, pad: impl Fn(&Tensor) -> Result<Tensor>) -> Result<Tensor> {
         let dtype = self.uop().dtype();
-        let sdtype = dtype.scalar().expect("pad_const_sint requires scalar dtype");
+        let sdtype = dtype.scalar().expect("pad_const requires scalar dtype");
         if value == ConstValue::zero(sdtype) {
-            return Ok(pad(self)?);
+            return pad(self);
         }
         let zero = Tensor::new(UOp::const_(dtype.clone(), ConstValue::zero(sdtype)));
         let ones = Tensor::new(UOp::const_(dtype.clone(), ConstValue::one(sdtype))).broadcast_to(&self.shape()?)?;
         let in_bounds = pad(&ones)?.try_ne(&zero)?;
         let fill = Tensor::new(UOp::const_(dtype, value));
-        pad(self)?.where_(&in_bounds, &fill)
+        if sdtype.is_float() {
+            // ADD-based avoids fragile nested WHERE conditions that can evaluate to -inf.
+            let fill_term = zero.where_(&in_bounds, &fill)?;
+            pad(self)?.try_add(&fill_term)
+        } else {
+            pad(self)?.where_(&in_bounds, &fill)
+        }
+    }
+
+    pub(crate) fn pad_const_sint(&self, padding: &[(SInt, SInt)], value: ConstValue) -> Result<Tensor> {
+        use snafu::ResultExt;
+        self.pad_const_with(value, |t| Ok(t.uop().try_pad(padding).map(Tensor::new).context(crate::UOpSnafu)?))
     }
 
     /// Pad with a typed constant fill.
     ///
     /// [`try_pad_value`](Self::try_pad_value) routes its fill through `f64`,
     /// which cannot represent the extremes of `u64`/`i64` and has no meaning for
-    /// `bool`. Float callers should keep using `try_pad_value`: its additive form
-    /// avoids nesting a WHERE over `try_pad`'s own mask, which is fragile with
-    /// infinite fills.
+    /// `bool`. Float fills use the additive form (`pad(x) + where(in_bounds, 0, fill)`)
+    /// to avoid nesting a WHERE over `try_pad`'s own mask.
     pub(crate) fn pad_const(&self, padding: &[(isize, isize)], value: ConstValue) -> Result<Tensor> {
-        let dtype = self.uop().dtype();
-        let sdtype = dtype.scalar().expect("pad_const requires scalar dtype");
-        if value == ConstValue::zero(sdtype) {
-            return self.try_pad(padding);
-        }
-        let zero = Tensor::new(UOp::const_(dtype.clone(), ConstValue::zero(sdtype)));
-        let ones = Tensor::new(UOp::const_(dtype.clone(), ConstValue::one(sdtype))).broadcast_to(&self.shape()?)?;
-        let in_bounds = ones.try_pad(padding)?.try_ne(&zero)?;
-        let fill = Tensor::new(UOp::const_(dtype, value));
-        self.try_pad(padding)?.where_(&in_bounds, &fill)
+        self.pad_const_with(value, |t| t.try_pad(padding))
     }
 
     /// Pad with configurable mode and fill value.

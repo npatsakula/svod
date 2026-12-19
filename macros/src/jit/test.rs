@@ -206,7 +206,9 @@ fn declared_outputs_carry_live_shapes_views_and_reads() {
     assert!(out.contains("pubfny_to_vec<T:::svod_tensor::jit::rt::HasDType+Default+Clone>(&self,)"));
     // Shapes resolve against the last bound values, which every execute path
     // that takes bindings records.
-    assert!(out.contains("self.__jit_out_shapes[0usize].resolve(&self.__jit_var_values)"));
+    assert!(out.contains(
+        "letlayout=self.__jit_out_shapes[0usize].layout(&self.__jit_var_values)?;Ok(layout.live().to_vec())"
+    ));
     assert!(out.contains("constNAMES:[&str;1usize]=[stringify!(b),];"));
 }
 

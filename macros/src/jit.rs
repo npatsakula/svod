@@ -850,7 +850,8 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
                 }
 
                 fn #shape_fn(&self, #params) -> #jit_path::Result<Vec<usize>> {
-                    Ok(self.__jit_out_shapes[#pos].resolve(&self.__jit_var_values))
+                    let layout = self.__jit_out_shapes[#pos].layout(&self.__jit_var_values)?;
+                    Ok(layout.live().to_vec())
                 }
 
                 fn #view_fn<T: #rt::HasDType>(&self, #params) -> #jit_path::Result<#rt::ArrayViewD<'_, T>> {

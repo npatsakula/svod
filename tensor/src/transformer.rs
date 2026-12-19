@@ -153,7 +153,7 @@ impl Tensor {
 
     /// [`Self::rope_table`] for a concrete or bounded-symbolic `seq_len`: builds
     /// the tables at `vmax` and shrinks the sequence axis to `seq_len` when
-    /// symbolic.
+    /// symbolic. Rejects `seq_len` with `vmax == 0`.
     #[track_caller]
     pub fn rope_table_dynamic(theta: f64, seq_len: &SInt, head_dim: usize, dtype: DType) -> Result<(Tensor, Tensor)> {
         origin_call!("rope_table_dynamic");

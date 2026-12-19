@@ -58,14 +58,29 @@ fn output_shape_resolves_symbolic_dims_against_the_live_bindings() {
     assert_eq!(shape.dims(), &[Dim::Var { index: 0, max: 4 }, Dim::Const(3)]);
     assert_eq!(shape.capacity_shape(), vec![4, 3]);
     assert_eq!(shape.dtype(), Some(&DType::Float32));
-    assert_eq!(shape.resolve(&[4]), vec![4, 3]);
-    assert_eq!(shape.resolve(&[2]), vec![2, 3]);
-    assert_eq!(shape.numel(&[2]), 6);
+    assert_eq!(shape.resolve(&[4]).unwrap(), vec![4, 3]);
+    assert_eq!(shape.resolve(&[2]).unwrap(), vec![2, 3]);
+    assert_eq!(shape.numel(&[2]).unwrap(), 6);
 
     // A shape with no symbolic dim ignores the bindings entirely.
     let constant = OutputShape::capture(&t, &[&b]).unwrap();
     assert_eq!(constant.dims(), &[Dim::Const(4), Dim::Const(3)]);
-    assert_eq!(constant.resolve(&[1]), vec![4, 3]);
+    assert_eq!(constant.resolve(&[1]).unwrap(), vec![4, 3]);
+
+    // Missing or negative bindings fail instead of clamping to zero.
+    assert!(matches!(shape.resolve(&[]), Err(JitError::MissingVarBinding { index: 0 })));
+    assert!(matches!(shape.resolve(&[-1]), Err(JitError::InvalidDimValue { value: -1 })));
+}
+
+#[test]
+fn shrink_axis_rejects_out_of_range_axis() {
+    let (t, b) = batched(true);
+    let err = shrink_axis(&t, 2, &b).expect_err("axis past rank");
+    assert!(matches!(err, JitError::AxisOutOfRange { axis: 2, rank: 2 }), "{err}");
+
+    let scalar = Tensor::from_slice([1.0f32]).try_reshape([] as [usize; 0]).unwrap();
+    assert!(shrink_axis(&scalar, 0, &b).is_err());
+    assert!(shrink_batch(&scalar, &b).is_ok());
 }
 
 #[test]
@@ -165,7 +180,7 @@ fn strided_views_and_to_vec_compact_capacity_strided_non_leading_dims() {
 
     // Out-of-capacity live extent is rejected.
     let err = shape.layout(&[2, 9]).expect_err("exceeds capacity");
-    assert!(matches!(err, JitError::ViewOutOfBounds { requested: 18, available: 32 }), "{err}");
+    assert!(matches!(err, JitError::AxisOutOfBounds { axis: 1, live: 9, capacity: 8 }), "{err}");
 }
 
 #[test]
@@ -197,7 +212,7 @@ fn output_shape_resolves_compound_sub_expr_and_reads_strided() {
     assert!(matches!(shape.dims()[1], Dim::Expr { max, .. } if max == cap_l), "got {:?}", shape.dims()[1]);
     assert_eq!(shape.dims()[2], Dim::Const(d));
     assert_eq!(shape.capacity_shape(), vec![b_max, cap_l, d]);
-    assert_eq!(shape.resolve(&[2, 3]), vec![2, 2, d]);
+    assert_eq!(shape.resolve(&[2, 3]).unwrap(), vec![2, 2, d]);
 
     let layout = shape.layout(&[2, 3]).unwrap();
     assert!(!layout.is_contiguous_prefix());
@@ -228,7 +243,7 @@ fn output_shape_resolves_compound_mul_expr_and_reads_prefix() {
     assert!(matches!(shape.dims()[0], Dim::Expr { max, .. } if max == b_max * s_max), "got {:?}", shape.dims()[0]);
     assert_eq!(shape.dims()[1], Dim::Const(d));
     assert_eq!(shape.capacity_shape(), vec![b_max * s_max, d]);
-    assert_eq!(shape.resolve(&[2, 3]), vec![6, d]);
+    assert_eq!(shape.resolve(&[2, 3]).unwrap(), vec![6, d]);
 
     let layout = shape.layout(&[2, 3]).unwrap();
     assert!(layout.is_contiguous_prefix());

@@ -116,10 +116,37 @@ pub enum JitError {
     #[snafu(display("JIT buffer dtype mismatch: view asked for {expected:?}, buffer holds {actual:?}"))]
     DtypeMismatch { expected: DType, actual: DType },
 
-    /// A live output shape needs more elements than its buffer holds — the
-    /// bound variable values exceed what the plan was compiled for.
+    /// A live output view needs more elements than its backing buffer holds.
     #[snafu(display("JIT output view of {requested} elements exceeds the {available}-element buffer"))]
     ViewOutOfBounds { requested: usize, available: usize },
+
+    /// A layout's live and capacity shapes have different ranks.
+    #[snafu(display("JIT output layout rank mismatch: live has rank {live_rank}, capacity has rank {capacity_rank}"))]
+    RankMismatch { live_rank: usize, capacity_rank: usize },
+
+    /// A live extent on one axis exceeds its allocated capacity extent.
+    #[snafu(display("JIT output layout axis {axis} out of bounds: live {live} exceeds capacity {capacity}"))]
+    AxisOutOfBounds { axis: usize, live: usize, capacity: usize },
+
+    /// A layout's capacity shape overflows `usize`.
+    #[snafu(display("JIT output layout capacity overflows usize: {shape:?}"))]
+    LayoutOverflow { shape: Vec<usize> },
+
+    /// A symbolic output dimension referenced a variable index not present in the binding slice.
+    #[snafu(display("JIT output dimension missing binding for variable index {index}"))]
+    MissingVarBinding { index: usize },
+
+    /// A symbolic output dimension evaluated to a value that does not fit in `usize`.
+    #[snafu(display("JIT output dimension evaluated to invalid extent {value}"))]
+    InvalidDimValue { value: i64 },
+
+    /// A symbolic output dimension failed to evaluate (for example, division by zero or overflow).
+    #[snafu(display("JIT output dimension expression failed to evaluate"))]
+    DimEvalFailed,
+
+    /// `shrink_axis` was given an axis at or past the tensor's rank.
+    #[snafu(display("shrink_axis out of range: axis {axis} for rank {rank}"))]
+    AxisOutOfRange { axis: usize, rank: usize },
 
     /// An output shape carried a `-1` (inferred) dimension, which has no live
     /// value to substitute.
@@ -169,8 +196,10 @@ pub enum Dim {
     Expr { expr: Arc<UOp>, vars: Vec<(Arc<UOp>, usize)>, max: usize },
 }
 
-/// Validated live and capacity shapes of a JIT output buffer: every axis holds
-/// `live[i] <= capacity[i]`.
+/// Validated live and capacity shapes of a JIT output buffer: `live` and
+/// `capacity` share the same rank, every axis holds `live[i] <= capacity[i]`,
+/// and the product of `capacity` fits in `usize` (guaranteeing `live_numel`,
+/// `capacity_numel`, and `capacity_strides` cannot overflow).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutputLayout {
     live: Vec<usize>,
@@ -179,19 +208,30 @@ pub struct OutputLayout {
 
 impl OutputLayout {
     /// Build a contiguous layout where live and capacity shapes are identical.
+    ///
+    /// Panics if the shape's element count overflows `usize`.
     pub fn contiguous(shape: &[usize]) -> Self {
-        Self { live: shape.to_vec(), capacity: shape.to_vec() }
+        Self::try_contiguous(shape).expect("OutputLayout::contiguous shape overflows usize")
     }
 
-    /// Build a layout after verifying every live extent fits inside its
-    /// capacity extent.
+    /// Fallible version of [`Self::contiguous`], checking for `usize` overflow.
+    pub fn try_contiguous(shape: &[usize]) -> Result<Self> {
+        let shape_vec = shape.to_vec();
+        Self::try_new(shape_vec.clone(), shape_vec)
+    }
+
+    /// Build a layout after verifying equal rank, per-axis `live[i] <= capacity[i]`,
+    /// and non-overflowing capacity product.
     pub fn try_new(live: Vec<usize>, capacity: Vec<usize>) -> Result<Self> {
-        debug_assert_eq!(live.len(), capacity.len());
-        if live.iter().zip(&capacity).any(|(l, c)| l > c) {
-            return Err(JitError::ViewOutOfBounds {
-                requested: live.iter().product(),
-                available: capacity.iter().product(),
-            });
+        snafu::ensure!(
+            live.len() == capacity.len(),
+            RankMismatchSnafu { live_rank: live.len(), capacity_rank: capacity.len() }
+        );
+        for (axis, (&l, &c)) in live.iter().zip(&capacity).enumerate() {
+            snafu::ensure!(l <= c, AxisOutOfBoundsSnafu { axis, live: l, capacity: c });
+        }
+        if capacity.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d)).is_none() {
+            return Err(JitError::LayoutOverflow { shape: capacity });
         }
         Ok(Self { live, capacity })
     }
@@ -387,18 +427,22 @@ impl OutputShape {
     }
 
     /// The live shape for the given positional variable values.
-    pub fn resolve(&self, values: &[i64]) -> Vec<usize> {
+    pub fn resolve(&self, values: &[i64]) -> Result<Vec<usize>> {
         self.dims
             .iter()
             .map(|d| match d {
-                Dim::Const(v) => *v,
-                Dim::Var { index, .. } => values.get(*index).copied().unwrap_or(0).max(0) as usize,
-                Dim::Expr { expr, vars, max } => {
+                Dim::Const(v) => Ok(*v),
+                Dim::Var { index, .. } => {
+                    let v = values.get(*index).copied().ok_or(JitError::MissingVarBinding { index: *index })?;
+                    usize::try_from(v).map_err(|_| JitError::InvalidDimValue { value: v })
+                }
+                Dim::Expr { expr, vars, .. } => {
                     let lookup = |uop: &Arc<UOp>| -> Option<i64> {
                         let (_, idx) = vars.iter().find(|(v, _)| v == uop)?;
                         values.get(*idx).copied()
                     };
-                    eval_dim_uop(expr, &lookup).map_or(*max, |v| v.max(0) as usize)
+                    let v = eval_dim_uop(expr, &lookup).ok_or(JitError::DimEvalFailed)?;
+                    usize::try_from(v).map_err(|_| JitError::InvalidDimValue { value: v })
                 }
             })
             .collect()
@@ -419,12 +463,17 @@ impl OutputShape {
     /// Resolve both live and capacity extents against `values`, checking that
     /// every live extent fits within its allocated capacity.
     pub fn layout(&self, values: &[i64]) -> Result<OutputLayout> {
-        OutputLayout::try_new(self.resolve(values), self.capacity_shape())
+        OutputLayout::try_new(self.resolve(values)?, self.capacity_shape())
     }
 
     /// Element count of the live shape.
-    pub fn numel(&self, values: &[i64]) -> usize {
-        self.resolve(values).iter().product()
+    pub fn numel(&self, values: &[i64]) -> Result<usize> {
+        Ok(self.layout(values)?.live_numel())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_dims(dims: Vec<Dim>) -> Self {
+        Self { dims, dtype: None }
     }
 
     pub fn dims(&self) -> &[Dim] {
@@ -440,10 +489,9 @@ impl OutputShape {
 /// buffer allocated at `var`'s upper bound.
 pub fn shrink_axis(tensor: &Tensor, axis: usize, var: &BoundVariable) -> Result<Tensor> {
     let rank = tensor.shape()?.len();
+    snafu::ensure!(axis < rank, AxisOutOfRangeSnafu { axis, rank });
     let mut ranges: Vec<Option<(SInt, SInt)>> = vec![None; rank];
-    if axis < rank {
-        ranges[axis] = Some((SInt::Const(0), var.as_sint()));
-    }
+    ranges[axis] = Some((SInt::Const(0), var.as_sint()));
     Ok(tensor.try_shrink(ranges)?)
 }
 
@@ -466,7 +514,7 @@ fn check_dtype<T: HasDType>(buffer: &rt::Buffer) -> Result<()> {
 /// Typed read-only view over a buffer's live contiguous prefix, reshaped to
 /// `shape`.
 pub fn view<'a, T: HasDType>(buffer: &'a rt::Buffer, shape: &[usize]) -> Result<rt::ArrayViewD<'a, T>> {
-    view_layout(buffer, &OutputLayout::contiguous(shape))
+    view_layout(buffer, &OutputLayout::try_contiguous(shape)?)
 }
 
 /// Typed read-only view over a capacity-strided output buffer, sliced to the
@@ -480,6 +528,11 @@ pub fn view_layout<'a, T: HasDType>(buffer: &'a rt::Buffer, layout: &OutputLayou
     let flat = full.to_slice().expect("buffer views are contiguous");
     let needed = layout.needed_capacity_elems();
     snafu::ensure!(needed <= flat.len(), ViewOutOfBoundsSnafu { requested: needed, available: flat.len() });
+    if layout.live_numel() == 0 {
+        return Ok(
+            rt::ArrayViewD::from_shape(ndarray::IxDyn(layout.live()), &[]).expect("empty live layout fits empty slice")
+        );
+    }
     let strides = layout.capacity_strides();
     let slice = &flat[..needed];
     Ok(rt::ArrayViewD::from_shape(ndarray::IxDyn(layout.live()).strides(ndarray::IxDyn(&strides)), slice)
@@ -496,7 +549,7 @@ pub fn host_write<T: HasDType + Copy>(buffer: &mut rt::Buffer) -> Result<rt::Hos
 /// Read a buffer's first `numel` elements to the host. Works for device-local
 /// buffers (staged over the copy engine) where [`view`] cannot.
 pub fn to_vec<T: HasDType + Default + Clone>(buffer: &rt::Buffer, numel: usize) -> Result<Vec<T>> {
-    to_vec_layout(buffer, &OutputLayout::contiguous(&[numel]))
+    to_vec_layout(buffer, &OutputLayout::try_contiguous(&[numel])?)
 }
 
 /// Read a capacity-strided output buffer's live elements to the host as a
@@ -559,9 +612,6 @@ pub fn to_vec_layout<T: HasDType + Default + Clone>(buffer: &rt::Buffer, layout:
             if axis == 0 {
                 return Ok(out);
             }
-        }
-        if outer_dims.is_empty() {
-            return Ok(out);
         }
     }
 }

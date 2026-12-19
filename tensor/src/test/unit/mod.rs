@@ -37,6 +37,7 @@ pub mod variable;
 
 mod attention_helpers;
 mod jit;
+mod jit_props;
 mod layers;
 mod linear_program;
 mod module;
