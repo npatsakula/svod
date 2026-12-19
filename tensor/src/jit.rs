@@ -73,7 +73,7 @@ pub enum JitError {
     NotPrepared,
 
     #[snafu(display("input buffer not found: {name}"))]
-    InputBufferNotFound { name: &'static str },
+    InputBufferNotFound { name: String },
 
     #[snafu(display("duplicate JIT input buffer: {name} aliases {duplicate_of} with {buffer_id:?}"))]
     DuplicateInputBuffer { name: &'static str, duplicate_of: &'static str, buffer_id: svod_device::BufferId },
@@ -136,14 +136,13 @@ pub type Result<T> = std::result::Result<T, JitError>;
 /// drives any model's plan, in this workspace or out of it. Inputs declared
 /// as arrays are indexed rather than named, and stay off it.
 pub trait JitPlan {
-    /// The declared inputs' names, in declaration order.
-    const INPUTS: &'static [&'static str];
-
     /// The declared input `name`'s buffer: the next batch goes into it.
-    fn input_mut(&mut self, name: &'static str) -> Result<&mut rt::Buffer>;
+    fn input_mut(&mut self, name: &str) -> Result<&mut rt::Buffer>;
 
     /// A typed host view over the declared input `name`.
-    fn input_host_write<T: rt::HasDType + Copy>(&mut self, name: &'static str) -> Result<rt::HostWrite<'_, T>>;
+    fn input_host_write<T: rt::HasDType + Copy>(&mut self, name: &str) -> Result<rt::HostWrite<'_, T>>
+    where
+        Self: Sized;
 
     /// The plan, once.
     fn execute(&mut self) -> Result<()>;

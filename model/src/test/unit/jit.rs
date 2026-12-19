@@ -575,7 +575,25 @@ fn every_wrapper_is_a_jit_plan_over_its_inputs_by_name() {
     assert_eq!(jit.input_mut("x").unwrap().id(), jit.x_mut().unwrap().id());
     // A name the wrapper does not declare is refused, by name.
     let err = jit.input_host_write::<f32>("z").unwrap_err();
-    assert!(matches!(err, JitError::InputBufferNotFound { name: "z" }), "{err:?}");
+    assert!(matches!(err, JitError::InputBufferNotFound { ref name } if name == "z"), "{err:?}");
     let err = jit.input_mut("z").unwrap_err();
-    assert!(matches!(err, JitError::InputBufferNotFound { name: "z" }), "{err:?}");
+    assert!(matches!(err, JitError::InputBufferNotFound { ref name } if name == "z"), "{err:?}");
+
+    let dynamic_name = String::from("x");
+    assert_eq!(jit.input_mut(&dynamic_name).unwrap().id(), jit.x_mut().unwrap().id());
+    let object: &mut dyn JitPlan = &mut jit;
+    object.execute().unwrap();
+}
+
+#[test]
+fn changing_a_variable_bound_invalidates_the_prepared_plan() {
+    let mut jit = BatchJit::new(BatchModel).with_b_bound(4);
+    jit.prepare(InputSpec::f32(&[4, 2]), InputSpec::f32(&[2])).unwrap();
+    jit.execute_bound(1).unwrap();
+
+    let mut jit = jit.with_b_bound(3);
+    assert!(matches!(jit.execute(), Err(JitError::NotPrepared)));
+
+    jit.prepare(InputSpec::f32(&[3, 2]), InputSpec::f32(&[2])).unwrap();
+    jit.execute_bound(1).unwrap();
 }
