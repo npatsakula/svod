@@ -75,7 +75,7 @@ pub fn heads(qkv: &Tensor, opts: Qkv) -> Result<(Tensor, Tensor, Tensor)> {
     let (b, t) = (ext.dims[0], ext.dims[1]);
     let var = xs.first().cloned().filter(|d| !d.is_const());
     let batch = batch_of(&var, b);
-    let live_t = shape::live_var(&xs[1]);
+    let live_t = shape::live_dim(&xs[1]);
     let per_batch = rope.is_some_and(|(cos, _)| cos.shape().is_ok_and(|s| s[0] != SInt::Const(1)));
     let rope_spec = rope.map(|_| Rope { per_batch });
     let spec = HeadsSpec {

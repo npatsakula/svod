@@ -1323,7 +1323,7 @@ fn by_token_rope_plans_per_batch_with_symbolic_dims() {
         .unwrap();
     let ext_bl = extent(&x_bl.shape().unwrap()).unwrap();
     let (batches, m, _, live_ax) = shape::row_partition(&ext_bl).unwrap();
-    assert_eq!((batches, m, live_ax), (4, 32, Some(1)));
+    assert_eq!((batches, m, live_ax), (4, 32, Some((1, 1))));
     let r = rope_for_linear(Some(rotary(&cos_bl, &sin_bl)), BF16, &ext_bl, batches, m, live_ax.is_some()).unwrap();
     assert!(r.per_batch);
     assert_eq!(r.seq, 32);
@@ -1339,7 +1339,7 @@ fn by_token_rope_plans_per_batch_with_symbolic_dims() {
         .unwrap();
     let ext_sl = extent(&x_sl.shape().unwrap()).unwrap();
     let (batches, m, _, live_ax) = shape::row_partition(&ext_sl).unwrap();
-    assert_eq!((batches, m, live_ax), (4, 32, Some(1)));
+    assert_eq!((batches, m, live_ax), (4, 32, Some((1, 1))));
     let r = rope_for_linear(Some(rotary(&cos_sl, &sin_sl)), BF16, &ext_sl, batches, m, live_ax.is_some()).unwrap();
     assert!(r.per_batch);
     assert_eq!(r.seq, 32);
@@ -2384,7 +2384,8 @@ fn short_live_spec_calibrates_m_and_batch(m: usize, want_m: usize) {
     use crate::ops::linear::short_live_spec;
 
     let live = Var { name: "t".into(), min: 1, max: m as i64 };
-    let static_spec = GemmSpec { batch: Batch::Static(2), live_m: Some(live.clone()), ..gemm_spec(m, 1024, 1024) };
+    let static_spec =
+        GemmSpec { batch: Batch::Static(2), live_m: Some(live.clone().into()), ..gemm_spec(m, 1024, 1024) };
     let short = short_live_spec(&static_spec).expect("short spec for m > 64");
     assert_eq!(short.m, want_m);
     assert_eq!(short.batch, Batch::Static(2));
@@ -2394,7 +2395,7 @@ fn short_live_spec_calibrates_m_and_batch(m: usize, want_m: usize) {
     let rope = Rope { heads: 8, head_dim: 64, seq: m, per_batch: false, norm: None };
     let var_spec = GemmSpec {
         batch: Batch::Var(var_b),
-        live_m: Some(live),
+        live_m: Some(live.into()),
         epilogue: Epilogue { rope: Some(rope), ..Epilogue::DEFAULT },
         ..gemm_spec(m, 1024, 1024)
     };
@@ -2415,7 +2416,7 @@ fn short_live_spec_is_none_for_small_m(m: usize) {
     use crate::ops::linear::short_live_spec;
 
     let live = Var { name: "t".into(), min: 1, max: m as i64 };
-    let spec = GemmSpec { live_m: Some(live), ..gemm_spec(m, 1024, 1024) };
+    let spec = GemmSpec { live_m: Some(live.into()), ..gemm_spec(m, 1024, 1024) };
     assert!(short_live_spec(&spec).is_none());
 }
 
@@ -2433,7 +2434,7 @@ fn live_ranked_intersects_full_and_short_admission() {
     let live = Var { name: "t".into(), min: 1, max: 512 };
     let rope = Rope { heads: 8, head_dim: 64, seq: 512, per_batch: false, norm: None };
     let spec = GemmSpec {
-        live_m: Some(live),
+        live_m: Some(live.into()),
         epilogue: Epilogue { rope: Some(rope), ..Epilogue::DEFAULT },
         ..gemm_spec(512, 1024, 1024)
     };
@@ -2508,4 +2509,135 @@ fn static_gemm_salt_and_rope_debug_are_unchanged() {
     assert!(rope_dbg.contains("heads: 8"));
     assert!(rope_dbg.contains("head_dim: 64"));
     assert!(rope_dbg.contains("seq: 512"));
+}
+
+#[test]
+fn bound_live_dim_and_extent_extract_scaled_symbolic_dims() {
+    use std::num::NonZeroUsize;
+
+    use svod_ir::UOp;
+
+    use crate::ir::Var;
+    use crate::kernels::LiveDim;
+
+    let t_q = SInt::from(UOp::define_var("t_q".to_string(), 1, 200));
+    let d2 = 2usize * &t_q;
+    let d4 = 4usize * &t_q;
+    let d8_nested = 2usize * &d4;
+
+    let want_var = Var { name: "t_q".into(), min: 1, max: 200 };
+    assert_eq!(shape::bound_live_dim(&d2), Some(LiveDim::scaled(want_var.clone(), NonZeroUsize::new(2).unwrap())));
+    assert_eq!(shape::bound_live_dim(&d4), Some(LiveDim::scaled(want_var.clone(), NonZeroUsize::new(4).unwrap())));
+    assert_eq!(
+        shape::bound_live_dim(&d8_nested),
+        Some(LiveDim::scaled(want_var.clone(), NonZeroUsize::new(8).unwrap()))
+    );
+
+    let ext = extent(&[SInt::Const(2), d4, SInt::Const(31), SInt::Const(16)]).expect("scaled 4-D extent");
+    assert_eq!(ext.dims, vec![2, 800, 31, 16]);
+    assert_eq!(ext.vars, vec![false, true, false, false]);
+
+    // Unit-scale Debug delegates directly to Var::Debug for tune-store key stability.
+    assert_eq!(format!("{:?}", LiveDim::unit(want_var.clone())), format!("{want_var:?}"));
+    assert_eq!(
+        format!("{:?}", LiveDim::scaled(want_var.clone(), NonZeroUsize::new(4).unwrap())),
+        format!("{want_var:?}*4")
+    );
+}
+
+#[test]
+fn row_partition_supports_4d_scaled_seq_and_rejects_invalid_layouts() {
+    use crate::ops::shape::Fallback;
+
+    let ext_static_b = shape::Extent { dims: vec![2, 800, 31, 16], vars: vec![false, true, false, false] };
+    assert_eq!(shape::row_partition(&ext_static_b), Ok((2, 800 * 31, 16, Some((1, 31)))));
+
+    let ext_sym_b = shape::Extent { dims: vec![4, 800, 31, 16], vars: vec![true, true, false, false] };
+    assert_eq!(shape::row_partition(&ext_sym_b), Ok((4, 800 * 31, 16, Some((1, 31)))));
+
+    let ext_sym_b_gap = shape::Extent { dims: vec![4, 2, 200, 16], vars: vec![true, false, true, false] };
+    assert_eq!(shape::row_partition(&ext_sym_b_gap), Err(Fallback::Symbolic));
+
+    let ext_two_non_lead = shape::Extent { dims: vec![2, 200, 64, 16], vars: vec![false, true, true, false] };
+    assert_eq!(shape::row_partition(&ext_two_non_lead), Err(Fallback::Symbolic));
+}
+
+#[test]
+fn gemm_norm_attn_lower_with_scaled_live_dims() {
+    use std::num::NonZeroUsize;
+
+    use crate::build::BF16;
+    use crate::ir::{Schedule, Var};
+    use crate::kernels::attention::{AttnMask, AttnSpec, attention};
+    use crate::kernels::gemm::{Store, gemm};
+    use crate::kernels::rows::{Norm, NormCfg, NormSpec, norm};
+    use crate::kernels::{Batch, LiveDim};
+    use crate::lower::{Lowering, standalone};
+
+    let planner = planner(sm86());
+    let lowering = Lowering::new(&planner.device);
+    let t_q = Var { name: "t_q".into(), min: 1, max: 32 };
+    let live2 = LiveDim::scaled(t_q.clone(), NonZeroUsize::new(2).unwrap());
+    let live4 = LiveDim::scaled(t_q, NonZeroUsize::new(4).unwrap());
+
+    // GEMM with scale = 2 (m = 64)
+    let g_spec = GemmSpec { batch: Batch::Static(2), live_m: Some(live2.clone()), ..gemm_spec(64, 128, 128) };
+    let g_cfg = planner
+        .gemm_ranked(2, 64, 128, 128, &g_spec.epilogue)
+        .iter()
+        .copied()
+        .find(|c| !matches!(c.schedule, Schedule::Bulk { .. }) && c.store != Store::Bulk)
+        .expect("non-bulk gemm cfg");
+    let g_adm = g_spec.admitted(&planner, g_cfg).expect("admit scaled gemm");
+    let g_prog = gemm::<BF16>(&g_adm);
+    assert!(standalone(g_prog, &lowering).is_ok());
+
+    // Norm with scale = 4 (rows = 128)
+    let n_spec = NormSpec {
+        norm: Norm::Rms,
+        rows: 128,
+        d: 256,
+        batch: Batch::Static(2),
+        live_rows: Some(live4),
+        eps: 1e-5,
+        residual: false,
+        bias: false,
+        cfg: NormCfg { br: 4 },
+    };
+    let n_prog = norm::<BF16>(&n_spec);
+    assert!(standalone(n_prog, &lowering).is_ok());
+
+    // Attention with scale = 2 (t = 64, tk = 64)
+    let a_spec = AttnSpec {
+        batch: Batch::Static(2),
+        t: 64,
+        tk: 64,
+        live_t: Some(live2.clone()),
+        live_tk: Some(live2),
+        heads: 4,
+        kv_heads: 4,
+        d: 64,
+        mask: AttnMask::default(),
+        cache: None,
+        packed: false,
+        scale: 0.125,
+    };
+    let a_cfg = planner
+        .attention_ranked(8, 64, 64, 64, false, false)
+        .iter()
+        .copied()
+        .find(|c| !matches!(c.schedule, Schedule::Bulk { .. }))
+        .expect("non-bulk attn cfg");
+    let a_adm = a_spec.admitted(&planner, a_cfg).expect("admit scaled attn");
+    let a_prog = attention::<BF16>(&a_adm);
+    assert!(standalone(a_prog, &lowering).is_ok());
+
+    // Tuning programs over `[tk, tk / 2]` when `live_t` and `live_tk` share a
+    // scaled variable (e.g. GigaAM self-attention under `KeyMask::Lens`) must
+    // keep matching variable bounds for both Q and K so lowering never panics.
+    let timed = crate::ops::attention::programs(&a_adm, &[64, 32], &DType::BFloat16, &planner);
+    assert_eq!(timed.len(), 2);
+    for (prog, low) in timed {
+        assert!(standalone(prog, &low).is_ok());
+    }
 }

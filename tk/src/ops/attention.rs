@@ -209,8 +209,8 @@ fn attend(q: &Tensor, k: &Tensor, v: &Tensor, packed: Option<&Tensor>, opts: Att
         shape::attention(planner.as_deref(), &dtypes, q_ext.as_ref(), k_ext.as_ref(), causal, biased)
     };
     let Some(cfgs) = super::kernel(OP, plan) else { return graph(q, k, v, opts).context(GraphSnafu { op: OP }) };
-    let live_t = shape::live_var(&qs[1]);
-    let live_tk = shape::live_var(&ks[1]);
+    let live_t = shape::live_dim(&qs[1]);
+    let live_tk = shape::live_dim(&ks[1]);
     let live_any = live_t.is_some() || live_tk.is_some();
     let cfgs: Vec<FaCfg> = cfgs
         .iter()
@@ -332,10 +332,47 @@ pub fn programs(spec: &Admitted<AttnSpec>, keys: &[usize], dtype: &DType, planne
     let mut programs: Vec<_> = keys
         .iter()
         .map(|&tk| {
-            let s = spec.map(|spec| AttnSpec {
-                tk,
-                live_tk: spec.live_tk.map(|v| Var { min: v.min.min(tk as i64), max: tk as i64, ..v }),
-                ..spec
+            let s = spec.map(|spec| {
+                if tk == spec.tk {
+                    return spec;
+                }
+                let share_var = match (&spec.live_t, &spec.live_tk) {
+                    (Some(qt), Some(kt)) => qt.var.name == kt.var.name,
+                    _ => false,
+                };
+                if share_var {
+                    let qt = spec.live_t.as_ref().expect("shared live_t");
+                    let kt = spec.live_tk.as_ref().expect("shared live_tk");
+                    let var_max = (tk / kt.scale).max(1);
+                    let var = Var { min: kt.var.min.min(var_max as i64), max: var_max as i64, ..kt.var.clone() };
+                    return AttnSpec {
+                        t: var_max * qt.scale.get(),
+                        tk: var_max * kt.scale.get(),
+                        live_t: Some(crate::kernels::LiveDim::scaled(var.clone(), qt.scale)),
+                        live_tk: Some(crate::kernels::LiveDim::scaled(var, kt.scale)),
+                        ..spec
+                    };
+                }
+                AttnSpec {
+                    tk,
+                    live_tk: spec.live_tk.as_ref().map(|ld| {
+                        let scale = ld.scale.get();
+                        if tk.is_multiple_of(scale) {
+                            let max = (tk / scale) as i64;
+                            crate::kernels::LiveDim::scaled(
+                                Var { min: ld.var.min.min(max), max, ..ld.var.clone() },
+                                ld.scale,
+                            )
+                        } else {
+                            crate::kernels::LiveDim::unit(Var {
+                                name: ld.var.name.clone(),
+                                min: ld.var.min.min(tk as i64),
+                                max: tk as i64,
+                            })
+                        }
+                    }),
+                    ..spec
+                }
             });
             (typed!(dtype, fa, &s), cfg.lowering(&planner.device))
         })
@@ -348,7 +385,14 @@ pub fn programs(spec: &Admitted<AttnSpec>, keys: &[usize], dtype: &DType, planne
 }
 
 /// The merge of `splits` partial results.
-pub(crate) fn merge(batch: Batch, t: usize, live_t: Option<Var>, heads: usize, d: usize, splits: usize) -> CombineSpec {
+pub(crate) fn merge(
+    batch: Batch,
+    t: usize,
+    live_t: Option<crate::kernels::LiveDim>,
+    heads: usize,
+    d: usize,
+    splits: usize,
+) -> CombineSpec {
     CombineSpec { batch, t, live_t, heads, d, splits, cfg: NormCfg { br: MERGE_ROWS } }
 }
 

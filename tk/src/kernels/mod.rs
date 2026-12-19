@@ -217,6 +217,53 @@ impl Windows {
     }
 }
 
+/// A runtime variable dimension scaled by a positive compile-time factor
+/// (`scale * var`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct LiveDim {
+    pub var: Var,
+    pub scale: std::num::NonZeroUsize,
+}
+
+/// The tune store keys by this text: unit scale prints `var` directly so
+/// unscaled keys remain identical to before.
+impl fmt::Debug for LiveDim {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.scale.get() == 1 { self.var.fmt(f) } else { write!(f, "{:?}*{}", self.var, self.scale) }
+    }
+}
+
+impl From<Var> for LiveDim {
+    fn from(var: Var) -> Self {
+        Self::unit(var)
+    }
+}
+
+impl LiveDim {
+    pub fn unit(var: Var) -> Self {
+        Self { var, scale: std::num::NonZeroUsize::MIN }
+    }
+
+    pub fn scaled(var: Var, scale: std::num::NonZeroUsize) -> Self {
+        Self { var, scale }
+    }
+
+    pub fn scale_by(self, factor: usize) -> Option<Self> {
+        let factor = std::num::NonZeroUsize::new(factor)?;
+        let scale = self.scale.checked_mul(factor)?;
+        Some(Self { var: self.var, scale })
+    }
+
+    pub fn capacity(&self) -> usize {
+        (self.var.max as usize) * self.scale.get()
+    }
+
+    pub fn sc<'k>(&self, k: &mut Kernel<'k>) -> Sc<'k> {
+        let v = k.var(self.var.name.clone(), self.var.min, self.var.max);
+        if self.scale.get() == 1 { v } else { v * self.scale.get() }
+    }
+}
+
 /// The launch's batch axis, grid z.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Batch {

@@ -9,6 +9,7 @@ use svod_tensor::Tensor;
 
 use super::config::{self, Planner};
 use crate::ir::Var;
+use crate::kernels::LiveDim;
 use crate::kernels::attention::FaCfg;
 use crate::kernels::conv::{ConvCfg, ConvGeom};
 use crate::kernels::gemm::{Epilogue, GemmCfg};
@@ -89,14 +90,108 @@ pub fn extent(shape: &[SInt]) -> Option<Extent> {
                 vars.push(false);
             }
             SInt::Symbolic(_) => {
-                let v = bound_var(d)?;
+                let ld = bound_live_dim(d)?;
                 dims.push(d.vmax()?);
-                vars.push(!v.pinned());
+                vars.push(!ld.var.pinned());
             }
             SInt::Infer => return None,
         }
     }
     Some(Extent { dims, vars })
+}
+
+fn is_lossless_int_cast(src: &DType, dst: &DType) -> bool {
+    let (Some(s), Some(d)) = (src.scalar(), dst.scalar()) else {
+        return false;
+    };
+    if !s.is_int() || !d.is_int() {
+        return false;
+    }
+    if s == d {
+        return true;
+    }
+    match (s, d) {
+        (ScalarDType::WeakInt, _) | (_, ScalarDType::WeakInt) => false,
+        (ScalarDType::Index, _) | (_, ScalarDType::Index) => false,
+        _ if s.is_signed() && d.is_signed() => s.bytes() < d.bytes(),
+        _ if s.is_unsigned() && d.is_unsigned() => s.bytes() < d.bytes(),
+        _ if s.is_unsigned() && d.is_signed() => s.bytes() < d.bytes(),
+        _ => false,
+    }
+}
+
+fn const_pos_usize(mut u: &Arc<svod_ir::UOp>) -> Option<usize> {
+    while let Op::Cast(ops::Cast { src, .. }) = u.op() {
+        if !is_lossless_int_cast(&src.dtype(), &u.dtype()) {
+            return None;
+        }
+        u = src;
+    }
+    match u.op() {
+        Op::Const(c) => match c.0 {
+            ConstValue::Int(v) if v > 0 => Some(v as usize),
+            ConstValue::UInt(v) if v > 0 => usize::try_from(v).ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The runtime variable and positive constant scale bound to `dim`
+/// (`scale * var`, unwrapping `Bind`, lossless `Cast`, and nested positive
+/// constant `Mul` factors); `None` if `dim` is not of that form or its `vmax`
+/// does not match `scale * var.max`.
+pub fn bound_live_dim(dim: &SInt) -> Option<LiveDim> {
+    let SInt::Symbolic(root) = dim else { return None };
+    let mut scale = 1usize;
+    let mut cur = root;
+    loop {
+        match cur.op() {
+            Op::Bind(ops::Bind { var, .. }) => {
+                cur = var;
+            }
+            Op::Cast(ops::Cast { src, .. }) if is_lossless_int_cast(&src.dtype(), &cur.dtype()) => {
+                cur = src;
+            }
+            Op::Binary(svod_ir::BinaryOp::Mul, lhs, rhs) => {
+                let factored = if let Some(k) = const_pos_usize(lhs) {
+                    Some((k, rhs))
+                } else {
+                    const_pos_usize(rhs).map(|k| (k, lhs))
+                };
+                let (k, next) = factored?;
+                scale = scale.checked_mul(k)?;
+                cur = next;
+            }
+            _ => break,
+        }
+    }
+    let int = |v: &ConstValue| match *v {
+        ConstValue::Int(v) => Some(v),
+        ConstValue::UInt(v) => i64::try_from(v).ok(),
+        _ => None,
+    };
+    let var = match cur.op() {
+        Op::DefineVar(ops::DefineVar { name, min_val, max_val }) => {
+            Var { name: name.clone(), min: *min_val, max: *max_val }
+        }
+        Op::Param(ops::Param { arg, .. }) => {
+            let (min, max) = arg.vmin_vmax.as_ref()?;
+            Var { name: arg.name.clone()?, min: int(&min.0)?, max: int(&max.0)? }
+        }
+        _ => return None,
+    };
+    if var.max < 0 {
+        return None;
+    }
+    let scale = std::num::NonZeroUsize::new(scale)?;
+    let cap = (var.max as usize).checked_mul(scale.get())?;
+    (dim.vmax() == Some(cap)).then_some(LiveDim { var, scale })
+}
+
+/// The unpinned scaled runtime dimension bound to `dim`, if any.
+pub fn live_dim(dim: &SInt) -> Option<LiveDim> {
+    bound_live_dim(dim).filter(|ld| !ld.var.pinned())
 }
 
 /// The unpinned runtime variable bound to `dim`, if any.
@@ -150,11 +245,14 @@ fn gate<'a>(planner: Option<&'a Planner>, dtypes: &[DType]) -> Result<&'a Planne
 /// - The last (reduced) axis must be concrete.
 /// - No unpinned vars: `(1, prod(lead), last, None)`.
 /// - Leading var only (dim 0): `(lead[0], prod(lead[1..]), last, None)`.
-/// - Unpinned var on the last leading axis (`lead.len() - 1`, rank ≥ 3):
-///   middle dims must be concrete, and if `lead.len() > 2`, dim 0 must also be
-///   concrete. Outer dims walk grid z (`batches = prod(lead[..last_lead])`) and
-///   `rows = lead[last_lead]` with live extent bound on `last_lead`.
-pub(crate) fn row_partition(x: &Extent) -> Result<(usize, usize, usize, Option<usize>), Fallback> {
+/// - Single unpinned var at `seq_axis` in `1..lead.len()`, with all trailing
+///   axes `lead[seq_axis + 1..]` concrete and (if `seq_axis > 1`) dim 0 also
+///   concrete. Outer dims walk grid z (`batches = prod(lead[..seq_axis])`),
+///   `inner = prod(lead[seq_axis + 1..])`, and `rows = lead[seq_axis] * inner`
+///   with `Some((seq_axis, inner))`.
+pub(crate) type RowPartition = (usize, usize, usize, Option<(usize, usize)>);
+
+pub(crate) fn row_partition(x: &Extent) -> Result<RowPartition, Fallback> {
     let n = x.dims.len();
     if n == 0 {
         return Err(Fallback::Shape);
@@ -171,18 +269,15 @@ pub(crate) fn row_partition(x: &Extent) -> Result<(usize, usize, usize, Option<u
     if lead_vars[0] && !lead_vars[1..].iter().any(|&v| v) {
         return Ok((lead[0], lead[1..].iter().product(), last, None));
     }
-    let seq_axis = lead.len().checked_sub(1).ok_or(Fallback::Symbolic)?;
-    if seq_axis == 0 || !lead_vars[seq_axis] {
-        return Err(Fallback::Symbolic);
-    }
-    // Every axis between dim 0 and `seq_axis` must be concrete, and if there
-    // are multiple outer axes (`seq_axis > 1`), dim 0 must be concrete too so
-    // the grid-z batch axis stays a single static count or single variable.
-    if lead_vars[1..seq_axis].iter().any(|&v| v) || (seq_axis > 1 && lead_vars[0]) {
+    let mut non_lead = (1..lead.len()).filter(|&i| lead_vars[i]);
+    let seq_axis = non_lead.next().ok_or(Fallback::Symbolic)?;
+    if non_lead.next().is_some() || (seq_axis > 1 && lead_vars[0]) {
         return Err(Fallback::Symbolic);
     }
     let batches: usize = lead[..seq_axis].iter().product();
-    Ok((batches, lead[seq_axis], last, Some(seq_axis)))
+    let inner: usize = lead[seq_axis + 1..].iter().product();
+    let rows = lead[seq_axis].checked_mul(inner).ok_or(Fallback::Shape)?;
+    Ok((batches, rows, last, Some((seq_axis, inner))))
 }
 
 fn plan<C>(f: impl FnOnce() -> Result<Arc<[C]>, Fallback>) -> Plan<C> {

@@ -141,7 +141,7 @@ fn only_the_live_batch_runs() {
 #[test]
 fn only_the_live_sequence_runs() {
     let mut s = spec(var(), 10, [4, 2, 64], [true, true], Some(true));
-    s.live_t = Some(crate::ir::Var { name: "l".into(), min: 1, max: 10 });
+    s.live_t = Some(crate::ir::Var { name: "l".into(), min: 1, max: 10 }.into());
     let p = inputs(&s, 13);
     let want = reference(&s, &p);
     let got = run(&heads::<BF16>(&s), p, &[("b", 2), ("l", 5)]).unwrap();

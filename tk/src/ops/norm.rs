@@ -73,7 +73,7 @@ fn norm(
     };
     let (ext, planner) = (ext.expect("planned"), planner.expect("planned"));
     let (batches, rows, d, live_axis) = shape::row_partition(&ext).expect("planned");
-    let live_rows = live_axis.and_then(|ax| shape::live_var(&xs[ax]));
+    let live_rows = live_axis.and_then(|(ax, inner)| shape::live_dim(&xs[ax]).and_then(|ld| ld.scale_by(inner)));
     let var = xs.first().cloned().filter(|d| !d.is_const());
     let (batch, residual_, bias) = (batch_of(&var, batches), residual.is_some(), b.is_some());
     let spec = NormSpec { norm: kind, rows, d, batch, live_rows, eps, residual: residual_, bias, cfg: cfgs[0] };

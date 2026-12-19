@@ -1,7 +1,7 @@
 //! The attention prologue: a fused `[q | k | v]` projection row split into
 //! sequence-major heads, `q` and `k` RMS-normalized over the head and rotated.
 
-use super::{Batch, affine, batch_offset, launched, live_bound, load_f32};
+use super::{Batch, LiveDim, affine, batch_offset, launched, live_bound, load_f32};
 use crate::build::*;
 use crate::ir::*;
 use crate::kernels::rows::NormCfg;
@@ -20,7 +20,7 @@ pub struct Rope {
 pub struct HeadsSpec {
     pub batch: Batch,
     pub t: usize,
-    pub live_t: Option<Var>,
+    pub live_t: Option<LiveDim>,
     pub heads: usize,
     pub kv_heads: usize,
     pub d: usize,
@@ -43,9 +43,9 @@ pub fn heads<T: Elem>(spec: &HeadsSpec) -> Program {
 fn heads_body<'k, T: Elem>(k: &mut Kernel<'k>, spec: &HeadsSpec) {
     let HeadsSpec { ref batch, t, ref live_t, heads, kv_heads, d, q_norm, k_norm, eps, rope, cfg: NormCfg { br } } =
         *spec;
-    let live = live_t.as_ref().map(|v| {
-        assert_eq!(v.max as usize, t, "live_t bound {} must match capacity t {t}", v.max);
-        k.var(v.name.clone(), v.min, v.max)
+    let live = live_t.as_ref().map(|ld| {
+        assert_eq!(ld.capacity(), t, "live_t bound {} must match capacity t {t}", ld.capacity());
+        ld.sc(k)
     });
     let (slots, half) = (heads + 2 * kv_heads, d / 2);
     let cap = batch.capacity();

@@ -135,7 +135,7 @@ pub fn linear(x: &Tensor, w: &Tensor, opts: Linear) -> Result<Tensor> {
     let Some(cfgs) = super::kernel(OP, plan) else { return graph(x, w, opts).context(GraphSnafu { op: OP }) };
     let (ext, planner) = (ext.expect("planned"), planner.expect("planned"));
     let (batches, m, k, live_axis) = shape::row_partition(&ext).expect("planned");
-    let live_m = live_axis.and_then(|ax| shape::live_var(&xs[ax]));
+    let live_m = live_axis.and_then(|(ax, inner)| shape::live_dim(&xs[ax]).and_then(|ld| ld.scale_by(inner)));
     let var = xs.first().cloned().filter(|d| !d.is_const());
     let n = n.as_const().expect("planned");
     // A turn runs alone after the bias: beside an activation, a residual or

@@ -6,8 +6,8 @@ use std::fmt;
 use std::num::NonZeroUsize;
 
 use super::{
-    Act, Admits, Admitted, Batch, Spec, Window, Windows, affine, batch_offset, bound, konst, launched, live_bound,
-    load_f32,
+    Act, Admits, Admitted, Batch, LiveDim, Spec, Window, Windows, affine, batch_offset, bound, konst, launched,
+    live_bound, load_f32,
 };
 use crate::atoms::{Core, Device};
 use crate::build::*;
@@ -431,7 +431,7 @@ pub struct GemmSpec {
     pub n: usize,
     pub k: usize,
     pub batch: Batch,
-    pub live_m: Option<Var>,
+    pub live_m: Option<LiveDim>,
     pub epilogue: Epilogue,
     pub windows: Windows,
 }
@@ -474,7 +474,7 @@ fn gemm_over<T: MmaIn>(spec: &Admitted<GemmSpec>, tiles: Tiles, split: usize) ->
     let w = windows.a(kk);
     let live_m = live_m.clone();
     mainloop_gemm::<T>("gemm", spec, w.elems(m), tiles, split, move |k, a, bb, row0| {
-        let live_sc = live_m.as_ref().map(|v| k.var(v.name.clone(), v.min, v.max));
+        let live_sc = live_m.as_ref().map(|ld| ld.sc(k));
         let at = w.from(batch_offset(bb, w.elems(m)));
         let a_view = k.view(a, at, [w.ld, 1], Shape::new(bm, bk), [live_bound(&live_sc, m, bm), None]);
         let a_view = k.at(a_view, row0, 0);
@@ -586,9 +586,9 @@ fn build<'k, T: MmaIn, U: Elem>(
     assert!(
         !partial || (*batch == Batch::Static(1) && live_m.is_none() && !epilogue.gated && trips.is_multiple_of(split))
     );
-    let live_sc = live_m.as_ref().map(|v| {
-        assert_eq!(v.max as usize, m, "live_m bound {} must match capacity m {m}", v.max);
-        k.var(v.name.clone(), v.min, v.max)
+    let live_sc = live_m.as_ref().map(|ld| {
+        assert_eq!(ld.capacity(), m, "live_m bound {} must match capacity m {m}", ld.capacity());
+        ld.sc(k)
     });
     // A partial kernel stores the bare accumulator.
     let epi = if partial { Epilogue::DEFAULT } else { epilogue };

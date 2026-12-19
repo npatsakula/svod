@@ -1,7 +1,7 @@
 //! The `rows` template: one warp per row, a fused reduce-then-map in f32 —
 //! LayerNorm and RMSNorm, optionally after a residual add.
 
-use super::{Batch, affine, batch_offset, launched, live_bound, load_f32};
+use super::{Batch, LiveDim, affine, batch_offset, launched, live_bound, load_f32};
 use crate::build::*;
 use crate::ir::*;
 
@@ -28,7 +28,7 @@ pub struct NormSpec {
     pub rows: usize,
     pub d: usize,
     pub batch: Batch,
-    pub live_rows: Option<Var>,
+    pub live_rows: Option<LiveDim>,
     pub eps: f64,
     /// Normalize `x + residual`, which is also written out.
     pub residual: bool,
@@ -53,9 +53,9 @@ pub fn norm<T: Elem>(spec: &NormSpec) -> Program {
 
 fn norm_body<'k, T: Elem>(k: &mut Kernel<'k>, spec: &NormSpec) {
     let NormSpec { norm, rows, d, ref batch, ref live_rows, eps, residual, bias, cfg: NormCfg { br } } = *spec;
-    let live = live_rows.as_ref().map(|v| {
-        assert_eq!(v.max as usize, rows, "live_rows bound {} must match capacity rows {rows}", v.max);
-        k.var(v.name.clone(), v.min, v.max)
+    let live = live_rows.as_ref().map(|ld| {
+        assert_eq!(ld.capacity(), rows, "live_rows bound {} must match capacity rows {rows}", ld.capacity());
+        ld.sc(k)
     });
     let elems = batch.capacity() * rows * d;
     let x = k.input::<T>("x", elems);
