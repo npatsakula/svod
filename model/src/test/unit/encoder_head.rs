@@ -11,7 +11,7 @@ use svod_dtype::{DType, DeviceSpec};
 use svod_tensor::Tensor;
 
 use crate::encoder_head::{
-    HeadError, HeadOptions, HeadPlans, Pooling, PoolingError, PoolingMode, pack_ids, pack_mask, plan_shape, pool,
+    HeadError, HeadOptions, HeadPlans, Pooling, PoolingError, PoolingMode, pack_ids, pack_mask, pool,
 };
 use crate::modernbert::{ModernBertClassifier, ModernBertEmbedder, ModernBertTokenClassifier};
 use crate::state::StateDict;
@@ -154,17 +154,6 @@ fn pack_inputs_pad_stride_and_truncate_correctly() {
     assert_eq!(mask_v, vec![1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0, 0]);
 }
 
-// ── plan shapes ─────────────────────────────────────────────────────────────
-
-/// A batch runs at the smallest prepared shape that holds it: rows round up to
-/// a power of two capped at `max_batch`, the length to the flash-attention tile.
-#[test_case::test_case(3, 128, 8 => (4, 128); "rows round up, a full tile stays")]
-#[test_case::test_case(5, 129, 6 => (6, 256); "rows cap at max_batch, length spills a tile")]
-#[test_case::test_case(2, 0, 8 => (2, 128); "empty chunks still take a tile")]
-fn plan_shape_rounds_rows_and_length(b: usize, longest: usize, max_batch: usize) -> (usize, usize) {
-    plan_shape(b, longest, max_batch)
-}
-
 // ── warm-up ─────────────────────────────────────────────────────────────────
 
 /// Plans for the tiny XLM-R token head: up to 4 chunks of up to 16 tokens.
@@ -173,30 +162,37 @@ fn tiny_plans(model: XlmRobertaTokenClassificationModel) -> HeadPlans<XlmRoberta
         .expect("plans")
 }
 
-/// Warming a shape compiles exactly the plan a batch of that shape runs on;
-/// the batch then runs on it, with no second plan and the logits a cold head
-/// gives.
+/// Construction eagerly prepares the single symbolic `(max_batch, max_seq)`
+/// plan; `warm_up` executes it cleanly, and batches of different `(b, l)`
+/// shapes reuse that plan with exact parity against another head.
 #[test]
 fn warm_up_prepares_the_plan_a_batch_runs_on() {
     with_default_device(DeviceSpec::Cpu, || {
         let model = XlmRobertaTokenClassificationModel::empty(tiny_cfg());
         let (mut warm, mut cold) = (tiny_plans(model.clone()), tiny_plans(model));
+        assert_eq!(warm.shapes(), [(4, 16)]);
         warm.warm_up(3, 10).expect("warm up");
-        assert_eq!(warm.shapes(), [(4, 128)]);
+        assert_eq!(warm.shapes(), [(4, 16)]);
 
-        let chunks: Vec<Encoding> = (0..3).map(|i| encoding(&[0, 10 + i, 20, 30, 40, 50, 60, 70, 80, 2], 0)).collect();
-        let batch: Vec<&Encoding> = chunks.iter().collect();
-        let warmed = warm.run(&batch, false).expect("warm run").output;
-        assert_eq!(warm.shapes(), [(4, 128)], "the batch ran on the warmed plan");
-        assert_eq!(warmed, cold.run(&batch, false).expect("cold run").output);
+        let chunks1: Vec<Encoding> = (0..3).map(|i| encoding(&[0, 10 + i, 20, 30, 40, 50, 60, 70, 80, 2], 0)).collect();
+        let batch1: Vec<&Encoding> = chunks1.iter().collect();
+        let warmed1 = warm.run(&batch1, false).expect("warm run 1").output;
+        assert_eq!(warm.shapes(), [(4, 16)], "the first batch ran on the warmed plan");
+        assert_eq!(warmed1, cold.run(&batch1, false).expect("cold run 1").output);
+
+        let chunks2: Vec<Encoding> = (0..2).map(|i| encoding(&[0, 5 + i, 15, 25, 35, 2], 0)).collect();
+        let batch2: Vec<&Encoding> = chunks2.iter().collect();
+        let warmed2 = warm.run(&batch2, false).expect("warm run 2").output;
+        assert_eq!(warm.shapes(), [(4, 16)], "the second batch reused the single symbolic plan");
+        assert_eq!(warmed2, cold.run(&batch2, false).expect("cold run 2").output);
     })
 }
 
-/// Warm-up meets `run`'s guards; a batch of no chunks runs no plan, so warms
-/// none. Returns the shapes prepared.
+/// Warm-up meets `run`'s guards; a batch of no chunks runs no plan. Returns
+/// the shapes prepared (always 1 since construction prepares eagerly).
 #[test_case::test_case(5, 10 => matches Err(HeadError::CapacityExceeded { got: 5, max: 4, .. }); "too many chunks")]
 #[test_case::test_case(1, 17 => matches Err(HeadError::SequenceTooLong { got: 17, max: 16, .. }); "too long")]
-#[test_case::test_case(0, 10 => matches Ok(0); "no chunks")]
+#[test_case::test_case(0, 10 => matches Ok(1); "no chunks")]
 fn warm_up_checks_the_shape(batch: usize, len: usize) -> Result<usize, HeadError> {
     let mut plans = tiny_plans(XlmRobertaTokenClassificationModel::empty(tiny_cfg()));
     plans.warm_up(batch, len)?;
@@ -312,9 +308,9 @@ fn heads_are_send() {
     assert_send::<XlmRobertaTokenClassifier>();
 }
 
-/// A head built for the CPU compiles its first plan there even when the thread
-/// that runs it defaults to a device that does not exist, whose allocations
-/// would panic.
+/// A head built for the CPU runs its eagerly prepared plan there even when the
+/// thread that runs it defaults to a device that does not exist, whose
+/// allocations would panic.
 #[test]
 fn a_head_compiles_for_the_device_it_was_built_on() {
     let mut classifier = with_default_device(DeviceSpec::Cpu, || {
@@ -331,4 +327,53 @@ fn a_head_compiles_for_the_device_it_was_built_on() {
     });
     let logits = run.expect("the run stays on the CPU").expect("classify").0.logits;
     assert_eq!(logits.len(), chunk.len() * tiny_cfg().num_labels);
+}
+
+proptest::proptest! {
+    #[test]
+    fn pack_ids_and_mask_stride_invariants(
+        max_seq in 1usize..=32,
+        live_b in 1usize..=8,
+        pad_id in 0i64..=100,
+        row_lens in proptest::collection::vec(0usize..=32, 0..=8),
+        extra_unused in 0usize..=3,
+    ) {
+        let cap_b = live_b.min(row_lens.len()) + extra_unused;
+        let used_b = live_b.min(row_lens.len());
+        let encs: Vec<Encoding> = row_lens[..used_b]
+            .iter()
+            .enumerate()
+            .map(|(r, &raw_len)| {
+                let len = raw_len.min(max_seq);
+                let ids: Vec<u32> = (0..len).map(|j| ((r * 31 + j + 1) % 200) as u32).collect();
+                encoding(&ids, 0)
+            })
+            .collect();
+        let batch: Vec<&Encoding> = encs.iter().collect();
+
+        let mut ids_v = vec![-1i64; cap_b * max_seq];
+        let mut mask_v = vec![-1i64; cap_b * max_seq];
+        pack_ids(&mut ids_v, &batch, max_seq, pad_id);
+        pack_mask(&mut mask_v, &batch, max_seq);
+
+        for r in 0..cap_b {
+            let ids_row = &ids_v[r * max_seq..(r + 1) * max_seq];
+            let mask_row = &mask_v[r * max_seq..(r + 1) * max_seq];
+            if r < used_b {
+                let len = encs[r].input_ids.len();
+                for j in 0..len {
+                    proptest::prop_assert_eq!(ids_row[j], encs[r].input_ids[j] as i64);
+                    proptest::prop_assert_eq!(mask_row[j], encs[r].attention_mask[j] as i64);
+                }
+                for j in len..max_seq {
+                    proptest::prop_assert_eq!(ids_row[j], pad_id);
+                    proptest::prop_assert_eq!(mask_row[j], 0);
+                }
+            } else {
+                proptest::prop_assert!(ids_row.iter().all(|&x| x == pad_id));
+                proptest::prop_assert_eq!(mask_row[0], 1);
+                proptest::prop_assert!(mask_row[1..].iter().all(|&x| x == 0));
+            }
+        }
+    }
 }

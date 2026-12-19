@@ -47,9 +47,9 @@ impl ModernBertEmbeddingModel {
     }
 }
 
-/// Finished-embeddings model over a [`ModernBert`] backbone. Construction is
-/// cheap; each batch shape compiles on first use, for the device the embedder
-/// was built on.
+/// Finished-embeddings model over a [`ModernBert`] backbone. Construction
+/// eagerly prepares the single symbolic plan for the device the embedder was
+/// built on.
 pub struct ModernBertEmbedder {
     plans: HeadPlans<ModernBertEmbedderJit>,
     hidden_size: usize,

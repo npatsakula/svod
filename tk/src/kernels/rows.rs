@@ -1,7 +1,7 @@
 //! The `rows` template: one warp per row, a fused reduce-then-map in f32 —
 //! LayerNorm and RMSNorm, optionally after a residual add.
 
-use super::{Batch, affine, batch_offset, bound, load_f32};
+use super::{Batch, LiveDim, affine, batch_offset, launched, live_bound, load_f32};
 use crate::build::*;
 use crate::ir::*;
 
@@ -19,13 +19,16 @@ pub struct NormCfg {
     pub br: usize,
 }
 
-/// `rows` rows of `d` per batch; the batch, when there is one, walks grid z.
+/// `rows` rows of `d` per batch (capacity); `live_rows`, when `Some`, binds
+/// the live row count per batch at launch while buffers stay at capacity
+/// stride. The batch, when there is one, walks grid z.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NormSpec {
     pub norm: Norm,
     pub rows: usize,
     pub d: usize,
     pub batch: Batch,
+    pub live_rows: Option<LiveDim>,
     pub eps: f64,
     /// Normalize `x + residual`, which is also written out.
     pub residual: bool,
@@ -49,7 +52,8 @@ pub fn norm<T: Elem>(spec: &NormSpec) -> Program {
 }
 
 fn norm_body<'k, T: Elem>(k: &mut Kernel<'k>, spec: &NormSpec) {
-    let NormSpec { norm, rows, d, ref batch, eps, residual, bias, cfg: NormCfg { br } } = *spec;
+    let NormSpec { norm, rows, d, ref batch, ref live_rows, eps, residual, bias, cfg: NormCfg { br } } = *spec;
+    let live = super::live_sc(k, live_rows, rows, "live_rows");
     let elems = batch.capacity() * rows * d;
     let x = k.input::<T>("x", elems);
     let r = residual.then(|| k.input::<T>("residual", elems));
@@ -58,28 +62,30 @@ fn norm_body<'k, T: Elem>(k: &mut Kernel<'k>, spec: &NormSpec) {
     let out = k.output::<T>("out", elems);
     let sum = residual.then(|| k.output::<T>("sum", elems));
     let (gz, bb) = batch.axis(k);
-    k.grid([Sc::from(rows.div_ceil(br)), Sc::from(1), gz]);
+    k.grid([launched(&live, rows, br), Sc::from(1), gz]);
     k.warps(br as u32);
     let row0 = k.block(0) * br;
+    let row_bound = live_bound(&live, rows, br);
     // The block's rows of an `[rows, d]` parameter.
     fn at<'k, T: Elem, A: Access>(
         k: &mut Kernel<'k>,
         p: ParamRef<'k, T, A>,
         bb: &Option<Sc<'k>>,
         [rows, br, d]: [usize; 3],
+        row_bound: &Option<Sc<'k>>,
         row0: &Sc<'k>,
     ) -> Gmem<'k, T, A> {
-        let v = k.view(p, batch_offset(bb, rows * d), [d, 1], Shape::new(br, d), [bound(rows, br), None]);
+        let v = k.view(p, batch_offset(bb, rows * d), [d, 1], Shape::new(br, d), [row_bound.clone(), None]);
         k.at(v, row0.clone(), 0)
     }
-    let xv = at(k, x, &bb, [rows, br, d], &row0);
+    let xv = at(k, x, &bb, [rows, br, d], &row_bound, &row0);
     let mut xs = load_f32(k, xv);
     if let (Some(r), Some(sum)) = (r, sum) {
-        let rv = at(k, r, &bb, [rows, br, d], &row0);
+        let rv = at(k, r, &bb, [rows, br, d], &row_bound, &row0);
         let rs = load_f32(k, rv);
         let s = k.binary(xs, rs, BinaryOp::Add);
         let s = k.cast::<F32, T>(s);
-        let sv = at(k, sum, &bb, [rows, br, d], &row0);
+        let sv = at(k, sum, &bb, [rows, br, d], &row_bound, &row0);
         k.store(sv, s);
         xs = k.cast::<T, F32>(s);
     }
@@ -110,6 +116,6 @@ fn norm_body<'k, T: Elem>(k: &mut Kernel<'k>, spec: &NormSpec) {
         y = k.binary(y, bv, BinaryOp::Add);
     }
     let y = k.cast::<F32, T>(y);
-    let ov = at(k, out, &bb, [rows, br, d], &row0);
+    let ov = at(k, out, &bb, [rows, br, d], &row_bound, &row0);
     k.store(ov, y);
 }

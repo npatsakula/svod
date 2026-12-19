@@ -15,7 +15,8 @@ use snafu::ResultExt;
 use svod_arch::pipelines::text::{ClassifyTokens, EncoderHead, Encoding, RunProfile, TokenClassification};
 use svod_dtype::DType;
 use svod_tensor::Tensor;
-use svod_tensor::nn::{Layer, Linear, Module};
+use svod_tensor::nn::{Linear, Module};
+use svod_tk::ops;
 
 use super::config::XlmRobertaConfig;
 use super::error::{HeadSnafu, Result};
@@ -58,12 +59,17 @@ impl XlmRobertaTokenClassificationModel {
     /// `mask`: `(B, L)`, non-zero = real token.
     pub(crate) fn forward(&self, input_ids: &Tensor, mask: &Tensor) -> Result<Tensor> {
         let hidden = self.backbone.forward(input_ids, Some(mask))?;
-        Ok(self.classifier.forward(&hidden)?.cast(DType::Float32))
+        let logits = ops::linear(
+            &hidden,
+            &self.classifier.weight,
+            ops::Linear { bias: self.classifier.bias.as_ref(), ..Default::default() },
+        )?;
+        Ok(logits.cast(DType::Float32))
     }
 }
 
-/// Finished token-classifier model. Construction is cheap; each batch shape
-/// compiles on first use, for the device the classifier was built on.
+/// Finished token-classifier model. Construction eagerly prepares the single
+/// symbolic plan for the device the classifier was built on.
 /// Implements [`EncoderHead`] (with [`ClassifyTokens`]
 /// fixing the output kinds) for drop-in use with
 /// [`EncoderPipeline`](svod_arch::pipelines::text::EncoderPipeline).

@@ -602,7 +602,9 @@ pub(super) fn lanes(out: &Tensor) -> Vec<Vec<f32>> {
 /// The encoder JIT of `model`, prepared for `batch` lanes of `frames` mel
 /// frames, its output device-local.
 pub(super) fn prepared_encoder_jit(model: &GigaAm, batch: usize, frames: usize) -> GigaAmEncoderJit {
-    let mut jit = GigaAmEncoderJit::new(model.clone());
+    let quantum = model.time_quantum();
+    assert_eq!(frames % quantum, 0, "JIT mel capacity {frames} must be a multiple of time_quantum {quantum}");
+    let mut jit = GigaAmEncoderJit::new(model.clone()).with_b_bound(batch).with_t_q_bound(frames / quantum);
     jit.prepare_with_config(
         InputSpec::f32(&[batch, model.config.n_mels, frames]).device_local(),
         InputSpec::i32(&[batch]),
@@ -636,11 +638,13 @@ pub(super) fn run_encoder_jit(jit: &mut GigaAmEncoderJit, rows: &[Vec<f32>], len
         *dst = len as i32;
     }
     drop(lengths_slot);
-    jit.execute().expect("execute");
+    let live_b = rows.len().max(1);
+    let live_t_q = frames / jit.time_quantum();
+    jit.execute_bound(live_b as i64, live_t_q as i64).expect("execute");
 
     let out = jit.frames_to_vec::<f32>().expect("read the frames");
     let [lanes, t, d]: [usize; 3] = jit.frames_shape().expect("the frames' shape").try_into().expect("[B, T, d]");
-    assert_eq!((lanes, t), (batch, subsampled_len(3, frames)), "the frames' shape");
+    assert_eq!((lanes, t), (live_b, subsampled_len(3, frames)), "the frames' shape");
     assert_eq!(out.len(), lanes * t * d);
     (0..lanes).map(|slot| out[slot * t * d..][..t * d].to_vec()).collect()
 }

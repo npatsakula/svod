@@ -37,6 +37,9 @@ pub enum Error {
 
     #[snafu(display("a sequence of {seq_len} tokens exceeds the model's {max_position_embeddings}-position context"))]
     ContextLength { seq_len: usize, max_position_embeddings: usize },
+
+    #[snafu(display("embedder needs max_batch and max_len of at least 1, got ({max_batch}, {max_len})"))]
+    EmptyCapacity { max_batch: usize, max_len: usize },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

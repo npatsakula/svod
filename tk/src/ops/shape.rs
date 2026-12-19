@@ -1,5 +1,6 @@
 //! Which path an op takes, as pure functions of the operands' dims at
-//! capacity, the bound batch variable's presence, the dtypes and the target.
+//! capacity, per-axis bound variables ([`Extent::vars`]) and scaled
+//! [`LiveDim`]s, the dtypes and the target.
 
 use std::sync::Arc;
 
@@ -9,6 +10,7 @@ use svod_tensor::Tensor;
 
 use super::config::{self, Planner};
 use crate::ir::Var;
+use crate::kernels::LiveDim;
 use crate::kernels::attention::FaCfg;
 use crate::kernels::conv::{ConvCfg, ConvGeom};
 use crate::kernels::gemm::{Epilogue, GemmCfg};
@@ -30,7 +32,7 @@ pub enum Fallback {
     Target,
     /// f32 (precision policy) or another type without a kernel on the target.
     Dtype,
-    /// A symbolic dim other than a bound leading one.
+    /// A symbolic dim the kernel does not support (unbounded, compound, or on an axis it requires concrete).
     Symbolic,
     /// A shape the kernel does not cover (head dim, row width, reduction dim).
     Shape,
@@ -38,28 +40,171 @@ pub enum Fallback {
     Config,
 }
 
-/// An operand's dims at capacity and whether dim 0 is a bound variable.
+/// An operand's dims at capacity and which axes are bound to unpinned runtime
+/// variables (`min < max`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Extent {
     pub dims: Vec<usize>,
-    pub var: bool,
+    /// True at axis `i` when axis `i` is bound to an unpinned runtime variable.
+    pub vars: Vec<bool>,
 }
 
-/// `t`'s dims at capacity and its leading dim where a runtime variable (the
-/// JIT `batch_var`) binds it, as the operand spells it; `None` when a dim
-/// other than a bound leading one is symbolic.
-pub fn extent(shape: &[SInt]) -> Option<(Extent, Option<SInt>)> {
-    let (var, pinned) = match shape.first() {
-        Some(dim @ SInt::Symbolic(_)) => (Some(dim.clone()), bound_var(dim)?.pinned()),
-        _ => (None, false),
+impl Extent {
+    /// Static dims with no runtime variables.
+    pub fn static_dims(dims: impl Into<Vec<usize>>) -> Self {
+        let dims = dims.into();
+        let vars = vec![false; dims.len()];
+        Self { dims, vars }
+    }
+
+    /// Whether dim 0 is bound to an unpinned runtime variable.
+    pub fn leading_var(&self) -> bool {
+        self.vars.first().copied().unwrap_or(false)
+    }
+
+    /// Whether axis `axis` is bound to an unpinned runtime variable.
+    pub fn has_var_at(&self, axis: usize) -> bool {
+        self.vars.get(axis).copied().unwrap_or(false)
+    }
+
+    /// Whether any axis past dim 0 is bound to an unpinned runtime variable.
+    pub fn has_non_leading_var(&self) -> bool {
+        self.vars.iter().skip(1).any(|&v| v)
+    }
+
+    /// Whether any axis is bound to an unpinned runtime variable.
+    pub fn any_var(&self) -> bool {
+        self.vars.iter().any(|&v| v)
+    }
+}
+
+/// `shape`'s dims at capacity and which axes are bound to unpinned runtime
+/// variables (`min < max`); `None` when any symbolic dim is not a bounded
+/// variable (e.g. a compound expression or an unbounded var).
+pub fn extent(shape: &[SInt]) -> Option<Extent> {
+    let mut dims = Vec::with_capacity(shape.len());
+    let mut vars = Vec::with_capacity(shape.len());
+    for d in shape {
+        match d {
+            SInt::Const(v) => {
+                dims.push(*v);
+                vars.push(false);
+            }
+            SInt::Symbolic(_) => {
+                let ld = bound_live_dim(d)?;
+                dims.push(ld.try_capacity()?);
+                vars.push(!ld.var.pinned());
+            }
+            SInt::Infer => return None,
+        }
+    }
+    Some(Extent { dims, vars })
+}
+
+fn is_lossless_int_cast(src: &DType, dst: &DType) -> bool {
+    let (Some(s), Some(d)) = (src.scalar(), dst.scalar()) else {
+        return false;
     };
-    let dims: Option<Vec<usize>> =
-        shape.iter().enumerate().map(|(i, d)| if i == 0 { d.vmax() } else { d.as_const() }).collect();
-    Some((Extent { dims: dims?, var: var.is_some() && !pinned }, var))
+    if !s.is_int() || !d.is_int() {
+        return false;
+    }
+    if s == d {
+        return true;
+    }
+    match (s, d) {
+        (ScalarDType::WeakInt, _) | (_, ScalarDType::WeakInt) => false,
+        (ScalarDType::Index, _) | (_, ScalarDType::Index) => false,
+        _ if s.is_signed() && d.is_signed() => s.bytes() < d.bytes(),
+        _ if s.is_unsigned() && d.is_unsigned() => s.bytes() < d.bytes(),
+        _ if s.is_unsigned() && d.is_signed() => s.bytes() < d.bytes(),
+        _ => false,
+    }
+}
+
+fn const_pos_usize(mut u: &Arc<svod_ir::UOp>) -> Option<usize> {
+    while let Op::Cast(ops::Cast { src, .. }) = u.op() {
+        if !is_lossless_int_cast(&src.dtype(), &u.dtype()) {
+            return None;
+        }
+        u = src;
+    }
+    match u.op() {
+        Op::Const(c) => match c.0 {
+            ConstValue::Int(v) if v > 0 => Some(v as usize),
+            ConstValue::UInt(v) if v > 0 => usize::try_from(v).ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The runtime variable and positive constant scale bound to `dim`
+/// (`scale * var`, unwrapping `Bind`, lossless `Cast`, and nested positive
+/// constant `Mul` factors); `None` if `dim` is not of that form or its `vmax`
+/// does not match `scale * var.max`.
+pub fn bound_live_dim(dim: &SInt) -> Option<LiveDim> {
+    let SInt::Symbolic(root) = dim else { return None };
+    let mut scale = 1usize;
+    let mut cur = root;
+    loop {
+        match cur.op() {
+            Op::Bind(ops::Bind { var, .. }) => {
+                cur = var;
+            }
+            Op::Cast(ops::Cast { src, .. }) if is_lossless_int_cast(&src.dtype(), &cur.dtype()) => {
+                cur = src;
+            }
+            Op::Binary(svod_ir::BinaryOp::Mul, lhs, rhs) => {
+                let factored = if let Some(k) = const_pos_usize(lhs) {
+                    Some((k, rhs))
+                } else {
+                    const_pos_usize(rhs).map(|k| (k, lhs))
+                };
+                let (k, next) = factored?;
+                scale = scale.checked_mul(k)?;
+                cur = next;
+            }
+            _ => break,
+        }
+    }
+    let int = |v: &ConstValue| match *v {
+        ConstValue::Int(v) => Some(v),
+        ConstValue::UInt(v) => i64::try_from(v).ok(),
+        _ => None,
+    };
+    let var = match cur.op() {
+        Op::DefineVar(ops::DefineVar { name, min_val, max_val }) => {
+            Var { name: name.clone(), min: *min_val, max: *max_val }
+        }
+        Op::Param(ops::Param { arg, .. }) => {
+            let (min, max) = arg.vmin_vmax.as_ref()?;
+            Var { name: arg.name.clone()?, min: int(&min.0)?, max: int(&max.0)? }
+        }
+        _ => return None,
+    };
+    if var.min < 0 || var.max < 0 || var.min > var.max {
+        return None;
+    }
+    let scale = std::num::NonZeroUsize::new(scale)?;
+    let ld = LiveDim { var, scale };
+    let cap = ld.try_capacity()?;
+    (dim.vmax() == Some(cap)).then_some(ld)
+}
+
+/// The unpinned scaled runtime dimension bound to `dim`, if any.
+pub fn live_dim(dim: &SInt) -> Option<LiveDim> {
+    bound_live_dim(dim).filter(|ld| !ld.var.pinned())
+}
+
+/// The unpinned runtime variable bound to `dim`, if any.
+pub fn live_var(dim: &SInt) -> Option<Var> {
+    bound_var(dim).filter(|v| !v.pinned())
 }
 
 /// The variable bound to `dim`, as a kernel binds it at launch: `None` for
-/// a constant or another expression.
+/// a constant or another expression. Unwraps a single `Bind` (unlike
+/// [`bound_live_dim`], which also unwraps lossless `Cast` and positive constant
+/// `Mul`).
 pub fn bound_var(dim: &SInt) -> Option<Var> {
     let SInt::Symbolic(dim) = dim else { return None };
     let var = match dim.op() {
@@ -98,13 +243,47 @@ fn gate<'a>(planner: Option<&'a Planner>, dtypes: &[DType]) -> Result<&'a Planne
     typed.then_some(planner).ok_or(Fallback::Dtype)
 }
 
-/// The last dim, which a bound batch variable must not be.
-fn reduced(x: &Extent) -> Result<usize, Fallback> {
-    match x.dims[..] {
-        [] => Err(Fallback::Shape),
-        [_] if x.var => Err(Fallback::Symbolic),
-        [.., last] => Ok(last),
+/// Partition `[lead..., last]` into `(batches, rows, last, live_row_axis)` for
+/// row-wise ops (`linear`, `norm`).
+///
+/// - The last (reduced) axis must be concrete.
+/// - No unpinned vars: `(1, prod(lead), last, None)`.
+/// - Leading var only (dim 0): `(lead[0], prod(lead[1..]), last, None)`.
+/// - Single unpinned var at `seq_axis` in `1..lead.len()`, with all trailing
+///   axes `lead[seq_axis + 1..]` concrete and (if `seq_axis > 1`) dim 0 also
+///   concrete. Outer dims walk grid z (`batches = prod(lead[..seq_axis])`),
+///   `inner = prod(lead[seq_axis + 1..])`, and `rows = lead[seq_axis] * inner`
+///   with `Some((seq_axis, inner))`.
+pub(crate) type RowPartition = (usize, usize, usize, Option<(usize, usize)>);
+
+pub(crate) fn row_partition(x: &Extent) -> Result<RowPartition, Fallback> {
+    let n = x.dims.len();
+    if n == 0 {
+        return Err(Fallback::Shape);
     }
+    if x.has_var_at(n - 1) {
+        return Err(Fallback::Symbolic);
+    }
+    let last = x.dims[n - 1];
+    let lead = &x.dims[..n - 1];
+    let lead_vars = &x.vars[..n - 1];
+    if !lead_vars.iter().any(|&v| v) {
+        let rows = lead.iter().try_fold(1usize, |a, &b| a.checked_mul(b)).ok_or(Fallback::Shape)?;
+        return Ok((1, rows, last, None));
+    }
+    if lead_vars[0] && !lead_vars[1..].iter().any(|&v| v) {
+        let rows = lead[1..].iter().try_fold(1usize, |a, &b| a.checked_mul(b)).ok_or(Fallback::Shape)?;
+        return Ok((lead[0], rows, last, None));
+    }
+    let mut non_lead = (1..lead.len()).filter(|&i| lead_vars[i]);
+    let seq_axis = non_lead.next().ok_or(Fallback::Symbolic)?;
+    if non_lead.next().is_some() || (seq_axis > 1 && lead_vars[0]) {
+        return Err(Fallback::Symbolic);
+    }
+    let batches = lead[..seq_axis].iter().try_fold(1usize, |a, &b| a.checked_mul(b)).ok_or(Fallback::Shape)?;
+    let inner = lead[seq_axis + 1..].iter().try_fold(1usize, |a, &b| a.checked_mul(b)).ok_or(Fallback::Shape)?;
+    let rows = lead[seq_axis].checked_mul(inner).ok_or(Fallback::Shape)?;
+    Ok((batches, rows, last, Some((seq_axis, inner))))
 }
 
 fn plan<C>(f: impl FnOnce() -> Result<Arc<[C]>, Fallback>) -> Plan<C> {
@@ -126,10 +305,7 @@ pub fn linear(
 ) -> Plan<GemmCfg> {
     plan(|| {
         let (planner, x) = (gate(planner, dtypes)?, x.ok_or(Fallback::Symbolic)?);
-        let k = reduced(x)?;
-        // A bound batch walks grid z; each batch is a GEMM over the rows behind it.
-        let lead = &x.dims[..x.dims.len() - 1];
-        let (batches, rows) = if x.var { (lead[0], lead[1..].iter().product()) } else { (1, lead.iter().product()) };
+        let (batches, rows, k, _) = row_partition(x)?;
         // Columns are stored in vector runs: a run never straddles `n`.
         if !n.is_multiple_of(8) || rows * batches == 0 {
             return Err(Fallback::Shape);
@@ -159,6 +335,9 @@ pub fn conv2d(
 ) -> Plan<ConvCfg> {
     plan(|| {
         let (planner, x) = (gate(planner, dtypes)?, x.ok_or(Fallback::Symbolic)?);
+        if x.has_non_leading_var() {
+            return Err(Fallback::Symbolic);
+        }
         let wide = out == DType::Float32;
         if !(out == dtypes[0] || wide) || residual.is_some_and(|r| r != out) {
             return Err(Fallback::Dtype);
@@ -181,7 +360,7 @@ pub fn conv2d(
 /// folds into the GEMM rows, a bound one walks grid z.
 pub fn conv_grid(x: &Extent, geom: &ConvGeom) -> (usize, usize) {
     let [ho, wo] = geom.out_hw();
-    if x.var { (x.dims[0], ho * wo) } else { (1, x.dims[0] * ho * wo) }
+    if x.leading_var() { (x.dims[0], ho * wo) } else { (1, x.dims[0] * ho * wo) }
 }
 
 /// `q [b, t, h, d]` against `k`/`v [b, tk, h_kv, d]`, `causal` under that mask,
@@ -197,6 +376,12 @@ pub fn attention(
     plan(|| {
         let planner = gate(planner, dtypes)?;
         let (q, k) = (q.ok_or(Fallback::Symbolic)?, k.ok_or(Fallback::Symbolic)?);
+        if q.dims.len() != 4 || k.dims.len() != 4 {
+            return Err(Fallback::Shape);
+        }
+        if q.has_var_at(2) || q.has_var_at(3) || k.has_var_at(2) || k.has_var_at(3) {
+            return Err(Fallback::Symbolic);
+        }
         if q.dims.contains(&0) || k.dims.contains(&0) {
             return Err(Fallback::Shape);
         }
@@ -213,6 +398,9 @@ pub fn heads(planner: Option<&Planner>, dtypes: &[DType], x: Option<&Extent>, d:
         if x.dims.len() != 3 || x.dims.contains(&0) {
             return Err(Fallback::Shape);
         }
+        if x.has_var_at(2) {
+            return Err(Fallback::Symbolic);
+        }
         candidates(config::heads_candidates(d).into(), Fallback::Shape)
     })
 }
@@ -222,8 +410,8 @@ pub fn norm(planner: Option<&Planner>, dtypes: &[DType], x: Option<&Extent>) -> 
     plan(|| {
         gate(planner, dtypes)?;
         let x = x.ok_or(Fallback::Symbolic)?;
-        let d = reduced(x)?;
-        if x.dims.contains(&0) {
+        let (batches, rows, d, _) = row_partition(x)?;
+        if batches * rows * d == 0 || x.dims.contains(&0) {
             return Err(Fallback::Shape);
         }
         candidates(config::norm_candidates(d).into(), Fallback::Shape)
@@ -263,7 +451,7 @@ pub fn nearest(
         };
         let dtype = dtypes[0].scalar().ok_or(Fallback::Dtype)?;
         let (x, c) = (x.ok_or(Fallback::Symbolic)?, c.ok_or(Fallback::Symbolic)?);
-        if c.var {
+        if x.has_non_leading_var() || c.any_var() {
             return Err(Fallback::Symbolic);
         }
         let ([n, d], [m, _]) = (dims2(x)?, dims2(c)?);

@@ -524,42 +524,52 @@ fn split_long_runs(
         let min_piece = (len / (2 * n)).max(1);
         let mut cur = start;
         for k in 1..n {
-            let target = start + (len * k) / n;
             let pieces_left = n - k;
-            // Constrain the argmin window so this split is at least
-            // min_piece away from cur and from `end - pieces_left * min_piece`
-            // (i.e. each remaining piece can still hit min_piece).
-            let lo_narrow = target.saturating_sub(search_radius).max(cur + min_piece);
+            // Constrain the split so this piece is at least `min_piece` long
+            // and the remaining `pieces_left` pieces can each hit `min_piece`.
             let hi_floor = end.saturating_sub(pieces_left * min_piece);
-            let hi_narrow = (target + search_radius).min(hi_floor.saturating_sub(1));
 
-            // With `trough_threshold`: prefer a real silence frame anywhere
-            // in the legal range (closest to target for balance) over the
-            // narrow-radius argmin which may land inside speech, while keeping
-            // every piece within `strict_limit_probs`.
-            let trough_split = trough_threshold.and_then(|t| {
+            let split = if let Some(t) = trough_threshold {
+                // Re-center on the remaining suffix and keep every choice
+                // (trough or narrow fallback) inside `[lo_wide, hi_wide]`,
+                // preserving `min_piece <= piece <= strict_limit_probs` by
+                // induction even when an earlier trough shifted `cur`.
+                let target = cur + (end - cur) / (pieces_left + 1);
                 let lo_wide = (cur + min_piece).max(end.saturating_sub(pieces_left.saturating_mul(strict_limit_probs)));
-                let hi_wide = hi_floor.saturating_sub(1).min(cur.saturating_add(strict_limit_probs));
-                if hi_wide < lo_wide {
-                    return None;
+                let hi_wide = hi_floor.min(cur.saturating_add(strict_limit_probs));
+                let trough_split = (hi_wide >= lo_wide)
+                    .then(|| {
+                        probs[lo_wide..=hi_wide]
+                            .iter()
+                            .enumerate()
+                            .filter(|&(_, &p)| p < t)
+                            .min_by_key(|(i, _)| (lo_wide + i).abs_diff(target))
+                            .map(|(i, _)| lo_wide + i)
+                    })
+                    .flatten();
+                if let Some(s) = trough_split {
+                    s
+                } else {
+                    let lo_narrow = target.saturating_sub(search_radius).max(lo_wide);
+                    let hi_narrow = target.saturating_add(search_radius).min(hi_wide);
+                    if hi_narrow >= lo_narrow {
+                        lo_narrow + argmin(&probs[lo_narrow..=hi_narrow])
+                    } else {
+                        target.clamp(lo_wide, hi_wide.max(lo_wide))
+                    }
                 }
-                let slice = &probs[lo_wide..=hi_wide];
-                slice
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, &p)| p < t)
-                    .min_by_key(|(i, _)| (lo_wide + i).abs_diff(target))
-                    .map(|(i, _)| lo_wide + i)
-            });
-            let split = if let Some(s) = trough_split {
-                s
-            } else if hi_narrow >= lo_narrow {
-                lo_narrow + argmin(&probs[lo_narrow..=hi_narrow])
             } else {
-                // Constraints incompatible (radius wider than the available
-                // slack). Fall back to the geometric target, clamped so the
-                // remaining pieces are still non-empty.
-                target.clamp(cur + min_piece, hi_floor.saturating_sub(1).max(cur + min_piece))
+                let target = start + (len * k) / n;
+                let lo_narrow = target.saturating_sub(search_radius).max(cur + min_piece);
+                let hi_narrow = (target + search_radius).min(hi_floor.saturating_sub(1));
+                if hi_narrow >= lo_narrow {
+                    lo_narrow + argmin(&probs[lo_narrow..=hi_narrow])
+                } else {
+                    // Constraints incompatible (radius wider than the available
+                    // slack). Fall back to the geometric target, clamped so the
+                    // remaining pieces are still non-empty.
+                    target.clamp(cur + min_piece, hi_floor.saturating_sub(1).max(cur + min_piece))
+                }
             };
             if split > cur && split < end {
                 out.push((cur, split));

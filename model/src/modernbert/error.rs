@@ -15,6 +15,11 @@ pub enum Error {
         #[snafu(source(from(svod_tk::ops::Error, Box::new)))]
         source: Box<svod_tk::ops::Error>,
     },
+    #[snafu(display("{source}"), context(false))]
+    Jit {
+        #[snafu(source(from(svod_tensor::jit::JitError, Box::new)))]
+        source: Box<svod_tensor::jit::JitError>,
+    },
     #[snafu(display("state-dict op failed"), context(false))]
     State {
         #[snafu(source(from(crate::state::Error, Box::new)))]

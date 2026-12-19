@@ -5,7 +5,10 @@
 use svod_dtype::DType;
 use test_case::test_case;
 
-use crate::jit::{Dim, InputSpec, JitError, OutputShape, host_write, shrink_batch, to_vec, view, zero_fill};
+use crate::jit::{
+    Dim, InputSpec, JitError, OutputLayout, OutputShape, host_write, shrink_axis, shrink_batch, to_vec, to_vec_layout,
+    view, view_layout, zero_fill,
+};
 use crate::{PrepareConfig, Tensor, Variable};
 
 #[test_case(InputSpec::f32(&[2, 3]), DType::Float32, 6; "f32")]
@@ -52,16 +55,32 @@ fn output_shape_resolves_symbolic_dims_against_the_live_bindings() {
     let shrunk = shrink_batch(&t, &b).unwrap();
 
     let shape = OutputShape::capture(&shrunk, &[&b]).unwrap();
-    assert_eq!(shape.dims(), &[Dim::Var(0), Dim::Const(3)]);
+    assert_eq!(shape.dims(), &[Dim::Var { index: 0, max: 4 }, Dim::Const(3)]);
+    assert_eq!(shape.capacity_shape(), vec![4, 3]);
     assert_eq!(shape.dtype(), Some(&DType::Float32));
-    assert_eq!(shape.resolve(&[4]), vec![4, 3]);
-    assert_eq!(shape.resolve(&[2]), vec![2, 3]);
-    assert_eq!(shape.numel(&[2]), 6);
+    assert_eq!(shape.resolve(&[4]).unwrap(), vec![4, 3]);
+    assert_eq!(shape.resolve(&[2]).unwrap(), vec![2, 3]);
+    assert_eq!(shape.numel(&[2]).unwrap(), 6);
 
     // A shape with no symbolic dim ignores the bindings entirely.
     let constant = OutputShape::capture(&t, &[&b]).unwrap();
     assert_eq!(constant.dims(), &[Dim::Const(4), Dim::Const(3)]);
-    assert_eq!(constant.resolve(&[1]), vec![4, 3]);
+    assert_eq!(constant.resolve(&[1]).unwrap(), vec![4, 3]);
+
+    // Missing or negative bindings fail instead of clamping to zero.
+    assert!(matches!(shape.resolve(&[]), Err(JitError::MissingVarBinding { index: 0 })));
+    assert!(matches!(shape.resolve(&[-1]), Err(JitError::InvalidDimValue { value: -1 })));
+}
+
+#[test]
+fn shrink_axis_rejects_out_of_range_axis() {
+    let (t, b) = batched(true);
+    let err = shrink_axis(&t, 2, &b).expect_err("axis past rank");
+    assert!(matches!(err, JitError::AxisOutOfRange { axis: 2, rank: 2 }), "{err}");
+
+    let scalar = Tensor::from_slice([1.0f32]).try_reshape([] as [usize; 0]).unwrap();
+    assert!(shrink_axis(&scalar, 0, &b).is_err());
+    assert!(shrink_batch(&scalar, &b).is_ok());
 }
 
 #[test]
@@ -104,7 +123,132 @@ fn views_reject_a_foreign_dtype_and_an_oversized_shape() {
     let err = view::<f32>(&buffer, &[4]).expect_err("out of bounds");
     assert!(matches!(err, JitError::ViewOutOfBounds { requested: 4, available: 2 }), "{err}");
     let err = to_vec::<f32>(&buffer, 4).expect_err("out of bounds");
-    assert!(matches!(err, JitError::ViewOutOfBounds { .. }), "{err}");
+    assert!(matches!(err, JitError::ViewOutOfBounds { requested: 4, available: 2 }), "{err}");
+}
+
+#[test]
+fn strided_views_and_to_vec_compact_capacity_strided_non_leading_dims() {
+    // 4x8 capacity buffer where element (r, c) = r * 10 + c.
+    let mut data = Vec::with_capacity(32);
+    for r in 0..4 {
+        for c in 0..8 {
+            data.push((r * 10 + c) as f32);
+        }
+    }
+    let t = Tensor::from_slice(&data).try_reshape([4, 8]).unwrap();
+    let buffer = t.buffer().expect("realized");
+
+    let b = Variable::new("b", 1, 4).bind(4).unwrap();
+    let l = Variable::new("l", 1, 8).bind(8).unwrap();
+    let shrunk = shrink_axis(&shrink_batch(&t, &b).unwrap(), 1, &l).unwrap();
+    let shape = OutputShape::capture(&shrunk, &[&b, &l]).unwrap();
+    assert_eq!(shape.dims(), &[Dim::Var { index: 0, max: 4 }, Dim::Var { index: 1, max: 8 }]);
+    assert_eq!(shape.capacity_shape(), vec![4, 8]);
+
+    // Multi-row strided readback: b=2, l=3 -> rows 0 and 1, cols 0..3.
+    let layout = shape.layout(&[2, 3]).unwrap();
+    assert!(!layout.is_contiguous_prefix());
+    assert_eq!(layout.needed_capacity_elems(), 8 + 3);
+    let v = view_layout::<f32>(&buffer, &layout).unwrap();
+    assert_eq!(v.shape(), &[2, 3]);
+    assert_eq!(v.iter().copied().collect::<Vec<_>>(), vec![0.0, 1.0, 2.0, 10.0, 11.0, 12.0]);
+    assert_eq!(to_vec_layout::<f32>(&buffer, &layout).unwrap(), vec![0.0, 1.0, 2.0, 10.0, 11.0, 12.0]);
+
+    // Single-row fast path: b=1, l=3 is a contiguous prefix.
+    let single = shape.layout(&[1, 3]).unwrap();
+    assert!(single.is_contiguous_prefix());
+    assert_eq!(single.needed_capacity_elems(), 3);
+    assert_eq!(to_vec_layout::<f32>(&buffer, &single).unwrap(), vec![0.0, 1.0, 2.0]);
+
+    // 3D strided readback: [3, 2, 2] inside [4, 5, 2].
+    let mut data3 = Vec::with_capacity(4 * 5 * 2);
+    for r in 0..4 {
+        for s in 0..5 {
+            for d in 0..2 {
+                data3.push((r * 100 + s * 10 + d) as f32);
+            }
+        }
+    }
+    let t3 = Tensor::from_slice(&data3).try_reshape([4, 5, 2]).unwrap();
+    let buf3 = t3.buffer().expect("realized");
+    let layout3 = OutputLayout::try_new(vec![3, 2, 2], vec![4, 5, 2]).unwrap();
+    let expected3 = vec![0.0, 1.0, 10.0, 11.0, 100.0, 101.0, 110.0, 111.0, 200.0, 201.0, 210.0, 211.0];
+    let v3 = view_layout::<f32>(&buf3, &layout3).unwrap();
+    assert_eq!(v3.shape(), &[3, 2, 2]);
+    assert_eq!(v3.iter().copied().collect::<Vec<_>>(), expected3);
+    assert_eq!(to_vec_layout::<f32>(&buf3, &layout3).unwrap(), expected3);
+
+    // Out-of-capacity live extent is rejected.
+    let err = shape.layout(&[2, 9]).expect_err("exceeds capacity");
+    assert!(matches!(err, JitError::AxisOutOfBounds { axis: 1, live: 9, capacity: 8 }), "{err}");
+}
+
+#[test]
+fn output_shape_resolves_compound_sub_expr_and_reads_strided() {
+    let b_max = 3usize;
+    let l_max = 5usize;
+    let d = 2usize;
+    let cap_l = l_max - 1;
+
+    // Backing capacity buffer shaped [b_max, l_max - 1, d] where element (r, c, k) = r * 100 + c * 10 + k.
+    let mut data = Vec::with_capacity(b_max * cap_l * d);
+    for r in 0..b_max {
+        for c in 0..cap_l {
+            for k in 0..d {
+                data.push((r * 100 + c * 10 + k) as f32);
+            }
+        }
+    }
+    let cap_buf = Tensor::from_slice(&data).try_reshape([b_max, cap_l, d]).unwrap().buffer().expect("realized");
+
+    let b = Variable::new("b", 1, b_max as i64).bind(b_max as i64).unwrap();
+    let l = Variable::new("l", 2, l_max as i64).bind(l_max as i64).unwrap();
+    let full = Tensor::empty(&[b_max, l_max, d], DType::Float32);
+    let shrunk = shrink_axis(&shrink_batch(&full, &b).unwrap(), 1, &l).unwrap();
+    let sliced = shrunk.try_shrink(vec![None, Some((svod_ir::SInt::Const(1), l.as_sint())), None]).unwrap();
+
+    let shape = OutputShape::capture(&sliced, &[&b, &l]).unwrap();
+    assert_eq!(shape.dims()[0], Dim::Var { index: 0, max: b_max });
+    assert!(matches!(shape.dims()[1], Dim::Expr { max, .. } if max == cap_l), "got {:?}", shape.dims()[1]);
+    assert_eq!(shape.dims()[2], Dim::Const(d));
+    assert_eq!(shape.capacity_shape(), vec![b_max, cap_l, d]);
+    assert_eq!(shape.resolve(&[2, 3]).unwrap(), vec![2, 2, d]);
+
+    let layout = shape.layout(&[2, 3]).unwrap();
+    assert!(!layout.is_contiguous_prefix());
+    let expected = vec![0.0, 1.0, 10.0, 11.0, 100.0, 101.0, 110.0, 111.0];
+    let v = view_layout::<f32>(&cap_buf, &layout).unwrap();
+    assert_eq!(v.shape(), &[2, 2, d]);
+    assert_eq!(v.iter().copied().collect::<Vec<_>>(), expected);
+    assert_eq!(to_vec_layout::<f32>(&cap_buf, &layout).unwrap(), expected);
+}
+
+#[test]
+fn output_shape_resolves_compound_mul_expr_and_reads_prefix() {
+    let b_max = 3usize;
+    let s_max = 4usize;
+    let d = 2usize;
+
+    let data: Vec<f32> = (0..(b_max * s_max * d)).map(|i| i as f32).collect();
+    let cap_buf = Tensor::from_slice(&data).try_reshape([b_max * s_max, d]).unwrap().buffer().expect("realized");
+
+    let b = Variable::new("b", 1, b_max as i64).bind(b_max as i64).unwrap();
+    let s = Variable::new("s", 1, s_max as i64).bind(s_max as i64).unwrap();
+    let full = Tensor::empty(&[b_max, s_max, d], DType::Float32);
+    let shrunk = shrink_axis(&shrink_batch(&full, &b).unwrap(), 1, &s).unwrap();
+    let prod = b.as_sint() * s.as_sint();
+    let flat = shrunk.try_reshape([prod, svod_ir::SInt::Const(d)]).unwrap();
+
+    let shape = OutputShape::capture(&flat, &[&b, &s]).unwrap();
+    assert!(matches!(shape.dims()[0], Dim::Expr { max, .. } if max == b_max * s_max), "got {:?}", shape.dims()[0]);
+    assert_eq!(shape.dims()[1], Dim::Const(d));
+    assert_eq!(shape.capacity_shape(), vec![b_max * s_max, d]);
+    assert_eq!(shape.resolve(&[2, 3]).unwrap(), vec![6, d]);
+
+    let layout = shape.layout(&[2, 3]).unwrap();
+    assert!(layout.is_contiguous_prefix());
+    let expected: Vec<f32> = (0..(6 * d)).map(|i| i as f32).collect();
+    assert_eq!(to_vec_layout::<f32>(&cap_buf, &layout).unwrap(), expected);
 }
 
 #[test]

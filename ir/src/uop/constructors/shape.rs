@@ -192,22 +192,15 @@ impl UOp {
     /// Pad with strict validation.
     ///
     /// Validates:
-    /// - Padding values are concrete (not symbolic)
     /// - Number of padding pairs matches dimensions
     pub fn try_pad(self: &Arc<Self>, padding: &[(crate::SInt, crate::SInt)]) -> Result<Arc<Self>> {
-        use crate::error::{PadDimensionMismatchSnafu, SymbolicPaddingUnsupportedSnafu};
+        use crate::error::PadDimensionMismatchSnafu;
         use crate::shape::ranges_to_uops;
         use snafu::ensure;
 
         // Empty padding (scalar) → identity
         if padding.is_empty() {
             return Ok(self.clone());
-        }
-
-        // Check for symbolic padding values
-        for (begin, end) in padding {
-            ensure!(begin.is_const(), SymbolicPaddingUnsupportedSnafu);
-            ensure!(end.is_const(), SymbolicPaddingUnsupportedSnafu);
         }
 
         // All-zero padding: no-op
@@ -228,12 +221,11 @@ impl UOp {
         Ok(Self::new(Op::Pad(ops::Pad { src: self.clone(), begin_pads, end_pads }), dtype))
     }
 
-    /// Shrink (slice) with strict validation.
+    /// Shrink (slice) with validation.
     ///
-    /// Validates:
-    /// - Range values are concrete (not symbolic)
-    /// - begin <= end for each dimension
-    /// - 0 <= begin, end <= dimension_size
+    /// Symbolic shrink ranges are allowed; concrete ranges are bounds-checked to satisfy:
+    /// - `begin <= end` for each dimension
+    /// - `0 <= begin, end <= dimension_size`
     pub fn try_shrink(self: &Arc<Self>, ranges: &[(crate::SInt, crate::SInt)]) -> Result<Arc<Self>> {
         use crate::error::ShrinkBoundsViolationSnafu;
         use crate::shape::ranges_to_uops;

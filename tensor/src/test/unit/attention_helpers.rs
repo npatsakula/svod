@@ -591,3 +591,121 @@ fn test_take_index_rejects_out_of_range_negative() {
     let err = x.take_index(1, -4).unwrap_err();
     assert!(matches!(err.kind(), crate::ErrorKind::ParamRange { param: "index", .. }), "{err}");
 }
+
+#[test]
+fn test_symbolic_sdpa_and_rope_match_eager_concrete() {
+    test_setup();
+
+    let (b_cap, l_cap, heads, hd) = (3usize, 8usize, 2usize, 4usize);
+    let (b_live, l_live) = (2usize, 5usize);
+    let b_var = Variable::new("b", 1, b_cap as i64);
+    let l_var = Variable::new("l", 1, l_cap as i64);
+    let b_bound = b_var.bind(b_cap as i64).unwrap();
+    let l_bound = l_var.bind(l_cap as i64).unwrap();
+
+    let make = |seed: usize| -> Vec<f32> {
+        (0..b_cap * heads * l_cap * hd).map(|i| (((i + seed * 17) % 19) as f32 - 9.0) * 0.1).collect()
+    };
+    let q_data = make(1);
+    let k_data = make(2);
+    let v_data = make(3);
+    let mask_data: Vec<bool> = (0..b_cap * l_cap).map(|i| (i % l_cap) + 1 < l_live || (i / l_cap) == 0).collect();
+
+    let q_buf = Tensor::from_slice(&q_data).try_reshape([b_cap, heads, l_cap, hd]).unwrap();
+    let k_buf = Tensor::from_slice(&k_data).try_reshape([b_cap, heads, l_cap, hd]).unwrap();
+    let v_buf = Tensor::from_slice(&v_data).try_reshape([b_cap, heads, l_cap, hd]).unwrap();
+    let m_buf = Tensor::from_slice(&mask_data).try_reshape([b_cap, l_cap]).unwrap();
+
+    let shrink_qkv = |t: &Tensor| {
+        t.try_shrink([Some((SInt::Const(0), b_bound.as_sint())), None, Some((SInt::Const(0), l_bound.as_sint())), None])
+            .unwrap()
+    };
+    let q_sym = shrink_qkv(&q_buf);
+    let k_sym = shrink_qkv(&k_buf);
+    let v_sym = shrink_qkv(&v_buf);
+    let m_sym = m_buf
+        .try_shrink([Some((SInt::Const(0), b_bound.as_sint())), Some((SInt::Const(0), l_bound.as_sint()))])
+        .unwrap();
+
+    let (cos_sym, sin_sym) = Tensor::rope_table_dynamic(10_000.0, &l_bound.as_sint(), hd, DType::Float32).unwrap();
+    let q_rot_sym = q_sym.apply_rotary_emb(&cos_sym, &sin_sym, false).unwrap();
+    let k_rot_sym = k_sym.apply_rotary_emb(&cos_sym, &sin_sym, false).unwrap();
+    let q_rot_inter_sym = q_sym.apply_rotary_emb(&cos_sym, &sin_sym, true).unwrap();
+
+    for (is_causal, window) in [(false, None), (true, None), (false, Some((2, 2)))] {
+        let out_sym = q_rot_sym
+            .scaled_dot_product_attention()
+            .key(&k_rot_sym)
+            .value(&v_sym)
+            .is_causal(is_causal)
+            .maybe_window(window)
+            .key_padding_mask(&m_sym)
+            .call()
+            .unwrap();
+        let out_shape = crate::jit::OutputShape::capture(&out_sym, &[&b_bound, &l_bound]).unwrap();
+        let mut plan = out_sym.prepare().unwrap();
+        plan.execute_with_vars(&[("b", b_live as i64), ("l", l_live as i64)]).unwrap();
+        let layout = out_shape.layout(&[b_live as i64, l_live as i64]).unwrap();
+        let got = crate::jit::to_vec_layout::<f32>(plan.output_buffer_at(0).unwrap(), &layout).unwrap();
+
+        let slice_qkv = |data: &[f32]| -> Tensor {
+            let mut out = Vec::with_capacity(b_live * heads * l_live * hd);
+            for b in 0..b_live {
+                for h in 0..heads {
+                    for l in 0..l_live {
+                        let base = ((b * heads + h) * l_cap + l) * hd;
+                        out.extend_from_slice(&data[base..base + hd]);
+                    }
+                }
+            }
+            Tensor::from_slice(&out).try_reshape([b_live, heads, l_live, hd]).unwrap()
+        };
+        let slice_m = {
+            let mut out = Vec::with_capacity(b_live * l_live);
+            for b in 0..b_live {
+                out.extend_from_slice(&mask_data[b * l_cap..b * l_cap + l_live]);
+            }
+            Tensor::from_slice(&out).try_reshape([b_live, l_live]).unwrap()
+        };
+        let (cos_ref, sin_ref) = Tensor::rope_table(10_000.0, l_live, hd, DType::Float32).unwrap();
+        let q_ref = slice_qkv(&q_data).apply_rotary_emb(&cos_ref, &sin_ref, false).unwrap();
+        let k_ref = slice_qkv(&k_data).apply_rotary_emb(&cos_ref, &sin_ref, false).unwrap();
+        let v_ref = slice_qkv(&v_data);
+        let out_ref = q_ref
+            .scaled_dot_product_attention()
+            .key(&k_ref)
+            .value(&v_ref)
+            .is_causal(is_causal)
+            .maybe_window(window)
+            .key_padding_mask(&slice_m)
+            .call()
+            .unwrap();
+        out_ref.realize().unwrap();
+        assert_close_f32(&got, &out_ref.as_vec::<f32>().unwrap(), 1e-5);
+    }
+
+    // Verify interleaved RoPE with symbolic [b, l] as well.
+    let inter_shape = crate::jit::OutputShape::capture(&q_rot_inter_sym, &[&b_bound, &l_bound]).unwrap();
+    let mut inter_plan = q_rot_inter_sym.prepare().unwrap();
+    inter_plan.execute_with_vars(&[("b", b_live as i64), ("l", l_live as i64)]).unwrap();
+    let inter_layout = inter_shape.layout(&[b_live as i64, l_live as i64]).unwrap();
+    let got_inter = crate::jit::to_vec_layout::<f32>(inter_plan.output_buffer_at(0).unwrap(), &inter_layout).unwrap();
+
+    let mut q_live = Vec::with_capacity(b_live * heads * l_live * hd);
+    for b in 0..b_live {
+        for h in 0..heads {
+            for l in 0..l_live {
+                let base = ((b * heads + h) * l_cap + l) * hd;
+                q_live.extend_from_slice(&q_data[base..base + hd]);
+            }
+        }
+    }
+    let (cos_ref, sin_ref) = Tensor::rope_table(10_000.0, l_live, hd, DType::Float32).unwrap();
+    let ref_inter = Tensor::from_slice(&q_live)
+        .try_reshape([b_live, heads, l_live, hd])
+        .unwrap()
+        .apply_rotary_emb(&cos_ref, &sin_ref, true)
+        .unwrap();
+    ref_inter.realize().unwrap();
+    assert_close_f32(&got_inter, &ref_inter.as_vec::<f32>().unwrap(), 1e-5);
+}

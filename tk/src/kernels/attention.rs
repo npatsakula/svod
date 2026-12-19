@@ -2,7 +2,7 @@
 //! shared ring, the online-softmax state `(m, l, o)` carried.
 
 use super::rows::NormCfg;
-use super::{Admits, Admitted, Batch, Spec, batch_offset, bound};
+use super::{Admits, Admitted, Batch, LiveDim, Spec, batch_offset, bound, launched, live_bound};
 use crate::atoms::{Core, Device};
 use crate::build::*;
 use crate::ir::*;
@@ -265,13 +265,17 @@ pub(crate) fn key_mask_stride(tk: usize) -> usize {
 }
 
 /// `[batch, t, heads, d]` queries against `[batch, tk, kv_heads, d]` keys and
-/// values; query head `h` reads KV head `h / (heads / kv_heads)`. A kernel
+/// values; query head `h` reads KV head `h / (heads / kv_heads)`. When
+/// `live_t`/`live_tk` are `Some`, those variables bind the live query/key
+/// lengths at launch while buffers stay at capacity `t`/`tk` stride. A kernel
 /// runs it under a config admitted for it ([`AttnSpec::admitted`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct AttnSpec {
     pub batch: Batch,
     pub t: usize,
     pub tk: usize,
+    pub live_t: Option<LiveDim>,
+    pub live_tk: Option<LiveDim>,
     pub heads: usize,
     pub kv_heads: usize,
     pub d: usize,
@@ -466,12 +470,14 @@ pub fn attention<T: Half>(spec: &Admitted<AttnSpec>) -> Program {
 }
 
 fn attention_body<'k, T: Half>(k: &mut Kernel<'k>, spec: &Admitted<AttnSpec>) {
-    let AttnSpec { ref batch, t, tk, heads, kv_heads, d, mask, cache, packed, scale } = **spec;
+    let AttnSpec { ref batch, t, tk, ref live_t, ref live_tk, heads, kv_heads, d, mask, cache, packed, scale } = **spec;
     let AttnMask { causal, window, chunk, key_lens, key_mask, seg_start, bias } = mask;
     let cfg = spec.cfg();
     let FaCfg { bq, bkv, splits, .. } = cfg;
     let stages = cfg.stages();
     let cap = batch.capacity();
+    let q_live = super::live_sc(k, live_t, t, "live_t");
+    let k_live = super::live_sc(k, live_tk, tk, "live_tk");
     let (kv_rows, heads_total) = cache.map_or((cap, kv_heads), |c| (c.rows, c.heads_total));
     let appended = cache.map_or(0, |c| c.appended);
     assert!(appended <= bkv, "{appended} appended rows overflow a key block of {bkv}");
@@ -511,7 +517,8 @@ fn attention_body<'k, T: Half>(k: &mut Kernel<'k>, spec: &Admitted<AttnSpec>) {
         (k.input::<T>("bias", n * heads * t * bias_stride), rows)
     });
     let (gz, bb) = batch.axis(k);
-    k.grid([Sc::from(t.div_ceil(bq) * splits), Sc::from(heads), gz]);
+    let q_blocks = launched(&q_live, t, bq);
+    k.grid([q_blocks.clone() * splits, Sc::from(heads), gz]);
     let kw = cfg.key_warps;
     k.warps(cfg.row_warps());
     k.lone_warps(cfg.warps());
@@ -527,28 +534,30 @@ fn attention_body<'k, T: Half>(k: &mut Kernel<'k>, spec: &Admitted<AttnSpec>) {
     // earlier one) the last query blocks run first, so the grid's tail is its
     // shortest blocks.
     let descending = causal || chunk.is_some_and(|c| c.left.is_none());
-    let qb = if descending { Sc::from(t.div_ceil(bq) - 1) - order } else { order };
+    let qb = if descending { (q_blocks - 1) - order } else { order };
     let q_off = qb * bq;
     let b = bb.clone().unwrap_or(Sc::from(0));
     // Keys past the length are masked; keys past `tk` too when blocks overhang it.
-    let keys_masked = key_lens || !tk.is_multiple_of(bkv);
+    let keys_masked = key_lens || k_live.is_some() || !tk.is_multiple_of(bkv);
     // A bulk fill brings a key block's whole rows in, the next sequence's
     // past a ragged end among them, where a chunk re-reads the last key's;
-    // under key lengths every such copy is refused a bulk frame instead.
+    // under key lengths or live key length every such copy is refused a bulk frame instead.
     assert!(
-        tk.is_multiple_of(bkv) || key_lens || !matches!(ring, Schedule::Bulk { .. }),
+        (tk.is_multiple_of(bkv) && k_live.is_none()) || key_lens || !matches!(ring, Schedule::Bulk { .. }),
         "a ring filled in bulk takes whole key blocks: {tk} keys over blocks of {bkv} without key lengths"
     );
+    let tk_live = k_live.clone().unwrap_or_else(|| Sc::from(tk));
     let len = match lens {
-        Some(lens) => k.load_scalar(lens, b.clone()).min(tk),
-        None => Sc::from(tk),
+        Some(lens) => k.load_scalar(lens, b.clone()).min(tk_live.clone()),
+        None => tk_live.clone(),
     };
     // The output's rows hold its heads alone; a packed operand's hold every slot.
     let o_stride = heads * d;
     let (q_stride, kv_stride) = if packed { (slots * d, slots * d) } else { (o_stride, heads_total * d) };
     // The packed operand's keys follow its queries, its values its keys.
     let (k_first, v_first) = if packed { (heads, heads + kv_heads) } else { (0, 0) };
-    let rows = Rows { bb: bb.clone(), hh: hh.clone(), q_off: q_off.clone(), t, d, bq };
+    let t_bound = live_bound(&q_live, t, bq);
+    let rows = Rows { bb: bb.clone(), hh: hh.clone(), q_off: q_off.clone(), t, t_bound: t_bound.clone(), d, bq };
     let q_view = rows.of(k, q, q_stride);
     let kv_row = match row_map {
         Some(map) => k.load_scalar(map, b.clone()),
@@ -568,22 +577,33 @@ fn attention_body<'k, T: Half>(k: &mut Kernel<'k>, spec: &Admitted<AttnSpec>) {
     let k_view = k.view(kk, k_base, [kv_stride, 1], Shape::new(bkv, d), [kv_bound.clone(), None]);
     let v_view = k.view(v, v_base, [kv_stride, 1], Shape::new(bkv, d), [kv_bound, None]);
     let mask_view = masks.map(|m| {
-        let view = k.view(m, b.clone() * mask_stride, [mask_stride, 1], Shape::new(1, bkv), [None, bound(tk, bkv)]);
+        let view = k.view(
+            m,
+            b.clone() * mask_stride,
+            [mask_stride, 1],
+            Shape::new(1, bkv),
+            [None, live_bound(&k_live, tk, bkv)],
+        );
         k.at(view, 0, 0)
     });
     // Past `keys` (the appended columns' tile always overhangs them) reads nothing.
     let bias_view = bias.map(|(p, rows)| {
         let batch = if rows == Bias::Shared { Sc::from(0) } else { batch_offset(&bb, heads * t * bias_stride) };
-        let cols = if appended > 0 { Some(Sc::from(keys)) } else { bound(keys, bkv) };
-        let bounds = [bound(t, bq), cols];
+        let cols = match &k_live {
+            Some(kl) => Some(if appended > 0 { kl.clone() + appended } else { kl.clone() }),
+            None if appended > 0 => Some(Sc::from(keys)),
+            None => bound(keys, bkv),
+        };
+        let bounds = [t_bound.clone(), cols];
         k.view(p, batch + hh.clone() * (t * bias_stride), [bias_stride, 1], Shape::new(bq, bkv), bounds)
     });
     // The tile's segment starts, loaded once; the mask is monotonic, so the
     // first and last rows bound the tile's.
     let seg = segs.map(|s| {
-        let view = k.view(s, b.clone() * t, [1, 1], Shape::new(bq, 1), [bound(t, bq), None]);
+        let view = k.view(s, b.clone() * t, [1, 1], Shape::new(bq, 1), [t_bound.clone(), None]);
         let tile = k.at(view, q_off.clone(), 0);
-        let last = (q_off.clone() + bq - 1).min(t - 1);
+        let t_live = q_live.clone().unwrap_or_else(|| Sc::from(t));
+        let last = (q_off.clone() + bq - 1).min((t_live - 1).max(0));
         (k.load(tile), k.load_scalar(s, b.clone() * t + q_off.clone()), k.load_scalar(s, b.clone() * t + last))
     });
 
@@ -602,7 +622,7 @@ fn attention_body<'k, T: Half>(k: &mut Kernel<'k>, spec: &Admitted<AttnSpec>) {
     if let Some((_, seg_first, _)) = &seg {
         first = first.max(seg_first.clone() / bkv);
     }
-    let mut end = Sc::from(tk.div_ceil(bkv));
+    let mut end = if k_live.is_some() { (tk_live.clone() + (bkv - 1)) / bkv } else { Sc::from(tk.div_ceil(bkv)) };
     if causal {
         end = end.min((q_off.clone() + bq + bkv - 1) / bkv);
     }
@@ -615,7 +635,7 @@ fn attention_body<'k, T: Half>(k: &mut Kernel<'k>, spec: &Admitted<AttnSpec>) {
     if key_lens {
         end = end.min((len.clone() + bkv - 1) / bkv);
     }
-    let n = end - first.clone();
+    let n = (end - first.clone()).max(0);
     let s_first = first.clone() + n.clone() * split.clone() / splits;
     let s_end = first + n * (split.clone() + 1) / splits;
     let blocks = s_end - s_first.clone();
@@ -795,9 +815,12 @@ fn attention_body<'k, T: Half>(k: &mut Kernel<'k>, spec: &Admitted<AttnSpec>) {
             // read where its scores need it, would wait right behind its issue.
             // The last step reads its successor's (or its own) tile in vain.
             Some(view) => {
-                let last = keys.div_ceil(bkv) - 1;
+                let last = match &k_live {
+                    Some(kl) => ((kl.clone() + appended + (bkv - 1)) / bkv).max(1) - 1,
+                    None => Sc::from(keys.div_ceil(bkv) - 1),
+                };
                 let tile = |k: &mut Kernel<'k>, block: Sc<'k>| {
-                    let at = k.at(view, q_off.clone(), block.min(last) * bkv);
+                    let at = k.at(view, q_off.clone(), block.min(last.clone()) * bkv);
                     k.load(at)
                 };
                 let first = tile(k, w_first.clone());
@@ -912,7 +935,7 @@ fn attention_body<'k, T: Half>(k: &mut Kernel<'k>, spec: &Admitted<AttnSpec>) {
                 split.clone() * (per_split * d) + batch_offset(&bb, t * o_stride) + hh.clone() * d,
                 [o_stride, 1],
                 Shape::new(bq, d),
-                [bound(t, bq), None],
+                [t_bound.clone(), None],
             );
             let o_view = k.at(o_view, q_off.clone(), 0);
             k.store(o_view, acc);
@@ -922,7 +945,7 @@ fn attention_body<'k, T: Half>(k: &mut Kernel<'k>, spec: &Admitted<AttnSpec>) {
                     split.clone() * per_split + batch_offset(&bb, t * heads) + hh.clone(),
                     [heads, 1],
                     Shape::new(bq, 1),
-                    [bound(t, bq), None],
+                    [t_bound.clone(), None],
                 );
                 let view = k.at(view, q_off.clone(), 0);
                 k.store(view, val);
@@ -938,6 +961,7 @@ fn attention_body<'k, T: Half>(k: &mut Kernel<'k>, spec: &Admitted<AttnSpec>) {
 pub struct CombineSpec {
     pub batch: Batch,
     pub t: usize,
+    pub live_t: Option<LiveDim>,
     pub heads: usize,
     pub d: usize,
     pub splits: usize,
@@ -996,19 +1020,21 @@ pub fn combine<T: Elem>(spec: &CombineSpec) -> Program {
 }
 
 fn combine_body<'k, T: Elem>(k: &mut Kernel<'k>, spec: &CombineSpec) {
-    let CombineSpec { ref batch, t, heads, d, splits, cfg: NormCfg { br } } = *spec;
+    let CombineSpec { ref batch, t, ref live_t, heads, d, splits, cfg: NormCfg { br } } = *spec;
+    let live_rows = super::live_sc(k, live_t, t, "live_t").map(|s| s * heads);
     let (cap, rows) = (batch.capacity(), t * heads);
     let o_part = k.input::<F32>("o_part", splits * cap * rows * d);
     let m_part = k.input::<F32>("m_part", splits * cap * rows);
     let l_part = k.input::<F32>("l_part", splits * cap * rows);
     let o = k.output::<T>("o", cap * rows * d);
     let (gz, bb) = batch.axis(k);
-    k.grid([Sc::from(rows.div_ceil(br)), Sc::from(1), gz]);
+    k.grid([launched(&live_rows, rows, br), Sc::from(1), gz]);
     k.warps(br as u32);
     let row0 = k.block(0) * br;
+    let row_bound = live_bound(&live_rows, rows, br);
     let part = |k: &mut Kernel<'k>, p: ParamRef<'k, F32, In>, split: usize, width: usize| {
         let base = Sc::from(split * cap * rows * width) + batch_offset(&bb, rows * width);
-        let view = k.view(p, base, [width, 1], Shape::new(br, width), [bound(rows, br), None]);
+        let view = k.view(p, base, [width, 1], Shape::new(br, width), [row_bound.clone(), None]);
         let tile = k.at(view, row0.clone(), 0);
         k.load(tile)
     };
@@ -1018,7 +1044,7 @@ fn combine_body<'k, T: Elem>(k: &mut Kernel<'k>, spec: &CombineSpec) {
     let State { l, o: acc, .. } = merged(k, &parts);
     let out = normalized(k, acc, l, br);
     let out = k.cast::<F32, T>(out);
-    let view = k.view(o, batch_offset(&bb, rows * d), [d, 1], Shape::new(br, d), [bound(rows, br), None]);
+    let view = k.view(o, batch_offset(&bb, rows * d), [d, 1], Shape::new(br, d), [row_bound, None]);
     let view = k.at(view, row0, 0);
     k.store(view, out);
 }
@@ -1030,15 +1056,16 @@ struct Rows<'k> {
     hh: Sc<'k>,
     q_off: Sc<'k>,
     t: usize,
+    t_bound: Option<Sc<'k>>,
     d: usize,
     bq: usize,
 }
 
 impl<'k> Rows<'k> {
     fn of<T: Elem, A: Access>(&self, k: &mut Kernel<'k>, p: ParamRef<'k, T, A>, stride: usize) -> Gmem<'k, T, A> {
-        let Rows { bb, hh, q_off, t, d, bq } = self;
+        let Rows { bb, hh, q_off, t, t_bound, d, bq } = self;
         let offset = batch_offset(bb, t * stride) + hh.clone() * *d;
-        let v = k.view(p, offset, [stride, 1], Shape::new(*bq, *d), [bound(*t, *bq), None]);
+        let v = k.view(p, offset, [stride, 1], Shape::new(*bq, *d), [t_bound.clone(), None]);
         k.at(v, q_off.clone(), 0)
     }
 }

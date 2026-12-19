@@ -4,6 +4,8 @@
 
 #[cfg(test)]
 mod dtype_props;
+#[cfg(test)]
+mod sint_props;
 
 pub mod generators;
 pub mod shrinking;

@@ -56,7 +56,7 @@ use crate::ops::config::{Family, Planner, Rejected};
 /// ```compile_fail,E0308
 /// # use svod_tk::build::BF16;
 /// # use svod_tk::kernels::{Batch, gemm::{Epilogue, GemmSpec, gemm}};
-/// let spec = GemmSpec { m: 40, n: 40, k: 72, batch: Batch::Static(1), epilogue: Epilogue::DEFAULT, windows: Default::default() };
+/// let spec = GemmSpec { m: 40, n: 40, k: 72, batch: Batch::Static(1), live_m: None, epilogue: Epilogue::DEFAULT, windows: Default::default() };
 /// gemm::<BF16>(&spec);
 /// ```
 ///
@@ -217,6 +217,67 @@ impl Windows {
     }
 }
 
+/// A runtime variable dimension scaled by a positive compile-time factor
+/// (`scale * var`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct LiveDim {
+    pub var: Var,
+    pub scale: std::num::NonZeroUsize,
+}
+
+/// The tune store keys by this text: unit scale prints `var` directly so
+/// unscaled keys remain identical to before.
+impl fmt::Debug for LiveDim {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.scale.get() == 1 { self.var.fmt(f) } else { write!(f, "{:?}*{}", self.var, self.scale) }
+    }
+}
+
+impl From<Var> for LiveDim {
+    fn from(var: Var) -> Self {
+        Self::unit(var)
+    }
+}
+
+impl LiveDim {
+    pub fn unit(var: Var) -> Self {
+        Self { var, scale: std::num::NonZeroUsize::MIN }
+    }
+
+    pub fn scaled(var: Var, scale: std::num::NonZeroUsize) -> Self {
+        Self { var, scale }
+    }
+
+    pub fn scale_by(self, factor: usize) -> Option<Self> {
+        let factor = std::num::NonZeroUsize::new(factor)?;
+        let scale = self.scale.checked_mul(factor)?;
+        Some(Self { var: self.var, scale })
+    }
+
+    pub fn try_capacity(&self) -> Option<usize> {
+        if self.var.min < 0 {
+            return None;
+        }
+        usize::try_from(self.var.max).ok()?.checked_mul(self.scale.get())
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.try_capacity().expect("LiveDim capacity fits in usize")
+    }
+
+    pub fn sc<'k>(&self, k: &mut Kernel<'k>) -> Sc<'k> {
+        let v = k.var(self.var.name.clone(), self.var.min, self.var.max);
+        if self.scale.get() == 1 { v } else { v * self.scale.get() }
+    }
+}
+
+pub(crate) fn live_sc<'k>(k: &mut Kernel<'k>, ld: &Option<LiveDim>, cap: usize, name: &str) -> Option<Sc<'k>> {
+    ld.as_ref().map(|ld| {
+        assert_eq!(ld.capacity(), cap, "{name} bound {} must match capacity {cap}", ld.capacity());
+        ld.sc(k)
+    })
+}
+
 /// The launch's batch axis, grid z.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Batch {
@@ -267,6 +328,21 @@ fn batch_offset<'k>(batch: &Option<Sc<'k>>, stride: usize) -> Sc<'k> {
 /// A row/column bound only where the tile grid overhangs `len`.
 fn bound<'k>(len: usize, tile: usize) -> Option<Sc<'k>> {
     (!len.is_multiple_of(tile)).then(|| Sc::from(len))
+}
+
+/// The blocks of `per` rows a launch of `cap` rows takes, `live` of them where
+/// they vary: one at least, as a launch has no empty grid (its rows bound off).
+pub(crate) fn launched<'k>(live: &Option<Sc<'k>>, cap: usize, per: usize) -> Sc<'k> {
+    match live {
+        Some(rows) => ((rows.clone() + (per - 1)) / per).max(1),
+        None => Sc::from(cap.div_ceil(per)),
+    }
+}
+
+/// A row/column bound: always `Some(live)` when dynamic, else only where the
+/// tile grid overhangs `cap`.
+pub(crate) fn live_bound<'k>(live: &Option<Sc<'k>>, cap: usize, tile: usize) -> Option<Sc<'k>> {
+    live.clone().or_else(|| bound(cap, tile))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

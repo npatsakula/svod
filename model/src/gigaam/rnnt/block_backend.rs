@@ -32,9 +32,6 @@ pub struct RnntBlockBackend<const W: usize = DECODE_WINDOW> {
     /// Encoder batch: the lanes one projection covers.
     batch: usize,
     max_t: usize,
-    /// Only a test staging frames from the host reads it: the device path
-    /// copies whole buffers without knowing their width.
-    #[cfg(test)]
     enc_hidden: usize,
     joint_hidden: usize,
     blank_id: usize,
@@ -81,7 +78,7 @@ impl<const W: usize> RnntBlockBackend<W> {
         let enc_hidden = head.joint.enc_w.dim_const(1).boxed().context(BuildSnafu)?;
 
         let config = svod_tensor::PrepareConfig::device_local();
-        let mut proj = RnntEncProjJit::new(head.clone());
+        let mut proj = RnntEncProjJit::new(head.clone()).with_b_bound(batch).with_t_bound(max_t);
         proj.prepare_with_config(InputSpec::f32(&[batch, max_t, enc_hidden]).device_local(), &config)?;
 
         // Inputs first, then the `state { .. }` slots (always device-local).
@@ -103,7 +100,6 @@ impl<const W: usize> RnntBlockBackend<W> {
             lanes,
             batch,
             max_t,
-            #[cfg(test)]
             enc_hidden,
             joint_hidden,
             blank_id,
@@ -121,14 +117,41 @@ impl<const W: usize> RnntBlockBackend<W> {
         Ok(self.jit.prepared_kernels()?.iter().map(|k| k.kernel.entry_point.clone()).collect())
     }
 
-    /// The encoder's frames `[batch, max_t, d_model]` on the device, into the
-    /// decode lanes from `lane`: projected for the joint, as device copies.
-    pub fn bind_frames(&mut self, lane: usize, frames: &svod_device::Buffer) -> crate::jit::Result<()> {
-        self.proj.enc_mut()?.copy_from(frames)?;
-        self.proj.execute()?;
+    /// Project encoder frames `[active_batch, max_t, d_model]` from device buffer
+    /// `frames` into decode lanes `lane..lane + active_batch`, running the
+    /// projection with live time extent `live_t`.
+    ///
+    /// Requires `1 <= active_batch <= self.batch`, `1 <= live_t <= self.max_t`,
+    /// and `lane + active_batch <= self.lanes`.
+    pub fn bind_frames(
+        &mut self,
+        lane: usize,
+        active_batch: usize,
+        live_t: usize,
+        frames: &svod_device::Buffer,
+    ) -> crate::jit::Result<()> {
+        let invalid = |message: String| crate::jit::JitError::Build {
+            source: Box::new(super::super::error::Error::EncoderConfig { message }),
+        };
+        if active_batch == 0 || active_batch > self.batch {
+            return Err(invalid(format!("bind_frames: active_batch ({active_batch}) must be in 1..={}", self.batch)));
+        }
+        if live_t == 0 || live_t > self.max_t {
+            return Err(invalid(format!("bind_frames: live_t ({live_t}) must be in 1..={}", self.max_t)));
+        }
+        let end_lane = lane.checked_add(active_batch).filter(|&end| end <= self.lanes).ok_or_else(|| {
+            invalid(format!(
+                "bind_frames: lane ({lane}) + active_batch ({active_batch}) exceeds lanes ({})",
+                self.lanes
+            ))
+        })?;
+        debug_assert!(end_lane <= self.lanes);
+        let in_row = self.max_t * self.enc_hidden * std::mem::size_of::<f32>();
+        self.proj.enc_mut()?.copy_region_from(0, frames, 0, active_batch * in_row)?;
+        self.proj.execute_bound(active_batch as i64, live_t as i64)?;
         // Projected rows -> the block's lanes, device->device (drains the projection).
-        let row = self.max_t * self.joint_hidden * std::mem::size_of::<f32>();
-        Ok(self.jit.enc_mut()?.copy_region_from(lane * row, self.proj.output()?, 0, self.batch * row)?)
+        let out_row = self.max_t * self.joint_hidden * std::mem::size_of::<f32>();
+        Ok(self.jit.enc_mut()?.copy_region_from(lane * out_row, self.proj.output()?, 0, active_batch * out_row)?)
     }
 
     /// How many frames each lane of the next decode holds; 0 for a lane
@@ -147,14 +170,19 @@ impl<const W: usize> RnntBlockBackend<W> {
     /// long, as one batch of lanes from lane 0: uploaded, then as [`Self::bind_frames`].
     #[cfg(test)]
     pub(crate) fn bind_rows(&mut self, rows: &[Vec<f32>]) -> crate::jit::Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let active_batch = rows.len();
         let row = self.max_t * self.enc_hidden;
-        let mut staged = vec![0f32; self.batch * row];
+        let mut staged = vec![0f32; active_batch * row];
         for (lane, frames) in rows.iter().enumerate() {
             staged[lane * row..lane * row + frames.len()].copy_from_slice(frames);
         }
-        self.proj.enc_mut()?.copyin(bytemuck::cast_slice(&staged))?;
-        self.proj.execute()?;
-        let projected = self.batch * self.max_t * self.joint_hidden * std::mem::size_of::<f32>();
+        let live_t = rows.iter().map(|r| r.len() / self.enc_hidden).max().unwrap_or(1).max(1);
+        self.proj.enc_mut()?.copyin_at(0, bytemuck::cast_slice(&staged))?;
+        self.proj.execute_bound(active_batch as i64, live_t as i64)?;
+        let projected = active_batch * self.max_t * self.joint_hidden * std::mem::size_of::<f32>();
         Ok(self.jit.enc_mut()?.copy_region_from(0, self.proj.output()?, 0, projected)?)
     }
 }

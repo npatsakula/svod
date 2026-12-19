@@ -139,7 +139,7 @@ fn free_batch_jit_takes_flash_attention_with_the_mask() {
         lens.iter().flat_map(|&n| (0..len).map(move |t| if t < n { 3 + (t as i64 * 7) % 90 } else { 1 })).collect();
     let mask: Vec<i64> = lens.iter().flat_map(|&n| (0..len).map(move |t| i64::from(t < n))).collect();
 
-    let mut jit = XlmRobertaJit::new(model);
+    let mut jit = XlmRobertaJit::new(model).with_l_fixed(len);
     jit.prepare(InputSpec::i64(&[rows, len]), InputSpec::i64(&[rows, len])).expect("prepare");
     let kernels = jit.prepared_kernels().expect("kernels");
     assert!(
@@ -150,7 +150,7 @@ fn free_batch_jit_takes_flash_attention_with_the_mask() {
     let mut run = |mask: &[i64]| -> Vec<f32> {
         jit.input_ids_host_write::<i64>().expect("ids guard").copy_from(&ids).expect("ids");
         jit.attention_mask_host_write::<i64>().expect("mask guard").copy_from(mask).expect("mask");
-        jit.execute_bound(live as i64).expect("execute");
+        jit.execute_bound(live as i64, len as i64).expect("execute");
         // bf16 is the top half of an f32.
         let mut raw = vec![0u8; live * len * d * 2];
         jit.hidden().expect("hidden").copyout_prefix(&mut raw).expect("read");
@@ -175,4 +175,40 @@ fn free_batch_jit_takes_flash_attention_with_the_mask() {
     let bound = 0.2;
     assert!(drift < bound, "the free-batch plan drifts from the f32 forward: {drift:.3e}");
     assert!(control > bound, "ignoring the padding stays within the bound ({control:.3e}): it cannot catch a mask bug");
+}
+
+#[test]
+fn jit_rebinds_batch_and_sequence_length() {
+    let cfg = XlmRobertaConfig { max_batch_size: 4, max_position_embeddings: 20, ..tiny_cfg() };
+    let model = XlmRobertaModel::empty(cfg.clone());
+    let (b_cap, l_cap, d) = (4usize, 12usize, cfg.hidden_size);
+    let mut jit = XlmRobertaJit::new(model.clone()).with_l_bound(l_cap);
+    jit.prepare(InputSpec::i64(&[b_cap, l_cap]), InputSpec::i64(&[b_cap, l_cap])).expect("prepare");
+
+    let ids_cap: Vec<i64> = (0..b_cap * l_cap).map(|i| ((i * 7 + 3) % cfg.vocab_size) as i64).collect();
+    let mask_cap: Vec<i64> = (0..b_cap * l_cap).map(|i| if (i % l_cap) + 1 == 5 { 0 } else { 1 }).collect();
+
+    for (b_live, l_live) in [(3usize, 10usize), (1, 5), (4, 12), (2, 7)] {
+        jit.input_ids_host_write::<i64>().unwrap().copy_from(&ids_cap).unwrap();
+        jit.attention_mask_host_write::<i64>().unwrap().copy_from(&mask_cap).unwrap();
+        jit.execute_bound(b_live as i64, l_live as i64).expect("execute_bound");
+
+        assert_eq!(jit.hidden_shape().unwrap(), vec![b_live, l_live, d]);
+        let got = jit.hidden_to_vec::<f32>().unwrap();
+        assert_eq!(got.len(), b_live * l_live * d);
+
+        let mut ids_live = Vec::with_capacity(b_live * l_live);
+        let mut mask_live = Vec::with_capacity(b_live * l_live);
+        for row in 0..b_live {
+            ids_live.extend_from_slice(&ids_cap[row * l_cap..row * l_cap + l_live]);
+            mask_live.extend_from_slice(&mask_cap[row * l_cap..row * l_cap + l_live]);
+        }
+        let ids_t = Tensor::from_slice(&ids_live).try_reshape([b_live, l_live]).unwrap();
+        let mask_t = Tensor::from_slice(&mask_live).try_reshape([b_live, l_live]).unwrap();
+        let want_t = model.forward(&ids_t, Some(&mask_t)).unwrap();
+        want_t.realize().unwrap();
+        let want = want_t.as_vec::<f32>().unwrap();
+        let worst = max_abs_delta(&got, &want);
+        assert!(worst < 1e-4, "({b_live}, {l_live}): max abs diff {worst}");
+    }
 }

@@ -79,3 +79,46 @@ fn state_dict_nests_backbone_under_model_prefix() {
     want.sort();
     assert_eq!(got, want);
 }
+
+#[test]
+fn reranker_jit_rebinds_batch_and_length() {
+    use crate::jit::InputSpec;
+    use crate::qwen3::Qwen3RerankerJit;
+    use svod_tensor::PrepareConfig;
+
+    let cfg = tiny_cfg();
+    let mut reranker = Qwen3Reranker::empty(cfg.clone()).unwrap();
+    reranker.yes_loc = 5;
+
+    let (b_cap, l_cap) = (4usize, 16usize);
+    let mut jit = Qwen3RerankerJit::new(reranker.clone()).with_b_bound(b_cap).with_l_bound(l_cap);
+    jit.prepare_with_config(InputSpec::i32(&[b_cap, l_cap]), InputSpec::i32(&[b_cap]), &PrepareConfig::default())
+        .expect("prepare");
+
+    let ids_cap: Vec<i32> = (0..b_cap * l_cap).map(|i| ((i * 7 + 3) % cfg.vocab_size) as i32).collect();
+    for (b_live, l_live) in [(4usize, 16usize), (2, 10), (1, 5), (3, 7)] {
+        let lens_live: Vec<i32> = (0..b_live).map(|r| ((r * 3 + 2) % l_live + 1) as i32).collect();
+        let mut lens_cap = vec![1i32; b_cap];
+        lens_cap[..b_live].copy_from_slice(&lens_live);
+
+        jit.input_ids_host_write::<i32>().unwrap().copy_from(&ids_cap).unwrap();
+        jit.lengths_host_write::<i32>().unwrap().copy_from(&lens_cap).unwrap();
+        jit.execute_bound(b_live as i64, l_live as i64).expect("execute_bound");
+
+        let got = jit.scores_to_vec::<f32>().unwrap();
+        assert_eq!(got.len(), b_live);
+
+        let mut ids_live = Vec::with_capacity(b_live * l_live);
+        for r in 0..b_live {
+            ids_live.extend_from_slice(&ids_cap[r * l_cap..r * l_cap + l_live]);
+        }
+        let ids_t = Tensor::from_slice(ids_live).try_reshape([b_live as isize, l_live as isize]).unwrap();
+        let lens_t = Tensor::from_slice(lens_live);
+        let want_t = reranker.forward(&ids_t, &lens_t).unwrap().contiguous();
+        want_t.realize().unwrap();
+        let want = want_t.as_vec::<f32>().unwrap();
+
+        let max_diff = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "({b_live}, {l_live}) max_diff {max_diff}");
+    }
+}

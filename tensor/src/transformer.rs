@@ -80,16 +80,10 @@ impl Tensor {
         let half = last_dim / 2;
 
         let (x1, x2) = if interleaved {
-            let mut rs: Vec<isize> = shape
-                .iter()
-                .take(shape.len() - 1)
-                .map(|d| {
-                    Ok(d.as_const().context(SymbolicShapeUnsupportedSnafu { operation: "apply_rotary_emb" })? as isize)
-                })
-                .collect::<Result<_>>()?;
-            rs.push(half as isize);
-            rs.push(2);
-            let r = self.try_reshape(&rs)?;
+            let mut rs: Vec<SInt> = shape.iter().take(shape.len() - 1).cloned().collect();
+            rs.push(SInt::Const(half));
+            rs.push(SInt::Const(2));
+            let r = self.try_reshape(rs)?;
             let p = r.split(&[1, 1], -1)?;
             (p[0].try_squeeze(Some(-1))?, p[1].try_squeeze(Some(-1))?)
         } else {
@@ -102,18 +96,24 @@ impl Tensor {
 
         if interleaved {
             let stacked = Tensor::stack(&[&real, &imag], -1)?;
-            let mut fs: Vec<isize> = shape
-                .iter()
-                .map(|d| {
-                    Ok(d.as_const().context(SymbolicShapeUnsupportedSnafu { operation: "apply_rotary_emb" })? as isize)
-                })
-                .collect::<Result<_>>()?;
-            // Last dim already correct from original shape
-            let _ = fs.last_mut().map(|d| *d = last_dim as isize);
-            stacked.try_reshape(&fs)
+            let mut fs: Vec<SInt> = shape.to_vec();
+            if let Some(d) = fs.last_mut() {
+                *d = SInt::Const(last_dim);
+            }
+            stacked.try_reshape(fs)
         } else {
             Tensor::cat(&[&real, &imag], -1)
         }
+    }
+
+    /// 1D integer position indices `0..len`, supporting a bounded symbolic
+    /// `SInt` by constructing at `vmax` and shrinking to `len`.
+    #[track_caller]
+    pub fn position_arange(len: &SInt) -> Result<Tensor> {
+        origin_call!("position_arange");
+        let vmax = len.vmax().context(SymbolicShapeUnsupportedSnafu { operation: "position_arange" })?;
+        let idx = Tensor::arange(0, Some(vmax as i64), None)?;
+        if len.is_const() { Ok(idx) } else { idx.try_shrink([Some((SInt::Const(0), len.clone()))]) }
     }
 
     /// Rotary `(cos, sin)` tables for [`apply_rotary_emb`](Self::apply_rotary_emb),
@@ -149,6 +149,21 @@ impl Tensor {
             .try_mul(&Self::rope_inv_freq(theta, head_dim)?)?;
         let table = |t: Tensor| -> Result<Tensor> { Ok(t.try_unsqueeze(0)?.try_unsqueeze(0)?.cast(dtype.clone())) };
         Ok((table(angles.cos()?)?, table(angles.sin()?)?))
+    }
+
+    /// [`Self::rope_table`] for a concrete or bounded-symbolic `seq_len`: builds
+    /// the tables at `vmax` and shrinks the sequence axis to `seq_len` when
+    /// symbolic. Rejects `seq_len` with `vmax == 0`.
+    #[track_caller]
+    pub fn rope_table_dynamic(theta: f64, seq_len: &SInt, head_dim: usize, dtype: DType) -> Result<(Tensor, Tensor)> {
+        origin_call!("rope_table_dynamic");
+        let vmax = seq_len.vmax().context(SymbolicShapeUnsupportedSnafu { operation: "rope_table" })?;
+        let (cos, sin) = Self::rope_table(theta, vmax, head_dim, dtype)?;
+        if seq_len.is_const() {
+            return Ok((cos, sin));
+        }
+        let ranges = [None, None, Some((SInt::Const(0), seq_len.clone())), None];
+        Ok((cos.try_shrink(ranges.clone())?, sin.try_shrink(ranges)?))
     }
 
     /// The per-pair angular frequencies of [`Self::rope_table`], `[head_dim/2]`
@@ -226,9 +241,16 @@ impl Tensor {
     #[track_caller]
     pub fn sequence_mask(lengths: &Tensor, max_len: usize) -> Result<Tensor> {
         origin_call!("sequence_mask");
+        Self::sequence_mask_dynamic(lengths, &SInt::Const(max_len))
+    }
+
+    /// [`Self::sequence_mask`] for a concrete or bounded-symbolic `max_len`.
+    #[track_caller]
+    pub fn sequence_mask_dynamic(lengths: &Tensor, max_len: &SInt) -> Result<Tensor> {
+        origin_call!("sequence_mask_dynamic");
         let ndim = lengths.ndim()?;
         ensure!(ndim == 1, NdimExactSnafu { op: "sequence_mask", expected: 1usize, actual: ndim });
-        let positions = Tensor::arange(0, Some(max_len as i64), None)?.cast(lengths.dtype());
+        let positions = Self::position_arange(max_len)?.cast(lengths.dtype());
         positions.try_lt(&lengths.try_unsqueeze(-1)?)
     }
 
@@ -441,27 +463,23 @@ impl Tensor {
         // (mask_out → -large) before softmax, and the weights are also zeroed
         // post-softmax to guarantee exact-zero out-of-band columns even when a
         // full row is masked (softmax-of-all-equal → uniform, not zero).
-        let q_len = q_shape[q_shape.len() - 2]
-            .as_const()
-            .context(SymbolicShapeUnsupportedSnafu { operation: "scaled_dot_product_attention" })?;
-        let k_len = k_shape[k_shape.len() - 2]
-            .as_const()
-            .context(SymbolicShapeUnsupportedSnafu { operation: "scaled_dot_product_attention" })?;
+        let q_len = &q_shape[q_shape.len() - 2];
+        let k_len = &k_shape[k_shape.len() - 2];
 
         let mut keep_mask: Option<Tensor> = None;
 
         // Causal: keep k ≤ q.
         if is_causal {
-            let q_idx = Tensor::arange(0, Some(q_len as i64), None)?.try_unsqueeze(-1)?; // (Q, 1)
-            let k_idx = Tensor::arange(0, Some(k_len as i64), None)?; // (K,)
+            let q_idx = Tensor::position_arange(q_len)?.try_unsqueeze(-1)?; // (Q, 1)
+            let k_idx = Tensor::position_arange(k_len)?; // (K,)
             let causal = k_idx.try_le(&q_idx)?; // k <= q
             keep_mask = Some(causal);
         }
 
         // Sliding-window band: keep q - left ≤ k ≤ q + right.
         if let Some((left, right)) = window {
-            let q_idx = Tensor::arange(0, Some(q_len as i64), None)?.try_unsqueeze(-1)?; // (Q, 1)
-            let k_idx = Tensor::arange(0, Some(k_len as i64), None)?; // (K,)
+            let q_idx = Tensor::position_arange(q_len)?.try_unsqueeze(-1)?; // (Q, 1)
+            let k_idx = Tensor::position_arange(k_len)?; // (K,)
             let lo = Tensor::const_(ConstValue::Int(left as i64), DType::Int32);
             let hi = Tensor::const_(ConstValue::Int(right as i64), DType::Int32);
             // q - left <= k  AND  k <= q + right

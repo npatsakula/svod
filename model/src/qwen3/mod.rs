@@ -5,7 +5,8 @@
 //! stack (GQA, per-head Q/K RMSNorm, SwiGLU) → final RMSNorm.
 //!
 //! The embedding model adds last-token pooling + L2 normalization;
-//! [`Qwen3Embedder`] runs token rows through per-length JIT plans.
+//! [`Qwen3Embedder`] eagerly prepares a single symbolic JIT plan at
+//! construction and runs token rows through it.
 //! Tokenization is the caller's (`examples/qwen3_embed.rs` carries the
 //! reference tokenizer). Computes in [`crate::default_compute_dtype`]; f32
 //! for CPU parity.
@@ -25,13 +26,15 @@ pub use attention::Qwen3Attention;
 pub use config::{Qwen3Config, qwen3_embedding_0_6b};
 pub use decoder_layer::Qwen3DecoderLayer;
 pub use embed::Qwen3Embedder;
+#[cfg(test)]
+pub(crate) use embed::{SLOT_TOKENS, pack};
 pub use embedder::Qwen3Embedding;
 pub use error::{Error, Result};
 pub use feed_forward::Qwen3MLP;
 pub use jit::{Qwen3EmbeddingJit, Qwen3RerankerJit};
-#[cfg(test)]
-pub(crate) use model::SEQUENCE_TILE;
 pub use model::{Packing, Qwen3Model};
+#[cfg(test)]
+pub(crate) use model::{SEQUENCE_TILE, last_token};
 pub use reranker::Qwen3Reranker;
 
 use std::path::PathBuf;

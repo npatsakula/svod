@@ -1,8 +1,10 @@
 //! JIT wrappers for [`super::model::XlmRobertaModel`] and its heads.
-//! `XlmRobertaJit` returns the `(B, L, D)` last-hidden-state under a rebindable
-//! batch; the head wrappers are static plans fusing the backbone and a head,
-//! reading back only its output: `(B, D)` embeddings, `(B, num_labels)` or
-//! `(B, L, num_labels)` logits.
+//! `XlmRobertaJit` returns the `(b, l, D)` last-hidden-state under rebindable
+//! batch and sequence-length variables; the head wrappers fuse the backbone and
+//! a head into one symbolic `(b, l)` plan (bounds overridden by
+//! [`HeadPlans`](crate::encoder_head::HeadPlans) before `prepare`), reading back
+//! only its live output: `(b, D)` embeddings, `(b, num_labels)` or
+//! `(b, l, num_labels)` logits.
 
 use svod_macros::jit_wrapper;
 
@@ -10,7 +12,7 @@ use super::classifier::XlmRobertaClassificationModel;
 use super::embedder::XlmRobertaEmbeddingModel;
 use super::model::XlmRobertaModel;
 use super::token_classifier::XlmRobertaTokenClassificationModel;
-use crate::encoder_head::head_jit;
+use crate::encoder_head::{head_jit, shrink_id_mask_seq};
 
 jit_wrapper! {
     XlmRobertaJit(XlmRobertaModel) {
@@ -18,10 +20,14 @@ jit_wrapper! {
         attention_mask: Tensor,
 
         batch_var b: (1, model.config.max_batch_size),
+        vars {
+            l: (1, model.config.max_sequence_length()),
+        }
         outputs { hidden }
 
-        build(input_ids, attention_mask) {
-            model.forward(input_ids, Some(attention_mask))
+        build(input_ids, attention_mask, l) {
+            let (ids, mask) = shrink_id_mask_seq(input_ids, attention_mask, &l)?;
+            model.forward(&ids, Some(&mask))
         }
     }
 }
@@ -31,10 +37,15 @@ jit_wrapper! {
         input_ids: Tensor,
         attention_mask: Tensor,
 
+        batch_var b: (1, 1),
+        vars {
+            l: (1, 1),
+        }
         outputs { logits }
 
-        build(input_ids, attention_mask) {
-            model.forward(input_ids, attention_mask)
+        build(input_ids, attention_mask, l) {
+            let (ids, mask) = shrink_id_mask_seq(input_ids, attention_mask, &l)?;
+            model.forward(&ids, &mask)
         }
     }
 }
@@ -46,10 +57,15 @@ jit_wrapper! {
         input_ids: Tensor,
         attention_mask: Tensor,
 
+        batch_var b: (1, 1),
+        vars {
+            l: (1, 1),
+        }
         outputs { embeddings }
 
-        build(input_ids, attention_mask) {
-            model.forward(input_ids, attention_mask)
+        build(input_ids, attention_mask, l) {
+            let (ids, mask) = shrink_id_mask_seq(input_ids, attention_mask, &l)?;
+            model.forward(&ids, &mask)
         }
     }
 }
@@ -61,10 +77,15 @@ jit_wrapper! {
         input_ids: Tensor,
         attention_mask: Tensor,
 
+        batch_var b: (1, 1),
+        vars {
+            l: (1, 1),
+        }
         outputs { logits }
 
-        build(input_ids, attention_mask) {
-            model.forward(input_ids, attention_mask)
+        build(input_ids, attention_mask, l) {
+            let (ids, mask) = shrink_id_mask_seq(input_ids, attention_mask, &l)?;
+            model.forward(&ids, &mask)
         }
     }
 }

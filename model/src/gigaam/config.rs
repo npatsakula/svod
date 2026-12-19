@@ -71,10 +71,15 @@ impl ZapformerConfig {
         self.stacks.iter().map(|stack| stack.layers).sum()
     }
 
+    /// Least common multiple of every stack's downsampling factor (at least 1).
+    pub fn lcm_downsample(&self) -> usize {
+        self.stacks.iter().fold(1, |acc, stack| lcm(acc, stack.downsample.max(1)))
+    }
+
     /// The elements of the largest attention's scores over `frames` encoder
     /// frames: `heads × frames²` at that stack's own rate.
     pub fn scores_len(&self, frames: usize) -> usize {
-        self.stacks.iter().map(|stack| stack.heads * frames.div_ceil(stack.downsample).pow(2)).max().unwrap_or(0)
+        self.stacks.iter().map(|stack| stack.heads * frames.div_ceil(stack.downsample.max(1)).pow(2)).max().unwrap_or(0)
     }
 }
 
@@ -237,6 +242,18 @@ pub struct LanguageConfig {
 }
 
 impl GigaAmConfig {
+    /// Minimum mel-frame quantum: exact multiple of both the frontend's
+    /// subsampling factor and every stack's downsampling factor (always at least 1).
+    pub fn time_quantum(&self) -> usize {
+        self.subsampling_factor.max(1).saturating_mul(self.encoder.lcm_downsample()).max(1)
+    }
+
+    /// Number of [`time_quantum`](Self::time_quantum) chunks covering
+    /// `mel_frames` (always at least 1).
+    pub fn mel_frames_to_quanta(&self, mel_frames: usize) -> usize {
+        mel_frames.max(1).div_ceil(self.time_quantum())
+    }
+
     pub fn from_json(path: &Path) -> Result<Self> {
         let data = std::fs::read_to_string(path).context(ConfigIoSnafu)?;
         let root: Value = serde_json::from_str(&data).context(ConfigSnafu)?;
@@ -460,10 +477,13 @@ impl GigaAmConfig {
         if self.encoder.stacks.is_empty() {
             return Err(invalid("encoder.stacks must not be empty"));
         }
+        let mut lcm_ds = 1usize;
         for (i, stack) in self.encoder.stacks.iter().enumerate() {
             if stack.downsample == 0 {
                 return Err(invalid(format!("stack {i}: downsample must be > 0")));
             }
+            lcm_ds = checked_lcm(lcm_ds, stack.downsample)
+                .ok_or_else(|| invalid(format!("stack {i}: downsampling factor LCM overflows usize")))?;
             if stack.dim == 0 {
                 return Err(invalid(format!("stack {i}: dim must be > 0")));
             }
@@ -482,6 +502,9 @@ impl GigaAmConfig {
             if stack.conv_kernel != 0 && stack.conv_kernel.is_multiple_of(2) {
                 return Err(invalid(format!("stack {i}: conv_kernel ({}) must be 0 or odd", stack.conv_kernel)));
             }
+        }
+        if self.subsampling_factor.checked_mul(lcm_ds).is_none() {
+            return Err(invalid("time_quantum (subsampling_factor * lcm_downsample) overflows usize"));
         }
         if let Some(language) = &self.language {
             if language.embedding_dim == 0 {
@@ -881,6 +904,27 @@ fn default_every_n() -> usize {
 }
 fn default_fusion_hidden() -> usize {
     2048
+}
+
+fn gcd(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn checked_lcm(a: usize, b: usize) -> Option<usize> {
+    let g = gcd(a, b);
+    if g == 0 {
+        return Some(0);
+    }
+    (a / g).checked_mul(b)
+}
+
+fn lcm(a: usize, b: usize) -> usize {
+    checked_lcm(a, b).unwrap_or(usize::MAX)
 }
 
 /// Encoder frames `mel_frames` mel frames become under the frontend's two

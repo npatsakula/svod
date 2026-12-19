@@ -22,6 +22,7 @@ fn spec(batch: Batch, t: usize, [heads, kv_heads, d]: [usize; 3], norms: [bool; 
     HeadsSpec {
         batch,
         t,
+        live_t: None,
         heads,
         kv_heads,
         d,
@@ -133,6 +134,31 @@ fn only_the_live_batch_runs() {
     let (q, half) = (&got[got.len() - 3], s.t * s.heads * s.d);
     assert!(q[..half].iter().any(|x| *x != 0.0));
     assert!(q[half..].iter().all(|x| *x == 0.0));
+}
+
+/// Live sequence length `live_t` with `Batch::Var` runs only `0..live_b` x `0..live_t`
+/// at capacity stride `t` and matches the full reference on the live region.
+#[test]
+fn only_the_live_sequence_runs() {
+    let mut s = spec(var(), 10, [4, 2, 64], [true, true], Some(true));
+    s.live_t = Some(crate::ir::Var { name: "l".into(), min: 1, max: 10 }.into());
+    let p = inputs(&s, 13);
+    let want = reference(&s, &p);
+    let got = run(&heads::<BF16>(&s), p, &[("b", 2), ("l", 5)]).unwrap();
+    let outputs = got.len() - 3;
+    for (i, (name, nh)) in [("q", s.heads), ("k", s.kv_heads), ("v", s.kv_heads)].into_iter().enumerate() {
+        let stride = s.t * nh * s.d;
+        let live_elems = 5 * nh * s.d;
+        for bb in 0..2 {
+            assert_abs_close(
+                name,
+                &got[outputs + i][bb * stride..bb * stride + live_elems],
+                &want[i][bb * stride..bb * stride + live_elems],
+                2e-2,
+            );
+            assert!(got[outputs + i][bb * stride + live_elems..(bb + 1) * stride].iter().all(|&x| x == 0.0));
+        }
+    }
 }
 
 #[test_case(spec(STATIC, 37, [4, 2, 64], [true, true], Some(false)); "d 64, partial block")]

@@ -7,8 +7,9 @@
 //! `weight` / `bias` keys).
 
 use svod_dtype::DType;
+use svod_tensor::Tensor;
 use svod_tensor::nn::Module;
-use svod_tensor::{Tensor, s};
+use svod_tk::ops;
 
 use crate::init::{fan_in_uniform, zeros};
 use crate::state::{self, StateDict};
@@ -51,13 +52,20 @@ impl ColbertHead {
     /// where `true` = real token. Returns `(B, L-1, colbert_dim)` — the CLS
     /// token (position 0) is dropped.
     pub fn forward(&self, hidden: &Tensor, attention_mask: Option<&Tensor>) -> Result<Tensor> {
-        let hidden_no_cls = hidden.getitem(s![.., 1.., ..])?;
+        let l = hidden.dim(1)?;
+        if let svod_ir::SInt::Const(n) = l
+            && n < 2
+        {
+            return Err(crate::xlm_roberta::Error::SequenceTooShort { seq_len: n, min: 2 });
+        }
+        let hidden_no_cls = hidden.try_shrink([None, Some((1usize.into(), l.clone())), None])?;
 
-        let vecs = hidden_no_cls.linear().weight(&self.weight).bias(&self.bias).call()?;
+        let vecs =
+            ops::linear(&hidden_no_cls, &self.weight, ops::Linear { bias: Some(&self.bias), ..Default::default() })?;
 
         let vecs = match attention_mask {
             Some(m) => {
-                let m_no_cls = m.getitem(s![.., 1..])?;
+                let m_no_cls = m.try_shrink([None, Some((1usize.into(), l))])?;
                 let m_3d = m_no_cls.cast(vecs.dtype()).try_unsqueeze(-1)?;
                 vecs.try_mul(&m_3d)?
             }

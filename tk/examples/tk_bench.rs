@@ -201,7 +201,7 @@ fn gemm_label(c: &GemmCfg) -> String {
 
 /// A bf16 GEMM at `cfg`, admitted: the programs the op launches.
 fn gemm_candidate(planner: &Planner, [m, n, k]: [usize; 3], epilogue: Epilogue, cfg: GemmCfg) -> Result<Candidate> {
-    let spec = GemmSpec { m, n, k, batch: Batch::Static(1), epilogue, windows: Default::default() };
+    let spec = GemmSpec { m, n, k, batch: Batch::Static(1), live_m: None, epilogue, windows: Default::default() };
     let spec = spec.admitted(planner, cfg).map_err(|why| format!("{cfg:?}: {why:?}"))?;
     Ok(candidates::gemm(&spec, &DType::BFloat16, planner))
 }
@@ -209,7 +209,7 @@ fn gemm_candidate(planner: &Planner, [m, n, k]: [usize; 3], epilogue: Epilogue, 
 /// The tuner's GEMM pick for `shape`, as the device tests and GEMM probes
 /// tune ([`tuned::gemm_probe`]).
 fn gemm_pick(planner: &Planner, [m, n, k]: [usize; 3], epilogue: Epilogue, ranked: &[GemmCfg]) -> GemmCfg {
-    let spec = GemmSpec { m, n, k, batch: Batch::Static(1), epilogue, windows: Default::default() };
+    let spec = GemmSpec { m, n, k, batch: Batch::Static(1), live_m: None, epilogue, windows: Default::default() };
     tuned::gemm_probe(TuneStore::global(), planner, DType::BFloat16, ranked, spec).cfg()
 }
 
@@ -271,6 +271,8 @@ fn attention_bench(args: &Args) -> Result<()> {
             batch: Batch::Static(b),
             t,
             tk: t,
+            live_t: None,
+            live_tk: None,
             heads: h,
             kv_heads: h,
             d,
@@ -518,6 +520,8 @@ fn fit_bench(args: &Args) -> Result<()> {
             batch: Batch::Static(b),
             t,
             tk: t,
+            live_t: None,
+            live_tk: None,
             heads: h,
             kv_heads: h,
             d,
@@ -535,7 +539,7 @@ fn fit_bench(args: &Args) -> Result<()> {
     }
     for (label, rows, depth) in FIT_NEAREST.into_iter().filter(|s| wanted(s.0)) {
         let (metric, floors, k) = (Metric::NegDot, Floors { row: false, col: false }, 1);
-        let extent = Extent { dims: vec![rows, depth], var: false };
+        let extent = Extent::static_dims([rows, depth]);
         let dtypes = [DType::Float16, DType::Float16];
         let Plan::Kernel(ranked) =
             shape::nearest(Some(&planner), &dtypes, Some(&extent), Some(&extent), metric, floors, false, k)
@@ -866,6 +870,8 @@ fn attention_traced<'a>(planner: &'a Planner, [b, h, t, d]: [usize; 4], args: &A
         batch: Batch::Static(b),
         t,
         tk: t,
+        live_t: None,
+        live_tk: None,
         heads: h,
         kv_heads: h,
         d,
@@ -936,7 +942,7 @@ fn attention_traced<'a>(planner: &'a Planner, [b, h, t, d]: [usize; 4], args: &A
 /// one of the shape gate's ranking.
 fn nearest_traced<'a>(planner: &'a Planner, [n, depth, k]: [usize; 3], args: &Args) -> Result<Vec<Traced<'a>>> {
     let (metric, floors) = (args.metric()?.unwrap_or(Metric::NegDot), Floors { row: false, col: false });
-    let extent = Extent { dims: vec![n, depth], var: false };
+    let extent = Extent::static_dims([n, depth]);
     let Plan::Kernel(ranked) =
         shape::nearest(Some(planner), &[DType::Float16; 2], Some(&extent), Some(&extent), metric, floors, false, k)
     else {
@@ -1009,7 +1015,7 @@ fn conv_traced<'a>(
     let geom =
         ConvGeom { h, w, cin, cout, kernel: [kernel; 2], stride: [stride; 2], pad: [kernel / 2; 2], dilation: [1; 2] };
     let epilogue = Epilogue { bias: true, act: Act::Silu, residual: args.flag("--residual"), ..Epilogue::DEFAULT };
-    let extent = Extent { dims: vec![images], var: false };
+    let extent = Extent::static_dims([images]);
     let residual = epilogue.residual.then_some(DType::Float16);
     let plan = shape::conv2d(
         Some(planner),

@@ -735,7 +735,7 @@ fn recognition_cross_kv_seeds_prefill_and_alignment_device_locally() {
         )
         .unwrap();
     let alignment_model = WhisperAlignmentModel::new(model, vec![(0, 0), (1, 1)]);
-    let mut alignment = WhisperAlignmentJit::new(alignment_model);
+    let mut alignment = WhisperAlignmentJit::new(alignment_model).with_l_bound(3);
     alignment.prepare(cross_spec(), cross_spec(), InputSpec::i32(&[1, 3])).unwrap();
 
     prefill.tokens_mut().unwrap().copyin(bytemuck::cast_slice(&[1i32, 2, 3])).unwrap();
@@ -747,10 +747,10 @@ fn recognition_cross_kv_seeds_prefill_and_alignment_device_locally() {
     let cross_v = prefill.cross_v().unwrap();
     alignment.cross_v_mut().unwrap().copy_region_from(0, cross_v, 0, cross_v.size()).unwrap();
     alignment.tokens_mut().unwrap().copyin(bytemuck::cast_slice(&[1i32, 2, 3])).unwrap();
-    alignment.execute().unwrap();
+    alignment.execute_bound(1, 3).unwrap();
 
     assert_eq!(prefill.logits().unwrap().size(), 3 * dims.n_vocab * size_of::<f32>());
-    assert_eq!(alignment.output().unwrap().size(), 2 * 3 * dims.n_audio_ctx * size_of::<f32>());
+    assert_eq!(alignment.qk().unwrap().size(), 2 * 3 * dims.n_audio_ctx * size_of::<f32>());
 }
 
 #[test]

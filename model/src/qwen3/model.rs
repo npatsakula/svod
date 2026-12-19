@@ -49,16 +49,18 @@ pub struct Qwen3Model {
     inv_freq: Tensor,
 }
 
-/// The length multiple 16-bit sequences run at on a tk device, and the
-/// embedder's plan bucket: the JIT bucket granularity, bounding how many
-/// sequence lengths compile a plan. It is not a kernel tile; tk's kernels
-/// bound any length.
+/// The length multiple 16-bit concrete sequences pad to on a tk device, and
+/// the embedder's packing-bucket granularity. It is not a kernel tile; tk's
+/// kernels bound any length, and the symbolic sequence path executes at the
+/// live length without padding.
 pub(crate) const SEQUENCE_TILE: usize = 128;
 
 /// Positions the rope cache holds: the context rounded up to
-/// [`SEQUENCE_TILE`], because [`Qwen3Model::forward`] pads a sequence to that
-/// tile and narrows the cache to the padded length. The rows past the context
-/// are only ever read by that padding, which is causal-invisible.
+/// [`SEQUENCE_TILE`], because the concrete [`Qwen3Model::forward`] path pads a
+/// 16-bit sequence to that tile on tk devices and narrows the cache to the
+/// padded length. The symbolic path narrows to the upper bound and shrinks to
+/// the live length without padding; rows past the context are only ever read by
+/// concrete causal-invisible padding.
 fn rope_positions(config: &Qwen3Config) -> usize {
     config.max_position_embeddings.max(1).next_multiple_of(SEQUENCE_TILE)
 }
@@ -92,9 +94,20 @@ pub(crate) fn gather_tokens(hidden: &Tensor, index: &Tensor) -> Result<Tensor> {
 /// degenerate length pools a real token: the same rule [`super::Qwen3Embedder`]
 /// applies when it embeds an empty row as one pad token.
 pub(crate) fn last_token(hidden: &Tensor, lengths: &Tensor) -> Result<Tensor> {
-    let (b, l) = (hidden.dim(0)?, hidden.dim_const(1)?);
-    let last = l.saturating_sub(1) as isize;
-    let index = lengths.try_sub(1)?.clamp().min(0isize).max(last).call()?.try_reshape([b, SInt::Const(1)])?;
+    let (b, l) = (hidden.dim(0)?, hidden.dim(1)?);
+    let dtype = lengths.dtype();
+    let index = match l.as_const() {
+        Some(len) => {
+            let last = len.saturating_sub(1) as isize;
+            lengths.try_sub(1)?.clamp().min(0isize).max(last).call()?
+        }
+        None => {
+            let l_minus_1 = Tensor::from_lazy(l.to_uop(dtype)).try_sub(1)?;
+            let last = l_minus_1.maximum(0isize)?;
+            lengths.try_sub(1)?.clamp().min(0isize).max(&last).call()?
+        }
+    };
+    let index = index.try_reshape([b, SInt::Const(1)])?;
     Ok(gather_tokens(hidden, &index)?.try_squeeze(Some(1))?)
 }
 
@@ -157,8 +170,20 @@ impl Qwen3Model {
     /// Right-padded `input_ids` `(B, L)` → last-hidden-state `(B, L, D)`, for
     /// any `L` within the config's context.
     pub fn forward(&self, input_ids: &Tensor) -> Result<Tensor> {
-        let seq_len = input_ids.dim_const(1)?;
+        let seq_sint = input_ids.dim(1)?;
         let max_position_embeddings = self.config.max_position_embeddings;
+        let Some(seq_len) = seq_sint.as_const() else {
+            let cap = seq_sint.vmax().ok_or_else(|| {
+                svod_tensor::error::Error::from(svod_tensor::error::ErrorKind::SymbolicShapeUnsupported {
+                    operation: "Qwen3Model::forward over a symbolic sequence axis".to_string(),
+                })
+            })?;
+            ensure!(cap <= max_position_embeddings, ContextLengthSnafu { seq_len: cap, max_position_embeddings });
+            let (cos_cap, sin_cap) = self.rope_prefix(cap)?;
+            let cos = cos_cap.try_shrink([None, Some((SInt::Const(0), seq_sint.clone())), None, None])?;
+            let sin = sin_cap.try_shrink([None, Some((SInt::Const(0), seq_sint)), None, None])?;
+            return self.stack(input_ids, &(cos, sin), None, None);
+        };
         ensure!(seq_len <= max_position_embeddings, ContextLengthSnafu { seq_len, max_position_embeddings });
         let padded = self.padded_len(seq_len);
         // Any id is a valid pad under the causal mask; zero is the cheapest.

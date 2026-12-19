@@ -121,7 +121,7 @@ fn main() -> Result<()> {
         Some(other) => return Err(format!("--act {other}: silu or gelu").into()),
     };
     let epilogue = Epilogue { bias: flag("--bias"), act, residual: flag("--residual"), ..Epilogue::DEFAULT };
-    let extent = |dims: &[usize]| Extent { dims: dims.to_vec(), var: false };
+    let extent = |dims: &[usize]| Extent::static_dims(dims);
     let gate = |op: &'static str| move |why| format!("{op}: the op layer takes the graph ({why:?})");
 
     let mut plan = String::new();
@@ -134,7 +134,8 @@ fn main() -> Result<()> {
                 .map_err(gate("linear"))?;
             let p = GemmProblem::new(1, m, n, k, &epilogue);
             report(&mut plan, top, &ranked, &gemm_lattice(&target), |c| p.admit(&planner, c));
-            let spec = GemmSpec { m, n, k, batch: Batch::Static(1), epilogue, windows: Default::default() };
+            let spec =
+                GemmSpec { m, n, k, batch: Batch::Static(1), live_m: None, epilogue, windows: Default::default() };
             let admit = |c: GemmCfg| spec.clone().admitted(&planner, c).map_err(|why| format!("{c:?}: {why:?}"));
             let spec = match pick {
                 Pick::Ranked(i) => admit(*ranked.get(i).ok_or("no such ranked config")?)?,
@@ -164,6 +165,8 @@ fn main() -> Result<()> {
                 batch: Batch::Static(b),
                 t,
                 tk: t,
+                live_t: None,
+                live_tk: None,
                 heads: h,
                 kv_heads: h,
                 d,
@@ -195,7 +198,17 @@ fn main() -> Result<()> {
                 kernel(shape::norm(Some(&planner), &operands, Some(&extent(&[rows, d])))).map_err(gate("norm"))?;
             listed(&mut plan, &ranked);
             let cfg = ranked[0];
-            let spec = NormSpec { norm: kind, rows, d, batch: Batch::Static(1), eps: 1e-5, residual, bias, cfg };
+            let spec = NormSpec {
+                norm: kind,
+                rows,
+                d,
+                batch: Batch::Static(1),
+                live_rows: None,
+                eps: 1e-5,
+                residual,
+                bias,
+                cfg,
+            };
             let spec = match pick {
                 Pick::Ranked(i) => NormSpec { cfg: *ranked.get(i).ok_or("no such config")?, ..spec },
                 Pick::Tuned => {
@@ -264,6 +277,7 @@ fn main() -> Result<()> {
             let spec = HeadsSpec {
                 batch: Batch::Static(b),
                 t,
+                live_t: None,
                 heads: heads_,
                 kv_heads,
                 d,

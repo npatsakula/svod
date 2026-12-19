@@ -230,6 +230,7 @@ fn combine_spec(s: &Admitted<AttnSpec>) -> CombineSpec {
     CombineSpec {
         batch: s.batch.clone(),
         t: s.t,
+        live_t: s.live_t.clone(),
         heads: s.heads,
         d: s.d,
         splits: s.cfg().splits,
@@ -256,6 +257,8 @@ fn masked(t: usize, tk: usize, d: usize, bq: usize, bkv: usize, mask: AttnMask) 
             batch: Batch::var("b", 1, 2),
             t,
             tk,
+            live_t: None,
+            live_tk: None,
             heads: 2,
             kv_heads: 2,
             d,
@@ -783,7 +786,7 @@ fn warpgroup_kernel_matches_the_program(spec: Admitted<'static, AttnSpec>, lens:
 #[test_case(7, 3, 64, 2, 2; "twenty-one rows, partial block")]
 fn combine_matches_the_program(t: usize, heads: usize, d: usize, splits: usize, batch: usize) {
     let Some(target) = super::device_target() else { return };
-    let spec = CombineSpec { batch: Batch::Static(batch), t, heads, d, splits, cfg: NormCfg { br: 4 } };
+    let spec = CombineSpec { batch: Batch::Static(batch), t, live_t: None, heads, d, splits, cfg: NormCfg { br: 4 } };
     let rows = splits * batch * t * heads;
     let mut seed = 9;
     let o_part = super::rounded(ScalarDType::Float32, rows * d, &mut seed, |x| 10.0 * x);
@@ -828,7 +831,20 @@ fn device_attention(planner: &Planner, spec: &AttnSpec) -> (Vec<FaCfg>, FaCfg) {
 /// The probe's shape: `batch` lanes of `heads` heads over `t` queries and keys.
 pub(super) fn probe_spec(batch: usize, heads: usize, t: usize, tk: usize, d: usize, mask: AttnMask) -> AttnSpec {
     let scale = 1.0 / (d as f32).sqrt();
-    AttnSpec { batch: Batch::Static(batch), t, tk, heads, kv_heads: heads, d, mask, cache: None, packed: false, scale }
+    AttnSpec {
+        batch: Batch::Static(batch),
+        t,
+        tk,
+        live_t: None,
+        live_tk: None,
+        heads,
+        kv_heads: heads,
+        d,
+        mask,
+        cache: None,
+        packed: false,
+        scale,
+    }
 }
 
 fn label(c: &FaCfg) -> String {
@@ -877,6 +893,140 @@ fn the_tuned_d128_attention_compiles_on_gfx1151() {
     if crate::tune::spilled(&picked) {
         let clean = candidates.iter().filter(|&&c| c != formed).find(|&&c| !crate::tune::spilled(&resources(c)));
         assert!(clean.is_some(), "{formed:?} spills with no clean candidate timed beside it: {candidates:?}");
+    }
+}
+
+/// Flash attention (unpacked, packed, causal, sliding window, key_mask, and
+/// split-K + combine) with live `t`/`tk` variables matches a concrete static
+/// attention run at the live extents, leaves out-of-range tail rows untouched,
+/// and lowers cleanly across CUDA and AMD targets.
+#[test]
+fn live_sequence_length_attention_matches_static_reference() {
+    use crate::ir::Var;
+
+    let (b_cap, b_live, t_cap, t_live, heads, d) = (3usize, 2usize, 64usize, 20usize, 2usize, 64usize);
+    let l_var = Var { name: "l".into(), min: 1, max: t_cap as i64 };
+    let batch = Batch::var("b", 1, b_cap as i64);
+
+    for (packed, causal, window, splits) in
+        [(true, false, Some((8, 8)), 1), (true, false, None, 1), (false, true, None, 1), (false, false, None, 2)]
+    {
+        let mask = AttnMask { causal, window, key_mask: true, ..AttnMask::default() };
+        let cfg = FaCfg { splits, ..FaCfg::new(32, 32, 2) };
+        let spec = assumed(
+            AttnSpec {
+                batch: batch.clone(),
+                t: t_cap,
+                tk: t_cap,
+                live_t: Some(l_var.clone().into()),
+                live_tk: Some(l_var.clone().into()),
+                heads,
+                kv_heads: heads,
+                d,
+                mask,
+                cache: None,
+                packed,
+                scale: 1.0 / (d as f32).sqrt(),
+            },
+            cfg,
+        );
+        let prog = flash_attention(&spec);
+        for target in
+            [crate::atoms::sm86(), crate::sweep::hopper(), crate::sweep::amd(svod_dtype::AmdArch::Gfx1201, 64)]
+        {
+            if cfg.fits(&target, d, false) {
+                let _ = super::targets::render(prog.clone(), &cfg.lowering(&declared(target)));
+            }
+        }
+
+        let mut seed = 41u64;
+        let slots = heads * 3;
+        let mask_stride = crate::kernels::attention::key_mask_stride(t_cap);
+        let key_mask_cap: Vec<f64> = (0..b_cap * mask_stride)
+            .map(|i| if (i % mask_stride) + 1 < t_live || (i / mask_stride) == 0 { 1.0 } else { 0.0 })
+            .collect();
+
+        let vars = [("b", b_live as i64), ("l", t_live as i64)];
+        let (got_o, qkv_cap, q_cap, k_cap, v_cap) = if packed {
+            let qkv = super::rounded(ScalarDType::BFloat16, b_cap * t_cap * slots * d, &mut seed, |x| x);
+            let o = vec![0.0; b_cap * t_cap * heads * d];
+            let res = run(&prog, vec![qkv.clone(), o, key_mask_cap.clone()], &vars).unwrap();
+            (res[1].clone(), Some(qkv), None, None, None)
+        } else {
+            let q = super::rounded(ScalarDType::BFloat16, b_cap * t_cap * heads * d, &mut seed, |x| x);
+            let k = super::rounded(ScalarDType::BFloat16, b_cap * t_cap * heads * d, &mut seed, |x| x);
+            let v = super::rounded(ScalarDType::BFloat16, b_cap * t_cap * heads * d, &mut seed, |x| x);
+            let o = if splits == 1 {
+                let res = run(
+                    &prog,
+                    vec![q.clone(), k.clone(), v.clone(), vec![0.0; b_cap * t_cap * heads * d], key_mask_cap.clone()],
+                    &vars,
+                )
+                .unwrap();
+                res[3].clone()
+            } else {
+                let o_part = vec![0.0; splits * b_cap * t_cap * heads * d];
+                let m_part = vec![0.0; splits * b_cap * t_cap * heads];
+                let l_part = vec![0.0; splits * b_cap * t_cap * heads];
+                let res = run(
+                    &prog,
+                    vec![q.clone(), k.clone(), v.clone(), o_part, m_part, l_part, key_mask_cap.clone()],
+                    &vars,
+                )
+                .unwrap();
+                let merge = combine_spec(&spec);
+                let out = vec![0.0; b_cap * t_cap * heads * d];
+                run(&combine::<BF16>(&merge), vec![res[3].clone(), res[4].clone(), res[5].clone(), out], &vars)
+                    .unwrap()
+                    .swap_remove(3)
+            };
+            (o, None, Some(q), Some(k), Some(v))
+        };
+
+        // Compare each live batch against a concrete static kernel of length `t_live`.
+        let ref_spec = assumed(
+            AttnSpec {
+                batch: Batch::Static(1),
+                t: t_live,
+                tk: t_live,
+                live_t: None,
+                live_tk: None,
+                heads,
+                kv_heads: heads,
+                d,
+                mask,
+                cache: None,
+                packed,
+                scale: 1.0 / (d as f32).sqrt(),
+            },
+            FaCfg::new(32, 32, 2),
+        );
+        let ref_prog = flash_attention(&ref_spec);
+        let ref_mask_stride = crate::kernels::attention::key_mask_stride(t_live);
+        for bb in 0..b_live {
+            let mut m_row = vec![0.0; ref_mask_stride];
+            m_row[..t_live].copy_from_slice(&key_mask_cap[bb * mask_stride..bb * mask_stride + t_live]);
+            let want = if packed {
+                let qkv = qkv_cap.as_ref().unwrap();
+                let slice = qkv[bb * t_cap * slots * d..bb * t_cap * slots * d + t_live * slots * d].to_vec();
+                run(&ref_prog, vec![slice, vec![0.0; t_live * heads * d], m_row], &[]).unwrap().swap_remove(1)
+            } else {
+                let q = q_cap.as_ref().unwrap();
+                let k = k_cap.as_ref().unwrap();
+                let v = v_cap.as_ref().unwrap();
+                let s = |buf: &[f64]| buf[bb * t_cap * heads * d..bb * t_cap * heads * d + t_live * heads * d].to_vec();
+                run(&ref_prog, vec![s(q), s(k), s(v), vec![0.0; t_live * heads * d], m_row], &[])
+                    .unwrap()
+                    .swap_remove(3)
+            };
+            let stride = t_cap * heads * d;
+            let live_elems = t_live * heads * d;
+            let got_slice = &got_o[bb * stride..bb * stride + live_elems];
+            let worst = got_slice.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+            assert!(worst < 2e-2, "packed={packed} causal={causal} window={window:?} splits={splits}: worst={worst}");
+            assert!(got_o[bb * stride + live_elems..(bb + 1) * stride].iter().all(|&x| x == 0.0));
+        }
+        assert!(got_o[b_live * t_cap * heads * d..].iter().all(|&x| x == 0.0));
     }
 }
 

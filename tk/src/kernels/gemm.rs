@@ -5,7 +5,10 @@
 use std::fmt;
 use std::num::NonZeroUsize;
 
-use super::{Act, Admits, Admitted, Batch, Spec, Window, Windows, affine, batch_offset, bound, konst, load_f32};
+use super::{
+    Act, Admits, Admitted, Batch, LiveDim, Spec, Window, Windows, affine, batch_offset, bound, konst, launched,
+    live_bound, load_f32,
+};
 use crate::atoms::{Core, Device};
 use crate::build::*;
 use crate::ir::*;
@@ -37,26 +40,32 @@ impl Epilogue {
 }
 
 /// A rotary embedding of the output's first `heads` heads of `head_dim`
-/// columns by `[seq, head_dim / 2]` cos and sin tables, output row `m` at
-/// position `m % seq`: a head's halves turn together as `apply_rotary_emb`
-/// turns split halves, `x₁·cos − x₂·sin` and `x₂·cos + x₁·sin`. The columns
-/// after them (a fused projection's values) are stored as they are.
+/// columns by `[seq, head_dim / 2]` (or `[batch, seq, head_dim / 2]` when
+/// `per_batch`) cos and sin tables, output row `m` at position `m % seq`: a
+/// head's halves turn together as `apply_rotary_emb` turns split halves,
+/// `x₁·cos − x₂·sin` and `x₂·cos + x₁·sin`. The columns after them (a fused
+/// projection's values) are stored as they are.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Rope {
     pub heads: usize,
     pub head_dim: usize,
     pub seq: usize,
+    pub per_batch: bool,
     /// Each turned head is RMS-normalized over `head_dim` under this `eps`
     /// and a `[heads·head_dim]` weight before the turn (a `norm` parameter
     /// after the tables).
     pub norm: Option<Scale>,
 }
 
-/// The tune store keys by this text: a turn without a norm reads as before it.
+/// The tune store keys by this text: a turn without a norm or per-batch tables
+/// reads as before them.
 impl fmt::Debug for Rope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("Rope");
         s.field("heads", &self.heads).field("head_dim", &self.head_dim).field("seq", &self.seq);
+        if self.per_batch {
+            s.field("per_batch", &true);
+        }
         if let Some(eps) = self.norm {
             s.field("norm", &eps);
         }
@@ -289,20 +298,27 @@ pub enum Tiles {
 
 impl Tiles {
     /// Grid x and y over a `gm × gn` grid of tiles.
-    pub(crate) fn grid<'k>(self, gm: usize, gn: usize) -> [Sc<'k>; 2] {
+    pub(crate) fn grid<'k>(self, gm: impl Into<Sc<'k>>, gn: usize) -> [Sc<'k>; 2] {
         match self {
-            Tiles::Grid => [Sc::from(gm), Sc::from(gn)],
+            Tiles::Grid => [gm.into(), Sc::from(gn)],
             Tiles::Run(run) => [Sc::from(run.count()), Sc::from(1)],
         }
     }
 
     /// The `(row, col)` tile of this block under `order`.
-    pub(crate) fn tile<'k>(self, k: &mut Kernel<'k>, order: TileOrder, gm: usize, gn: usize) -> (Sc<'k>, Sc<'k>) {
+    pub(crate) fn tile<'k>(
+        self,
+        k: &mut Kernel<'k>,
+        order: TileOrder,
+        gm: impl Into<Sc<'k>>,
+        gn: usize,
+    ) -> (Sc<'k>, Sc<'k>) {
+        let gm = gm.into();
         match self {
             Tiles::Grid => order.tile(k, gm, gn),
             Tiles::Run(run) => {
                 let id = k.block(0) + run.first;
-                order.walk(id, Sc::from(gm), gn)
+                order.walk(id, gm, gn)
             }
         }
     }
@@ -405,14 +421,17 @@ impl GemmCfg {
     }
 }
 
-/// `m` rows per batch; the batch, when there is one, walks grid z. A
-/// kernel runs it under a config admitted for it ([`GemmSpec::admitted`]).
+/// `m` rows per batch (capacity); `live_m`, when `Some`, binds the live row
+/// count per batch at launch while buffers stay at capacity `m` stride. The
+/// batch, when there is one, walks grid z. A kernel runs it under a config
+/// admitted for it ([`GemmSpec::admitted`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct GemmSpec {
     pub m: usize,
     pub n: usize,
     pub k: usize,
     pub batch: Batch,
+    pub live_m: Option<LiveDim>,
     pub epilogue: Epilogue,
     pub windows: Windows,
 }
@@ -450,12 +469,14 @@ pub fn gemm<T: MmaIn>(spec: &Admitted<GemmSpec>) -> Program {
 /// [`gemm`] over `tiles`, split `split` ways along K as [`mainloop_gemm`]
 /// splits it.
 fn gemm_over<T: MmaIn>(spec: &Admitted<GemmSpec>, tiles: Tiles, split: usize) -> Program {
-    let GemmSpec { m, k: kk, windows, .. } = **spec;
+    let GemmSpec { m, k: kk, ref live_m, windows, .. } = **spec;
     let [bm, _, bk] = spec.cfg().tile;
     let w = windows.a(kk);
-    mainloop_gemm::<T>("gemm", spec, w.elems(m), tiles, split, |k, a, bb, row0| {
+    let live_m = live_m.clone();
+    mainloop_gemm::<T>("gemm", spec, w.elems(m), tiles, split, move |k, a, bb, row0| {
+        let live_sc = live_m.as_ref().map(|ld| ld.sc(k));
         let at = w.from(batch_offset(bb, w.elems(m)));
-        let a_view = k.view(a, at, [w.ld, 1], Shape::new(bm, bk), [bound(m, bm), None]);
+        let a_view = k.view(a, at, [w.ld, 1], Shape::new(bm, bk), [live_bound(&live_sc, m, bm), None]);
         let a_view = k.at(a_view, row0, 0);
         Box::new(move |k, _step, koff| k.at(a_view, 0, koff))
     })
@@ -557,12 +578,15 @@ fn build<'k, T: MmaIn, U: Elem>(
     split: usize,
     a_source: impl FnOnce(&mut Kernel<'k>, ParamRef<'k, T, In>, &Option<Sc<'k>>, Sc<'k>) -> ASource<'k, T>,
 ) {
-    let GemmSpec { m, n, k: kk, ref batch, epilogue, windows } = **spec;
+    let GemmSpec { m, n, k: kk, ref batch, ref live_m, epilogue, windows } = **spec;
     let cfg = spec.cfg();
     let [bm, bn, bk] = cfg.tile;
     let trips = kk / bk;
     let partial = split > 1;
-    assert!(!partial || (*batch == Batch::Static(1) && !epilogue.gated && trips.is_multiple_of(split)));
+    assert!(
+        !partial || (*batch == Batch::Static(1) && live_m.is_none() && !epilogue.gated && trips.is_multiple_of(split))
+    );
+    let live_sc = super::live_sc(k, live_m, m, "live_m");
     // A partial kernel stores the bare accumulator.
     let epi = if partial { Epilogue::DEFAULT } else { epilogue };
     let halves = if epi.gated { 2 } else { 1 };
@@ -575,7 +599,7 @@ fn build<'k, T: MmaIn, U: Elem>(
     let rope = epi.rope.map(|rope| {
         let plain = Epilogue { bias: epi.bias, rope: epi.rope, ..Epilogue::DEFAULT };
         assert!(epi == plain && rope.heads * rope.head_dim <= n, "{epi:?} turns no more than a bias");
-        let table = rope.seq * rope.head_dim / 2;
+        let table = if rope.per_batch { cap } else { 1 } * rope.seq * rope.head_dim / 2;
         let (cos, sin) = (k.input::<T>("cos", table), k.input::<T>("sin", table));
         (rope, cos, sin, rope.norm.map(|_| k.input::<T>("norm", rope.heads * rope.head_dim)))
     });
@@ -585,9 +609,9 @@ fn build<'k, T: MmaIn, U: Elem>(
         _ => None,
     };
     let c = k.output::<U>("c", slots.map_or(cw.elems(cap.max(split) * m), |count| split * count * bm * bn));
-    let (gm, gn) = (m.div_ceil(bm), n.div_ceil(bn));
+    let (gm, gn) = (launched(&live_sc, m, bm), n.div_ceil(bn));
     let (gz, bb) = if partial { (Sc::from(split), Some(k.block(2))) } else { batch.axis(k) };
-    let [gx, gy] = tiles.grid(gm, gn);
+    let [gx, gy] = tiles.grid(gm.clone(), gn);
     k.grid([gx, gy, gz]);
     k.warps(WarpGrid { rows: cfg.warps[0], cols: cfg.warps[1] });
 
@@ -617,7 +641,7 @@ fn build<'k, T: MmaIn, U: Elem>(
     );
     let staged = (cfg.store != Store::Direct).then_some((ring, cfg.store == Store::Bulk));
     let accs = accs.into_iter().map(|acc| T::widened(k, acc)).collect();
-    let tile = Tile2 { m, n, bm, bn, row0, col0, bounds: [bound(m, bm), bound(n, bn)] };
+    let tile = Tile2 { m, n, bm, bn, row0, col0, bounds: [live_bound(&live_sc, m, bm), bound(n, bn)] };
     let dest = match slots {
         Some(count) => {
             let slot = bb.clone().expect("the split index") * count + k.block(0);
@@ -696,7 +720,7 @@ fn finish<'k, T: Elem, U: Elem>(
         out = k.binary(out, s, BinaryOp::Mul);
     }
     if let Some(rope) = rope {
-        out = turn(k, out, rope, t);
+        out = turn(k, out, rope, bb, t);
     }
     if let Some((residual, w)) = residual {
         let r = tile(k, residual, w, bb, t);
@@ -756,6 +780,7 @@ fn turn<'k, T: Elem>(
     k: &mut Kernel<'k>,
     kept: Regs<'k, F32>,
     (rope, cos, sin, norm): Turn<'k, T>,
+    bb: &Option<Sc<'k>>,
     t: &Tile2<'k>,
 ) -> Regs<'k, F32> {
     let Tile2 { bm, bn, ref row0, ref col0, .. } = *t;
@@ -768,9 +793,10 @@ fn turn<'k, T: Elem>(
                 None => kept,
             };
             // Every head of row `r` reads the table row of its position.
+            let base = if rope.per_batch { batch_offset(bb, rope.seq * half) } else { Sc::from(0) };
             let table = |k: &mut Kernel<'k>, p: ParamRef<'k, T, In>| {
                 let at = (row0.clone() + k.row()) % rope.seq * half;
-                let v = k.gather(p, 0, at, None, Shape::new(bm, bn), None);
+                let v = k.gather(p, base.clone(), at, None, Shape::new(bm, bn), None);
                 let v = k.periodic(v, half);
                 load_f32(k, v)
             };

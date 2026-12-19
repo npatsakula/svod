@@ -7,7 +7,7 @@ use svod_tensor::Tensor;
 
 use super::config::Planner;
 use super::shape::{self, extent, shape_of};
-use super::{GraphSnafu, LaunchSnafu, Result, ShapeSnafu, Tuner, batch_of, fmt_shape, output, typed};
+use super::{GraphSnafu, LaunchSnafu, Result, ShapeSnafu, Tuner, batch_of, fmt_shape, output_shaped, typed};
 use crate::kernels::rows::{Norm, NormCfg, NormSpec, norm as kernel};
 use crate::launch;
 use crate::lower::Lowering;
@@ -65,21 +65,22 @@ fn norm(
         ensure!(got == xs, shape_err("residual", &got, fmt_shape(&xs)));
     }
 
-    let (ext, var) = extent(&xs).unzip();
+    let ext = extent(&xs);
     let planner = super::planner(&x.device());
     let dtypes: Vec<_> = [Some(x), residual, Some(w), b].into_iter().flatten().map(Tensor::dtype).collect();
     let Some(cfgs) = super::kernel(op, shape::norm(planner.as_deref(), &dtypes, ext.as_ref())) else {
         return graph(kind, x, residual, w, b, eps).context(GraphSnafu { op });
     };
-    let (ext, var, planner) = (ext.expect("planned"), var.flatten(), planner.expect("planned"));
-    let (lead, d) = (&ext.dims[..ext.dims.len() - 1], ext.dims[ext.dims.len() - 1]);
-    let rows = lead[usize::from(ext.var)..].iter().product();
-    let (batch, residual_, bias) = (batch_of(&var, 1), residual.is_some(), b.is_some());
-    let spec = NormSpec { norm: kind, rows, d, batch, eps, residual: residual_, bias, cfg: cfgs[0] };
+    let (ext, planner) = (ext.expect("planned"), planner.expect("planned"));
+    let (batches, rows, d, live_axis) = shape::row_partition(&ext).expect("planned");
+    let live_rows = live_axis.and_then(|(ax, inner)| shape::live_dim(&xs[ax]).and_then(|ld| ld.scale_by(inner)));
+    let var = xs.first().cloned().filter(|d| !d.is_const());
+    let (batch, residual_, bias) = (batch_of(&var, batches), residual.is_some(), b.is_some());
+    let spec = NormSpec { norm: kind, rows, d, batch, live_rows, eps, residual: residual_, bias, cfg: cfgs[0] };
     let spec = tuned(TuneStore::global(), &planner, x.dtype(), &cfgs, spec);
     super::ran(op, op, spec.cfg);
-    let out = output(&ext.dims, &var, x.dtype()).context(GraphSnafu { op })?;
-    let sum = residual.map(|_| output(&ext.dims, &var, x.dtype())).transpose().context(GraphSnafu { op })?;
+    let out = output_shaped(&xs, x.dtype()).context(GraphSnafu { op })?;
+    let sum = residual.map(|_| output_shaped(&xs, x.dtype())).transpose().context(GraphSnafu { op })?;
     let ins: Vec<&Tensor> = [Some(x), residual, Some(w), b, Some(&out), sum.as_ref()].into_iter().flatten().collect();
     let at = ins.len() - 1 - usize::from(sum.is_some());
     let mut outs = launch::graph_launch_all(typed!(x.dtype(), kernel, &spec), &Lowering::new(&planner.device), &ins)
@@ -99,13 +100,18 @@ fn op(kind: Norm) -> &'static str {
 /// tuner's pick among `ranked`, through `store`.
 pub fn tuned(store: &TuneStore, planner: &Planner, dtype: DType, ranked: &[NormCfg], spec: NormSpec) -> NormSpec {
     let shape = [spec.batch.capacity(), spec.rows, spec.d];
-    let salt = (&spec.batch, spec.norm, spec.residual, spec.bias);
     let build = |cfg| vec![(typed!(dtype, kernel, &NormSpec { cfg, ..spec.clone() }), Lowering::new(&planner.device))];
-    let cfg = Tuner::new(store, &planner.device, dtype.clone(), &shape, salt, build).tuned(
-        op(spec.norm),
-        ranked,
-        <[_]>::to_vec,
-    );
+    let run = |salt: &dyn std::fmt::Debug| {
+        Tuner::new(store, &planner.device, dtype.clone(), &shape, salt, build).tuned(
+            op(spec.norm),
+            ranked,
+            <[_]>::to_vec,
+        )
+    };
+    let cfg = match &spec.live_rows {
+        Some(live_rows) => run(&(&spec.batch, spec.norm, spec.residual, spec.bias, live_rows)),
+        None => run(&(&spec.batch, spec.norm, spec.residual, spec.bias)),
+    };
     NormSpec { cfg, ..spec }
 }
 

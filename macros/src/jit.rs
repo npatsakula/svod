@@ -850,20 +850,21 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
                 }
 
                 fn #shape_fn(&self, #params) -> #jit_path::Result<Vec<usize>> {
-                    Ok(self.__jit_out_shapes[#pos].resolve(&self.__jit_var_values))
+                    let layout = self.__jit_out_shapes[#pos].layout(&self.__jit_var_values)?;
+                    Ok(layout.live().to_vec())
                 }
 
                 fn #view_fn<T: #rt::HasDType>(&self, #params) -> #jit_path::Result<#rt::ArrayViewD<'_, T>> {
-                    let shape = self.#shape_fn(#arg)?;
-                    #jit_path::view::<T>(self.#slot_name(#arg)?, &shape)
+                    let layout = self.__jit_out_shapes[#pos].layout(&self.__jit_var_values)?;
+                    #jit_path::view_layout::<T>(self.#slot_name(#arg)?, &layout)
                 }
 
                 fn #to_vec_fn<T: #rt::HasDType + Default + Clone>(
                     &self,
                     #params
                 ) -> #jit_path::Result<Vec<T>> {
-                    let numel = self.__jit_out_shapes[#pos].numel(&self.__jit_var_values);
-                    #jit_path::to_vec::<T>(self.#slot_name(#arg)?, numel)
+                    let layout = self.__jit_out_shapes[#pos].layout(&self.__jit_var_values)?;
+                    #jit_path::to_vec_layout::<T>(self.#slot_name(#arg)?, &layout)
                 }
             }
         })

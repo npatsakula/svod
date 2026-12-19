@@ -21,6 +21,7 @@
 //! Every origin scope is a state-key segment.
 
 use svod_dtype::DType;
+use svod_ir::SInt;
 use svod_ir::origin::OriginScope;
 use svod_tensor::Tensor;
 use svod_tensor::nn::{Linear, Module, RmsNorm, StateDict, get_tensor, prefixed};
@@ -31,6 +32,7 @@ use crate::state::{scoped, scoped_index};
 
 use super::GigaAmConfig;
 use super::config::{Activation, StackConfig, ZapformerConfig};
+use super::error::Error;
 
 type Result<T> = super::Result<T>;
 
@@ -124,7 +126,12 @@ impl Conv {
     ///
     /// Where the graph's convolution holds `[batch, in, out, T', F', k²]` —
     /// gigabytes of f16 for a batch of lanes — this holds views of the input.
+    #[cfg(test)]
     pub(crate) fn forward(&self, x: &Tensor, stride: usize) -> Result<Tensor> {
+        self.forward_with_time(x, stride, None)
+    }
+
+    pub(crate) fn forward_with_time(&self, x: &Tensor, stride: usize, out_t: Option<SInt>) -> Result<Tensor> {
         let [out, input, rows, cols] = match self.weight.dims()?.as_slice() {
             [out, input, rows, cols] => [*out, *input, *rows, *cols],
             [out, input, rows] => [*out, *input, *rows, 1],
@@ -132,23 +139,87 @@ impl Conv {
         };
         let shape = [out, input, rows, cols].map(|d| d as isize);
         let weight = self.weight.try_reshape(shape)?;
-        let extent = |axis: isize, kernel: usize| -> Result<usize> {
-            let padded = x.dim_const(axis)?.checked_sub(kernel).expect("the padding covers the kernel");
-            Ok(padded / stride + 1)
+        let (b, t_in, f_in, c_in) = (x.dim(0)?, x.dim(1)?, x.dim_const(2)?, x.dim_const(3)?);
+        let f_out = f_in.checked_sub(cols).expect("the padding covers the kernel") / stride + 1;
+
+        let (x, t_out) = if stride == 1 {
+            let t_out = out_t.unwrap_or_else(|| &t_in - (rows - 1));
+            (x.clone(), t_out)
+        } else {
+            let slack_f = (f_out * stride + cols - 1).saturating_sub(f_in);
+            let (t_out, slack_t) = match t_in.as_const() {
+                Some(n) => {
+                    let padded = n.checked_sub(rows).expect("the padding covers the kernel");
+                    let t_out_computed = padded / stride + 1;
+                    if let Some(expected) = out_t
+                        && expected.as_const() != Some(t_out_computed)
+                    {
+                        return Err(Error::EncoderConfig {
+                            message: format!(
+                                "conv out_t {expected} does not match concrete output length {t_out_computed}"
+                            ),
+                        });
+                    }
+                    let slack_t = (t_out_computed * stride + rows - 1).saturating_sub(n);
+                    (SInt::Const(t_out_computed), slack_t)
+                }
+                None => {
+                    let t_out = match out_t {
+                        Some(t_out) => t_out,
+                        None => {
+                            let base = &t_in - (rows - 1);
+                            let (scale, var) = base.factor_positive_scale().ok_or_else(|| Error::EncoderConfig {
+                                message: "expected symbolic time axis in strided convolution".into(),
+                            })?;
+                            if !scale.is_multiple_of(stride) {
+                                return Err(Error::EncoderConfig {
+                                    message: format!(
+                                        "symbolic time scale {scale} is not divisible by conv stride {stride}"
+                                    ),
+                                });
+                            }
+                            SInt::Symbolic(var) * (scale / stride)
+                        }
+                    };
+                    if let (Some(t_in_max), Some(t_out_max)) = (t_in.vmax(), t_out.vmax()) {
+                        let required =
+                            t_out_max.checked_mul(stride).and_then(|v| v.checked_add(rows - 1)).ok_or_else(|| {
+                                Error::EncoderConfig {
+                                    message: "strided convolution output extent overflows usize".into(),
+                                }
+                            })?;
+                        if required > t_in_max {
+                            return Err(Error::EncoderConfig {
+                                message: format!(
+                                    "symbolic strided convolution requires time extent {required} (t_out_vmax={t_out_max}, stride={stride}, rows={rows}) > t_in_vmax={t_in_max}"
+                                ),
+                            });
+                        }
+                    } else {
+                        return Err(Error::EncoderConfig {
+                            message: "symbolic strided convolution requires bounded time extents".into(),
+                        });
+                    }
+                    (t_out, 0)
+                }
+            };
+            let x = if slack_t == 0 && slack_f == 0 {
+                x.clone()
+            } else {
+                x.try_pad(&[(0, 0), (0, slack_t as isize), (0, slack_f as isize), (0, 0)])?
+            };
+            (x, t_out)
         };
-        let frames = [extent(1, rows)?, extent(2, cols)?];
-        // A stride's frame grid reaches a whole stride past the last output;
-        // what lies there is cropped away before it is read.
-        let slack = [
-            (frames[0] * stride + rows - 1).saturating_sub(x.dim_const(1)?),
-            (frames[1] * stride + cols - 1).saturating_sub(x.dim_const(2)?),
-        ];
-        let x = x.try_pad(&[(0, 0), (0, slack[0] as isize), (0, slack[1] as isize), (0, 0)])?;
+
         let mut sum: Option<Tensor> = None;
         for row in 0..rows {
             for col in 0..cols {
-                let view =
-                    offset(&x, [row, col], stride, frames)?.cast(if input == 1 { DType::Float32 } else { x.dtype() });
+                let raw_view = if stride == 1 {
+                    x.narrow(1, row, t_out.clone())?.narrow(2, col, f_out)?
+                } else {
+                    offset(&x, [row, col], stride, &b, &t_out, f_out, c_in)?
+                };
+                let view = raw_view.cast(if input == 1 { DType::Float32 } else { x.dtype() });
                 let weight = weight.narrow(2, row, 1)?.narrow(3, col, 1)?;
                 sum = Some(if input == 1 {
                     let kernel = weight.try_reshape([1, 1, 1, out as isize])?.cast(DType::Float32);
@@ -163,7 +234,9 @@ impl Conv {
                         residual: sum.as_ref(),
                         ..ops::Linear::default()
                     };
-                    ops::linear(&view.contiguous(), &weight.try_reshape([out as isize, input as isize])?, opts)?
+                    let y =
+                        ops::linear(&view.contiguous(), &weight.try_reshape([out as isize, input as isize])?, opts)?;
+                    if svod_ir::UOp::realized_capacity_base(&y.uop()).is_some() { y } else { y.contiguous() }
                 });
             }
         }
@@ -175,13 +248,26 @@ impl Conv {
 /// frame and bin of the padded `x [B, .., .., Cin]` from `at` on, as
 /// `[B, T', F', Cin]`. A crop, a split of both axes into whole strides and a
 /// crop of each stride's first step: a view.
-fn offset(x: &Tensor, at: [usize; 2], stride: usize, frames: [usize; 2]) -> Result<Tensor> {
-    let (b, cin) = (x.dim_const(0)?, x.dim_const(3)?);
-    let [t, f] = frames.map(|d| d as isize);
-    let strides = [b as isize, t, stride as isize, f, stride as isize, cin as isize];
-    let first = [None, None, Some((0, 1)), None, Some((0, 1)), None];
-    let cropped = x.narrow(1, at[0], frames[0] * stride)?.narrow(2, at[1], frames[1] * stride)?;
-    Ok(cropped.try_reshape(strides)?.try_shrink(first)?.try_reshape([b as isize, t, f, cin as isize])?)
+fn offset(
+    x: &Tensor,
+    at: [usize; 2],
+    stride: usize,
+    b: &SInt,
+    t_out: &SInt,
+    f_out: usize,
+    cin: usize,
+) -> Result<Tensor> {
+    let strides =
+        [b.clone(), t_out.clone(), SInt::Const(stride), SInt::Const(f_out), SInt::Const(stride), SInt::Const(cin)];
+    let first =
+        [None, None, Some((SInt::Const(0), SInt::Const(1))), None, Some((SInt::Const(0), SInt::Const(1))), None];
+    let cropped = x.narrow(1, at[0], t_out * stride)?.narrow(2, at[1], f_out * stride)?;
+    Ok(cropped.try_reshape(strides)?.try_shrink(first)?.try_reshape([
+        b.clone(),
+        t_out.clone(),
+        SInt::Const(f_out),
+        SInt::Const(cin),
+    ])?)
 }
 
 /// A `kernel`'s time padding of the frontend's frames: the kernel's whole
@@ -204,8 +290,9 @@ impl ConvNeXt {
     fn forward(&self, x: &Tensor, activation: Activation, causal: bool) -> Result<Tensor> {
         let kernel = self.depthwise_conv.weight.dim_const(2)?;
         let half = kernel as isize / 2;
+        let out_t = x.dim(1)?;
         let padded = x.try_pad(&[(0, 0), time_padding(kernel, causal), (half, half), (0, 0)])?;
-        let y = scoped("depthwise_conv", || self.depthwise_conv.forward(&padded, 1))?;
+        let y = scoped("depthwise_conv", || self.depthwise_conv.forward_with_time(&padded, 1, Some(out_t)))?;
         let wide = scoped("pointwise_conv1", || self.pointwise_conv1.project(&y))?;
         let activated = activation.block(&wide)?;
         scoped("pointwise_conv2", || Ok(self.pointwise_conv2.project(&activated)?.try_add(x)?))
@@ -254,16 +341,31 @@ impl Frontend {
     /// The log-mel `mel [B, n_mels, T]` over `lengths [B]` valid mel frames, as
     /// `[B, T/4, E]` (zero past a length) and the frame counts.
     pub fn forward(&self, mel: &Tensor, lengths: &Tensor) -> Result<(Tensor, Tensor)> {
+        const FRONTEND_SUBSAMPLING: usize = 2 * 2;
         let mut lengths = lengths.clone();
         let mut x = mel.try_transpose(-1, -2)?.cast(self.out.weight.dtype());
+        let symbolic_t = match x.dim(1)? {
+            SInt::Const(_) => None,
+            ref t => {
+                let (scale, var) = t.factor_positive_scale().ok_or_else(|| Error::EncoderConfig {
+                    message: "expected symbolic time axis in frontend".into(),
+                })?;
+                if !scale.is_multiple_of(FRONTEND_SUBSAMPLING) {
+                    return Err(Error::EncoderConfig {
+                        message: format!("symbolic mel time scale {scale} must be divisible by {FRONTEND_SUBSAMPLING}"),
+                    });
+                }
+                Some((scale, var))
+            }
+        };
         // Padded frames are zeroed before and after every convolution: the
         // log-mel of zero-padded audio is its floor, not zero, and may not leak
         // into a shorter lane's valid frames.
         let mask = |x: &Tensor, lengths: &Tensor| -> Result<Tensor> {
-            let ones = vec![1isize; x.ndim()? - 2];
-            let shape =
-                [x.dim_const(0)? as isize, x.dim_const(1)? as isize].into_iter().chain(ones).collect::<Vec<_>>();
-            let valid = Tensor::sequence_mask(lengths, x.dim_const(1)?)?.cast(x.dtype()).try_reshape(shape)?;
+            let (b, t) = (x.dim(0)?, x.dim(1)?);
+            let ones = std::iter::repeat_n(SInt::Const(1), x.ndim()? - 2);
+            let shape: Vec<SInt> = [b, t.clone()].into_iter().chain(ones).collect();
+            let valid = Tensor::sequence_mask_dynamic(lengths, &t)?.cast(x.dtype()).try_reshape(shape)?;
             Ok(x.try_mul(&valid)?)
         };
         let half = |conv: &Conv| -> Result<(isize, isize)> {
@@ -272,20 +374,25 @@ impl Frontend {
         };
         // One channel, the log-mel's; a bin's neighbours on both sides.
         let kernel = self.conv1.weight.dim_const(2)?;
+        let conv1_t = x.dim(1)?;
         x = mask(&x.try_unsqueeze(-1)?, &lengths)?;
         x = x.try_pad(&[(0, 0), time_padding(kernel, self.causal), half(&self.conv1)?, (0, 0)])?;
-        x = mask(&self.activation.apply(&scoped("conv1", || self.conv1.forward(&x, 1))?)?, &lengths)?;
-        for (name, conv) in [("conv2", &self.conv2), ("conv3", &self.conv3)] {
+        x = mask(
+            &self.activation.apply(&scoped("conv1", || self.conv1.forward_with_time(&x, 1, Some(conv1_t)))?)?,
+            &lengths,
+        )?;
+        for (idx, (name, conv)) in [("conv2", &self.conv2), ("conv3", &self.conv3)].into_iter().enumerate() {
             // Every second frame and bin: the kernel's reach in time, none in a bin.
             x = x.try_pad(&[(0, 0), half(conv)?, (0, 0), (0, 0)])?;
-            x = self.activation.apply(&scoped(name, || conv.forward(&x, 2))?)?;
+            let out_t = symbolic_t.as_ref().map(|(scale, var)| SInt::Symbolic(var.clone()) * (scale >> (idx + 1)));
+            x = self.activation.apply(&scoped(name, || conv.forward_with_time(&x, 2, out_t))?)?;
             lengths = lengths.try_add(1i32)?.try_div(2i32)?;
             x = mask(&x, &lengths)?;
         }
         x = scoped("convnext", || self.convnext.forward(&x, self.activation, self.causal))?;
         // Channels and bins side by side, channels first: the projection's input.
-        let [b, t, f, c]: [usize; 4] = x.dims()?.try_into().expect("the block leaves [B, T, F, C]");
-        let x = x.try_permute(&[0, 1, 3, 2])?.try_reshape([b as isize, t as isize, (c * f) as isize])?;
+        let (b, t, f, c) = (x.dim(0)?, x.dim(1)?, x.dim_const(2)?, x.dim_const(3)?);
+        let x = x.try_permute(&[0, 1, 3, 2])?.try_reshape([b, t, SInt::Const(c * f)])?;
         let x = scoped("out", || project(&x, &self.out))?;
         Ok((mask(&x, &lengths)?, lengths))
     }
@@ -354,24 +461,24 @@ impl Attention {
         lens: &Tensor,
         residual: &Tensor,
     ) -> Result<Tensor> {
-        let (b, t, width) = (x_vg.dim_const(0)?, x_vg.dim_const(1)?, self.heads * self.head_dim);
-        let heads = [b as isize, t as isize, self.heads as isize, self.head_dim as isize];
+        let (b, t, width) = (x_vg.dim(0)?, x_vg.dim(1)?, self.heads * self.head_dim);
+        let heads = [b.clone(), t.clone(), SInt::Const(self.heads), SInt::Const(self.head_dim)];
         let (cos, sin) = rope;
         let normed =
             scoped("in_norm", || -> Result<Tensor> { Ok(ops::rms_norm(x_qk, &self.in_norm.weight, RMS_EPS)?) })?;
         let qk = scoped("qk_in_proj", || project(&normed, &self.qk_in_proj))?;
         let (q, k) = (qk.narrow(-1, 0, width)?, qk.narrow(-1, width, width)?);
         let (q, k) = (
-            q.try_reshape(heads)?.apply_rotary_emb(cos, sin, true)?,
-            k.try_reshape(heads)?.apply_rotary_emb(cos, sin, true)?,
+            q.try_reshape(heads.clone())?.apply_rotary_emb(cos, sin, true)?,
+            k.try_reshape(heads.clone())?.apply_rotary_emb(cos, sin, true)?,
         );
         let vg = scoped("vg_in_proj", || project(x_vg, &self.vg_in_proj))?;
         let (v, gate_in, gate_out) =
             (vg.narrow(-1, 0, width)?, vg.narrow(-1, width, width)?, vg.narrow(-1, 2 * width, width)?);
         let v = v.try_mul(&gate_in.sigmoid()?)?.try_reshape(heads)?;
-        let keys = KeyMask::Lens(&lens.try_reshape([b as isize])?);
+        let keys = KeyMask::Lens(&lens.try_reshape([b.clone()])?);
         let attended = ops::attention(&q, &k, &v, Attn { keys, ..Attn::default() })?;
-        let out = attended.try_reshape([b as isize, t as isize, width as isize])?.try_mul(&gate_out.sigmoid()?)?;
+        let out = attended.try_reshape([b, t, SInt::Const(width)])?.try_mul(&gate_out.sigmoid()?)?;
         let opts =
             ops::Linear { bias: self.out_proj.bias.as_ref(), residual: Some(residual), ..ops::Linear::default() };
         scoped("out_proj", || Ok(ops::linear(&out, &self.out_proj.weight, opts)?))
@@ -423,8 +530,9 @@ impl Convolution {
         let mean = h.masked_mean(valid, 1)?.try_mul(&weights)?;
         // Over time alone: one bin wide, the kernel centred.
         let half = kernel / 2;
+        let out_t = h.dim(1)?;
         let padded = h.try_unsqueeze(2)?.try_pad(&[(0, 0), (half, half), (0, 0), (0, 0)])?;
-        let y = scoped("depthwise_conv", || self.depthwise_conv.forward(&padded, 1))?;
+        let y = scoped("depthwise_conv", || self.depthwise_conv.forward_with_time(&padded, 1, Some(out_t)))?;
         let gated =
             y.try_squeeze(Some(2))?.try_add(&mean.try_unsqueeze(1)?)?.try_mul(gate.sigmoid()?.cast(DType::Float32))?;
         // Activated in f32, as the reference does before its 16-bit GEMM; stored in the stream's dtype.
@@ -566,7 +674,7 @@ impl Stack {
         // Shared by every layer's convolution: built outside their scopes, it is one tensor.
         let valid = {
             let _shared = OriginScope::suspend();
-            Tensor::sequence_mask(lens, x.dim_const(1)?)?
+            Tensor::sequence_mask_dynamic(lens, &x.dim(1)?)?
         };
         let h = scoped("proj", || ops::linear(x, &self.proj.scaled, ops::Linear::default()))?;
         // The bypass weighs the projection as it is; the layers read it under the input scale.
@@ -615,10 +723,22 @@ impl Rope {
     /// The first `frames` positions' rows in `dtype`, `[frames, 1, head_dim/2]`:
     /// built once per stack, under the table's own scope, so every layer of the
     /// stack shares them.
-    fn rows(&self, frames: usize, dtype: DType) -> Result<(Tensor, Tensor)> {
-        let half = self.cos.dim_const(3)? as isize;
+    fn rows(&self, frames: &SInt, dtype: DType) -> Result<(Tensor, Tensor)> {
+        let positions = self.cos.dim_const(2)?;
+        let max_frames = frames.vmax().ok_or_else(|| Error::EncoderConfig {
+            message: "rotary embedding frame count has no upper bound".into(),
+        })?;
+        if max_frames > positions {
+            return Err(Error::EncoderConfig {
+                message: format!("sequence length {max_frames} exceeds rotary table length {positions}"),
+            });
+        }
+        let half = self.cos.dim_const(3)?;
         let rows = |table: &Tensor| -> Result<Tensor> {
-            Ok(table.narrow(2, 0, frames)?.try_reshape([frames as isize, 1, half])?.cast(dtype.clone()))
+            Ok(table
+                .narrow(2, 0usize, frames.clone())?
+                .try_reshape([frames.clone(), SInt::Const(1), SInt::Const(half)])?
+                .cast(dtype.clone()))
         };
         Ok((rows(&self.cos)?, rows(&self.sin)?))
     }
@@ -709,7 +829,7 @@ pub(crate) struct Zapformer {
     #[module(skip)]
     pub embed_dim: usize,
     #[module(skip)]
-    max_downsample: usize,
+    lcm_downsample: usize,
 }
 
 impl Zapformer {
@@ -744,7 +864,7 @@ impl Zapformer {
             out_norm,
             rope: tables.into_iter().map(|(_, rope)| rope).collect(),
             embed_dim: encoder.embed_dim,
-            max_downsample: encoder.stacks.iter().map(|stack| stack.downsample).max().unwrap_or(1),
+            lcm_downsample: encoder.lcm_downsample(),
         })
     }
 
@@ -778,39 +898,64 @@ impl Zapformer {
     ) -> Result<Tensor> {
         let (x, lens) = scoped("frontend", || self.frontend.forward(mel, lengths))?;
         tap("frontend", &x);
-        let (b, t) = (x.dim_const(0)?, x.dim_const(1)?);
-        // Zero-padded time to whole frames for the widest-downsampling stack.
-        let padded = t.div_ceil(self.max_downsample) * self.max_downsample;
-        let x = if padded == t { x } else { x.try_pad(&[(0, 0), (0, (padded - t) as isize), (0, 0)])? };
+        let (b, t) = (x.dim(0)?, x.dim(1)?);
+        let (x, padded, symbolic_t) = match t.as_const() {
+            Some(t_const) => {
+                // Zero-padded time to whole frames for the LCM of every stack's downsample.
+                let padded = t_const.div_ceil(self.lcm_downsample) * self.lcm_downsample;
+                let x =
+                    if padded == t_const { x } else { x.try_pad(&[(0, 0), (0, (padded - t_const) as isize), (0, 0)])? };
+                (x, SInt::Const(padded), None)
+            }
+            None => {
+                let (scale, var) = t.factor_positive_scale().ok_or_else(|| Error::EncoderConfig {
+                    message: "expected symbolic time axis in Zapformer".into(),
+                })?;
+                if let Some(bad) = self.stacks.iter().find(|stack| !scale.is_multiple_of(stack.downsample)) {
+                    return Err(Error::EncoderConfig {
+                        message: format!(
+                            "symbolic encoder time scale {scale} is not divisible by stack downsample {}",
+                            bad.downsample
+                        ),
+                    });
+                }
+                (x, t.clone(), Some((scale, var)))
+            }
+        };
         let dtype = x.dtype();
         let valid = {
             let _shared = OriginScope::suspend();
-            Tensor::sequence_mask(&lens, padded)?
+            Tensor::sequence_mask_dynamic(&lens, &padded)?
         };
         let mut x = x;
         for (s, stack) in self.stacks.iter().enumerate() {
-            let frames = padded / stack.downsample;
-            x = self.stack_input(&x, &valid, b, s, frames)?;
-            let rope = scoped_index("rope", stack.rope, || self.rope[stack.rope].rows(frames, dtype.clone()))?;
+            let frames = match (&symbolic_t, padded.as_const()) {
+                (Some((scale, var)), _) => SInt::Symbolic(var.clone()) * (scale / stack.downsample),
+                (None, Some(padded_const)) => SInt::Const(padded_const / stack.downsample),
+                (None, None) => unreachable!("handled above"),
+            };
+            x = self.stack_input(&x, &valid, &b, s, &frames)?;
+            let rope = scoped_index("rope", stack.rope, || self.rope[stack.rope].rows(&frames, dtype.clone()))?;
             let lens = stack.lens(&lens)?;
             x = scoped_index("stacks", s, || stack.forward(&x, &rope, &lens, embedding))?;
             tap(&format!("stacks.{s}"), &x);
-            x = x.try_reshape([b as isize, padded as isize, self.embed_dim as isize])?;
+            x = x.try_reshape([b.clone(), padded.clone(), SInt::Const(self.embed_dim)])?;
         }
-        let x = scoped("out_norm", || self.out_norm.forward(&x.narrow(1, 0, t)?))?;
+        let unpadded = if padded == t { x } else { x.narrow(1, 0usize, t)? };
+        let x = scoped("out_norm", || self.out_norm.forward(&unpadded))?;
         tap("out_norm", &x);
         Ok(x.try_transpose(1, 2)?)
     }
 
     /// `x [B, T, E]`'s frames for stack `s`: `downsample` of them as one, zeroed
     /// past a length when they merge (a lane's padding must stay zero).
-    fn stack_input(&self, x: &Tensor, valid: &Tensor, b: usize, s: usize, frames: usize) -> Result<Tensor> {
+    fn stack_input(&self, x: &Tensor, valid: &Tensor, b: &SInt, s: usize, frames: &SInt) -> Result<Tensor> {
         let downsample = self.stacks[s].downsample;
         let zeroed = (downsample > 1).then(|| x.try_mul(&valid.cast(x.dtype()).try_unsqueeze(-1)?)).transpose()?;
         Ok(zeroed.as_ref().unwrap_or(x).try_reshape([
-            b as isize,
-            frames as isize,
-            (self.embed_dim * downsample) as isize,
+            b.clone(),
+            frames.clone(),
+            SInt::Const(self.embed_dim * downsample),
         ])?)
     }
 }

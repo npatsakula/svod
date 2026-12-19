@@ -29,7 +29,11 @@ use crate::tune::Compiled;
 const BF16: DType = DType::BFloat16;
 
 fn ext(dims: &[usize]) -> Extent {
-    Extent { dims: dims.to_vec(), var: false }
+    Extent::static_dims(dims)
+}
+
+fn ext_vars(dims: &[usize], vars: &[bool]) -> Extent {
+    Extent { dims: dims.to_vec(), vars: vars.to_vec() }
 }
 
 /// The planner of `device`, whose target reports its SM count.
@@ -207,7 +211,7 @@ fn linear_plan(target: Target, x: &Extent, n: usize, gated: bool) -> Plan<GemmCf
 #[test_case(512, 2048, false; "ffn down")]
 #[test_case(2048, 512, true; "gated up")]
 fn small_m_gemm_candidates(n: usize, k: usize, gated: bool) {
-    let x = Extent { dims: vec![1, 704, k], var: true };
+    let x = ext_vars(&[1, 704, k], &[true, false, false]);
     let list = kernel_plan(linear_plan(sm86(), &x, n, gated));
     assert!(list.len() >= 8, "{list:?}");
     assert_valid(&list, &sm86(), k, gated);
@@ -1236,12 +1240,18 @@ fn every_op_falls_back_alike(target: Option<Target>, dtypes: &[DType], static_di
 /// A bound variable that is the reduced dim itself is no batch.
 #[test]
 fn a_variable_reduced_dim_falls_back() {
-    let x = Extent { dims: vec![64], var: true };
+    let x = ext_vars(&[64], &[true]);
     assert_eq!(
         shape::linear(Some(&planner(sm86())), &[BF16; 2], Some(&x), 64, &Epilogue::DEFAULT),
         Plan::Graph(Fallback::Symbolic)
     );
-    let x = Extent { dims: vec![1024], var: true };
+    let x = ext_vars(&[1024], &[true]);
+    assert_eq!(shape::norm(Some(&planner(sm86())), &[BF16; 2], Some(&x)), Plan::Graph(Fallback::Symbolic));
+    let x = ext_vars(&[2, 64, 512], &[false, false, true]);
+    assert_eq!(
+        shape::linear(Some(&planner(sm86())), &[BF16; 2], Some(&x), 512, &Epilogue::DEFAULT),
+        Plan::Graph(Fallback::Symbolic)
+    );
     assert_eq!(shape::norm(Some(&planner(sm86())), &[BF16; 2], Some(&x)), Plan::Graph(Fallback::Symbolic));
 }
 
@@ -1288,6 +1298,83 @@ fn the_graph_scales_before_the_residual(act: Act, gated: bool) {
         let want = -0.75 * y[i] + r[i];
         assert!((g - want).abs() <= 1e-5 * want.abs().max(1.0), "[{i}] = {g}, want {want}");
     }
+}
+
+#[test]
+fn by_token_rope_plans_per_batch_with_symbolic_dims() {
+    use crate::ops::Rotary;
+    use crate::ops::linear::rope_for_linear;
+
+    let b_bound = Variable::new("b", 1, 4).bind(2).unwrap();
+    let l_bound = Variable::new("l", 1, 32).bind(16).unwrap();
+    fn rotary<'a>(cos: &'a Tensor, sin: &'a Tensor) -> Rotary<'a> {
+        Rotary { heads: 2, head_dim: 64, cos, sin, norm: None }
+    }
+
+    // Symbolic b and symbolic l -> per_batch: true, seq: 32
+    let x_bl = Tensor::empty(&[4, 32, 128], BF16)
+        .try_shrink([Some((SInt::Const(0), b_bound.as_sint())), Some((SInt::Const(0), l_bound.as_sint())), None])
+        .unwrap();
+    let cos_bl = Tensor::empty(&[4, 32, 1, 32], BF16)
+        .try_shrink([Some((SInt::Const(0), b_bound.as_sint())), Some((SInt::Const(0), l_bound.as_sint())), None, None])
+        .unwrap();
+    let sin_bl = Tensor::empty(&[4, 32, 1, 32], BF16)
+        .try_shrink([Some((SInt::Const(0), b_bound.as_sint())), Some((SInt::Const(0), l_bound.as_sint())), None, None])
+        .unwrap();
+    let ext_bl = extent(&x_bl.shape().unwrap()).unwrap();
+    let (batches, m, _, live_ax) = shape::row_partition(&ext_bl).unwrap();
+    assert_eq!((batches, m, live_ax), (4, 32, Some((1, 1))));
+    let r = rope_for_linear(Some(rotary(&cos_bl, &sin_bl)), BF16, &ext_bl, batches, m, live_ax.is_some()).unwrap();
+    assert!(r.per_batch);
+    assert_eq!(r.seq, 32);
+
+    // Static b > 1 and symbolic l -> per_batch: true, seq: 32
+    let x_sl =
+        Tensor::empty(&[4, 32, 128], BF16).try_shrink([None, Some((SInt::Const(0), l_bound.as_sint())), None]).unwrap();
+    let cos_sl = Tensor::empty(&[4, 32, 1, 32], BF16)
+        .try_shrink([None, Some((SInt::Const(0), l_bound.as_sint())), None, None])
+        .unwrap();
+    let sin_sl = Tensor::empty(&[4, 32, 1, 32], BF16)
+        .try_shrink([None, Some((SInt::Const(0), l_bound.as_sint())), None, None])
+        .unwrap();
+    let ext_sl = extent(&x_sl.shape().unwrap()).unwrap();
+    let (batches, m, _, live_ax) = shape::row_partition(&ext_sl).unwrap();
+    assert_eq!((batches, m, live_ax), (4, 32, Some((1, 1))));
+    let r = rope_for_linear(Some(rotary(&cos_sl, &sin_sl)), BF16, &ext_sl, batches, m, live_ax.is_some()).unwrap();
+    assert!(r.per_batch);
+    assert_eq!(r.seq, 32);
+
+    // Symbolic b and static l -> per_batch: true, seq: 32
+    let x_bs =
+        Tensor::empty(&[4, 32, 128], BF16).try_shrink([Some((SInt::Const(0), b_bound.as_sint())), None, None]).unwrap();
+    let cos_bs = Tensor::empty(&[4, 32, 1, 32], BF16)
+        .try_shrink([Some((SInt::Const(0), b_bound.as_sint())), None, None, None])
+        .unwrap();
+    let sin_bs = Tensor::empty(&[4, 32, 1, 32], BF16)
+        .try_shrink([Some((SInt::Const(0), b_bound.as_sint())), None, None, None])
+        .unwrap();
+    let ext_bs = extent(&x_bs.shape().unwrap()).unwrap();
+    let (batches, m, _, live_ax) = shape::row_partition(&ext_bs).unwrap();
+    assert_eq!((batches, m, live_ax), (4, 32, None));
+    let r = rope_for_linear(Some(rotary(&cos_bs, &sin_bs)), BF16, &ext_bs, batches, m, live_ax.is_some()).unwrap();
+    assert!(r.per_batch);
+    assert_eq!(r.seq, 32);
+
+    // Mismatched cos capacity is refused (falls back to graph rotation)
+    let cos_bad = Tensor::empty(&[2, 32, 1, 32], BF16);
+    let sin_bad = Tensor::empty(&[2, 32, 1, 32], BF16);
+    assert!(rope_for_linear(Some(rotary(&cos_bad, &sin_bad)), BF16, &ext_sl, 4, 32, true).is_none());
+
+    // Static batch and length keeps flat B * L mode (per_batch: false)
+    let x_static = Tensor::empty(&[4, 32, 128], BF16);
+    let cos_static = Tensor::empty(&[4, 32, 1, 32], BF16);
+    let sin_static = Tensor::empty(&[4, 32, 1, 32], BF16);
+    let ext_static = extent(&x_static.shape().unwrap()).unwrap();
+    let (batches, m, _, live_ax) = shape::row_partition(&ext_static).unwrap();
+    assert_eq!((batches, m, live_ax), (1, 128, None));
+    let r = rope_for_linear(Some(rotary(&cos_static, &sin_static)), BF16, &ext_static, batches, m, false).unwrap();
+    assert!(!r.per_batch);
+    assert_eq!(r.seq, 128);
 }
 
 // ---- attention ---------------------------------------------------------------------
@@ -1741,10 +1828,13 @@ fn a_streamed_tile_pays_its_rows_again(target: Target) {
 fn bound_rows_plan_at_their_bound_bound_candidates_take_the_graph() {
     let planner = planner(sm86());
     let plan = |x: Extent, c: Extent| nearest_plan(&planner, BF16, &x, &c, Metric::SquaredL2, false, 1);
-    let bound = Extent { dims: vec![100, 64], var: true };
+    let bound = ext_vars(&[100, 64], &[true, false]);
     assert_eq!(plan(bound.clone(), ext(&[300, 64])), plan(ext(&[100, 64]), ext(&[300, 64])));
     assert!(matches!(plan(bound.clone(), ext(&[300, 64])), Plan::Kernel(_)));
     assert_eq!(plan(ext(&[100, 64]), bound), Plan::Graph(Fallback::Symbolic));
+    // A symbolic depth (non-leading dim) still takes the graph.
+    let sym_depth = ext_vars(&[100, 64], &[false, true]);
+    assert_eq!(plan(sym_depth, ext(&[300, 64])), Plan::Graph(Fallback::Symbolic));
 }
 
 /// A list's way follows its length's bound, a live list planned as the
@@ -1758,7 +1848,7 @@ fn bound_rows_plan_at_their_bound_bound_candidates_take_the_graph() {
 #[test_case(65, false, true; "past the registers")]
 #[test_case(1024, false, true; "the long ways alone")]
 fn a_list_plans_by_its_bound(k: usize, registers: bool, long: bool) {
-    let x = Extent { dims: vec![4096, 128], var: true };
+    let x = ext_vars(&[4096, 128], &[true, false]);
     let plan = nearest_plan(&planner(sm86()), BF16, &x, &ext(&[8192, 128]), Metric::NegDot, false, k);
     let Plan::Kernel(ranked) = plan else { panic!("k {k} plans no kernel: {plan:?}") };
     let has = |f: fn(&NearestCfg) -> bool| ranked.iter().any(f);
@@ -1807,35 +1897,86 @@ fn norm_plans(d: usize, want: Result<Vec<usize>, Fallback>) {
 
 // ---- extents -------------------------------------------------------------------------
 
-/// Dims come back at capacity; only a bound leading variable is admitted.
+/// Dims come back at capacity; bound variables on any axis are recorded, while
+/// compound/unbounded symbolic expressions return `None`.
 #[test]
-fn extents_take_a_bound_leading_variable_only() {
+fn extents_record_bound_variables_per_axis() {
     let var = Variable::new("b", 1, 6);
     let bound = var.bind(2).unwrap();
-    let t = Tensor::empty(&[6, 3, 5], BF16).try_shrink([Some((SInt::Const(0), bound.as_sint())), None, None]).unwrap();
-    let (e, v) = extent(&t.shape().unwrap()).expect("a bound batch");
-    assert_eq!(e, Extent { dims: vec![6, 3, 5], var: true });
-    let v = v.unwrap();
-    assert_eq!(v, bound.as_sint());
-    assert_eq!(shape::bound_var(&v), Some(crate::ir::Var { name: "b".into(), min: 1, max: 6 }));
+    let lvar = Variable::new("l", 16, 64);
+    let lbound = lvar.bind(32).unwrap();
+    let t = Tensor::empty(&[6, 64, 5], BF16).try_shrink([Some((SInt::Const(0), bound.as_sint())), None, None]).unwrap();
+    let e = extent(&t.shape().unwrap()).expect("a bound batch");
+    assert_eq!(e, ext_vars(&[6, 64, 5], &[true, false, false]));
+    assert_eq!(shape::bound_var(&t.shape().unwrap()[0]), Some(crate::ir::Var { name: "b".into(), min: 1, max: 6 }));
 
-    let (e, v) = extent(&Tensor::empty(&[6, 3], BF16).shape().unwrap()).unwrap();
-    assert_eq!((e, v.is_none()), (Extent { dims: vec![6, 3], var: false }, true));
+    let e = extent(&Tensor::empty(&[6, 3], BF16).shape().unwrap()).unwrap();
+    assert_eq!(e, ext(&[6, 3]));
 
     let swapped = t.try_permute(&[1, 0, 2]).unwrap();
-    assert!(extent(&swapped.shape().unwrap()).is_none(), "a symbolic non-leading dim");
+    assert_eq!(extent(&swapped.shape().unwrap()), Some(ext_vars(&[64, 6, 5], &[false, true, false])));
+
+    let both = Tensor::empty(&[6, 64, 5], BF16)
+        .try_shrink([Some((SInt::Const(0), bound.as_sint())), Some((SInt::Const(0), lbound.as_sint())), None])
+        .unwrap();
+    assert_eq!(extent(&both.shape().unwrap()), Some(ext_vars(&[6, 64, 5], &[true, true, false])));
+
+    // A compound symbolic expression is not a single bound variable.
+    let compound = &[bound.as_sint() + SInt::Const(1), SInt::Const(64)];
+    assert!(extent(compound).is_none());
 }
 
 /// A variable pinned to one value (a JIT's `with_<var>_fixed`) plans as the
-/// constant it is, while the output keeps the operand's symbolic dim.
+/// constant it is, while the operand keeps its symbolic dim.
 #[test]
-fn a_pinned_leading_variable_plans_static() {
+fn a_pinned_variable_plans_static() {
     let pinned = Variable::new("b", 2, 2).bind(2).unwrap();
     let t = Tensor::empty(&[2, 3, 5], BF16).try_shrink([Some((SInt::Const(0), pinned.as_sint())), None, None]).unwrap();
-    let (e, v) = extent(&t.shape().unwrap()).expect("a pinned batch");
-    assert_eq!(e, Extent { dims: vec![2, 3, 5], var: false });
-    assert_eq!(v, Some(pinned.as_sint()));
-    assert!(shape::bound_var(&v.unwrap()).unwrap().pinned());
+    let e = extent(&t.shape().unwrap()).expect("a pinned batch");
+    assert_eq!(e, ext(&[2, 3, 5]));
+    assert!(shape::bound_var(&t.shape().unwrap()[0]).unwrap().pinned());
+    assert!(shape::live_var(&t.shape().unwrap()[0]).is_none());
+}
+
+/// Sequence-length variables (alone or alongside a batch variable) admit fast
+/// kernels for linear, norm, heads, and attention while conv2d and unsupported
+/// axes stay on the graph.
+#[test]
+fn sequence_length_variables_plan_kernels() {
+    let p = planner(sm86());
+    let bf16_2 = [BF16, BF16];
+    let bf16_3 = [BF16, BF16, BF16];
+
+    // [B, L, D] with both B and L symbolic, and with static B > 1 + symbolic L.
+    for x in [ext_vars(&[4, 64, 768], &[true, true, false]), ext_vars(&[4, 64, 768], &[false, true, false])] {
+        assert!(matches!(shape::linear(Some(&p), &bf16_2, Some(&x), 2304, &Epilogue::DEFAULT), Plan::Kernel(_)));
+        assert!(matches!(shape::norm(Some(&p), &bf16_2, Some(&x)), Plan::Kernel(_)));
+        assert!(matches!(shape::heads(Some(&p), &[BF16], Some(&x), 64), Plan::Kernel(_)));
+    }
+    // Static B=4 + symbolic L must plan 4 batches of 64 rows (not 1 batch of 256).
+    let static_b_sym_l = ext_vars(&[4, 64, 768], &[false, true, false]);
+    let same_grid = ext_vars(&[4, 64, 768], &[true, true, false]);
+    assert_eq!(
+        shape::linear(Some(&p), &bf16_2, Some(&static_b_sym_l), 768, &Epilogue::DEFAULT),
+        shape::linear(Some(&p), &bf16_2, Some(&same_grid), 768, &Epilogue::DEFAULT),
+    );
+
+    // Attention admits symbolic B, T, Tk, rejects symbolic H or D.
+    let q = ext_vars(&[4, 64, 12, 64], &[true, true, false, false]);
+    assert!(matches!(shape::attention(Some(&p), &bf16_3, Some(&q), Some(&q), false, false), Plan::Kernel(_)));
+    let bad_h = ext_vars(&[4, 64, 12, 64], &[false, false, true, false]);
+    assert_eq!(
+        shape::attention(Some(&p), &bf16_3, Some(&bad_h), Some(&q), false, false),
+        Plan::Graph(Fallback::Symbolic)
+    );
+
+    // Conv2d rejects non-leading symbolic dims.
+    let g = conv_geom(20, 64, 64, 3, 1);
+    let sym_h = ext_vars(&[2, 20, 20, 64], &[false, true, false, false]);
+    assert_eq!(
+        shape::conv2d(Some(&p), &bf16_2, BF16, None, Some(&sym_h), &g, 1, &Epilogue::DEFAULT),
+        Plan::Graph(Fallback::Symbolic)
+    );
 }
 
 #[test]
@@ -2043,7 +2184,7 @@ fn conv_dtype_plans(dtypes: &[DType], out: DType, residual: Option<DType>, kerne
 #[test]
 fn a_bound_conv_batch_plans_per_image() {
     let g = conv_geom(80, 384, 384, 3, 2);
-    let x = Extent { dims: vec![8, 80, 80, 384], var: true };
+    let x = ext_vars(&[8, 80, 80, 384], &[true, false, false, false]);
     let plan = shape::conv2d(Some(&planner(sm86())), &[F16; 3], F16, None, Some(&x), &g, 1, &Epilogue::DEFAULT);
     assert_eq!(plan, Plan::Kernel(planner(sm86()).conv_ranked(8, 1600, &g, &Epilogue::DEFAULT)));
 }
@@ -2228,4 +2369,275 @@ fn a_config_is_admitted_for_its_own_spec_alone() {
         matches!(why, Some(config::Rejected::Target(config::TargetRejected::Smem { .. })))
     };
     assert!(ranked.iter().any(overflows), "every lead holds a gated weight: {ranked:?}");
+}
+
+/// `short_live_spec` returns `None` without `live_m` or when `m <= 64`, and
+/// scales `short_m = (m / 4).clamp(64, 128).min(m)` for larger capacities under
+/// both static and variable batches.
+#[test_case(128, 64; "m 128 -> 64")]
+#[test_case(256, 64; "m 256 -> 64")]
+#[test_case(512, 128; "m 512 -> 128")]
+fn short_live_spec_calibrates_m_and_batch(m: usize, want_m: usize) {
+    use crate::ir::Var;
+    use crate::kernels::Batch;
+    use crate::kernels::gemm::Rope;
+    use crate::ops::linear::short_live_spec;
+
+    let live = Var { name: "t".into(), min: 1, max: m as i64 };
+    let static_spec =
+        GemmSpec { batch: Batch::Static(2), live_m: Some(live.clone().into()), ..gemm_spec(m, 1024, 1024) };
+    let short = short_live_spec(&static_spec).expect("short spec for m > 64");
+    assert_eq!(short.m, want_m);
+    assert_eq!(short.batch, Batch::Static(2));
+    assert!(short.live_m.is_none());
+
+    let var_b = Var { name: "b".into(), min: 1, max: 8 };
+    let rope = Rope { heads: 8, head_dim: 64, seq: m, per_batch: false, norm: None };
+    let var_spec = GemmSpec {
+        batch: Batch::Var(var_b),
+        live_m: Some(live.into()),
+        epilogue: Epilogue { rope: Some(rope), ..Epilogue::DEFAULT },
+        ..gemm_spec(m, 1024, 1024)
+    };
+    let short_var = short_live_spec(&var_spec).expect("short var spec for m > 64");
+    assert_eq!(short_var.m, want_m);
+    assert_eq!(short_var.batch, Batch::Static(4));
+    assert!(short_var.live_m.is_none());
+    assert_eq!(short_var.epilogue.rope.unwrap().seq, want_m);
+
+    let no_live = GemmSpec { live_m: None, ..static_spec };
+    assert!(short_live_spec(&no_live).is_none());
+}
+
+#[test_case(32; "m 32")]
+#[test_case(64; "m 64")]
+fn short_live_spec_is_none_for_small_m(m: usize) {
+    use crate::ir::Var;
+    use crate::ops::linear::short_live_spec;
+
+    let live = Var { name: "t".into(), min: 1, max: m as i64 };
+    let spec = GemmSpec { live_m: Some(live.into()), ..gemm_spec(m, 1024, 1024) };
+    assert!(short_live_spec(&spec).is_none());
+}
+
+/// `live_ranked` filters candidates to the intersection admitted by both full
+/// and short specs (never pairing 1-program and 2-program candidates), and
+/// falls back to `None` only when that intersection is empty.
+#[test]
+fn live_ranked_intersects_full_and_short_admission() {
+    use crate::ir::Var;
+    use crate::kernels::Admits;
+    use crate::kernels::gemm::Rope;
+    use crate::ops::linear::{live_ranked, short_live_spec};
+
+    let planner = planner(sm86());
+    let live = Var { name: "t".into(), min: 1, max: 512 };
+    let rope = Rope { heads: 8, head_dim: 64, seq: 512, per_batch: false, norm: None };
+    let spec = GemmSpec {
+        live_m: Some(live.into()),
+        epilogue: Epilogue { rope: Some(rope), ..Epilogue::DEFAULT },
+        ..gemm_spec(512, 1024, 1024)
+    };
+    let short = short_live_spec(&spec).expect("short spec");
+    let ranked = planner.gemm_ranked(1, 512, 1024, 1024, &spec.epilogue);
+    let full_problem = spec.problem();
+    let short_problem = short.problem();
+
+    let (paired, filtered) = live_ranked(&planner, &spec, &ranked);
+    if paired.is_some() {
+        assert!(!filtered.is_empty());
+        assert!(
+            filtered
+                .iter()
+                .all(|c| full_problem.admit(&planner, c).is_ok() && short_problem.admit(&planner, c).is_ok())
+        );
+    } else {
+        assert_eq!(filtered.as_slice(), &*ranked);
+    }
+
+    let rejected_only: Vec<GemmCfg> =
+        ranked.iter().copied().filter(|c| short_problem.admit(&planner, c).is_err()).collect();
+    if !rejected_only.is_empty() {
+        let (paired_none, fallback) = live_ranked(&planner, &spec, &rejected_only);
+        assert!(paired_none.is_none());
+        assert_eq!(fallback, rejected_only);
+    }
+}
+
+/// `merge_live_cfgs` keeps the leading `config::FIRST` distinct full-capacity
+/// tiles ahead of short-capacity tiles so `SVOD_TK_TUNE=0` (`first_clean`)
+/// walks full-capacity order, while keeping distinct short tiles inside
+/// `SHORTLIST`.
+#[test]
+fn merge_live_cfgs_preserves_full_order_for_first_clean() {
+    use crate::ops::linear::merge_live_cfgs;
+
+    let planner = planner(sm86());
+    let full = planner.gemm_ranked(1, 512, 1024, 1024, &Epilogue::DEFAULT);
+    let short = planner.gemm_ranked(1, 128, 1024, 1024, &Epilogue::DEFAULT);
+    let merged = merge_live_cfgs(&full, &short);
+    let full_distinct: Vec<GemmCfg> = config::distinct(&config::representatives(&full)).collect();
+    let merged_distinct: Vec<GemmCfg> = config::distinct(&config::representatives(&merged)).collect();
+    let lead = config::FIRST.min(full_distinct.len());
+    assert_eq!(&merged_distinct[..lead], &full_distinct[..lead]);
+    let short_distinct: Vec<GemmCfg> = config::distinct(&config::representatives(&short))
+        .filter(|c| !merged_distinct[..lead].iter().any(|h| h.tile() == c.tile()))
+        .take(config::FIRST)
+        .collect();
+    for s in short_distinct {
+        let pos = merged_distinct.iter().position(|c| c.tile() == s.tile()).expect("short tile in merged");
+        assert!(pos >= lead && pos < SHORTLIST, "short tile at {pos} outside [{lead}, {SHORTLIST})");
+    }
+}
+
+/// Static `linear` tuning salt and `Rope::Debug` stay unchanged when no
+/// `live_m` is present.
+#[test]
+fn static_gemm_salt_and_rope_debug_are_unchanged() {
+    use crate::kernels::Batch;
+    use crate::kernels::gemm::Rope;
+
+    let rope = Rope { heads: 8, head_dim: 64, seq: 512, per_batch: false, norm: None };
+    let spec = GemmSpec { epilogue: Epilogue { rope: Some(rope), ..Epilogue::DEFAULT }, ..gemm_spec(512, 1024, 1024) };
+    assert!(spec.live_m.is_none());
+    assert_eq!(spec.batch, Batch::Static(1));
+    assert_eq!(
+        format!("{:?}", (spec.batch.clone(), spec.epilogue)),
+        format!("{:?}", (Batch::Static(1), Epilogue { rope: Some(rope), ..Epilogue::DEFAULT }))
+    );
+    let rope_dbg = format!("{rope:?}");
+    assert!(rope_dbg.contains("heads: 8"));
+    assert!(rope_dbg.contains("head_dim: 64"));
+    assert!(rope_dbg.contains("seq: 512"));
+}
+
+#[test]
+fn bound_live_dim_and_extent_extract_scaled_symbolic_dims() {
+    use std::num::NonZeroUsize;
+
+    use svod_ir::UOp;
+
+    use crate::ir::Var;
+    use crate::kernels::LiveDim;
+
+    let t_q = SInt::from(UOp::define_var("t_q".to_string(), 1, 200));
+    let d2 = 2usize * &t_q;
+    let d4 = 4usize * &t_q;
+    let d8_nested = 2usize * &d4;
+
+    let want_var = Var { name: "t_q".into(), min: 1, max: 200 };
+    assert_eq!(shape::bound_live_dim(&d2), Some(LiveDim::scaled(want_var.clone(), NonZeroUsize::new(2).unwrap())));
+    assert_eq!(shape::bound_live_dim(&d4), Some(LiveDim::scaled(want_var.clone(), NonZeroUsize::new(4).unwrap())));
+    assert_eq!(
+        shape::bound_live_dim(&d8_nested),
+        Some(LiveDim::scaled(want_var.clone(), NonZeroUsize::new(8).unwrap()))
+    );
+
+    let ext = extent(&[SInt::Const(2), d4, SInt::Const(31), SInt::Const(16)]).expect("scaled 4-D extent");
+    assert_eq!(ext.dims, vec![2, 800, 31, 16]);
+    assert_eq!(ext.vars, vec![false, true, false, false]);
+
+    // Unit-scale Debug delegates directly to Var::Debug for tune-store key stability.
+    assert_eq!(format!("{:?}", LiveDim::unit(want_var.clone())), format!("{want_var:?}"));
+    assert_eq!(
+        format!("{:?}", LiveDim::scaled(want_var.clone(), NonZeroUsize::new(4).unwrap())),
+        format!("{want_var:?}*4")
+    );
+}
+
+#[test]
+fn row_partition_supports_4d_scaled_seq_and_rejects_invalid_layouts() {
+    use crate::ops::shape::Fallback;
+
+    let ext_static_b = shape::Extent { dims: vec![2, 800, 31, 16], vars: vec![false, true, false, false] };
+    assert_eq!(shape::row_partition(&ext_static_b), Ok((2, 800 * 31, 16, Some((1, 31)))));
+
+    let ext_sym_b = shape::Extent { dims: vec![4, 800, 31, 16], vars: vec![true, true, false, false] };
+    assert_eq!(shape::row_partition(&ext_sym_b), Ok((4, 800 * 31, 16, Some((1, 31)))));
+
+    let ext_sym_b_gap = shape::Extent { dims: vec![4, 2, 200, 16], vars: vec![true, false, true, false] };
+    assert_eq!(shape::row_partition(&ext_sym_b_gap), Err(Fallback::Symbolic));
+
+    let ext_two_non_lead = shape::Extent { dims: vec![2, 200, 64, 16], vars: vec![false, true, true, false] };
+    assert_eq!(shape::row_partition(&ext_two_non_lead), Err(Fallback::Symbolic));
+}
+
+#[test]
+fn gemm_norm_attn_lower_with_scaled_live_dims() {
+    use std::num::NonZeroUsize;
+
+    use crate::build::BF16;
+    use crate::ir::{Schedule, Var};
+    use crate::kernels::attention::{AttnMask, AttnSpec, attention};
+    use crate::kernels::gemm::{Store, gemm};
+    use crate::kernels::rows::{Norm, NormCfg, NormSpec, norm};
+    use crate::kernels::{Batch, LiveDim};
+    use crate::lower::{Lowering, standalone};
+
+    let planner = planner(sm86());
+    let lowering = Lowering::new(&planner.device);
+    let t_q = Var { name: "t_q".into(), min: 1, max: 32 };
+    let live2 = LiveDim::scaled(t_q.clone(), NonZeroUsize::new(2).unwrap());
+    let live4 = LiveDim::scaled(t_q, NonZeroUsize::new(4).unwrap());
+
+    // GEMM with scale = 2 (m = 64)
+    let g_spec = GemmSpec { batch: Batch::Static(2), live_m: Some(live2.clone()), ..gemm_spec(64, 128, 128) };
+    let g_cfg = planner
+        .gemm_ranked(2, 64, 128, 128, &g_spec.epilogue)
+        .iter()
+        .copied()
+        .find(|c| !matches!(c.schedule, Schedule::Bulk { .. }) && c.store != Store::Bulk)
+        .expect("non-bulk gemm cfg");
+    let g_adm = g_spec.admitted(&planner, g_cfg).expect("admit scaled gemm");
+    let g_prog = gemm::<BF16>(&g_adm);
+    assert!(standalone(g_prog, &lowering).is_ok());
+
+    // Norm with scale = 4 (rows = 128)
+    let n_spec = NormSpec {
+        norm: Norm::Rms,
+        rows: 128,
+        d: 256,
+        batch: Batch::Static(2),
+        live_rows: Some(live4),
+        eps: 1e-5,
+        residual: false,
+        bias: false,
+        cfg: NormCfg { br: 4 },
+    };
+    let n_prog = norm::<BF16>(&n_spec);
+    assert!(standalone(n_prog, &lowering).is_ok());
+
+    // Attention with scale = 2 (t = 64, tk = 64)
+    let a_spec = AttnSpec {
+        batch: Batch::Static(2),
+        t: 64,
+        tk: 64,
+        live_t: Some(live2.clone()),
+        live_tk: Some(live2),
+        heads: 4,
+        kv_heads: 4,
+        d: 64,
+        mask: AttnMask::default(),
+        cache: None,
+        packed: false,
+        scale: 0.125,
+    };
+    let a_cfg = planner
+        .attention_ranked(8, 64, 64, 64, false, false)
+        .iter()
+        .copied()
+        .find(|c| !matches!(c.schedule, Schedule::Bulk { .. }))
+        .expect("non-bulk attn cfg");
+    let a_adm = a_spec.admitted(&planner, a_cfg).expect("admit scaled attn");
+    let a_prog = attention::<BF16>(&a_adm);
+    assert!(standalone(a_prog, &lowering).is_ok());
+
+    // Tuning programs over `[tk, tk / 2]` when `live_t` and `live_tk` share a
+    // scaled variable (e.g. GigaAM self-attention under `KeyMask::Lens`) must
+    // keep matching variable bounds for both Q and K so lowering never panics.
+    let timed = crate::ops::attention::programs(&a_adm, &[64, 32], &DType::BFloat16, &planner);
+    assert_eq!(timed.len(), 2);
+    for (prog, low) in timed {
+        assert!(standalone(prog, &low).is_ok());
+    }
 }

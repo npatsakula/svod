@@ -1,6 +1,6 @@
-//! The encoder as one JIT plan, `GigaAmEncoderJit`: a constant shape with no
-//! symbolic variable left, frames that are the eager encoding's, and batch
-//! isolation holding through it.
+//! The encoder as one symbolic JIT plan, `GigaAmEncoderJit`: rebinding across
+//! live `(b, t_q)` pairs without recompiling, frames that match the eager
+//! encoding's, and batch isolation holding through it.
 
 use super::*;
 use crate::gigaam::subsampled_len;
@@ -97,27 +97,50 @@ fn batch_isolation_holds_through_the_jit() {
     assert_same("a lane whose padding holds another signal", 1, &batch[1]);
 }
 
-/// The constant-shape JIT carries no symbolic `b` or `t`: every shape is
-/// fixed by the realized input buffers, so each kernel is fully specialized —
-/// which lets the schedule heuristics pick their tilings and a graph capture
-/// collapse the dispatch to one doorbell.
+/// One prepared `GigaAmEncoderJit` rebinds across `(b, t_q)` pairs without
+/// recompiling, matches eager output at every pair, and preserves the live shape.
 #[test]
-fn the_const_shape_jit_has_no_symbolic_vars() {
-    let model = random_model(&test_config());
+fn the_symbolic_jit_rebinds_batch_and_time_quanta() {
+    let config = test_config();
+    let model = random_model(&config);
+    let n_mels = config.n_mels;
+    let quantum = config.time_quantum();
     let mut jit = prepared_encoder_jit(&model, 2, CAPACITY);
-    let kernels = jit.prepared_kernels().expect("the kernels");
-    assert!(!kernels.is_empty(), "no kernel for the const-shape encoder");
-    for kernel in &kernels {
-        // `core_id` is the host's parallel-launch index, bound per core at
-        // dispatch; no shape is left to bind.
-        assert!(
-            kernel.kernel.var_names.iter().all(|name| name == "core_id"),
-            "a const-shape kernel still carries a symbolic var: {:?}",
-            kernel.kernel.var_names
-        );
+    let rows = [lane(&signal_of(0, n_mels), n_mels, 0, CAPACITY), lane(&signal_of(1, n_mels), n_mels, 0, CAPACITY)];
+    let lengths = [SIGNALS[0], SIGNALS[1]];
+
+    for &(live_b, live_t_q) in &[(1usize, 5usize), (2, 10), (1, CAPACITY / quantum), (2, CAPACITY / quantum)] {
+        let live_mel = live_t_q * quantum;
+        let live_sub = subsampled_len(3, live_mel);
+        let mut staged = vec![0.0f32; 2 * n_mels * CAPACITY];
+        let mut live_lens = Vec::with_capacity(live_b);
+        let mut eager_rows = Vec::with_capacity(live_b);
+        for slot in 0..live_b {
+            staged[slot * n_mels * CAPACITY..][..n_mels * CAPACITY].copy_from_slice(&rows[slot]);
+            live_lens.push(lengths[slot].min(live_mel));
+            eager_rows.push(rows[slot].clone());
+        }
+        jit.mel_mut().expect("mel slot").copyin(bytemuck::cast_slice(&staged)).expect("copy mel");
+        let mut lens_slot = jit.lengths_host_write::<i32>().expect("lengths slot");
+        lens_slot.as_mut_slice().fill(0);
+        for (dst, &len) in lens_slot.as_mut_slice().iter_mut().zip(&live_lens) {
+            *dst = len as i32;
+        }
+        drop(lens_slot);
+
+        jit.execute_bound(live_b as i64, live_t_q as i64).expect("execute_bound");
+        let shape = jit.frames_shape().expect("frames shape");
+        assert_eq!(shape, vec![live_b, live_sub, config.d_model], "live shape for (b={live_b}, t_q={live_t_q})");
+
+        let out = jit.frames_to_vec::<f32>().expect("frames");
+        let eager = encode(&model, &eager_rows, &live_lens, CAPACITY);
+        for (slot, &len) in live_lens.iter().enumerate() {
+            let valid = config.d_model * subsampled_len(3, len);
+            let got = &out[slot * live_sub * config.d_model..][..valid];
+            let drift = max_abs_delta(got, &eager[slot][..valid]);
+            assert!(drift <= JIT_DRIFT, "(b={live_b}, t_q={live_t_q}) slot {slot}: drift {drift}");
+        }
     }
-    // Nothing to bind: a plain replay executes the whole graph.
-    jit.execute().expect("execute");
 }
 
 /// An f16 encoder's JIT still outputs f32 frames: they are its own eager
@@ -158,4 +181,68 @@ fn an_f16_encoder_jit_outputs_f32_frames() {
         "f16 JIT vs f32 eager: max {max_drift}, mean {}",
         sum / count as f32
     );
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(6))]
+
+    /// Symbolic `GigaAmEncoderJit` rebinding parity across random `(live_b, live_t_q)`
+    /// and per-lane valid lengths with poisoned tail values past each lane's length.
+    #[test]
+    fn symbolic_jit_rebinds_with_poisoned_tails(
+        live_b in 1usize..=2,
+        live_t_q in 1usize..=(CAPACITY / test_config().time_quantum()),
+        len0_frac in 0u32..=100,
+        len1_frac in 0u32..=100,
+    ) {
+        let config = test_config();
+        let model = random_model(&config);
+        let n_mels = config.n_mels;
+        let quantum = config.time_quantum();
+        let live_mel = live_t_q * quantum;
+        let live_sub = subsampled_len(3, live_mel);
+        let fracs = [len0_frac, len1_frac];
+        let mut jit = prepared_encoder_jit(&model, 2, CAPACITY);
+
+        let mut staged = vec![0.0f32; 2 * n_mels * CAPACITY];
+        let mut live_lens = Vec::with_capacity(live_b);
+        let mut eager_rows = Vec::with_capacity(live_b);
+        for (slot, &frac) in fracs.iter().take(live_b).enumerate() {
+            let len = (live_mel * frac as usize) / 100;
+            let mut row = lane(&signal_of(slot, n_mels), n_mels, 0, CAPACITY);
+            // Poison tail past `len` across all mel bins.
+            for bin in 0..n_mels {
+                for t in len..CAPACITY {
+                    row[bin * CAPACITY + t] = 1.0e3;
+                }
+            }
+            staged[slot * n_mels * CAPACITY..][..n_mels * CAPACITY].copy_from_slice(&row);
+            live_lens.push(len);
+            eager_rows.push(row);
+        }
+
+        jit.mel_mut().expect("mel slot").copyin(bytemuck::cast_slice(&staged)).expect("copy mel");
+        let mut lens_slot = jit.lengths_host_write::<i32>().expect("lengths slot");
+        lens_slot.as_mut_slice().fill(0);
+        for (dst, &len) in lens_slot.as_mut_slice().iter_mut().zip(&live_lens) {
+            *dst = len as i32;
+        }
+        drop(lens_slot);
+
+        jit.execute_bound(live_b as i64, live_t_q as i64).expect("execute_bound");
+        let shape = jit.frames_shape().expect("frames shape");
+        proptest::prop_assert_eq!(shape, vec![live_b, live_sub, config.d_model]);
+
+        let out = jit.frames_to_vec::<f32>().expect("frames");
+        let eager = encode(&model, &eager_rows, &live_lens, CAPACITY);
+        for (slot, &len) in live_lens.iter().enumerate() {
+            let valid = config.d_model * subsampled_len(3, len);
+            let got = &out[slot * live_sub * config.d_model..][..valid];
+            let drift = max_abs_delta(got, &eager[slot][..valid]);
+            proptest::prop_assert!(
+                drift <= JIT_DRIFT,
+                "(b={live_b}, t_q={live_t_q}, len={len}) slot {slot}: drift {drift}"
+            );
+        }
+    }
 }

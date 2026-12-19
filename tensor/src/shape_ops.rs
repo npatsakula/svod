@@ -523,19 +523,22 @@ impl Tensor {
         // Phase 1: shrink for negative padding (negative padding = cropping)
         let needs_shrink = padding.iter().any(|(b, e)| *b < 0 || *e < 0);
         let base = if needs_shrink {
-            let shrink_ranges: Vec<(isize, isize)> = padding
+            let shrink_ranges: Vec<Option<(SInt, SInt)>> = padding
                 .iter()
                 .zip(shape.iter())
                 .map(|((b, e), s)| {
+                    if *b >= 0 && *e >= 0 {
+                        return Ok(None);
+                    }
                     let dim =
                         s.as_const().context(SymbolicShapeUnsupportedSnafu { operation: "pad with negative values" })?
                             as isize;
-                    let begin = (-*b).max(0);
-                    let end = (dim + *e).min(dim);
-                    Ok((begin, end))
+                    let begin = (-*b).max(0) as usize;
+                    let end = (dim + *e).min(dim) as usize;
+                    Ok(Some((SInt::Const(begin), SInt::Const(end))))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            self.try_shrink(&shrink_ranges)?
+            self.try_shrink(shrink_ranges)?
         } else {
             self.clone()
         };

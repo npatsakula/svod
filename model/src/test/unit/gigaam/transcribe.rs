@@ -560,3 +560,59 @@ fn dynamic_language_switch_matches_fresh_transcribers() {
         assert_eq!(tracks(a), tracks(b));
     }
 }
+
+/// Ragged windows passed in unsorted order are batched by descending mel length
+/// and returned in the caller's original window order, matching single-window decodes.
+#[test]
+fn length_sorted_batching_preserves_original_window_order() {
+    let model = ctc_decoding_model();
+    let unsorted = [window(0, RATE / 4), window(1, RATE), window(2, RATE / 2), window(3, RATE * 3 / 4)];
+    let mut transcriber = transcriber(model, RATE, false);
+    let (batch, _) = transcriber.transcribe_windows(&as_slices(&unsorted), RunOptions::default()).expect("transcribe");
+    assert_eq!(batch.len(), unsorted.len());
+    for (idx, (decode, wave)) in batch.iter().zip(&unsorted).enumerate() {
+        let (mut alone, _) =
+            transcriber.transcribe_windows(&[wave.as_slice()], RunOptions::default()).expect("transcribe alone");
+        assert_eq!(
+            tracks(&alone.remove(0)),
+            tracks(decode),
+            "unsorted window {idx} differed when length-sorted into batches"
+        );
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(4))]
+
+    /// Any permutation of windows produces identical transcripts in original
+    /// caller order, and every length-sorted chunk fits within `t_q * quantum`.
+    #[test]
+    fn length_sorted_batching_permutation_invariance(
+        perm in proptest::strategy::Strategy::prop_shuffle(proptest::strategy::Just(vec![0usize, 1, 2, 3])),
+    ) {
+        let model = ctc_decoding_model();
+        let cfg = model.config.clone();
+        let quantum = cfg.time_quantum();
+        let base_windows = [window(0, RATE / 4), window(1, RATE), window(2, RATE / 2), window(3, RATE * 3 / 4)];
+        let mut transcriber = transcriber(model, RATE, false);
+        let max_batch = transcriber.max_batch();
+        let (baseline, _) = transcriber.transcribe_windows(&as_slices(&base_windows), RunOptions::default()).expect("baseline");
+
+        let permuted: Vec<Vec<f32>> = perm.iter().map(|&i| base_windows[i].clone()).collect();
+        let permuted_slices: Vec<&[f32]> = permuted.iter().map(Vec::as_slice).collect();
+        let lens: Vec<usize> = permuted.iter().map(|w| transcriber.model().mel_spectrogram().num_frames(w.len())).collect();
+        let mut order: Vec<usize> = (0..permuted.len()).collect();
+        order.sort_by(|&a, &b| lens[b].cmp(&lens[a]).then_with(|| a.cmp(&b)));
+        for chunk in order.chunks(max_batch) {
+            let batch_max_mel = chunk.iter().map(|&idx| lens[idx]).max().unwrap_or(0);
+            let t_q = cfg.mel_frames_to_quanta(batch_max_mel);
+            proptest::prop_assert!(batch_max_mel <= t_q * quantum);
+        }
+
+        let (got, _) = transcriber.transcribe_windows(&permuted_slices, RunOptions::default()).expect("permuted");
+        proptest::prop_assert_eq!(got.len(), permuted.len());
+        for (slot, &orig_idx) in perm.iter().enumerate() {
+            proptest::prop_assert_eq!(tracks(&got[slot]), tracks(&baseline[orig_idx]));
+        }
+    }
+}

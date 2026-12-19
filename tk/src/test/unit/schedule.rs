@@ -159,7 +159,20 @@ fn left_ring(stages: usize, trips: usize, mask: AttnMask) -> Program<Expanded> {
         FaCfg { core: Core::Group, schedule: Schedule::bulk(stages, false).leaving(), ..FaCfg::new(128, 32, stages) };
     let (batch, scale) = (crate::kernels::Batch::Static(1), 0.125);
     let (t, tk) = (128, 32 * trips);
-    let spec = AttnSpec { batch, t, tk, heads: 2, kv_heads: 1, d: 64, mask, cache: None, packed: false, scale };
+    let spec = AttnSpec {
+        batch,
+        t,
+        tk,
+        live_t: None,
+        live_tk: None,
+        heads: 2,
+        kv_heads: 1,
+        d: 64,
+        mask,
+        cache: None,
+        packed: false,
+        scale,
+    };
     let slots = SyncCaps { slot_barrier: true, ..SyncCaps::default() };
     expand(attention::<BF16>(&assumed(spec, cfg)), Fill::CpAsync, Core::Group, slots)
 }
@@ -195,6 +208,8 @@ fn a_bulk_ring_of_one_warpgroup_commits_no_copy_group() {
         batch: crate::kernels::Batch::Static(1),
         t: 64,
         tk: 96,
+        live_t: None,
+        live_tk: None,
         heads: 2,
         kv_heads: 1,
         d: 64,
@@ -267,8 +282,20 @@ fn a_slot_is_left_where_products_alone_read_it(leaving: bool, lanes_read: bool) 
     let cfg = FaCfg { core: Core::Group, schedule, ..FaCfg::new(128, 32, 3) };
     let (batch, scale) = (crate::kernels::Batch::Static(1), 0.125);
     let mask = AttnMask::default();
-    let spec =
-        AttnSpec { batch, t: 128, tk: 128, heads: 2, kv_heads: 1, d: 64, mask, cache: None, packed: false, scale };
+    let spec = AttnSpec {
+        batch,
+        t: 128,
+        tk: 128,
+        live_t: None,
+        live_tk: None,
+        heads: 2,
+        kv_heads: 1,
+        d: 64,
+        mask,
+        cache: None,
+        packed: false,
+        scale,
+    };
     let mut prog = attention::<BF16>(&assumed(spec, cfg));
     if lanes_read {
         let smem = |prog: &Program, v: ValId| matches!(prog.value(v).place, Place::Smem { .. });
@@ -602,6 +629,8 @@ fn a_bulk_ring_over_loaded_lengths_is_the_plain_ring() {
         batch: crate::kernels::Batch::Static(1),
         t: 128,
         tk: 96 + 20,
+        live_t: None,
+        live_tk: None,
         heads: 2,
         kv_heads: 1,
         d: 64,

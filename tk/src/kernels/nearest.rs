@@ -15,7 +15,7 @@ use svod_dtype::ScalarDType;
 
 use super::attention::WARP_ROWS;
 use super::gemm::{TileOrder, mainloop};
-use super::{Admits, Admitted, Spec, bound};
+use super::{Admits, Admitted, Spec, bound, launched};
 use crate::build::*;
 use crate::ir::*;
 use crate::ops::config::{NearestProblem, Planner, Rejected};
@@ -347,16 +347,6 @@ impl Live {
     /// The scores a row keeps, where they vary.
     fn k<'k>(&self, k: &mut Kernel<'k>) -> Option<Sc<'k>> {
         self.k.as_ref().map(|v| k.var(v.name.clone(), v.min, v.max))
-    }
-}
-
-/// The blocks of `per` rows a launch of `n` rows takes, `live` of them where
-/// they vary: one at least, as a launch has no empty grid (its rows bound
-/// off).
-fn launched<'k>(live: &Option<Sc<'k>>, n: usize, per: usize) -> Sc<'k> {
-    match live {
-        Some(rows) => ((rows.clone() + (per - 1)) / per).max(1),
-        None => Sc::from(n.div_ceil(per)),
     }
 }
 

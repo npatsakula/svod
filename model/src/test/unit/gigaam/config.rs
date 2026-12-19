@@ -697,4 +697,71 @@ proptest::proptest! {
     fn subsampled_len_is_a_quarter_of_the_mel_frames_rounded_up(mel_frames in 0usize..=1 << 16, kernel in 1usize..=1 << 10) {
         proptest::prop_assert_eq!(subsampled_len(kernel | 1, mel_frames), mel_frames.div_ceil(4));
     }
+
+    /// `time_quantum` is a positive multiple of `subsampling_factor * ds` for
+    /// every stack, and `mel_frames_to_quanta` tightly brackets `mel_frames`
+    /// monotonically.
+    #[test]
+    fn lcm_time_quantum_and_quanta_invariants(
+        subsampling_factor in 1usize..=16,
+        downsamples in proptest::collection::vec(1usize..=16, 1..=6),
+        mel_frames in 0usize..=4096,
+        delta in 0usize..=128,
+    ) {
+        let mut cfg = parse(&fixture_json(V4_RNNT)).expect("fixture parses");
+        cfg.subsampling_factor = subsampling_factor;
+        cfg.encoder.stacks = downsamples
+            .iter()
+            .map(|&downsample| crate::gigaam::StackConfig {
+                downsample,
+                dim: 16,
+                layers: 1,
+                heads: 2,
+                head_dim: 8,
+                ffn_multiple: 2,
+                conv_kernel: 3,
+            })
+            .collect();
+        let lcm_ds = cfg.encoder.lcm_downsample();
+        let q = cfg.time_quantum();
+        proptest::prop_assert!(lcm_ds >= 1);
+        proptest::prop_assert!(q >= 1);
+        proptest::prop_assert_eq!(q, subsampling_factor * lcm_ds);
+        for &ds in &downsamples {
+            proptest::prop_assert_eq!(lcm_ds % ds, 0);
+            proptest::prop_assert_eq!(q % (subsampling_factor * ds), 0);
+        }
+        let q_cnt = cfg.mel_frames_to_quanta(mel_frames);
+        proptest::prop_assert!(q_cnt >= 1);
+        if mel_frames >= 1 {
+            proptest::prop_assert!((q_cnt - 1) * q < mel_frames);
+            proptest::prop_assert!(mel_frames <= q_cnt * q);
+        }
+        let q_cnt_next = cfg.mel_frames_to_quanta(mel_frames + delta);
+        proptest::prop_assert!(q_cnt <= q_cnt_next);
+    }
+
+    /// `max_t_mel` alignment matches `transcribe.rs`: exact multiple of
+    /// `quantum`, bounded in `[quantum, max_mel_frames]`, with
+    /// `max_t_q * quantum == max_t_mel`.
+    #[test]
+    fn max_t_mel_alignment_invariants(
+        max_mel_frames in 1usize..=4096,
+        chunk_mel in 1usize..=4096,
+        quantum in 1usize..=32,
+    ) {
+        proptest::prop_assume!(max_mel_frames >= quantum);
+        let max_mel_aligned = (max_mel_frames / quantum) * quantum;
+        let aligned_chunk_mel = if quantum.is_power_of_two() {
+            chunk_mel.max(quantum).next_power_of_two().div_ceil(quantum) * quantum
+        } else {
+            chunk_mel.max(quantum).div_ceil(quantum) * quantum
+        };
+        let max_t_mel = aligned_chunk_mel.min(max_mel_aligned);
+        let max_t_q = max_t_mel / quantum;
+        proptest::prop_assert_eq!(max_t_mel % quantum, 0);
+        proptest::prop_assert!(max_t_mel >= quantum);
+        proptest::prop_assert!(max_t_mel <= max_mel_frames);
+        proptest::prop_assert_eq!(max_t_q * quantum, max_t_mel);
+    }
 }

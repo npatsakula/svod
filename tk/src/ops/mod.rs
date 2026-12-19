@@ -412,9 +412,9 @@ fn fmt_shape(shape: &[SInt]) -> String {
 /// The kernel batch axis of an operand whose leading dim is `var` where a
 /// variable binds it.
 fn batch_of(var: &Option<SInt>, static_batches: usize) -> Batch {
-    match var.as_ref().and_then(shape::bound_var) {
-        Some(v) if !v.pinned() => Batch::Var(v),
-        _ => Batch::Static(static_batches),
+    match var.as_ref().and_then(shape::live_var) {
+        Some(v) => Batch::Var(v),
+        None => Batch::Static(static_batches),
     }
 }
 
@@ -425,7 +425,27 @@ fn output(dims: &[usize], var: &Option<SInt>, dtype: DType) -> svod_tensor::erro
     if let Some(var) = var {
         shape[0] = var.clone();
     }
-    kernel_buffer(&shape, dtype)
+    output_shaped(&shape, dtype)
+}
+
+/// A kernel output allocated at capacity and carrying `shape` (including any
+/// non-leading symbolic dimensions via a capacity-prefix shrink matching
+/// `flatten_bufferize`).
+fn output_shaped(shape: &[SInt], dtype: DType) -> svod_tensor::error::Result<Tensor> {
+    if shape.iter().skip(1).any(|d| !d.is_const()) {
+        let cap: Vec<SInt> = shape
+            .iter()
+            .map(|d| {
+                d.vmax().map(SInt::Const).ok_or_else(|| {
+                    svod_tensor::error::ErrorKind::SymbolicShapeUnsupported { operation: "output_shaped".into() }.into()
+                })
+            })
+            .collect::<svod_tensor::error::Result<_>>()?;
+        let buf = kernel_buffer(&cap, dtype)?;
+        let ranges: Vec<Option<(SInt, SInt)>> = shape.iter().map(|d| Some((SInt::Const(0), d.clone()))).collect();
+        return buf.try_shrink(ranges);
+    }
+    kernel_buffer(shape, dtype)
 }
 
 /// Bytes a window's offset and row stride keep a multiple of: a row's
@@ -442,7 +462,7 @@ pub(crate) fn bound(t: &Tensor) -> (Tensor, Option<Window>) {
 fn window_of(t: &Tensor) -> Option<(Tensor, Window)> {
     let u = t.uop();
     let Op::Shrink(svod_ir::ops::Shrink { src, .. }) = u.op() else { return None };
-    svod_ir::UOp::realized_base(src)?;
+    svod_ir::UOp::realized_capacity_base(src)?;
     let ranges = svod_ir::shape::shrink_ranges(&u)?;
     let full = src.shape().ok()??;
     let ((at, _), lead) = ranges.split_last()?;
@@ -499,10 +519,10 @@ pub(crate) fn assigned(into: &Tensor, at: usize, y: &Tensor) -> svod_tensor::err
 }
 
 /// An `out=` buffer for ops to store channel windows of (their `into`):
-/// storage as an op's own output, `shape`'s leading dim a bound batch
-/// variable where it is one.
+/// storage as an op's own output, preserving any symbolic dimensions at
+/// capacity strides.
 pub fn buffer(shape: &[SInt], dtype: DType) -> Result<Tensor> {
-    kernel_buffer(shape, dtype).context(GraphSnafu { op: "buffer" })
+    output_shaped(shape, dtype).context(GraphSnafu { op: "buffer" })
 }
 
 /// Storage a kernel writes: device-local where the backend tells it apart

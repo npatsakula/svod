@@ -1,4 +1,4 @@
-//! Fixed-shape teacher-forced decoder alignment and host-side DTW.
+//! Symbolic `(b, l)` teacher-forced decoder alignment and host-side DTW.
 
 use std::time::{Duration, Instant};
 
@@ -9,7 +9,7 @@ use svod_dtype::DType;
 use crate::jit::InputSpec;
 
 use super::config::{HOP_LENGTH, ModelDimensions, N_AUDIO_CTX, N_FRAMES, TOKENS_PER_SECOND, WhisperSize};
-use super::decode::{WhisperTask, decode_err, read_f32};
+use super::decode::{WhisperTask, decode_err};
 use super::dtw::{find_alignment_path_selected, path_to_word_timings_in_segments};
 use super::error::Result;
 use super::jit::{WhisperAlignmentJit, WhisperAlignmentModel};
@@ -18,8 +18,9 @@ use super::profile::{CopyProfile, GraphProfile};
 use super::tokenizer::WhisperTokenizer;
 use super::transcribe::Word;
 
-/// Prepared alignment stage. Its graph is fully static and is replayed once
-/// for each finalized recognition result.
+/// Prepared alignment stage. Its graph is prepared at capacity `(batch_size,
+/// text_ctx)` and rebound to the live `(b, l)` for each finalized recognition
+/// batch.
 pub struct WhisperAligner {
     jit: WhisperAlignmentJit,
     n_heads: usize,
@@ -81,8 +82,8 @@ pub(crate) fn replay_rows(max_tokens: usize, prompt_len: usize, n_text_ctx: usiz
 
 impl WhisperAligner {
     /// `max_tokens` bounds the text tokens one window hands over; the graph is
-    /// sized to that plus the prompt and terminators, rounded up to whole
-    /// tensor-core tiles, never past the model's context.
+    /// prepared at `(batch_size, text_ctx)` capacity and rebound per batch to
+    /// the live `(b, l)`.
     pub fn new(model: Whisper, size: WhisperSize, batch_size: usize, max_tokens: usize) -> Result<Self> {
         if batch_size == 0 {
             return Err(decode_err("alignment batch must be non-zero"));
@@ -107,7 +108,9 @@ impl WhisperAligner {
         let cache_bytes = N_AUDIO_CTX * layer_heads * d_head * cache_dtype.bytes();
         let cache_spec =
             InputSpec::new(&[batch_size, N_AUDIO_CTX, layer_heads, d_head], cache_dtype.clone()).device_local();
-        let mut jit = WhisperAlignmentJit::new(WhisperAlignmentModel::new(model, heads.clone()));
+        let mut jit = WhisperAlignmentJit::new(WhisperAlignmentModel::new(model, heads.clone()))
+            .with_b_bound(batch_size)
+            .with_l_bound(text_ctx);
         // The attention output is read back with one copyout; see the
         // recogniser's `prepare_config` for why the host mapping is avoided.
         jit.prepare_with_config(
@@ -119,9 +122,9 @@ impl WhisperAligner {
         Ok(Self { jit, n_heads: heads.len(), batch_size, text_ctx, cache_dtype, cache_bytes })
     }
 
-    /// Align up to the concrete batch capacity prepared at construction. The
-    /// window order is the audio order, so the pause clamp carries from one
-    /// input to the next.
+    /// Align up to the prepared batch capacity, rebinding the symbolic plan to
+    /// the live `(b, l)` for this batch. The window order is the audio order,
+    /// so the pause clamp carries from one input to the next.
     pub fn align_batch(
         &mut self,
         inputs: &[WhisperAlignmentInput<'_>],
@@ -175,8 +178,9 @@ impl WhisperAligner {
             },
         )?;
 
-        let mut packed_tokens = vec![tokenizer.eot() as i32; self.batch_size * text_ctx];
-        let mut lanes = Vec::with_capacity(inputs.len());
+        let live_b = inputs.len();
+        let mut packed_tokens = vec![tokenizer.eot() as i32; live_b * text_ctx];
+        let mut lanes = Vec::with_capacity(live_b);
         for (lane, input) in inputs.iter().enumerate() {
             let mut tokens = vec![tokenizer.sot()];
             if tokenizer.multilingual {
@@ -191,7 +195,12 @@ impl WhisperAligner {
             tokens.push(tokenizer.no_timestamps());
             // Text the replay holds after the prompt, `<|notimestamps|>`, and
             // EOT. A longer lane is refused rather than silently truncated.
-            let capacity = text_ctx.saturating_sub(prompt_len + 2);
+            let Some(capacity) = text_ctx.checked_sub(prompt_len + 2) else {
+                let msg = format!(
+                    "alignment context {text_ctx} is too small for {prompt_len}-token prompt plus <|notimestamps|> and EOT"
+                );
+                return Err(decode_err(&msg));
+            };
             let (text, token_probs) =
                 lane_text_tokens(input.decoded_tokens, input.token_probs, tokenizer.eot(), capacity)?;
             tokens.extend_from_slice(&text);
@@ -201,35 +210,36 @@ impl WhisperAligner {
             }
             lanes.push(Lane { text, token_probs, valid_text: tokens.len(), prompt_len });
         }
+        let live_l = lanes.iter().map(|l| l.valid_text).max().unwrap_or(1).max(1);
 
         let fence = jit.tokens_mut()?.clone();
         copies.h2d("alignment_tokens", 1, size_of_val(packed_tokens.as_slice()), &fence, || -> Result<()> {
-            Ok(jit.tokens_host_write::<i32>()?.copy_from(&packed_tokens)?)
+            Ok(jit.tokens_host_write::<i32>()?.copy_at(0, &packed_tokens)?)
         })?;
         let mut graph = GraphProfile::new(copies.enabled());
         graph.execute(
             jit,
-            |jit| -> Result<()> { Ok(jit.execute()?) },
+            |jit| -> Result<()> { Ok(jit.execute_bound(live_b as i64, live_l as i64)?) },
             |jit| {
-                let kernels = jit.execute_profiled_static()?;
-                jit.output()?.synchronize()?;
+                let kernels = jit.execute_with_vars_profiled(&[("b", live_b as i64), ("l", live_l as i64)])?;
+                jit.qk()?.synchronize()?;
                 Ok(kernels)
             },
         )?;
-        let qk_stride = self.n_heads * text_ctx * N_AUDIO_CTX;
-        let output = jit.output()?;
-        let count = inputs.len() * qk_stride;
-        let qk = copies.d2h("alignment_qk", 1, count * size_of::<f32>(), output, || read_f32(output, 0, count))?;
+        let qk_stride = self.n_heads * live_l * N_AUDIO_CTX;
+        let qk = copies.d2h("alignment_qk", 1, live_b * qk_stride * size_of::<f32>(), jit.qk()?, || -> Result<_> {
+            Ok(jit.qk_to_vec::<f32>()?)
+        })?;
 
         let cpu_started = Instant::now();
-        let mut words = Vec::with_capacity(inputs.len());
+        let mut words = Vec::with_capacity(live_b);
         for (lane, (input, meta)) in inputs.iter().zip(lanes).enumerate() {
             let lane_qk = &qk[lane * qk_stride..(lane + 1) * qk_stride];
             let valid_audio = (input.audio_samples / HOP_LENGTH).min(N_FRAMES) / 2;
             let (text_indices, time_indices) = find_alignment_path_selected(
                 lane_qk,
                 self.n_heads,
-                text_ctx,
+                live_l,
                 N_AUDIO_CTX,
                 meta.valid_text,
                 valid_audio,

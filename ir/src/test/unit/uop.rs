@@ -659,6 +659,34 @@ fn test_program_family_constructors_and_with_sources() {
 }
 
 #[test]
+fn without_origins_cleans_program_info_launch_uops() {
+    let origin = crate::origin::intern(crate::origin::Origin {
+        parent: None,
+        frame: crate::origin::OriginFrame::Module { name: String::from("test::symbolic_launch") },
+    });
+    let var = UOp::variable("l".into(), 1, 512, DType::Int32).rorigin(Some(origin));
+    let end = var.try_add(&UOp::native_const(63i32)).unwrap().rorigin(Some(origin));
+    let gidx = UOp::special_dtype(end, "gidx0".into(), DType::Int32).rorigin(Some(origin));
+    let sink = UOp::sink(vec![gidx]).rorigin(Some(origin));
+    let info = crate::ProgramInfo::from_sink(&sink, DeviceSpec::Cpu);
+    let prog = UOp::program(sink, info, None, None, None);
+
+    let stripped = prog.without_origins();
+    let Op::Program(ops::Program { sink: stripped_sink, info: stripped_info, .. }) = stripped.op() else {
+        panic!("expected Op::Program");
+    };
+    let expected = crate::ProgramInfo::from_sink(stripped_sink, DeviceSpec::Cpu);
+    assert_eq!(
+        stripped_info.global_size.iter().map(|u| u.content_hash).collect::<Vec<_>>(),
+        expected.global_size.iter().map(|u| u.content_hash).collect::<Vec<_>>(),
+    );
+    assert_eq!(
+        stripped_info.vars.iter().map(|u| u.content_hash).collect::<Vec<_>>(),
+        expected.vars.iter().map(|u| u.content_hash).collect::<Vec<_>>(),
+    );
+}
+
+#[test]
 fn stage_identity_participates_in_hash_consing_and_content_hash() {
     let identity = crate::SourceStageIdentity {
         version: crate::SOURCE_STAGE_IDENTITY_VERSION,
@@ -946,6 +974,109 @@ fn test_custom_kernel_binds_reshaped_after_input_without_a_copy() {
     assert!(Arc::ptr_eq(passthrough, &realized), "the realized node is bound, not a copy of its view");
     let Op::Call(ops::Call { args, .. }) = deps[0].op() else { panic!("expected CALL dep") };
     assert!(Arc::ptr_eq(&args[0], &realized));
+}
+
+#[test]
+fn test_custom_kernel_capacity_strided_symbolic_views() {
+    let b = UOp::define_var("b".to_string(), 1, 4);
+    let l = UOp::define_var("l".to_string(), 16, 64);
+
+    let buf = UOp::new_buffer(DeviceSpec::Cpu, 4 * 64 * 12 * 8, DType::Float32)
+        .try_reshape(&smallvec![SInt::Const(4), SInt::Const(64), SInt::Const(12), SInt::Const(8)])
+        .unwrap();
+    let shrunk = buf
+        .try_shrink(&[
+            (SInt::Const(0), SInt::from(b.clone())),
+            (SInt::Const(0), SInt::from(l.clone())),
+            (SInt::Const(0), SInt::Const(12)),
+            (SInt::Const(0), SInt::Const(8)),
+        ])
+        .unwrap();
+
+    // Buffer-backed capacity-prefix shrink binds storage directly without copying,
+    // and preserves the symbolic logical shape on the returned output.
+    assert!(UOp::capacity_buffer_base(&shrunk).is_some_and(|base| Arc::ptr_eq(&base, &buf)));
+    let outs = UOp::custom_kernel(vec![shrunk], |ph| UOp::sink(vec![ph[0].clone()]), CallInfo::default()).unwrap();
+    assert_eq!(
+        outs[0].shape().unwrap().unwrap().as_slice(),
+        &[SInt::from(b.clone()), SInt::from(l.clone()), SInt::Const(12), SInt::Const(8)]
+    );
+
+    // Trailing concrete merge `[b, l, 12, 8] -> [b, l, 96]` preserves capacity strides.
+    let merged =
+        outs[0].try_reshape(&smallvec![SInt::from(b.clone()), SInt::from(l.clone()), SInt::Const(96)]).unwrap();
+    assert!(UOp::realized_capacity_base(&merged).is_some());
+    let outs2 = UOp::custom_kernel(vec![merged], |ph| UOp::sink(vec![ph[0].clone()]), CallInfo::default()).unwrap();
+    assert_eq!(
+        outs2[0].shape().unwrap().unwrap().as_slice(),
+        &[SInt::from(b.clone()), SInt::from(l.clone()), SInt::Const(96)]
+    );
+    // Downstream CALL bound the upstream AFTER directly (no Contiguous copy).
+    let after2 = UOp::realized_capacity_base(&outs2[0]).expect("realized capacity base");
+    let Op::After(ops::After { deps, .. }) = after2.op() else { panic!("expected AFTER") };
+    let Op::Call(ops::Call { args, .. }) = deps[0].op() else { panic!("expected CALL") };
+    assert!(matches!(args[0].op(), Op::After(..)), "expected zero-copy AFTER arg, got {:?}", args[0].op());
+
+    // Merging across a symbolic boundary `[b, l, 96] -> [b * l, 96]` does NOT preserve
+    // capacity strides and must fall back to Contiguous.
+    let bl = b.try_mul(&l).unwrap();
+    let packed = outs2[0].try_reshape(&smallvec![SInt::from(bl), SInt::Const(96)]).unwrap();
+    assert!(UOp::realized_capacity_base(&packed).is_none());
+    assert!(UOp::capacity_buffer_base(&packed).is_none());
+
+    // Sub-capacity shrink (vmax 32 != capacity 64) must NOT bind directly.
+    let l_small = UOp::define_var("l_small".to_string(), 1, 32);
+    let sub = buf
+        .try_shrink(&[
+            (SInt::Const(0), SInt::from(b)),
+            (SInt::Const(0), SInt::from(l_small)),
+            (SInt::Const(0), SInt::Const(12)),
+            (SInt::Const(0), SInt::Const(8)),
+        ])
+        .unwrap();
+    assert!(UOp::capacity_buffer_base(&sub).is_none());
+}
+
+#[test]
+fn test_reshape_preserves_capacity_strides_scaled_symbolic() {
+    let b = SInt::from(UOp::define_var("b".to_string(), 1, 4));
+    let t_q = SInt::from(UOp::define_var("t_q".to_string(), 1, 200));
+
+    // Positive cases
+    assert!(UOp::reshape_preserves_capacity_strides(
+        &[b.clone(), 2usize * &t_q, SInt::Const(768)],
+        &[b.clone(), t_q.clone(), SInt::Const(1536)],
+    ));
+    assert!(UOp::reshape_preserves_capacity_strides(
+        &[b.clone(), t_q.clone(), SInt::Const(1536)],
+        &[b.clone(), 2usize * &t_q, SInt::Const(768)],
+    ));
+    assert!(UOp::reshape_preserves_capacity_strides(
+        &[b.clone(), 4usize * &t_q, SInt::Const(31), SInt::Const(16)],
+        &[b.clone(), 124usize * &t_q, SInt::Const(16)],
+    ));
+    assert!(UOp::reshape_preserves_capacity_strides(
+        &[b.clone(), 124usize * &t_q, SInt::Const(16)],
+        &[b.clone(), 4usize * &t_q, SInt::Const(31), SInt::Const(16)],
+    ));
+    assert!(UOp::reshape_preserves_capacity_strides(
+        &[b.clone(), 2usize * &t_q, SInt::Const(384)],
+        &[b.clone(), 2usize * &t_q, SInt::Const(12), SInt::Const(32)],
+    ));
+
+    // Negative cases
+    assert!(!UOp::reshape_preserves_capacity_strides(
+        &[b.clone(), 2usize * &t_q, SInt::Const(4)],
+        &[2usize * &b, t_q.clone(), SInt::Const(4)],
+    ));
+    assert!(!UOp::reshape_preserves_capacity_strides(
+        &[SInt::Const(2), t_q.clone(), SInt::Const(4)],
+        &[SInt::Const(1), 2usize * &t_q, SInt::Const(4)],
+    ));
+    assert!(!UOp::reshape_preserves_capacity_strides(
+        &[b.clone(), SInt::Const(2), t_q.clone(), SInt::Const(4)],
+        &[b, 2usize * &t_q, SInt::Const(4)],
+    ));
 }
 
 #[test]

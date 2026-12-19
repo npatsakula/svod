@@ -1052,3 +1052,199 @@ fn attention_to_no_key_is_zeros(lens: bool) {
         assert_tensors_close("attention to no key", &o, &tk::attention::graph(&q, &k, &v, opts).unwrap(), 2e-2);
     });
 }
+
+/// `tk::ops::attention::graph` handles symbolic sequence lengths across bool
+/// key masks, `KeyMask::Lens`, `seg_start`, `window`, `causal`, and `chunk`.
+#[test]
+fn attention_graph_supports_symbolic_sequence_length() {
+    let (b_cap, b_live, l_cap, l_live, h, d) = (3usize, 2usize, 8usize, 5usize, 2usize, 8usize);
+    let q_buf = rand(&[b_cap, l_cap, h, d], 51, 1.0, DType::Float32);
+    let k_buf = rand(&[b_cap, l_cap, h, d], 52, 1.0, DType::Float32);
+    let v_buf = rand(&[b_cap, l_cap, h, d], 53, 1.0, DType::Float32);
+    let mask_buf = Tensor::from_slice(
+        (0..b_cap * l_cap).map(|i| (i % l_cap) + 1 < l_live || (i / l_cap) == 0).collect::<Vec<_>>(),
+    )
+    .try_reshape([b_cap, l_cap])
+    .unwrap();
+    let lens_buf = Tensor::from_slice([l_live as i32, (l_live - 1) as i32, l_live as i32]);
+    let seg_buf =
+        Tensor::from_slice((0..b_cap * l_cap).map(|i| if i % l_cap < 2 { 0i32 } else { 2 }).collect::<Vec<_>>())
+            .try_reshape([b_cap, l_cap])
+            .unwrap();
+
+    let b_var = Variable::new("b", 1, b_cap as i64).bind(b_cap as i64).unwrap();
+    let l_var = Variable::new("l", 1, l_cap as i64).bind(l_cap as i64).unwrap();
+    let shrink4 = |t: &Tensor| {
+        t.try_shrink([Some((SInt::Const(0), b_var.as_sint())), Some((SInt::Const(0), l_var.as_sint())), None, None])
+            .unwrap()
+    };
+    let shrink2 = |t: &Tensor| {
+        t.try_shrink([Some((SInt::Const(0), b_var.as_sint())), Some((SInt::Const(0), l_var.as_sint()))]).unwrap()
+    };
+    let q = shrink4(&q_buf);
+    let k = shrink4(&k_buf);
+    let v = shrink4(&v_buf);
+    let mask = shrink2(&mask_buf);
+    let lens = lens_buf.try_shrink([Some((SInt::Const(0), b_var.as_sint()))]).unwrap();
+    let seg = shrink2(&seg_buf);
+
+    let slice4 =
+        |t: &Tensor| t.try_shrink([Some((0, b_live as isize)), Some((0, l_live as isize)), None, None]).unwrap();
+    let slice2 = |t: &Tensor| t.try_shrink([Some((0, b_live as isize)), Some((0, l_live as isize))]).unwrap();
+    let q_ref = slice4(&q_buf).contiguous();
+    let k_ref = slice4(&k_buf).contiguous();
+    let v_ref = slice4(&v_buf).contiguous();
+    let mask_ref = slice2(&mask_buf).contiguous();
+    let lens_ref = lens_buf.try_shrink([Some((0, b_live as isize))]).unwrap().contiguous();
+    let seg_ref = slice2(&seg_buf).contiguous();
+
+    let cases = [
+        (
+            "bool+window",
+            Attn { keys: KeyMask::Bool(&mask), window: Some((2, 2)), ..Attn::default() },
+            Attn { keys: KeyMask::Bool(&mask_ref), window: Some((2, 2)), ..Attn::default() },
+        ),
+        (
+            "lens+causal",
+            Attn { keys: KeyMask::Lens(&lens), causal: true, ..Attn::default() },
+            Attn { keys: KeyMask::Lens(&lens_ref), causal: true, ..Attn::default() },
+        ),
+        (
+            "seg+chunk",
+            Attn {
+                seg_start: Some(&seg),
+                chunk: Some(crate::ops::Chunk { size: 2, left: Some(1), right: 0 }),
+                ..Attn::default()
+            },
+            Attn {
+                seg_start: Some(&seg_ref),
+                chunk: Some(crate::ops::Chunk { size: 2, left: Some(1), right: 0 }),
+                ..Attn::default()
+            },
+        ),
+    ];
+
+    for (name, sym_opts, ref_opts) in cases {
+        let out = tk::attention::graph(&q, &k, &v, sym_opts).unwrap();
+        let shape = svod_tensor::jit::OutputShape::capture(&out, &[&b_var, &l_var]).unwrap();
+        let mut plan = out.prepare().unwrap();
+        plan.execute_with_vars(&[("b", b_live as i64), ("l", l_live as i64)]).unwrap();
+        let layout = shape.layout(&[b_live as i64, l_live as i64]).unwrap();
+        let got = svod_tensor::jit::to_vec_layout::<f32>(plan.output_buffer_at(0).unwrap(), &layout).unwrap();
+
+        let want = tk::attention::graph(&q_ref, &k_ref, &v_ref, ref_opts).unwrap();
+        want.realize().unwrap();
+        let want = want.as_vec::<f32>().unwrap();
+        let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 1e-5, "{name}: max abs diff {worst}");
+    }
+}
+
+/// On a GPU target, `linear` (with RoPE, GeGLU, residual), `layer_norm`,
+/// `heads`, and `attention_packed` all launch tk kernels under a symbolic
+/// sequence-length variable (both with `batch_var` and static `B > 1`) and
+/// match the concrete graph reference on the live `[b_live, l_live, ...]` slice.
+#[test]
+fn ops_under_a_sequence_length_variable() {
+    untuned(|| {
+        let (b_cap, b_live, l_cap, l_live, h, hd) = (4usize, 3usize, 64usize, 20usize, 4usize, 64usize);
+        let d = h * hd;
+        let x_buf = rand(&[b_cap, l_cap, d], 60, 1.0, DType::BFloat16);
+        let w_qkv = rand(&[3 * d, d], 61, 0.2, DType::BFloat16);
+        let w_out = rand(&[d, d], 62, 0.2, DType::BFloat16);
+        let ln_w = rand(&[d], 63, 1.0, DType::BFloat16);
+        let mask_buf = Tensor::from_slice(
+            (0..b_cap * l_cap).map(|i| (i % l_cap) + 1 < l_live || (i / l_cap) == 0).collect::<Vec<_>>(),
+        )
+        .try_reshape([b_cap, l_cap])
+        .unwrap();
+
+        let b_var = Variable::new("b", 1, b_cap as i64).bind(b_cap as i64).unwrap();
+        let l_var = Variable::new("l", 1, l_cap as i64).bind(l_cap as i64).unwrap();
+        let x = x_buf
+            .try_shrink([Some((SInt::Const(0), b_var.as_sint())), Some((SInt::Const(0), l_var.as_sint())), None])
+            .unwrap();
+        let mask = mask_buf
+            .try_shrink([Some((SInt::Const(0), b_var.as_sint())), Some((SInt::Const(0), l_var.as_sint()))])
+            .unwrap();
+        let (cos, sin) = Tensor::rope_table_dynamic(10_000.0, &l_var.as_sint(), hd, DType::BFloat16).unwrap();
+        let cos = cos.try_reshape([SInt::Const(1), l_var.as_sint(), SInt::Const(1), SInt::Const(hd / 2)]).unwrap();
+        let sin = sin.try_reshape([SInt::Const(1), l_var.as_sint(), SInt::Const(1), SInt::Const(hd / 2)]).unwrap();
+
+        let normed = tk::layer_norm(&x, &ln_w, None, 1e-5).unwrap();
+        assert_kernel(&normed, "layer_norm");
+        let qkv = tk::linear(
+            &normed,
+            &w_qkv,
+            Linear {
+                rope: Some(Rotary { cos: &cos, sin: &sin, heads: 2 * h, head_dim: hd, norm: None }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_kernel(&qkv, "gemm");
+        let attn = tk::attention_packed(
+            &qkv,
+            h,
+            h,
+            Attn { keys: KeyMask::Bool(&mask), window: Some((8, 8)), ..Attn::default() },
+        )
+        .unwrap();
+        assert_kernel(&attn, "flash_attention_packed");
+        let out = tk::linear(
+            &attn.try_reshape([b_var.as_sint(), l_var.as_sint(), SInt::Const(d)]).unwrap(),
+            &w_out,
+            Linear { residual: Some(&x), ..Default::default() },
+        )
+        .unwrap();
+        assert_kernel(&out, "gemm");
+
+        let out_f32 = out.cast(DType::Float32);
+        let out_shape = svod_tensor::jit::OutputShape::capture(&out_f32, &[&b_var, &l_var]).unwrap();
+        let mut plan = out_f32.prepare().unwrap();
+        plan.execute_with_vars(&[("b", b_live as i64), ("l", l_live as i64)]).unwrap();
+        let layout = out_shape.layout(&[b_live as i64, l_live as i64]).unwrap();
+        let got: Vec<f64> = svod_tensor::jit::to_vec_layout::<f32>(plan.output_buffer_at(0).unwrap(), &layout)
+            .unwrap()
+            .into_iter()
+            .map(f64::from)
+            .collect();
+
+        // Concrete eager reference sliced to [b_live, l_live].
+        let x_ref =
+            x_buf.try_shrink([Some((0, b_live as isize)), Some((0, l_live as isize)), None]).unwrap().contiguous();
+        let m_ref = mask_buf.try_shrink([Some((0, b_live as isize)), Some((0, l_live as isize))]).unwrap().contiguous();
+        let (cos_r, sin_r) = Tensor::rope_table(10_000.0, l_live, hd, DType::BFloat16).unwrap();
+        let cos_r = cos_r.try_reshape([1, l_live, 1, hd / 2]).unwrap();
+        let sin_r = sin_r.try_reshape([1, l_live, 1, hd / 2]).unwrap();
+        let (_, normed_r) =
+            tk::norm::graph(crate::kernels::rows::Norm::Layer, &x_ref, None, &ln_w, None, 1e-5).unwrap();
+        let qkv_r = tk::linear::graph(
+            &normed_r,
+            &w_qkv,
+            Linear {
+                rope: Some(Rotary { cos: &cos_r, sin: &sin_r, heads: 2 * h, head_dim: hd, norm: None }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let parts = qkv_r.split(&[d, d, d], -1).unwrap();
+        let reshape4 = |t: &Tensor| t.try_reshape([b_live, l_live, h, hd]).unwrap();
+        let attn_r = tk::attention::graph(
+            &reshape4(&parts[0]),
+            &reshape4(&parts[1]),
+            &reshape4(&parts[2]),
+            Attn { keys: KeyMask::Bool(&m_ref), window: Some((8, 8)), ..Attn::default() },
+        )
+        .unwrap();
+        let want_t = tk::linear::graph(
+            &attn_r.try_reshape([b_live, l_live, d]).unwrap(),
+            &w_out,
+            Linear { residual: Some(&x_ref), ..Default::default() },
+        )
+        .unwrap();
+        let want = values(&want_t);
+        let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        assert!(worst < 5e-2, "sequence-length tk chain max abs diff {worst}");
+    });
+}

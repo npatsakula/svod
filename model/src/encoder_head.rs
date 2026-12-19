@@ -1,35 +1,29 @@
 //! Shared machinery for the encoder heads (ModernBERT's embedder / classifier /
-//! token classifier, XLM-R's token classifier): one head error, the options
-//! their loaders take, and `HeadPlans`, the per-shape plan cache every head
-//! runs its chunks through.
+//! token classifier, XLM-R's embedder / classifier / token classifier): one head
+//! error, the options their loaders take, and `HeadPlans`, the single symbolic
+//! `(b, l)` plan every head runs its chunks through.
 //!
 //! The heads are mechanically identical up to (a) the JIT wrapper type, (b)
 //! the output-decode stride, and (c) the profile stage label, so the capacity
-//! guard → shape pick → pack → execute → read-back prelude lives here and each
-//! head keeps just its decode tail.
+//! guard → pack → execute → read-back prelude lives here and each head keeps
+//! just its decode tail.
 //!
-//! Every plan is static — no batch variable. tk's kernels run a rebindable
-//! batch too, but tune their tiles once, for its bound; a static plan tunes
-//! them for the rows it runs. A batch therefore runs at the smallest prepared
-//! shape that holds it, compiled the first time it is needed:
+//! Each head compiles **one** plan sized to `(max_batch, max_seq)` with
+//! rebindable batch (`b`) and sequence-length (`l`) variables. Inputs are
+//! packed at the capacity stride `max_seq`; each call executes at `(live_b,
+//! live_len)` and `read_output()` reads back the exact live elements via
+//! `OutputShape`.
 //!
-//! - rows: the batch size rounded up to a power of two, capped at `max_batch`
-//!   — one chunk does not pay for `max_batch` rows;
-//! - length: the longest chunk rounded up to [`LEN_MULTIPLE`] tokens — short
-//!   chunks do not pay for `max_seq`.
-//!
-//! Each plan holds its own activation buffers, so memory grows with the number
-//! of shapes a workload touches.
-//!
-//! A head records the device it was built for and compiles every later plan
-//! there, whichever thread runs it: the default device is thread-local, and a
-//! serving pipeline builds a head on one thread and runs it on another.
-//! [`HeadPlans::warm_up`] compiles a shape ahead of its first batch.
+//! A head records the device it was built for and compiles its plan there,
+//! whichever thread runs it: the default device is thread-local, and a serving
+//! pipeline builds a head on one thread and runs it on another.
+//! [`HeadPlans::warm_up`] executes the prepared plan once ahead of its first
+//! batch to capture the graph, make the plan's context, and lease queues.
 //!
 //! The embedders pool as a checkpoint's sentence-transformers config says
 //! ([`Pooling`]).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -39,7 +33,7 @@ use snafu::{ResultExt, Snafu, ensure};
 use svod_arch::pipelines::text::{Encoding, RunProfile};
 use svod_dtype::default_device::{default_device, with_default_device};
 use svod_dtype::{DType, DeviceSpec};
-use svod_runtime::StageProfile;
+use svod_runtime::{KernelProfile, StageProfile};
 use svod_tensor::{PrepareConfig, Tensor};
 
 use crate::hub::HubRepo;
@@ -69,9 +63,10 @@ pub struct HeadOptions {
     /// Most chunks one execute runs.
     pub max_batch: usize,
     /// Longest chunk the head accepts, in tokens (specials included) — size the
-    /// pipeline's chunker to it. `None` takes every position the checkpoint
-    /// has. A batch runs at its own longest chunk, so this bounds a chunk; it
-    /// does not size every run.
+    /// pipeline's chunker to it. Sets the capacity of the eagerly prepared
+    /// symbolic plan. `None` uses the checkpoint's full `max_positions`. A batch
+    /// runs at its own longest chunk, so this bounds a chunk; it does not size
+    /// every run.
     pub max_seq: Option<usize>,
     /// Compute dtype. `None` takes [`compute_dtype_for`](crate::compute_dtype_for)
     /// the head's device.
@@ -309,23 +304,40 @@ pub(crate) fn dense_id2label(raw: &Option<HashMap<String, String>>) -> Vec<Strin
 
 /// What the `jit_wrapper!`-generated head types add to every plan
 /// ([`jit::JitPlan`], which the macro gives them: the inputs by name and the
-/// run): their model, their two-input `prepare`, and their one output read as f32.
+/// run): their model, their `with_bounds` bound setter, their two-input
+/// `prepare_with_config`, `execute_bound` / `execute_profiled_bound`, and their
+/// one output read as f32.
 pub(crate) trait HeadJit: jit::JitPlan + Sized {
     type Model: Clone;
     fn new(model: Self::Model) -> Self;
+    fn with_bounds(self, max_batch: usize, max_seq: usize) -> Self;
     fn prepare_with_config(&mut self, ids: InputSpec, mask: InputSpec, config: &PrepareConfig) -> jit::Result<()>;
-    /// The declared output, as f32.
+    fn execute_bound(&mut self, b: i64, l: i64) -> jit::Result<()>;
+    fn execute_profiled_bound(&mut self, b: i64, l: i64) -> jit::Result<Vec<KernelProfile>>;
+    /// The declared output's live elements, as f32.
     fn read_output(&self) -> jit::Result<Vec<f32>>;
 }
 
+/// Shrink `input_ids` and `attention_mask` along the sequence axis (axis 1) to `l`.
+pub(crate) fn shrink_id_mask_seq(
+    input_ids: &Tensor,
+    attention_mask: &Tensor,
+    l: &svod_tensor::BoundVariable,
+) -> jit::Result<(Tensor, Tensor)> {
+    Ok((svod_tensor::jit::shrink_axis(input_ids, 1, l)?, svod_tensor::jit::shrink_axis(attention_mask, 1, l)?))
+}
+
 /// `head_jit!(Wrapper, Model, read_output_fn)`: implement [`HeadJit`] for a
-/// static `jit_wrapper!` over `input_ids` / `attention_mask`.
+/// symbolic `(b, l)` `jit_wrapper!` over `input_ids` / `attention_mask`.
 macro_rules! head_jit {
     ($jit:ty, $model:ty, $read:ident) => {
         impl $crate::encoder_head::HeadJit for $jit {
             type Model = $model;
             fn new(model: $model) -> Self {
                 <$jit>::new(model)
+            }
+            fn with_bounds(self, max_batch: usize, max_seq: usize) -> Self {
+                self.with_b_bound(max_batch).with_l_bound(max_seq)
             }
             fn prepare_with_config(
                 &mut self,
@@ -335,6 +347,16 @@ macro_rules! head_jit {
             ) -> $crate::jit::Result<()> {
                 <$jit>::prepare_with_config(self, ids, mask, config)
             }
+            fn execute_bound(&mut self, b: i64, l: i64) -> $crate::jit::Result<()> {
+                <$jit>::execute_bound(self, b, l)
+            }
+            fn execute_profiled_bound(
+                &mut self,
+                b: i64,
+                l: i64,
+            ) -> $crate::jit::Result<Vec<::svod_runtime::KernelProfile>> {
+                <$jit>::execute_with_vars_profiled(self, &[("b", b), ("l", l)])
+            }
             fn read_output(&self) -> $crate::jit::Result<Vec<f32>> {
                 <$jit>::$read::<f32>(self)
             }
@@ -343,41 +365,31 @@ macro_rules! head_jit {
 }
 pub(crate) use head_jit;
 
-/// The multiple a plan's length is rounded up to: one plan per 128 tokens of
-/// length, each a whole number of tk's attention tiles (at most 128 by 128).
-pub(crate) const LEN_MULTIPLE: usize = 128;
-
-/// The `(rows, len)` plan a batch of `b` chunks, the longest `longest` tokens,
-/// runs on (see the module doc).
-pub(crate) fn plan_shape(b: usize, longest: usize, max_batch: usize) -> (usize, usize) {
-    (b.next_power_of_two().min(max_batch), longest.max(1).next_multiple_of(LEN_MULTIPLE))
-}
-
 /// One [`HeadPlans::run`]: the live rows of the plan's output, in batch order,
-/// and the sequence length the plan ran at (the per-token heads' row stride).
+/// and the live sequence length the plan ran at (the per-token heads' row
+/// stride).
 pub(crate) struct HeadRun {
     pub(crate) output: Vec<f32>,
     pub(crate) len: usize,
     pub(crate) profile: Option<RunProfile>,
 }
 
-/// A head's static plans, one per `(rows, length)` shape, each compiled on
-/// first use for the device the head was built on (see the module doc).
+/// A head's single symbolic `(b, l)` plan, eagerly prepared for the device the
+/// head was built on (see the module doc).
 pub(crate) struct HeadPlans<J: HeadJit> {
-    model: J::Model,
     max_batch: usize,
     max_seq: usize,
     pad_id: i64,
     device: DeviceSpec,
     stage: &'static str,
-    plans: BTreeMap<(usize, usize), J>,
+    plan: J,
 }
 
 impl<J: HeadJit> HeadPlans<J> {
-    /// Plans for batches of up to `max_batch` chunks of up to `max_seq` tokens,
-    /// padded with `pad_id`, on the building thread's default device. `max_seq`
-    /// may not exceed `max_positions`, the longest chunk the checkpoint has
-    /// positions for.
+    /// Eagerly prepare a plan for batches of up to `max_batch` chunks of up to
+    /// `max_seq` tokens, padded with `pad_id`, on the building thread's default
+    /// device. `max_seq` may not exceed `max_positions`, the longest chunk the
+    /// checkpoint has positions for.
     pub(crate) fn new(
         model: J::Model,
         max_batch: usize,
@@ -389,37 +401,40 @@ impl<J: HeadJit> HeadPlans<J> {
         ensure!(max_batch > 0 && max_seq > 0, EmptyCapacitySnafu { stage, max_batch, max_seq });
         ensure!(max_seq <= max_positions, BeyondPositionsSnafu { stage, max_seq, max_positions });
         let pad_id = i64::try_from(pad_id).expect("a pad id fits the i64 inputs");
-        Ok(Self { model, max_batch, max_seq, pad_id, device: default_device(), stage, plans: BTreeMap::new() })
+        let mut plan = J::new(model).with_bounds(max_batch, max_seq);
+        let spec = InputSpec::i64(&[max_batch, max_seq]);
+        // The stage name roots every origin path the capture mints.
+        scoped(stage, || plan.prepare_with_config(spec.clone(), spec, &PrepareConfig::device_local()))
+            .context(JitSnafu)?;
+        Ok(Self { max_batch, max_seq, pad_id, device: default_device(), stage, plan })
     }
 
     pub(crate) fn capacity(&self) -> (usize, usize) {
         (self.max_batch, self.max_seq)
     }
 
-    /// Run `batch` through the plan for its shape, compiling it first if this
-    /// is the shape's first batch. Returns the live rows of the output.
+    /// Run `batch` through the head's prepared plan. Returns the live rows of
+    /// the output.
     pub(crate) fn run(&mut self, batch: &[&Encoding], profile: bool) -> Result<HeadRun, HeadError> {
         with_default_device(self.device.clone(), || self.run_on_device(batch, profile))
     }
 
-    /// Compile the plan a batch of `batch` chunks, the longest `len` tokens,
-    /// runs on, and execute it once on padding: prepare compiles and tunes,
-    /// but the first execute still captures the graph, makes the plan's
-    /// context and leases queues. A shape already prepared only executes; a
+    /// Execute the head's prepared plan once on padding at
+    /// `(batch, len.max(1))`: prepare compiles and tunes, but the first execute
+    /// still captures the graph, makes the plan's context and leases queues. A
     /// batch of none runs no plan, so warms none.
     pub(crate) fn warm_up(&mut self, batch: usize, len: usize) -> Result<(), HeadError> {
         if batch == 0 {
             return Ok(());
         }
         self.check(batch, len)?;
-        with_default_device(self.device.clone(), || self.execute(&[], plan_shape(batch, len, self.max_batch), false))
-            .map(drop)
+        with_default_device(self.device.clone(), || self.execute(&[], batch, len.max(1), false)).map(drop)
     }
 
-    /// The `(rows, len)` shapes prepared so far.
+    /// The capacity `(max_batch, max_seq)` of the prepared plan.
     #[cfg(test)]
     pub(crate) fn shapes(&self) -> Vec<(usize, usize)> {
-        self.plans.keys().copied().collect()
+        vec![(self.max_batch, self.max_seq)]
     }
 
     fn check(&self, b: usize, longest: usize) -> Result<(), HeadError> {
@@ -438,47 +453,47 @@ impl<J: HeadJit> HeadPlans<J> {
         }
         let longest = batch.iter().map(|e| e.input_ids.len()).max().unwrap_or(0);
         self.check(b, longest)?;
-        self.execute(batch, plan_shape(b, longest, self.max_batch), profile)
+        self.execute(batch, b, longest.max(1), profile)
     }
 
-    /// Pack `batch` into the `(rows, len)` plan, compiling it on first use,
-    /// execute it, and read back the live rows.
+    /// Pack the live `live_b` rows at capacity stride `max_seq`, execute at
+    /// `(live_b, live_len)`, and read back the live elements.
     fn execute(
         &mut self,
         batch: &[&Encoding],
-        (rows, len): (usize, usize),
+        live_b: usize,
+        live_len: usize,
         profile: bool,
     ) -> Result<HeadRun, HeadError> {
-        let (stage, pad_id) = (self.stage, self.pad_id);
-        let jit = match self.plans.entry((rows, len)) {
-            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::btree_map::Entry::Vacant(e) => {
-                let mut jit = J::new(self.model.clone());
-                let spec = InputSpec::i64(&[rows, len]);
-                // The stage name roots every origin path the capture mints.
-                scoped(stage, || jit.prepare_with_config(spec.clone(), spec, &PrepareConfig::device_local()))
-                    .context(JitSnafu)?;
-                e.insert(jit)
-            }
-        };
+        let (stage, pad_id, max_seq) = (self.stage, self.pad_id, self.max_seq);
+        let live_elems = live_b * max_seq;
+        let jit = &mut self.plan;
 
-        pack_ids(jit.input_host_write::<i64>("input_ids").context(JitSnafu)?.as_mut_slice(), batch, len, pad_id);
-        pack_mask(jit.input_host_write::<i64>("attention_mask").context(JitSnafu)?.as_mut_slice(), batch, len);
+        pack_ids(
+            &mut jit.input_host_write::<i64>("input_ids").context(JitSnafu)?.as_mut_slice()[..live_elems],
+            batch,
+            max_seq,
+            pad_id,
+        );
+        pack_mask(
+            &mut jit.input_host_write::<i64>("attention_mask").context(JitSnafu)?.as_mut_slice()[..live_elems],
+            batch,
+            max_seq,
+        );
 
         let started = Instant::now();
         let profile = if profile {
-            let kernels = jit.execute_profiled().context(JitSnafu)?;
+            let kernels = jit.execute_profiled_bound(live_b as i64, live_len as i64).context(JitSnafu)?;
             let mut p = RunProfile::default();
             p.push(StageProfile::gpu(stage, started.elapsed(), kernels));
             Some(p)
         } else {
-            jit.execute().context(JitSnafu)?;
+            jit.execute_bound(live_b as i64, live_len as i64).context(JitSnafu)?;
             None
         };
 
-        let mut output = jit.read_output().context(JitSnafu)?;
-        output.truncate(output.len() / rows * batch.len());
-        Ok(HeadRun { output, len, profile })
+        let output = jit.read_output().context(JitSnafu)?;
+        Ok(HeadRun { output, len: live_len, profile })
     }
 }
 

@@ -52,7 +52,7 @@ fn bench_qwen3_embed(c: &mut Criterion) {
     let mut group = c.benchmark_group("qwen3_embed");
     group.sample_size(10);
     for &(batch, len) in SHAPES {
-        let mut embedder = Qwen3Embedder::new(model.clone(), batch, len);
+        let mut embedder = Qwen3Embedder::new(model.clone(), batch, len).expect("prepare the plan");
         let rows = rows(batch, len, eos);
         embedder.embed(&rows).expect("compile the plan");
         group.throughput(Throughput::Elements((batch * len) as u64));

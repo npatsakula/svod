@@ -285,15 +285,21 @@ fn the_late_fusion_is_the_mlp_of_the_frames_and_the_language() {
 fn the_encoder_jit_carries_the_tag() {
     let config = language_config(&[1, 3], true);
     let (ru, auto) = (tagged(&config, "ru"), tagged(&config, "auto"));
-    let rows = [signal(2, config.n_mels, 100)];
-    let mel = mel_tensor(&rows, config.n_mels, 100);
-    let mut jit = prepared_encoder_jit(&ru, 1, 100);
+    let quantum = ru.time_quantum();
+    let cap = 100usize.div_ceil(quantum) * quantum;
+    let rows = [lane(&signal(2, config.n_mels, 100), config.n_mels, 0, cap)];
+    let mel = mel_tensor(&rows, config.n_mels, cap);
+    let mut jit = prepared_encoder_jit(&ru, 1, cap);
     let frames = run_encoder_jit(&mut jit, &rows, &[100]).remove(0);
     let lengths = lens(&[100]);
     let (ru, auto) = (
         lanes(&ru.encode(&mel, &lengths).expect("encode")).remove(0),
         lanes(&auto.encode(&mel, &lengths).expect("encode")).remove(0),
     );
-    assert!(max_abs_delta(&frames, &ru) <= 1e-5, "the JIT's frames are not the model's under its tag");
-    assert!(max_abs_delta(&frames, &auto) > 1e-3, "the JIT's frames do not depend on the tag");
+    let valid = config.d_model * subsampled_len(3, 100);
+    assert!(
+        max_abs_delta(&frames[..valid], &ru[..valid]) <= 1e-5,
+        "the JIT's frames are not the model's under its tag"
+    );
+    assert!(max_abs_delta(&frames[..valid], &auto[..valid]) > 1e-3, "the JIT's frames do not depend on the tag");
 }

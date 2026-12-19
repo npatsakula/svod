@@ -8,7 +8,9 @@ use svod_tensor::Tensor;
 
 use super::config::Planner;
 use super::shape::{self, extent, shape_of};
-use super::{GraphSnafu, HeadsSnafu, LaunchSnafu, Result, ShapeSnafu, Tuner, batch_of, fmt_shape, output, typed};
+use super::{
+    GraphSnafu, HeadsSnafu, LaunchSnafu, Result, ShapeSnafu, Tuner, batch_of, fmt_shape, output_shaped, typed,
+};
 use crate::kernels::heads::{HeadsSpec, Rope, heads as kernel};
 use crate::kernels::rows::NormCfg;
 use crate::launch;
@@ -62,21 +64,24 @@ pub fn heads(qkv: &Tensor, opts: Qkv) -> Result<(Tensor, Tensor, Tensor)> {
         ensure!(sin_shape == got, shape_err("sin", &sin_shape, fmt_shape(&got)));
     }
 
-    let (ext, var) = extent(&xs).unzip();
+    let ext = extent(&xs);
     let planner = super::planner(&qkv.device());
     // A weight or table off the stream dtype keeps the graph, as the norms do.
     let (cos, sin) = rope.unzip();
     let dtypes: Vec<DType> = [Some(qkv), q_norm, k_norm, cos, sin].into_iter().flatten().map(Tensor::dtype).collect();
     let plan = shape::heads(planner.as_deref(), &dtypes, ext.as_ref(), d);
     let Some(cfgs) = super::kernel(OP, plan) else { return graph(qkv, opts).context(GraphSnafu { op: OP }) };
-    let (ext, var, planner) = (ext.expect("planned"), var.flatten(), planner.expect("planned"));
+    let (ext, planner) = (ext.expect("planned"), planner.expect("planned"));
     let (b, t) = (ext.dims[0], ext.dims[1]);
+    let var = xs.first().cloned().filter(|d| !d.is_const());
     let batch = batch_of(&var, b);
+    let live_t = shape::live_dim(&xs[1]);
     let per_batch = rope.is_some_and(|(cos, _)| cos.shape().is_ok_and(|s| s[0] != SInt::Const(1)));
     let rope_spec = rope.map(|_| Rope { per_batch });
     let spec = HeadsSpec {
         batch,
         t,
+        live_t,
         heads,
         kv_heads,
         d,
@@ -88,9 +93,12 @@ pub fn heads(qkv: &Tensor, opts: Qkv) -> Result<(Tensor, Tensor, Tensor)> {
     };
     let spec = tuned(TuneStore::global(), &planner, qkv.dtype(), &cfgs, spec);
     super::ran(OP, "heads", spec.cfg);
-    let q = output(&[b, t, heads, d], &var, qkv.dtype()).context(GraphSnafu { op: OP })?;
-    let k = output(&[b, t, kv_heads, d], &var, qkv.dtype()).context(GraphSnafu { op: OP })?;
-    let v = output(&[b, t, kv_heads, d], &var, qkv.dtype()).context(GraphSnafu { op: OP })?;
+    let q = output_shaped(&[xs[0].clone(), xs[1].clone(), SInt::Const(heads), SInt::Const(d)], qkv.dtype())
+        .context(GraphSnafu { op: OP })?;
+    let k = output_shaped(&[xs[0].clone(), xs[1].clone(), SInt::Const(kv_heads), SInt::Const(d)], qkv.dtype())
+        .context(GraphSnafu { op: OP })?;
+    let v = output_shaped(&[xs[0].clone(), xs[1].clone(), SInt::Const(kv_heads), SInt::Const(d)], qkv.dtype())
+        .context(GraphSnafu { op: OP })?;
     let ins: Vec<&Tensor> =
         [Some(qkv), q_norm, k_norm, cos, sin, Some(&q), Some(&k), Some(&v)].into_iter().flatten().collect();
     let mut outs = launch::graph_launch_all(typed!(qkv.dtype(), kernel, &spec), &Lowering::new(&planner.device), &ins)
@@ -105,9 +113,14 @@ pub fn heads(qkv: &Tensor, opts: Qkv) -> Result<(Tensor, Tensor, Tensor)> {
 /// pick among `ranked`, through `store`.
 pub fn tuned(store: &TuneStore, planner: &Planner, dtype: DType, ranked: &[NormCfg], spec: HeadsSpec) -> HeadsSpec {
     let shape = [spec.batch.capacity(), spec.t, spec.heads, spec.kv_heads, spec.d];
-    let salt = (&spec.batch, spec.q_norm, spec.k_norm, spec.rope);
     let build = |cfg| vec![(typed!(dtype, kernel, &HeadsSpec { cfg, ..spec.clone() }), Lowering::new(&planner.device))];
-    let cfg = Tuner::new(store, &planner.device, dtype.clone(), &shape, salt, build).tuned(OP, ranked, <[_]>::to_vec);
+    let run = |salt: &dyn std::fmt::Debug| {
+        Tuner::new(store, &planner.device, dtype.clone(), &shape, salt, build).tuned(OP, ranked, <[_]>::to_vec)
+    };
+    let cfg = match &spec.live_t {
+        Some(live_t) => run(&(&spec.batch, spec.q_norm, spec.k_norm, spec.rope, live_t)),
+        None => run(&(&spec.batch, spec.q_norm, spec.k_norm, spec.rope)),
+    };
     HeadsSpec { cfg, ..spec }
 }
 

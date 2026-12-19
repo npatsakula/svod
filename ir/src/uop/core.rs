@@ -302,6 +302,32 @@ impl UOp {
             let sources: Vec<Arc<Self>> = children.iter().map(|child| rebuilt[&child.id].clone()).collect();
             let moved = children.iter().zip(&sources).any(|(old, new)| !Arc::ptr_eq(old, new));
             let stripped = if moved { node.with_sources(sources) } else { node.clone() };
+            let stripped = if let Op::Program(ops::Program { sink, info, linear, source, binary }) = stripped.op() {
+                let global_size = info.global_size.each_ref().map(|u| u.without_origins());
+                let local_size = info.local_size.as_ref().map(|ls| ls.each_ref().map(|u| u.without_origins()));
+                let vars: Vec<Arc<UOp>> = info.vars.iter().map(|u| u.without_origins()).collect();
+                let global_changed = info.global_size.iter().zip(&global_size).any(|(old, new)| !Arc::ptr_eq(old, new));
+                let local_changed = info
+                    .local_size
+                    .iter()
+                    .flatten()
+                    .zip(local_size.iter().flatten())
+                    .any(|(old, new)| !Arc::ptr_eq(old, new));
+                let vars_changed = info.vars.iter().zip(&vars).any(|(old, new)| !Arc::ptr_eq(old, new));
+                if global_changed || local_changed || vars_changed {
+                    let mut clean_info = (**info).clone();
+                    clean_info.global_size = global_size;
+                    clean_info.local_size = local_size;
+                    clean_info.vars = vars;
+                    let rebuilt_prog =
+                        UOp::program(sink.clone(), clean_info, linear.clone(), source.clone(), binary.clone());
+                    rebuilt_prog.rtag(stripped.tag.clone())
+                } else {
+                    stripped
+                }
+            } else {
+                stripped
+            };
             rebuilt.insert(node.id, stripped.rorigin(None));
         }
         rebuilt.remove(&self.id).expect("toposort ends at the root")

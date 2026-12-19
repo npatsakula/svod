@@ -494,7 +494,7 @@ impl GemmProblem {
             let reading = turned.div_ceil(bn) as f64 / self.n.div_ceil(bn).max(1) as f64;
             side = Stream {
                 bytes: 2.0 * (bm * half) as f64 * ELEM as f64 * reading / trips as f64,
-                unique: (2 * rope.seq * half * ELEM) as f64,
+                unique: (if rope.per_batch { self.batches } else { 1 } * 2 * rope.seq * half * ELEM) as f64,
                 shared: fill.shared,
                 ..Stream::default()
             };

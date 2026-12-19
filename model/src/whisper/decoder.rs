@@ -1,17 +1,22 @@
 //! Text decoder: token + positional embeddings + self/cross-attention transformer blocks.
 
 use svod_dtype::DType;
+use svod_ir::SInt;
 use svod_tensor::Tensor;
 use svod_tensor::nn::{Layer, LayerNorm, Linear, Module};
-use svod_tk::ops::{self, Attn, Cache, KeyMask};
+use svod_tk::ops::{self, Act, Attn, Cache, KeyMask};
 
 use crate::init::{Bias, fan_in_uniform, layer_norm, linear};
 use crate::state::{scope_index, scoped, scoped_index};
 
 use super::attention::MultiHeadAttention;
-use super::blocks::linear_forward;
+use super::blocks::{linear_forward, project};
 use super::config::ModelDimensions;
 use super::error::Result;
+
+fn norm(layer: &LayerNorm, x: &Tensor) -> Result<Tensor> {
+    Ok(ops::layer_norm(x, &layer.weight, layer.bias.as_ref(), layer.eps)?)
+}
 
 /// Which step attentions read the packed caches through the op layer's
 /// cached attention; the others splice and gather the caches into SDPA.
@@ -238,45 +243,84 @@ impl TextDecoder {
         cross_v: &Tensor,
         alignment_heads: &[(usize, usize)],
     ) -> Result<Tensor> {
-        let seq_len = tokens.dim_const(1)?;
-        let mut x = self.embed(tokens, &self.positional_embedding.narrow(0, 0usize, seq_len)?)?;
+        for &(layer, head) in alignment_heads {
+            if layer >= self.blocks.len() {
+                return Err(super::error::Error::Decode {
+                    msg: format!("alignment head layer {layer} out of range for {} decoder blocks", self.blocks.len()),
+                });
+            }
+            if head >= self.n_head {
+                return Err(super::error::Error::Decode {
+                    msg: format!("alignment head {head} out of range for {} heads", self.n_head),
+                });
+            }
+        }
+        let seq_len = tokens.dim(1)?;
+        let pos_emb = match seq_len {
+            SInt::Const(n) => self.positional_embedding.narrow(0, 0usize, n)?,
+            ref symbolic => {
+                let max_ctx = self.positional_embedding.dim_const(0)?;
+                let cap = symbolic.vmax().ok_or_else(|| super::error::Error::Decode {
+                    msg: "alignment sequence length symbolic dimension has no upper bound".into(),
+                })?;
+                if cap > max_ctx {
+                    return Err(super::error::Error::Decode {
+                        msg: format!(
+                            "alignment sequence length cap {cap} exceeds positional embedding context {max_ctx}"
+                        ),
+                    });
+                }
+                self.positional_embedding
+                    .narrow(0, 0usize, cap)?
+                    .try_shrink([Some((SInt::Const(0), symbolic.clone())), None])?
+            }
+        };
+        let mut x = self.embed(tokens, &pos_emb)?;
         let cross_k = cross_k.cast(self.activation_dtype.clone());
         let cross_v = cross_v.cast(self.activation_dtype.clone());
-        let mask = Tensor::causal_mask(seq_len, x.dtype())?;
         let scale = (self.d_head() as f64).sqrt().recip();
 
         let mut selected_qk: Vec<Option<Tensor>> = (0..alignment_heads.len()).map(|_| None).collect();
         for (layer, block) in self.blocks.iter().enumerate() {
             let _origin = scope_index("blocks", layer);
-            let (layer_ck, layer_cv) = self.layer_cross_kv(&cross_k, &cross_v, layer)?;
-            let mut query = None;
-            x = block.residual(
-                &x,
-                |h| block.attn.forward(h, None, Some(&mask)),
-                |h| {
-                    let (out, q) = block.cross_sdpa(h, &layer_ck, &layer_cv, self.n_head)?;
-                    query = Some(q);
-                    Ok(out)
-                },
-            )?;
-            let query = query.expect("cross-attention ran");
+            let h = scoped("attn_ln", || norm(&block.attn_ln, &x))?;
+            x = scoped("attn", || {
+                let q = scoped("query", || project(&block.attn.query, &h, Act::None, None))?;
+                let k = scoped("key", || project(&block.attn.key, &h, Act::None, None))?;
+                let v = scoped("value", || project(&block.attn.value, &h, Act::None, None))?;
+                let attn_out = block.attn.attend(&q, &k, &v, Attn { causal: true, ..Attn::default() })?;
+                scoped("out", || project(&block.attn.out, &attn_out, Act::None, Some(&x)))
+            })?;
+
+            let layer_ck_seq = cross_k.narrow(2, layer * self.n_head, self.n_head)?;
+            let layer_cv_seq = cross_v.narrow(2, layer * self.n_head, self.n_head)?;
+            let h = scoped("cross_attn_ln", || norm(&block.cross_attn_ln, &x))?;
+            let (next_x, q_seq) = scoped("cross_attn", || {
+                let q_proj = scoped("query", || project(&block.cross_attn.query, &h, Act::None, None))?;
+                let batch = q_proj.dim(0)?;
+                let q_len = q_proj.dim(1)?;
+                let q_seq =
+                    q_proj.try_reshape([batch.clone(), q_len.clone(), self.n_head.into(), self.d_head().into()])?;
+                let attn_out = ops::attention(&q_seq, &layer_ck_seq, &layer_cv_seq, Attn::default())?;
+                let attn_out = attn_out.try_reshape([batch, q_len, self.n_state.into()])?;
+                let out = scoped("out", || project(&block.cross_attn.out, &attn_out, Act::None, Some(&x)))?;
+                Ok::<_, super::error::Error>((out, q_seq))
+            })?;
+            x = next_x;
+
             for (selected, &(_, head)) in alignment_heads.iter().enumerate().filter(|&(_, &(l, _))| l == layer) {
-                let keys = layer_ck.narrow(1, head, 1usize)?.try_transpose(-1, -2)?;
-                selected_qk[selected] = Some(query.narrow(1, head, 1usize)?.matmul(&keys)?.try_mul(scale)?);
+                let q_head = q_seq.narrow(2, head, 1usize)?.try_transpose(1, 2)?;
+                let k_head = layer_ck_seq.narrow(2, head, 1usize)?.try_transpose(1, 2)?.try_transpose(-1, -2)?;
+                selected_qk[selected] = Some(q_head.matmul(&k_head)?.try_mul(scale)?);
             }
+
+            let h = scoped("mlp_ln", || norm(&block.mlp_ln, &x))?;
+            let h = project(&block.mlp0, &h, Act::Gelu, None)?;
+            x = project(&block.mlp2, &h, Act::None, Some(&x))?;
         }
         let selected_qk = selected_qk
             .into_iter()
-            .map(|qk| {
-                qk.ok_or_else(|| super::error::Error::Tensor {
-                    source: Box::new(
-                        svod_tensor::error::ErrorKind::SymbolicShapeUnsupported {
-                            operation: "alignment head layer out of range".into(),
-                        }
-                        .into(),
-                    ),
-                })
-            })
+            .map(|qk| qk.ok_or_else(|| super::error::Error::Decode { msg: "alignment head layer out of range".into() }))
             .collect::<Result<Vec<_>>>()?;
         Ok(Tensor::cat(&selected_qk.iter().collect::<Vec<_>>(), 1)?.cast(DType::Float32))
     }

@@ -106,7 +106,15 @@ fn a_grid_takes_every_warp_or_whole_grids_run_alone(
         };
         attention::<F16>(&assumed(probe_spec(1, 1, 1, 64, 64, AttnMask::default()), cfg))
     } else {
-        combine::<F16>(&CombineSpec { batch, t: 1, heads: 4, d: 64, splits: 2, cfg: NormCfg { br: warps as usize } })
+        combine::<F16>(&CombineSpec {
+            batch,
+            t: 1,
+            live_t: None,
+            heads: 4,
+            d: 64,
+            splits: 2,
+            cfg: NormCfg { br: warps as usize },
+        })
     };
     let prog = Program { warp_grid: crate::layouts::WarpGrid { rows: grid[0], cols: grid[1] }, ..prog };
     lowered(prog, &lowering).map(drop)
@@ -490,6 +498,7 @@ fn the_bulk_copies_addresses_are_reached_by_every_election_reading_them() {
                 n: 4096,
                 k: 1024,
                 batch: Batch::Static(1),
+                live_m: None,
                 epilogue: Epilogue::DEFAULT,
                 windows: Default::default(),
             },
@@ -538,6 +547,7 @@ fn products_fence_only_what_the_generic_proxy_wrote_before_them() {
                 n: 256,
                 k: 192,
                 batch: Batch::Static(1),
+                live_m: None,
                 epilogue: Epilogue::DEFAULT,
                 windows: Default::default(),
             },

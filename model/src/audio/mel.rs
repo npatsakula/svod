@@ -351,8 +351,11 @@ impl Signal<'_> {
 
 // Front-end JIT: host-framed rows + valid frame counts -> log-mel
 // `[B, n_mels, T]`, whose device output feeds an encoder JIT's mel input.
+// `batch_var b: (1, 1)` defaults to batch 1; callers with larger batches must
+// call `.with_b_bound(max_batch)` before preparing and run with `execute_bound(live_b)`.
 jit_wrapper! {
     MelJit(MelSpectrogram) {
+        batch_var b: (1, 1),
         framed: Tensor,
         frames: Tensor,
 

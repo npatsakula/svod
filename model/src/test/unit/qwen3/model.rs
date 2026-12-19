@@ -374,3 +374,113 @@ fn unequal_eps_take_the_prologue_and_match_the_fused_path() {
     let tol = if fused.config.dtype == DType::Float32 { 1e-4 } else { 3e-2 };
     assert!(err < tol, "the prologue's graph diverges from the fused path: relative error {err} (tol {tol})");
 }
+
+#[test]
+fn symbolic_batch_and_seq_match_static() {
+    use crate::qwen3::{Packing, Qwen3Reranker};
+    use svod_tensor::Variable;
+    use svod_tensor::jit::{shrink_axis, shrink_batch};
+
+    let cfg = tiny_cfg();
+    let (max_b, max_l) = (3usize, 10usize);
+    let (cur_b, cur_l) = (2usize, 6usize);
+
+    let b_var = Variable::new("b", 1, max_b as i64).bind(cur_b as i64).unwrap();
+    let l_var = Variable::new("l", 1, max_l as i64).bind(cur_l as i64).unwrap();
+
+    let ids_data: Vec<i32> = (0..max_b * max_l).map(|i| ((i * 7 + 3) % cfg.vocab_size) as i32).collect();
+    let pos_data: Vec<i32> = (0..max_b * max_l).map(|i| (i % max_l) as i32).collect();
+    let seg_data: Vec<i32> = vec![0i32; max_b * max_l];
+    let len_data: Vec<i32> = vec![4i32, cur_l as i32, 3];
+    let pool_data: Vec<i32> = vec![2i32, 3, 1, 4, 0, 2];
+
+    let ids_full = Tensor::from_slice(ids_data).try_reshape([max_b, max_l]).unwrap();
+    let pos_full = Tensor::from_slice(pos_data).try_reshape([max_b, max_l]).unwrap();
+    let seg_full = Tensor::from_slice(seg_data).try_reshape([max_b, max_l]).unwrap();
+    let len_full = Tensor::from_slice(len_data);
+    let pool_full = Tensor::from_slice(pool_data).try_reshape([max_b, 2]).unwrap();
+
+    let ids_sym = shrink_axis(&shrink_batch(&ids_full, &b_var).unwrap(), 1, &l_var).unwrap();
+    let pos_sym = shrink_axis(&shrink_batch(&pos_full, &b_var).unwrap(), 1, &l_var).unwrap();
+    let seg_sym = shrink_axis(&shrink_batch(&seg_full, &b_var).unwrap(), 1, &l_var).unwrap();
+    let len_sym = shrink_batch(&len_full, &b_var).unwrap();
+    let pool_sym = shrink_batch(&pool_full, &b_var).unwrap();
+
+    let ids_st = ids_full.narrow(0, 0, cur_b).unwrap().narrow(1, 0, cur_l).unwrap().contiguous();
+    let pos_st = pos_full.narrow(0, 0, cur_b).unwrap().narrow(1, 0, cur_l).unwrap().contiguous();
+    let seg_st = seg_full.narrow(0, 0, cur_b).unwrap().narrow(1, 0, cur_l).unwrap().contiguous();
+    let len_st = len_full.narrow(0, 0, cur_b).unwrap().contiguous();
+    let pool_st = pool_full.narrow(0, 0, cur_b).unwrap().contiguous();
+
+    let max_err = |a: &[f32], b: &[f32]| {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+    };
+    let read_sym = |t: Tensor, vars: &[&svod_tensor::BoundVariable], vals: &[i64]| {
+        let c = t.contiguous();
+        let out_shape = svod_tensor::jit::OutputShape::capture(&c, vars).unwrap();
+        c.realize().unwrap();
+        let layout = out_shape.layout(vals).unwrap();
+        svod_tensor::jit::to_vec_layout::<f32>(&c.buffer().unwrap(), &layout).unwrap()
+    };
+
+    // Qwen3Model::forward
+    let model = Qwen3Model::empty(cfg.clone()).unwrap();
+    let got_m = read_sym(model.forward(&ids_sym).unwrap(), &[&b_var, &l_var], &[cur_b as i64, cur_l as i64]);
+    let want_m = realized(&model.forward(&ids_st).unwrap().contiguous());
+    assert!(max_err(&got_m, &want_m) < 1e-4, "Qwen3Model::forward symbolic drift");
+
+    // Qwen3Embedding::encode_packed (output shape is [b * 2, D])
+    let emb = Qwen3Embedding::empty(cfg.clone()).unwrap();
+    let pack_sym = Packing { positions: &pos_sym, seg_start: &seg_sym };
+    let pack_st = Packing { positions: &pos_st, seg_start: &seg_st };
+    let got_e = read_sym(emb.encode_packed(&ids_sym, &pack_sym, &pool_sym).unwrap(), &[&b_var], &[cur_b as i64]);
+    let want_e = realized(&emb.encode_packed(&ids_st, &pack_st, &pool_st).unwrap().contiguous());
+    assert!(got_e.len() >= want_e.len());
+    assert!(max_err(&got_e[..want_e.len()], &want_e) < 1e-4, "Qwen3Embedding::encode_packed symbolic drift");
+
+    // Qwen3Reranker::forward
+    let mut reranker = Qwen3Reranker::empty(cfg).unwrap();
+    reranker.yes_loc = 5;
+    let got_r = read_sym(reranker.forward(&ids_sym, &len_sym).unwrap(), &[&b_var], &[cur_b as i64]);
+    let want_r = realized(&reranker.forward(&ids_st, &len_st).unwrap().contiguous());
+    assert!(max_err(&got_r, &want_r) < 1e-4, "Qwen3Reranker::forward symbolic drift");
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(8))]
+    #[test]
+    fn last_token_saturates_over_symbolic_bl(
+        b_live in 1usize..=4,
+        l_live in 1usize..=8,
+        raw_lengths in proptest::collection::vec(-2i32..=10, 4..=4),
+    ) {
+        use crate::qwen3::last_token;
+        use svod_tensor::Variable;
+        use svod_tensor::jit::{shrink_axis, shrink_batch};
+
+        let (b_cap, l_cap, d) = (4usize, 8usize, 6usize);
+        let b_var = Variable::new("b", 1, b_cap as i64).bind(b_live as i64).unwrap();
+        let l_var = Variable::new("l", 1, l_cap as i64).bind(l_live as i64).unwrap();
+
+        let data: Vec<f32> = (0..b_cap * l_cap * d).map(|i| (i as f32) * 0.25 + 1.0).collect();
+        let hidden_full = Tensor::from_slice(&data).try_reshape([b_cap, l_cap, d]).unwrap();
+        let len_full = Tensor::from_slice(&raw_lengths);
+
+        let hidden_sym = shrink_axis(&shrink_batch(&hidden_full, &b_var).unwrap(), 1, &l_var).unwrap();
+        let len_sym = shrink_batch(&len_full, &b_var).unwrap();
+
+        let out = last_token(&hidden_sym, &len_sym).unwrap().contiguous();
+        let out_shape = svod_tensor::jit::OutputShape::capture(&out, &[&b_var]).unwrap();
+        out.realize().unwrap();
+        let layout = out_shape.layout(&[b_live as i64]).unwrap();
+        let got = svod_tensor::jit::to_vec_layout::<f32>(&out.buffer().unwrap(), &layout).unwrap();
+
+        for (r, &raw_len) in raw_lengths.iter().enumerate().take(b_live) {
+            let clamped = (raw_len - 1).clamp(0, l_live as i32 - 1) as usize;
+            let want_off = (r * l_cap + clamped) * d;
+            let got_off = r * d;
+            proptest::prop_assert_eq!(&got[got_off..got_off + d], &data[want_off..want_off + d]);
+        }
+    }
+}

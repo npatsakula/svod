@@ -106,6 +106,7 @@ pub fn past_i32(target: &Target) -> Vec<Launch> {
                 n,
                 k,
                 batch: Batch::Static(batches),
+                live_m: None,
                 epilogue: Epilogue::DEFAULT,
                 windows: Default::default(),
             },
@@ -147,8 +148,23 @@ pub fn past_i32(target: &Target) -> Vec<Launch> {
         let cfg = FaCfg { splits: 2, ..cfg };
         let cache = Some(CacheLayout { rows: 6, heads_total: 6, row_map: true, appended: 1, app_lens: false });
         let batch = Batch::var("b", 1, 3);
-        let spec =
-            assumed(AttnSpec { batch, t, tk, heads: 4, kv_heads: 2, d, mask, cache, packed: false, scale: 0.125 }, cfg);
+        let spec = assumed(
+            AttnSpec {
+                batch,
+                t,
+                tk,
+                live_t: None,
+                live_tk: None,
+                heads: 4,
+                kv_heads: 2,
+                d,
+                mask,
+                cache,
+                packed: false,
+                scale: 0.125,
+            },
+            cfg,
+        );
         out.push(("attention row map".to_string(), attention::<F16>(&spec), cfg.lowering(device)));
     }
     // The bias's fill meets the column bound its keys end inside a block of.
@@ -157,7 +173,20 @@ pub fn past_i32(target: &Target) -> Vec<Launch> {
         let mask = AttnMask { bias: Some(Bias::PerBatch), ..mask };
         let batch = Batch::Static(2);
         let spec = assumed(
-            AttnSpec { batch, t, tk, heads: 4, kv_heads: 2, d, mask, cache: None, packed: false, scale: 0.125 },
+            AttnSpec {
+                batch,
+                t,
+                tk,
+                live_t: None,
+                live_tk: None,
+                heads: 4,
+                kv_heads: 2,
+                d,
+                mask,
+                cache: None,
+                packed: false,
+                scale: 0.125,
+            },
             cfg,
         );
         out.push(("attention bias".to_string(), attention::<F16>(&spec), cfg.lowering(device)));
@@ -179,7 +208,7 @@ pub(crate) fn families(target: &Target) -> Vec<Launch> {
     // for a large GEMM, so the biggest register tiles are lowered too.
     let gemm_spec = |m, n, k, epilogue: Epilogue| {
         let cfg = planner.gemm_ranked(1, 4096, 4096, k, &epilogue)[0];
-        assumed(GemmSpec { m, n, k, batch: Batch::Static(1), epilogue, windows: Default::default() }, cfg)
+        assumed(GemmSpec { m, n, k, batch: Batch::Static(1), live_m: None, epilogue, windows: Default::default() }, cfg)
     };
     if target.atomic_add {
         let scatter = ScatterSpec { rows: 40, pairs: 300, d: 3 };
@@ -210,7 +239,15 @@ pub(crate) fn families(target: &Target) -> Vec<Launch> {
     let cfg = GemmCfg { order, tail: Some(tail), ..config::gemm_cfg([64, 64, 64], 2, [2, 2], false) };
     let epilogue = Epilogue { bias: true, residual: true, act: Act::Gelu, ..Epilogue::DEFAULT };
     let spec = assumed(
-        GemmSpec { m: 200, n: 160, k: 256, batch: Batch::Static(1), epilogue, windows: Default::default() },
+        GemmSpec {
+            m: 200,
+            n: 160,
+            k: 256,
+            batch: Batch::Static(1),
+            live_m: None,
+            epilogue,
+            windows: Default::default(),
+        },
         cfg,
     );
     let plan = TailPlan::new(12, 5, tail).expect("a tail");
@@ -242,6 +279,7 @@ pub(crate) fn families(target: &Target) -> Vec<Launch> {
                     n: 192,
                     k: 256,
                     batch: Batch::Static(1),
+                    live_m: None,
                     epilogue: out_f32,
                     windows: Default::default(),
                 },
@@ -256,21 +294,38 @@ pub(crate) fn families(target: &Target) -> Vec<Launch> {
     // of nine, positions wrapping every 50 rows.
     let turning = planner.gemm_ranked(1, 4096, 2304, 768, &Epilogue::DEFAULT).iter().copied().find(|c| c.turns(64));
     if let Some(cfg) = turning {
-        let rope = crate::kernels::gemm::Rope { heads: 6, head_dim: 64, seq: 50, norm: None };
+        let rope = crate::kernels::gemm::Rope { heads: 6, head_dim: 64, seq: 50, per_batch: false, norm: None };
         let epilogue = Epilogue { rope: Some(rope), ..Epilogue::DEFAULT };
         let spec = assumed(
-            GemmSpec { m: 130, n: 576, k: 128, batch: Batch::Static(1), epilogue, windows: Default::default() },
+            GemmSpec {
+                m: 130,
+                n: 576,
+                k: 128,
+                batch: Batch::Static(1),
+                live_m: None,
+                epilogue,
+                windows: Default::default(),
+            },
             cfg,
         );
         push("gemm rope", gemm::<BF16>(&spec), cfg.lowering(&planner.device));
     }
     // The same projection's turned heads normed first, on the lead tile
     // that carries the norm (a head's row within one warp).
-    let normed = crate::kernels::gemm::Rope { heads: 6, head_dim: 64, seq: 50, norm: Some(Scale::new(1e-6)) };
+    let normed =
+        crate::kernels::gemm::Rope { heads: 6, head_dim: 64, seq: 50, per_batch: false, norm: Some(Scale::new(1e-6)) };
     let epilogue = Epilogue { rope: Some(normed), ..Epilogue::DEFAULT };
     if let Some(&cfg) = planner.gemm_ranked(1, 4096, 576, 768, &epilogue).first() {
         let spec = assumed(
-            GemmSpec { m: 130, n: 576, k: 128, batch: Batch::Static(1), epilogue, windows: Default::default() },
+            GemmSpec {
+                m: 130,
+                n: 576,
+                k: 128,
+                batch: Batch::Static(1),
+                live_m: None,
+                epilogue,
+                windows: Default::default(),
+            },
             cfg,
         );
         push("gemm normed rope", gemm::<BF16>(&spec), cfg.lowering(&planner.device));
@@ -283,7 +338,20 @@ pub(crate) fn families(target: &Target) -> Vec<Launch> {
         let splits = if cache.is_some() { 2 } else { 1 };
         let cfg = crate::kernels::attention::FaCfg { splits, ..cfg };
         Some(assumed(
-            AttnSpec { batch, t, tk, heads: 4, kv_heads: 2, d, mask, cache, packed: false, scale: 0.125 },
+            AttnSpec {
+                batch,
+                t,
+                tk,
+                live_t: None,
+                live_tk: None,
+                heads: 4,
+                kv_heads: 2,
+                d,
+                mask,
+                cache,
+                packed: false,
+                scale: 0.125,
+            },
             cfg,
         ))
     };
@@ -325,7 +393,15 @@ pub(crate) fn families(target: &Target) -> Vec<Launch> {
     // the relayout scratch where the core's accumulator cannot feed a product.
     let spec = spec.map(|spec| AttnSpec { mask: AttnMask { bias: Some(Bias::PerBatch), ..lens }, ..spec });
     push("attention d64 cache key warps bias", attention::<F16>(&spec), spec.cfg().lowering(&planner.device));
-    let merge = CombineSpec { batch: spec.batch.clone(), t: 1, heads: 4, d: 64, splits: 2, cfg: NormCfg { br: 4 } };
+    let merge = CombineSpec {
+        batch: spec.batch.clone(),
+        t: 1,
+        live_t: None,
+        heads: 4,
+        d: 64,
+        splits: 2,
+        cfg: NormCfg { br: 4 },
+    };
     push("attention combine", combine::<F16>(&merge), Lowering::new(&planner.device));
 
     for (name, kind, d, residual, bias) in [
@@ -334,7 +410,17 @@ pub(crate) fn families(target: &Target) -> Vec<Launch> {
         ("rms norm", Norm::Rms, 512, false, false),
     ] {
         let cfg = config::norm_candidates(d)[0];
-        let spec = NormSpec { norm: kind, rows: 37, d, batch: Batch::Static(1), eps: 1e-5, residual, bias, cfg };
+        let spec = NormSpec {
+            norm: kind,
+            rows: 37,
+            d,
+            batch: Batch::Static(1),
+            live_rows: None,
+            eps: 1e-5,
+            residual,
+            bias,
+            cfg,
+        };
         push(name, norm::<BF16>(&spec), Lowering::new(&planner.device));
     }
 
@@ -343,6 +429,7 @@ pub(crate) fn families(target: &Target) -> Vec<Launch> {
         let spec = HeadsSpec {
             batch: Batch::Static(2),
             t: 20,
+            live_t: None,
             heads: 4,
             kv_heads: 2,
             d,
@@ -671,7 +758,15 @@ pub(crate) fn group_families(target: &Target) -> Vec<Launch> {
             let n = if store == Store::Bulk { 2 * tile[1] } else { tile[1] - 3 };
             let (m, k) = (tile[0] + 2, 3 * tile[2]);
             let spec = assumed(
-                GemmSpec { m, n, k, batch: Batch::Static(1), epilogue: Epilogue::DEFAULT, windows: Default::default() },
+                GemmSpec {
+                    m,
+                    n,
+                    k,
+                    batch: Batch::Static(1),
+                    live_m: None,
+                    epilogue: Epilogue::DEFAULT,
+                    windows: Default::default(),
+                },
                 cfg,
             );
             let fill = if matches!(schedule, Schedule::Bulk { .. }) { " bulk" } else { "" };
@@ -708,7 +803,20 @@ fn group_attentions(target: &Target, device: &Device) -> Vec<Launch> {
         let cfg = FaCfg { core: Core::Group, schedule, ..FaCfg::new(bq, bkv, schedule.stages()) };
         assert!(cfg.fits(target, d, mask.bias.is_some()), "{cfg:?} fits the warpgroup core");
         let (batch, scale) = (Batch::Static(1), 0.125);
-        let spec = AttnSpec { batch, t, tk: 128, heads: 2, kv_heads: 1, d, mask, cache: None, packed: false, scale };
+        let spec = AttnSpec {
+            batch,
+            t,
+            tk: 128,
+            live_t: None,
+            live_tk: None,
+            heads: 2,
+            kv_heads: 1,
+            d,
+            mask,
+            cache: None,
+            packed: false,
+            scale,
+        };
         let name = format!("group attention [{bq}, {bkv}] d{d}{how}");
         (name, attention::<BF16>(&assumed(spec, cfg)), cfg.lowering(device))
     };
@@ -878,6 +986,7 @@ pub fn digested(target: &Target) -> Vec<Launch> {
                         n: 96,
                         k: cfg.tile[2] * 2,
                         batch: Batch::Static(1),
+                        live_m: None,
                         epilogue,
                         windows: Default::default(),
                     },
@@ -898,6 +1007,8 @@ pub fn digested(target: &Target) -> Vec<Launch> {
                         batch: Batch::Static(1),
                         t,
                         tk: 100,
+                        live_t: None,
+                        live_tk: None,
                         heads: 2,
                         kv_heads: 1,
                         d,
@@ -944,6 +1055,8 @@ pub fn digested(target: &Target) -> Vec<Launch> {
                     batch: batch.clone(),
                     t,
                     tk,
+                    live_t: None,
+                    live_tk: None,
                     heads: 4,
                     kv_heads: 2,
                     d,
@@ -983,6 +1096,7 @@ pub fn digested(target: &Target) -> Vec<Launch> {
                 rows: 37,
                 d,
                 batch: Batch::Static(1),
+                live_rows: None,
                 eps: 1e-5,
                 residual: true,
                 bias: false,
@@ -996,6 +1110,7 @@ pub fn digested(target: &Target) -> Vec<Launch> {
             let spec = HeadsSpec {
                 batch: Batch::Static(2),
                 t: 20,
+                live_t: None,
                 heads: 4,
                 kv_heads: 2,
                 d,
