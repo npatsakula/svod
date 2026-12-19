@@ -5,6 +5,8 @@
 //!
 //! State keys: `embedding.weight` and `fusion.{in_proj,out_proj}.*`.
 
+use std::fmt;
+
 use svod_dtype::DType;
 use svod_tensor::Tensor;
 use svod_tensor::nn::{Linear, Module, StateDict, get_tensor, prefixed};
@@ -14,6 +16,45 @@ use crate::init::{Bias, fan_in_uniform, linear};
 use super::LanguageConfig;
 use super::affine;
 use super::error::{Error, Result};
+
+/// A validated language tag paired with its normalized slot weights.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LanguageTag {
+    tag: String,
+    weights: Vec<f32>,
+}
+
+impl LanguageTag {
+    pub fn as_str(&self) -> &str {
+        &self.tag
+    }
+
+    pub fn weights(&self) -> &[f32] {
+        &self.weights
+    }
+}
+
+impl AsRef<str> for LanguageTag {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for LanguageTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl LanguageConfig {
+    /// Validate `tag` and compute its normalized slot weights.
+    ///
+    /// Slot 0 is `auto`; a language's slot is its index plus one.
+    pub fn parse_tag(&self, tag: &str) -> Result<LanguageTag> {
+        let weights = tag_weights(tag, self)?;
+        Ok(LanguageTag { tag: tag.to_string(), weights })
+    }
+}
 
 /// The late fusion over every frame: `enc + out_proj(ReLU(in_proj([enc, language])))`, in f32.
 #[derive(Clone, Module)]
@@ -78,12 +119,18 @@ impl Language {
         Ok(this)
     }
 
+    /// Apply an already-validated [`LanguageTag`].
+    pub fn apply_tag(&mut self, tag: LanguageTag) -> svod_tensor::error::Result<()> {
+        self.weights = tag.weights;
+        self.tag = tag.tag;
+        self.weigh()
+    }
+
     /// Use `tag`: `"auto"`, a language code, or codes a speaker may share,
     /// `"ru-en"` or a JSON list of them, each weighed alike.
     pub fn set_tag(&mut self, config: &LanguageConfig, tag: &str) -> Result<()> {
-        self.weights = tag_weights(tag, config)?;
-        self.tag = tag.to_string();
-        self.weigh()?;
+        let parsed = config.parse_tag(tag)?;
+        self.apply_tag(parsed)?;
         Ok(())
     }
 

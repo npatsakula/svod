@@ -7,22 +7,23 @@
 //! conditioning stay f32, as upstream keeps them), and the SentencePiece
 //! vocabularies read.
 
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use svod_dtype::DType;
 use svod_tensor::Tensor;
 use svod_tensor::nn::Module;
 
-use crate::audio::{MelConfig, MelScale, MelSpectrogram, PadMode};
+use crate::audio::{EncoderBounds, MelConfig, MelScale, MelSpectrogram, PadMode};
 use crate::hub::HubRepo;
 use crate::sentencepiece;
 use crate::state::{self, StateDict, scoped};
 
 use super::Result;
-use super::config::{GigaAmConfig, HeadName, HeadsConfig, TransducerConfig};
+use super::config::{GigaAmConfig, HeadName, HeadsConfig, TransducerConfig, VocabSource};
 use super::ctc::CTCHead;
 use super::error::Error;
-use super::language::Language;
+use super::language::{Language, LanguageTag};
 use super::remap::remap_checkpoint;
 use super::rnnt::RnntHead;
 use super::zapformer::Zapformer;
@@ -83,6 +84,48 @@ pub enum Checkpoint<'a> {
     StateDict { dict: &'a StateDict, config: GigaAmConfig, tokenizers: Tokenizers<'a> },
 }
 
+/// Compute dtype for the GigaAM encoder; the heads and language conditioning
+/// stay f32, as upstream keeps them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EncoderDtype {
+    #[default]
+    F16,
+    Bf16,
+    F32,
+}
+
+impl EncoderDtype {
+    pub const fn dtype(self) -> DType {
+        match self {
+            Self::F16 => DType::Float16,
+            Self::Bf16 => DType::BFloat16,
+            Self::F32 => DType::Float32,
+        }
+    }
+}
+
+impl From<EncoderDtype> for DType {
+    fn from(value: EncoderDtype) -> Self {
+        value.dtype()
+    }
+}
+
+impl TryFrom<DType> for EncoderDtype {
+    type Error = Error;
+
+    fn try_from(dtype: DType) -> Result<Self> {
+        if dtype == DType::Float16 {
+            Ok(Self::F16)
+        } else if dtype == DType::BFloat16 {
+            Ok(Self::Bf16)
+        } else if dtype == DType::Float32 {
+            Ok(Self::F32)
+        } else {
+            Err(Error::EncoderDtype { dtype })
+        }
+    }
+}
+
 /// What a loader may choose: the name of the weights file a Hub revision or a
 /// directory holds, and the dtype the encoder computes in — f16, bf16 or f32;
 /// the heads and the language conditioning stay f32, as upstream keeps them.
@@ -90,8 +133,8 @@ pub enum Checkpoint<'a> {
 pub struct LoadOpts {
     #[builder(default = LoadOpts::WEIGHTS.to_string())]
     pub weights: String,
-    #[builder(default = DType::Float16)]
-    pub encoder_dtype: DType,
+    #[builder(default)]
+    pub encoder_dtype: EncoderDtype,
 }
 
 impl LoadOpts {
@@ -131,6 +174,24 @@ impl Heads {
         }
     }
 
+    /// One CTC head by name.
+    pub fn ctc(&self, head: HeadName) -> Option<&CTCHead> {
+        let (e2e, raw) = self.as_ctc()?;
+        Some(match head {
+            HeadName::E2e => e2e,
+            HeadName::Raw => raw,
+        })
+    }
+
+    /// One RNN-T head by name.
+    pub fn rnnt(&self, head: HeadName) -> Option<&RnntHead> {
+        let (e2e, raw) = self.as_rnnt()?;
+        Some(match head {
+            HeadName::E2e => e2e,
+            HeadName::Raw => raw,
+        })
+    }
+
     /// Both CTC heads over the encoder's frames `[B, T, E]`: their
     /// log-probabilities, each under its own scope, `heads.e2e` or `heads.raw`.
     pub(crate) fn forward_ctc(&self, frames: &Tensor) -> Result<(Tensor, Tensor)> {
@@ -144,16 +205,6 @@ impl Heads {
     pub(crate) fn expect_ctc(&self, ctx: &str) -> Result<(&CTCHead, &CTCHead)> {
         self.as_ctc()
             .ok_or_else(|| Error::DecoderConfig { message: format!("{ctx} needs CTC heads: this model's are RNN-T") })
-    }
-
-    /// One RNN-T head by name.
-    pub(crate) fn rnnt(&self, head: HeadName) -> Result<&RnntHead> {
-        let (e2e, raw) =
-            self.as_rnnt().ok_or_else(|| Error::DecoderConfig { message: "an RNN-T head of a CTC model".into() })?;
-        Ok(match head {
-            HeadName::E2e => e2e,
-            HeadName::Raw => raw,
-        })
     }
 
     fn with_random_weights(config: &GigaAmConfig) -> Result<Self> {
@@ -193,23 +244,55 @@ impl Heads {
 }
 
 impl GigaAm {
-    /// Use `tag` for the language conditioning: `"auto"`, a language code, or
-    /// codes a speaker may share (`"ru-en"`).
-    pub fn with_language(mut self, tag: impl Into<String>) -> Result<Self> {
-        let (language, config) = self
+    /// Validate and parse `tag` for this model's language conditioning.
+    pub fn parse_language(&self, tag: &str) -> Result<LanguageTag> {
+        self.config
+            .language
+            .as_ref()
+            .ok_or_else(|| Error::DecoderConfig { message: "this model has no language conditioning".into() })?
+            .parse_tag(tag)
+    }
+
+    /// Apply a pre-validated [`LanguageTag`].
+    pub fn with_language_tag(mut self, tag: LanguageTag) -> Result<Self> {
+        let language = self
             .language
             .as_mut()
-            .zip(self.config.language.as_ref())
             .ok_or_else(|| Error::DecoderConfig { message: "this model has no language conditioning".into() })?;
-        language.set_tag(config, &tag.into())?;
+        language.apply_tag(tag)?;
         Ok(self)
+    }
+
+    /// Use `tag` for the language conditioning: `"auto"`, a language code, or
+    /// codes a speaker may share (`"ru-en"`).
+    pub fn with_language(self, tag: impl Into<String>) -> Result<Self> {
+        let parsed = self.parse_language(&tag.into())?;
+        self.with_language_tag(parsed)
+    }
+
+    /// Encoder-derived sizing bounds for chunking and JIT buffer setup.
+    pub fn encoder_bounds(&self) -> EncoderBounds {
+        let cfg = &self.config;
+        EncoderBounds::new(
+            cfg.sample_rate,
+            NonZeroUsize::new(cfg.hop_length).expect("validated hop_length > 0"),
+            NonZeroUsize::new(cfg.subsampling_factor).expect("validated subsampling_factor > 0"),
+            NonZeroUsize::new(cfg.max_mel_frames).expect("validated max_mel_frames > 0"),
+        )
+        .with_recommended_target_secs(self.recommended_chunk_secs())
+    }
+
+    /// Whether the encoder graph reads the language embedding tensor at runtime.
+    pub(crate) fn uses_language_embedding(&self) -> bool {
+        self.language.as_ref().is_some_and(|l| l.fusion.is_some())
+            || self.encoder.stacks.iter().any(|s| s.film.iter().any(Option::is_some))
     }
 
     /// The log-mel front end this model's checkpoint was trained on.
     pub fn mel_spectrogram(&self) -> MelSpectrogram {
         let cfg = &self.config;
         MelSpectrogram::new(&MelConfig {
-            sample_rate: cfg.sample_rate,
+            sample_rate: cfg.sample_rate.get() as usize,
             n_fft: cfg.n_fft,
             hop_length: cfg.hop_length,
             win_length: cfg.win_length,
@@ -230,14 +313,19 @@ impl GigaAm {
         self.heads.as_rnnt().is_some().then_some(TUNED_TARGET_SECS)
     }
 
-    /// The encoder's frames `[B, d_model, T]` in f32, the language conditioning applied.
-    pub fn encode(&self, mel: &Tensor, lengths: &Tensor) -> Result<Tensor> {
-        let embedding = self.language.as_ref().map(Language::vector);
+    /// The encoder's frames `[B, d_model, T]` in f32, with an explicit language
+    /// embedding when supplied.
+    pub fn encode_with_embedding(&self, mel: &Tensor, lengths: &Tensor, embedding: Option<&Tensor>) -> Result<Tensor> {
         let encoded = self.encoder.forward_batch(mel, lengths, embedding)?.cast(DType::Float32);
         match (self.language.as_ref(), embedding) {
             (Some(Language { fusion: Some(fusion), .. }), Some(embedding)) => fusion.forward(&encoded, embedding),
             _ => Ok(encoded),
         }
+    }
+
+    /// The encoder's frames `[B, d_model, T]` in f32, the language conditioning applied.
+    pub fn encode(&self, mel: &Tensor, lengths: &Tensor) -> Result<Tensor> {
+        self.encode_with_embedding(mel, lengths, self.language.as_ref().map(Language::vector))
     }
 
     /// From the Hub's `main` revision, the encoder in f16.
@@ -270,7 +358,7 @@ impl GigaAm {
                 let config = GigaAmConfig::from_json(&repo.get("config.json")?)?;
                 let weights = repo.get(&opts.weights)?;
                 let tokenizer = |head| -> Result<Option<PathBuf>> {
-                    Ok(match config.heads.transducer(head).and_then(|t| t.tokenizer.as_deref()) {
+                    Ok(match config.heads.transducer(head).and_then(|t| t.tokenizer_file()) {
                         Some(name) => Some(repo.get(name)?),
                         None => None,
                     })
@@ -305,15 +393,13 @@ impl GigaAm {
         sd: &StateDict,
         mut config: GigaAmConfig,
         tokenizers: &Tokenizers<'_>,
-        encoder_dtype: DType,
+        encoder_dtype: EncoderDtype,
     ) -> Result<Self> {
-        if encoder_dtype != DType::Float16 && encoder_dtype != DType::BFloat16 && encoder_dtype != DType::Float32 {
-            return Err(Error::EncoderDtype { dtype: encoder_dtype });
-        }
+        config.validate()?;
         let sd = place_keys(sd, &config)?;
         // Before anything loads: the state is the model's, key for key and shape for shape.
         check_state(&Self::with_random_weights(config.clone())?.state_dict(""), &sd)?;
-        let sd = cast_encoder(sd, encoder_dtype)?;
+        let sd = cast_encoder(sd, encoder_dtype.dtype())?;
         let encoder = Zapformer::from_state_dict(&sd, &config)?;
         let heads = Heads::from_state_dict(&sd, &config)?;
         read_vocabularies(&mut config, tokenizers)?;
@@ -327,6 +413,7 @@ impl GigaAm {
     /// A model with the config's shape and random weights under the default
     /// language tag: what a state dict is loaded into.
     pub fn with_random_weights(config: GigaAmConfig) -> Result<Self> {
+        config.validate()?;
         let encoder = Zapformer::with_random_weights(&config)?;
         let heads = Heads::with_random_weights(&config)?;
         let language = config
@@ -415,8 +502,7 @@ fn cast_encoder(sd: StateDict, dtype: DType) -> Result<StateDict> {
 
 /// Where a head's SentencePiece model is under `dir`: `None` for a char-wise head.
 fn tokenizer_path(dir: &Path, config: &GigaAmConfig, head: HeadName) -> Option<PathBuf> {
-    let path = dir.join(config.heads.transducer(head)?.tokenizer.as_deref()?);
-    path.exists().then_some(path)
+    Some(dir.join(config.heads.transducer(head)?.tokenizer_file()?))
 }
 
 /// The vocabularies the RNN-T decoders spell classes with: the SentencePiece
@@ -425,17 +511,37 @@ fn read_vocabularies(config: &mut GigaAmConfig, tokenizers: &Tokenizers<'_>) -> 
     let Some((e2e, raw)) = config.heads.rnnt_mut() else { return Ok(()) };
     for (head, transducer) in HeadName::ALL.into_iter().zip([e2e, raw]) {
         if let Some(path) = tokenizers.get(head) {
-            transducer.vocabulary = sentencepiece::load_vocab(path)
+            let vocab = sentencepiece::load_vocab(path)
                 .map_err(|e| Error::DecoderConfig { message: format!("{}: {e}", path.display()) })?;
-        }
-        if transducer.vocabulary.len() + 1 != transducer.num_classes {
-            return Err(Error::DecoderConfig {
-                message: format!(
-                    "heads.{head}: vocabulary length + 1 ({}) != num_classes ({}); the blank is the class after the vocabulary",
-                    transducer.vocabulary.len() + 1,
-                    transducer.num_classes
-                ),
-            });
+            if vocab.len() + 1 != transducer.num_classes {
+                return Err(Error::DecoderConfig {
+                    message: format!(
+                        "heads.{head}: vocabulary length + 1 ({}) != num_classes ({}); the blank is the class after the vocabulary",
+                        vocab.len() + 1,
+                        transducer.num_classes
+                    ),
+                });
+            }
+            transducer.vocab = VocabSource::Resolved(vocab);
+        } else {
+            match &transducer.vocab {
+                VocabSource::Resolved(vocab) => {
+                    if vocab.len() + 1 != transducer.num_classes {
+                        return Err(Error::DecoderConfig {
+                            message: format!(
+                                "heads.{head}: vocabulary length + 1 ({}) != num_classes ({}); the blank is the class after the vocabulary",
+                                vocab.len() + 1,
+                                transducer.num_classes
+                            ),
+                        });
+                    }
+                }
+                VocabSource::ModelFile(file_name) => {
+                    return Err(Error::DecoderConfig {
+                        message: format!("heads.{head}: SentencePiece model {file_name:?} was not provided"),
+                    });
+                }
+            }
         }
     }
     Ok(())

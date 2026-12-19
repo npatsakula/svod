@@ -7,6 +7,8 @@
 //! encoder plan's output buffer is copied into the projection plan, and the
 //! projected rows into the lanes the decode reads.
 
+use std::num::NonZeroUsize;
+
 use snafu::ResultExt;
 use svod_arch::rnnt::{BatchBlockStep, BlockTapes};
 
@@ -66,7 +68,7 @@ impl<const W: usize> RnntBlockBackend<W> {
     /// `batch` frames `[batch, max_t, d_model]`, `max_t` the encoder-frame capacity.
     pub fn from_head(
         mut head: RnntHead,
-        max_symbols: usize,
+        max_symbols: NonZeroUsize,
         lanes: usize,
         batch: usize,
         max_t: usize,

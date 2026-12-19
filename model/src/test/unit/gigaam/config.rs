@@ -71,7 +71,7 @@ fn stacks(config: &GigaAmConfig) -> Vec<[usize; 7]> {
 /// The log-mel front end every checkpoint shares: 16 kHz, 64 mel bins, 20 ms
 /// windows every 10 ms, uncentered.
 fn assert_log_mel_front_end(config: &GigaAmConfig) {
-    assert_eq!((config.sample_rate, config.n_mels), (16000, 64));
+    assert_eq!((config.sample_rate.get(), config.n_mels), (16000, 64));
     assert_eq!((config.n_fft, config.win_length, config.hop_length), (320, 320, 160));
     assert!(!config.mel_center, "NeMo's preprocessor does not center its windows");
     assert_eq!(config.subsampling_factor, 4, "an encoder frame is four mel frames");
@@ -105,9 +105,9 @@ fn v4_rnnt_fixture_parses() {
     {
         assert_eq!(transducer.num_classes, 1025, "{name}: 1024 pieces and the blank");
         assert_eq!((transducer.pred_hidden, transducer.pred_rnn_layers, transducer.joint_hidden), (320, 1, 320));
-        assert_eq!(transducer.max_symbols_per_step, 10);
-        assert!(transducer.vocabulary.is_empty(), "{name}: the vocabulary is the SentencePiece model's, read at load");
-        assert_eq!(transducer.tokenizer.as_deref(), Some(tokenizer));
+        assert_eq!(transducer.max_symbols_per_step.get(), 10);
+        assert!(transducer.vocabulary().is_none(), "{name}: the vocabulary is the SentencePiece model's, read at load");
+        assert_eq!(transducer.tokenizer_file(), Some(tokenizer));
     }
 }
 
@@ -167,7 +167,7 @@ fn multilingual_v2_fixture_parses() {
     let (e2e, raw) = config.heads.rnnt().expect("RNN-T heads");
     for (name, transducer, classes) in [(HeadName::E2e, e2e, 4027), (HeadName::Raw, raw, 2027)] {
         assert_eq!(transducer.num_classes, classes, "{name}");
-        assert_eq!(transducer.max_symbols_per_step, 3, "{name}");
+        assert_eq!(transducer.max_symbols_per_step.get(), 3, "{name}");
     }
 }
 
@@ -464,6 +464,10 @@ fn conformer_encoder(root: &mut Value) {
     cfg(root)["encoder"]["_target_"] = json!("gigaam.encoder.ConformerEncoder");
 }
 
+fn zero_sample_rate(root: &mut Value) {
+    cfg(root)["preprocessor"]["sample_rate"] = json!(0);
+}
+
 fn slaney_mel_scale(root: &mut Value) {
     cfg(root)["preprocessor"]["mel_scale"] = json!("slaney");
 }
@@ -580,6 +584,51 @@ fn no_free_slot(root: &mut Value) {
     cfg(root)["language_conditioning"]["num_slots"] = json!(21);
 }
 
+fn zero_num_heads(root: &mut Value) {
+    let encoder = &mut cfg(root)["encoder"];
+    encoder.as_object_mut().unwrap().remove("query_head_dim");
+    encoder["num_heads"] = json!("0,16,12");
+}
+
+fn odd_head_dim(root: &mut Value) {
+    let encoder = &mut cfg(root)["encoder"];
+    encoder["query_head_dim"] = json!("31,32,32");
+    encoder["value_head_dim"] = json!("31,32,32");
+}
+
+fn even_conv_kernel(root: &mut Value) {
+    cfg(root)["encoder"]["conv_params"] = json!("4,0,5");
+}
+
+fn too_few_mels(root: &mut Value) {
+    cfg(root)["preprocessor"]["features"] = json!(6);
+    cfg(root)["encoder"]["in_channels"] = json!(6);
+}
+
+fn zero_hop_length(root: &mut Value) {
+    cfg(root)["preprocessor"]["hop_length"] = json!(0);
+}
+
+fn zero_max_symbols_per_step(root: &mut Value) {
+    cfg(root)["decodings"]["e2e"]["max_symbols_per_step"] = json!(0);
+}
+
+fn unknown_film_placement(root: &mut Value) {
+    cfg(root)["language_conditioning"]["film"]["placement"] = json!("bogus");
+}
+
+fn invalid_default_tag(root: &mut Value) {
+    cfg(root)["language_conditioning"]["default_tag"] = json!("xx");
+}
+
+#[test]
+fn model_path_normalizes_to_file_name() {
+    let mut json = fixture_json(V4_RNNT);
+    cfg(&mut json)["decodings"]["e2e"]["model_path"] = json!("/workspace/tok/e2e_tokenizer.model");
+    let config = parse(&json).expect("path-prefixed model_path should normalize");
+    assert_eq!(config.heads.transducer(HeadName::E2e).unwrap().tokenizer_file(), Some("e2e_tokenizer.model"));
+}
+
 /// Every refusal is `Error::DecoderConfig`, naming what it refuses: a
 /// checkpoint that would not run as it was trained must not load.
 #[test_case(V4_RNNT, no_cfg, "no `cfg` object"; "no cfg object")]
@@ -616,12 +665,29 @@ fn no_free_slot(root: &mut Value) {
 #[test_case(MULTILINGUAL, film_past_the_encoder, "film layers [3, 25] run past the encoder's 25 layers"; "a film layer past the encoder")]
 #[test_case(MULTILINGUAL, custom_film_without_layers, "film placement \"custom\" needs `layers`"; "custom film placement without layers")]
 #[test_case(MULTILINGUAL, no_free_slot, "num_slots (21) leaves no slot beside the 21 languages"; "no slot beside the languages")]
+#[test_case(V4_RNNT, zero_num_heads, "num_heads must be > 0"; "zero num_heads")]
+#[test_case(V4_RNNT, odd_head_dim, "head_dim (31) must be a positive even integer"; "odd head_dim")]
+#[test_case(V4_RNNT, even_conv_kernel, "conv_kernel (4) must be 0 or odd"; "even conv_kernel")]
+#[test_case(V4_RNNT, too_few_mels, "n_mels (6) must be >= 7"; "n_mels below 7")]
+#[test_case(V4_RNNT, zero_hop_length, "hop_length must be > 0"; "zero hop_length")]
+#[test_case(V4_RNNT, zero_max_symbols_per_step, "max_symbols_per_step must be > 0"; "zero max_symbols_per_step")]
+#[test_case(MULTILINGUAL, unknown_film_placement, "unknown film placement \"bogus\""; "unknown film placement")]
+#[test_case(MULTILINGUAL, invalid_default_tag, "unknown language \"xx\""; "invalid default_tag")]
 fn rejects_config(fixture: &'static str, mutate: Mutation, needle: &str) {
     let mut json = fixture_json(fixture);
     mutate(&mut json);
     let err = parse(&json).err().unwrap_or_else(|| panic!("{needle:?}: the config must not parse"));
     assert!(matches!(err, Error::DecoderConfig { .. }), "{needle:?}: {err:?}");
     assert!(err.to_string().contains(needle), "{needle:?}: {err}");
+}
+
+#[test]
+fn zero_sample_rate_is_rejected_at_deserialization() {
+    let mut json = fixture_json(V4_RNNT);
+    zero_sample_rate(&mut json);
+    let err = parse(&json).expect_err("zero sample rate must not parse");
+    assert!(matches!(err, Error::Config { .. }), "{err:?}");
+    assert!(err.to_string().contains("expected a nonzero u32"), "{err}");
 }
 
 proptest::proptest! {

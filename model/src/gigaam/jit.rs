@@ -20,3 +20,19 @@ jit_wrapper! {
         }
     }
 }
+
+jit_wrapper! {
+    GigaAmLangEncoderJit(GigaAm) {
+        mel: Tensor,
+        lengths: Tensor,
+        language: Tensor,
+
+        outputs { frames },
+
+        build(mel, lengths, language) {
+            let out: super::Result<_> =
+                Ok(model.encode_with_embedding(mel, lengths, Some(language))?.try_transpose(1, 2)?);
+            out
+        }
+    }
+}

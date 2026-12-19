@@ -1,15 +1,19 @@
 use std::convert::Infallible;
+use std::num::{NonZeroU32, NonZeroUsize};
 
 use proptest::prelude::*;
 use test_case::test_case;
 
 use crate::pipelines::audio::{
-    Alternative, Asr, Audio, ChunkResult, Core, Decode, FixedLengthSplitter, RunOptions, RunProfile, Splitter,
+    Alternative, Asr, Audio, ChunkResult, Core, Decode, FixedLengthSplitter, RunOptions, RunProfile, Segment, Splitter,
     TimeBase, Transcribed, Transcriber, Transcript, Transcription, Transcripts, Vad, VadSplitter, Window,
-    WindowAdvance, words_to_text,
+    WindowAdvance, Word, words_to_text,
 };
-use crate::rnnt::{Segment, Word};
 use crate::vad::{AudioChunk, ChunkerOpts};
+
+fn nz(n: usize) -> NonZeroUsize {
+    NonZeroUsize::new(n).expect("test constant must be non-zero")
+}
 
 fn word(text: &str, start: f32, end: f32) -> Word {
     Word { text: text.to_string(), start, end }
@@ -20,25 +24,21 @@ fn segment(text: &str, start: f32, end: f32) -> Segment {
 }
 
 /// A transcript on base `T` with exactly these parts. `Transcript`'s `base`
-/// field is private to `pipelines::audio`, so an expected value on [`Core`] or
-/// [`Audio`] starts from `Default` and fills the public fields in.
+/// field is private to `pipelines::audio`, so test expectations use the
+/// crate-internal constructor on each explicit base.
 fn on_base<T: TimeBase>(text: impl Into<String>, words: Vec<Word>, segments: Vec<Segment>) -> Transcript<T> {
-    let mut transcript = Transcript::<T>::default();
-    transcript.text = text.into();
-    transcript.words = words;
-    transcript.segments = segments;
-    transcript
+    Transcript::from_parts(text.into(), words, segments)
 }
 
 /// One head's decode saying `text` with these words, no segments, and nothing
 /// else to report of itself.
 fn decode(text: &str, words: Vec<Word>) -> Decode {
-    Decode { transcripts: Transcripts::primary_only(Transcript::new(text, words, Vec::new())), ..Default::default() }
+    Decode::new(Transcripts::primary_only(Transcript::new(text, words, Vec::new())))
 }
 
 /// A further head of a decode: `text` and these words, no segments.
 fn alternative(name: &str, text: &str, words: Vec<Word>) -> Alternative<Window> {
-    Alternative { name: name.to_string(), transcript: Transcript::new(text, words, Vec::new()) }
+    Alternative::new(name, Transcript::new(text, words, Vec::new()))
 }
 
 // ─── Mocks ───────────────────────────────────────────────────────────────────
@@ -66,8 +66,8 @@ struct PresetTranscriber {
 
 impl Transcriber for PresetTranscriber {
     type Error = Infallible;
-    fn sample_rate(&self) -> u32 {
-        1
+    fn sample_rate(&self) -> NonZeroU32 {
+        NonZeroU32::new(1).unwrap()
     }
     fn transcribe_windows(
         &mut self,
@@ -107,7 +107,7 @@ fn crop_keeps_midpoints_inside_core_and_rebases() {
     // core starts 2s into the window, spans 5s (window time [2, 7)).
     let words = vec![word("a", 0.5, 1.5), word("b", 3.5, 4.5), word("c", 7.5, 8.5)];
     let core = Transcript::new("", words, Vec::new()).to_core(2.0, 5.0);
-    assert_eq!(core.words, vec![word("b", 1.5, 2.5)]);
+    assert_eq!(core.words(), vec![word("b", 1.5, 2.5)]);
 }
 
 #[test]
@@ -117,7 +117,7 @@ fn to_core_keeps_a_midpoint_on_its_start_and_drops_one_on_its_end() {
     // kept by at most one of them. Core [2, 10) in window time.
     let words = vec![word("on-start", 1.0, 3.0), word("on-end", 9.0, 11.0)];
     let core = Transcript::new("", words, Vec::new()).to_core(2.0, 8.0);
-    assert_eq!(core.words, vec![word("on-start", 0.0, 1.0)]);
+    assert_eq!(core.words(), vec![word("on-start", 0.0, 1.0)]);
 }
 
 #[test]
@@ -127,7 +127,7 @@ fn to_core_clamps_a_survivor_straddling_a_core_edge() {
     // one with its midpoint past the end is dropped.
     let words = vec![word("early", 0.0, 5.0), word("late", 7.5, 11.5), word("past", 10.0, 12.0)];
     let core = Transcript::new("", words, Vec::new()).to_core(2.0, 8.0);
-    assert_eq!(core.words, vec![word("early", 0.0, 3.0), word("late", 5.5, 8.0)]);
+    assert_eq!(core.words(), vec![word("early", 0.0, 3.0), word("late", 5.5, 8.0)]);
 }
 
 #[test]
@@ -137,8 +137,8 @@ fn to_core_crops_segments_by_their_midpoint_and_rebases_them_too() {
     let segments = vec![segment("s0", 0.0, 4.0), segment("s1", 4.0, 8.0), segment("s2", 12.0, 20.0)];
     // Core [2, 10) in window time: midpoints 2, 6 and 16.
     let core = Transcript::new("", Vec::new(), segments).to_core(2.0, 8.0);
-    assert_eq!(core.segments, vec![segment("s0", 0.0, 2.0), segment("s1", 2.0, 6.0)]);
-    assert!(core.words.is_empty());
+    assert_eq!(core.segments(), vec![segment("s0", 0.0, 2.0), segment("s1", 2.0, 6.0)]);
+    assert!(core.words().is_empty());
 }
 
 #[test]
@@ -153,7 +153,7 @@ fn words_to_text_concatenates_fragments_and_drops_blanks() {
 fn cropped_fragments_reconstruct_without_spacing_heuristics() {
     let words = vec![word(" prefix", 0.0, 1.0), word(" 23", 2.0, 3.0), word("-м", 3.0, 4.0), word(" доме", 4.0, 5.0)];
     let core = Transcript::new("prefix 23-м доме", words, Vec::new()).to_core(1.5, 4.0);
-    assert_eq!(core.text, "23-м доме");
+    assert_eq!(core.text(), "23-м доме");
 }
 
 #[test]
@@ -172,9 +172,25 @@ fn to_core_falls_back_to_the_whole_text_trimmed_when_no_word_survived() {
     let text_only = Transcript::new("  hello there  ", Vec::new(), Vec::new()).to_core(2.0, 5.0);
     assert_eq!(text_only, on_base::<Core>("hello there", Vec::new(), Vec::new()));
 
-    // Words there were, but every one fell outside the core: same rule.
+    // Timed words existed, so their complete removal means empty core text.
     let all_outside = Transcript::new(" hi ", vec![word("hi", 0.0, 1.0)], Vec::new()).to_core(2.0, 5.0);
-    assert_eq!(all_outside, on_base::<Core>("hi", Vec::new(), Vec::new()));
+    assert_eq!(all_outside, on_base::<Core>("", Vec::new(), Vec::new()));
+}
+
+#[test]
+fn to_core_reconstructs_partial_segment_only_text() {
+    let segments = vec![
+        segment(" before ", 0.0, 1.0),
+        segment(" one ", 3.0, 4.0),
+        segment("two", 5.0, 6.0),
+        segment(" after ", 8.0, 9.0),
+    ];
+    let core = Transcript::new("whole window", Vec::new(), segments).to_core(2.0, 5.0);
+    assert_eq!(core.text(), "one two");
+    assert_eq!(core.segments(), vec![segment(" one ", 1.0, 2.0), segment("two", 3.0, 4.0)]);
+
+    let empty = Transcript::new("whole window", Vec::new(), vec![segment("before", 0.0, 1.0)]).to_core(2.0, 4.0);
+    assert_eq!(empty.text(), "");
 }
 
 #[test]
@@ -190,7 +206,7 @@ fn onto_shifts_every_span_onto_the_audio_timeline() {
         vec![segment("a b", 11.5, 13.25)],
     );
     assert_eq!(audio, expected);
-    assert_eq!(audio.text, core.text);
+    assert_eq!(audio.text(), core.text());
 }
 
 #[test]
@@ -242,41 +258,56 @@ fn joined_works_on_every_time_base() {
 #[test]
 fn transcripts_to_core_crops_the_primary_and_each_alternative_alike() {
     // Core [5, 15) in window time.
-    let transcripts = Transcripts {
-        primary: Transcript::new(
+    let transcripts = Transcripts::new(
+        Transcript::new(
             "pre a1 post",
             vec![word("pre", 1.0, 3.0), word(" a1", 6.0, 8.0)],
             vec![segment("a1", 6.0, 8.0)],
         ),
-        alternatives: vec![
+        vec![
             alternative("raw", "", vec![word("x1", 4.0, 6.0), word("post", 15.0, 17.0)]),
             alternative("e2e", " whole text ", Vec::new()),
         ],
-    };
+    );
     let core = transcripts.to_core(5.0, 10.0);
-    assert_eq!(core.primary, on_base::<Core>("a1", vec![word(" a1", 1.0, 3.0)], vec![segment("a1", 1.0, 3.0)]));
+    assert_eq!(core.primary(), &on_base::<Core>("a1", vec![word(" a1", 1.0, 3.0)], vec![segment("a1", 1.0, 3.0)]));
     assert_eq!(
-        core.alternatives,
+        core.alternatives(),
         vec![
-            Alternative {
-                name: "raw".to_string(),
-                transcript: on_base::<Core>("x1", vec![word("x1", 0.0, 1.0)], Vec::new())
-            },
-            Alternative { name: "e2e".to_string(), transcript: on_base::<Core>("whole text", Vec::new(), Vec::new()) },
+            Alternative::from_parts("raw".to_string(), on_base::<Core>("x1", vec![word("x1", 0.0, 1.0)], Vec::new()),),
+            Alternative::from_parts("e2e".to_string(), on_base::<Core>("whole text", Vec::new(), Vec::new())),
         ]
     );
 
     // Names survive the crop and are looked up by name.
-    assert_eq!(core.alternative("raw"), core.alternatives.first().map(|a| &a.transcript));
-    assert_eq!(core.alternative("e2e").map(|t| t.text.as_str()), Some("whole text"));
+    assert_eq!(core.alternative("raw"), core.alternatives().first().map(|a| a.transcript()));
+    assert_eq!(core.alternative("e2e").map(|t| t.text()), Some("whole text"));
     assert_eq!(core.alternative("no such head"), None);
+}
+
+#[test]
+fn transcripts_new_deduplicates_by_name_preserving_first_seen_order() {
+    let transcripts = Transcripts::new(
+        Transcript::new("p", Vec::new(), Vec::new()),
+        vec![
+            alternative("raw", "first-raw", Vec::new()),
+            alternative("e2e", "first-e2e", Vec::new()),
+            alternative("raw", "replaced-raw", Vec::new()),
+        ],
+    )
+    .with_alternative("e2e", Transcript::new("replaced-e2e", Vec::new(), Vec::new()));
+
+    let names: Vec<&str> = transcripts.alternatives().iter().map(|a| a.name()).collect();
+    assert_eq!(names, ["raw", "e2e"]);
+    assert_eq!(transcripts.alternative("raw").map(|t| t.text()), Some("replaced-raw"));
+    assert_eq!(transcripts.alternative("e2e").map(|t| t.text()), Some("replaced-e2e"));
 }
 
 #[test]
 fn primary_only_carries_no_alternatives() {
     let transcripts = Transcripts::primary_only(Transcript::new("hi", vec![word("hi", 0.0, 1.0)], Vec::new()));
-    assert_eq!(transcripts.primary.text, "hi");
-    assert!(transcripts.alternatives.is_empty());
+    assert_eq!(transcripts.primary().text(), "hi");
+    assert!(transcripts.alternatives().is_empty());
     assert_eq!(transcripts.alternative("raw"), None);
 }
 
@@ -301,24 +332,34 @@ fn transcribe_chunks_slices_decode_windows_crops_and_stitches() {
     // Chunk-relative 1–3 placed at each chunk's start.
     assert_eq!(out.words(), vec![word("a1", 11.0, 13.0), word("b1", 31.0, 33.0)]);
     assert_eq!(
-        out.chunks,
+        out.chunks(),
         vec![
-            ChunkResult {
-                start_sec: 10.0,
-                end_sec: 20.0,
-                transcripts: Transcripts::primary_only(on_base::<Core>("a1", vec![word("a1", 1.0, 3.0)], Vec::new())),
-            },
-            ChunkResult {
-                start_sec: 30.0,
-                end_sec: 40.0,
-                transcripts: Transcripts::primary_only(on_base::<Core>("b1", vec![word("b1", 1.0, 3.0)], Vec::new())),
-            },
+            ChunkResult::from_parts(
+                10.0,
+                20.0,
+                Transcripts::primary_only(on_base::<Core>("a1", vec![word("a1", 1.0, 3.0)], Vec::new())),
+                None,
+            ),
+            ChunkResult::from_parts(
+                30.0,
+                40.0,
+                Transcripts::primary_only(on_base::<Core>("b1", vec![word("b1", 1.0, 3.0)], Vec::new())),
+                None,
+            ),
         ]
     );
     // A single-head model: no alternatives at any level.
     assert!(out.alternatives().is_empty());
-    assert!(out.chunks.iter().all(|c| c.alternatives().is_empty()));
-    assert!(out.profile.is_none());
+    assert!(out.chunks().iter().all(|c| c.alternatives().is_empty()));
+    assert!(out.profile().is_none());
+}
+
+#[test]
+fn transcribe_chunks_preserves_each_decode_language() {
+    let out = two_head_transcription();
+    assert_eq!(out.chunks()[0].language(), Some("ru"));
+    assert_eq!(out.chunks()[1].language(), None);
+    assert_eq!(out.languages().collect::<Vec<_>>(), [Some("ru"), None]);
 }
 
 #[test]
@@ -330,8 +371,13 @@ fn transcribe_chunks_empty_returns_default() {
     assert_eq!(out.text(), "");
     assert!(out.words().is_empty());
     assert!(out.alternatives().is_empty());
-    assert!(out.chunks.is_empty());
-    assert!(out.profile.is_none());
+    assert!(out.chunks().is_empty());
+    assert!(out.profile().is_none());
+    assert!(t.seen.is_empty(), "no chunk, no decode call");
+
+    let profiled =
+        t.transcribe_chunks(&[0.0_f32; 10], &[], RunOptions { profile: true, ..Default::default() }).unwrap();
+    assert!(profiled.profile().is_some(), "opts.profile == true yields Some(RunProfile) even with empty chunks");
     assert!(t.seen.is_empty(), "no chunk, no decode call");
 }
 
@@ -346,7 +392,7 @@ fn transcribe_chunks_surfaces_whatever_words_the_model_produced() {
     let out = asr.transcribe_chunks(&waveform, &chunks, ().into()).unwrap();
     assert_eq!(out.text(), "hi");
     assert_eq!(out.words(), vec![word("hi", 1.0, 2.0)]);
-    assert_eq!(out.chunks[0].words(), vec![word("hi", 1.0, 2.0)]);
+    assert_eq!(out.chunks()[0].words(), vec![word("hi", 1.0, 2.0)]);
 }
 
 #[test]
@@ -367,11 +413,11 @@ fn a_transcriber_without_words_still_stitches_its_text() {
     assert!(out.words().is_empty());
     assert!(out.segments().is_empty());
     assert_eq!(
-        out.chunks.iter().map(|c| c.text()).collect::<Vec<_>>(),
+        out.chunks().iter().map(|c| c.text()).collect::<Vec<_>>(),
         vec!["one", "", "three"],
         "a chunk with nothing to say stays in the list, empty"
     );
-    assert!(out.chunks.iter().all(|c| c.words().is_empty() && c.segments().is_empty()));
+    assert!(out.chunks().iter().all(|c| c.words().is_empty() && c.segments().is_empty()));
 }
 
 // ─── Two heads end to end (striding) ─────────────────────────────────────────
@@ -393,36 +439,33 @@ fn two_head_asr() -> PresetTranscriber {
     PresetTranscriber {
         out: vec![
             Decode {
-                transcripts: Transcripts {
-                    primary: Transcript::new(
+                transcripts: Transcripts::new(
+                    Transcript::new(
                         "pre a1 post",
                         vec![word("pre", 1.0, 3.0), word(" a1", 6.0, 8.0), word("post", 16.0, 18.0)],
                         vec![segment("a1", 6.0, 8.0)],
                     ),
-                    alternatives: vec![
-                        Alternative {
-                            name: "second".to_string(),
-                            transcript: Transcript::new(
-                                "",
-                                vec![word(" sec-a", 5.5, 7.5)],
-                                vec![segment("sec-a", 5.5, 7.5)],
-                            ),
-                        },
+                    vec![
+                        Alternative::new(
+                            "second",
+                            Transcript::new("", vec![word(" sec-a", 5.5, 7.5)], vec![segment("sec-a", 5.5, 7.5)]),
+                        ),
                         alternative("raw", "", vec![word("alt-a", 4.0, 6.0), word("alt-out", 15.0, 17.0)]),
                     ],
-                },
+                ),
                 language: Some("ru".to_string()),
                 consumed_sec: None,
             },
             Decode {
-                transcripts: Transcripts {
-                    primary: Transcript::new("b1", vec![word("b1", 3.0, 5.0)], Vec::new()),
-                    alternatives: vec![
+                transcripts: Transcripts::new(
+                    Transcript::new("b1", vec![word("b1", 3.0, 5.0)], Vec::new()),
+                    vec![
                         alternative("text_only", "  tail text  ", Vec::new()),
                         alternative("raw", "", vec![word("alt-b", 2.0, 4.0)]),
                     ],
-                },
-                ..Default::default()
+                ),
+                language: None,
+                consumed_sec: None,
             },
         ],
     }
@@ -440,14 +483,14 @@ fn two_head_transcription() -> Transcription {
 #[test]
 fn transcribe_chunks_carries_cropped_alternatives_on_core_time() {
     let out = two_head_transcription();
-    let [first, second] = [&out.chunks[0], &out.chunks[1]];
+    let [first, second] = [&out.chunks()[0], &out.chunks()[1]];
 
     // Chunk 0's core is [5, 15) in window time.
     assert_eq!(first.text(), "a1");
     assert_eq!(first.segments(), vec![segment("a1", 1.0, 3.0)]);
     // A straddling survivor is clamped to the core's start, like the primary's.
-    assert_eq!(first.alternative("raw").unwrap().words, vec![word("alt-a", 0.0, 1.0)]);
-    assert_eq!(first.alternative("second").unwrap().segments, vec![segment("sec-a", 0.5, 2.5)]);
+    assert_eq!(first.alternative("raw").unwrap().words(), vec![word("alt-a", 0.0, 1.0)]);
+    assert_eq!(first.alternative("second").unwrap().segments(), vec![segment("sec-a", 0.5, 2.5)]);
     // Each chunk keeps the order its own decode listed its heads in.
     assert_eq!(names(first), ["second", "raw"]);
     assert_eq!(names(second), ["text_only", "raw"]);
@@ -455,14 +498,14 @@ fn transcribe_chunks_carries_cropped_alternatives_on_core_time() {
 
     // Chunk 1's core is [2, 12) in window time.
     assert_eq!(second.text(), "b1");
-    assert_eq!(second.alternative("raw").unwrap().words, vec![word("alt-b", 0.0, 2.0)]);
+    assert_eq!(second.alternative("raw").unwrap().words(), vec![word("alt-b", 0.0, 2.0)]);
     // No words to crop: the whole text, trimmed.
     assert_eq!(second.alternative("text_only").unwrap(), &on_base::<Core>("tail text", Vec::new(), Vec::new()));
 }
 
 /// The heads a level's alternatives are named, in order.
 fn names<Base: TimeBase, T: Transcribed<Base>>(of: &T) -> Vec<&str> {
-    of.alternatives().iter().map(|a| a.name.as_str()).collect()
+    of.alternatives().iter().map(|a| a.name()).collect()
 }
 
 #[test]
@@ -474,19 +517,19 @@ fn transcription_stitches_each_alternative_onto_the_audio_timeline() {
     assert_eq!(out.words(), vec![word(" a1", 11.0, 13.0), word("b1", 31.0, 33.0)]);
     assert_eq!(out.segments(), vec![segment("a1", 11.0, 13.0)]);
     let raw = out.alternative("raw").unwrap();
-    assert_eq!(raw.text, "alt-a alt-b");
-    assert_eq!(raw.words, vec![word("alt-a", 10.0, 11.0), word("alt-b", 30.0, 32.0)]);
-    assert!(raw.segments.is_empty());
+    assert_eq!(raw.text(), "alt-a alt-b");
+    assert_eq!(raw.words(), vec![word("alt-a", 10.0, 11.0), word("alt-b", 30.0, 32.0)]);
+    assert!(raw.segments().is_empty());
     let second = out.alternative("second").unwrap();
-    assert_eq!(second.words, vec![word(" sec-a", 10.5, 12.5)]);
-    assert_eq!(second.segments, vec![segment("sec-a", 10.5, 12.5)]);
+    assert_eq!(second.words(), vec![word(" sec-a", 10.5, 12.5)]);
+    assert_eq!(second.segments(), vec![segment("sec-a", 10.5, 12.5)]);
 
     // The whole surface, in one shape: every head any chunk named, once.
     assert_eq!(names(&out), ["second", "raw", "text_only"]);
     assert_eq!(out.alternative("text_only").unwrap(), &on_base::<Audio>("tail text", Vec::new(), Vec::new()));
     assert_eq!(out.alternative("no such head"), None);
-    assert_eq!(out.chunks.len(), 2);
-    assert!(out.profile.is_none());
+    assert_eq!(out.chunks().len(), 2);
+    assert!(out.profile().is_none());
 }
 
 #[test]
@@ -496,7 +539,7 @@ fn alternatives_keep_the_order_the_chunks_first_named_them() {
     // and not an alphabetical one.
     let out = two_head_transcription();
     assert_eq!(names(&out), ["second", "raw", "text_only"]);
-    assert_eq!(names(&out.chunks[1]), ["text_only", "raw"], "the chunk's own list is untouched");
+    assert_eq!(names(&out.chunks()[1]), ["text_only", "raw"], "the chunk's own list is untouched");
 }
 
 #[test]
@@ -512,7 +555,7 @@ fn a_chunk_lacking_an_alternative_adds_nothing_to_it() {
     assert_eq!(out.alternative("text_only"), Some(&on_base::<Audio>("tail text", Vec::new(), Vec::new())));
 
     // Stitched alone, a chunk that never named a head yields no such head.
-    let [first, second] = [out.chunks[0].clone(), out.chunks[1].clone()];
+    let [first, second] = [out.chunks()[0].clone(), out.chunks()[1].clone()];
     assert!(Transcription::from_chunks(vec![second], None).alternative("second").is_none());
     assert!(Transcription::from_chunks(vec![first], None).alternative("text_only").is_none());
     assert_eq!(Transcription::from_chunks(Vec::new(), None).text(), "");
@@ -525,7 +568,8 @@ fn a_chunk_lacking_an_alternative_adds_nothing_to_it() {
 /// chunker's strict one, and its profile stage is `vad`.
 #[test]
 fn vad_splitter_runs_probs_then_chunks() {
-    let mut splitter = VadSplitter::new(MockVad { probs: vec![1.0; 4], samples_per_prob: 1 }, fast_chunker_opts());
+    let mut splitter =
+        VadSplitter::from_opts(MockVad { probs: vec![1.0; 4], samples_per_prob: 1 }, fast_chunker_opts()).unwrap();
     let chunks = splitter.split(&[0.0_f32; 4]).unwrap();
     assert_eq!(chunks, vec![AudioChunk::new(0, 4)]);
     // strict_chunk_sample_bound((15+2)*1 + 0 + 2*1) = 19 from fast_chunker_opts.
@@ -548,7 +592,7 @@ fn fixed_length_splitter_strides(
     expected: &[AudioChunk],
     max_chunk: usize,
 ) {
-    let mut splitter = FixedLengthSplitter::new(window, align);
+    let mut splitter = FixedLengthSplitter::new(nz(window), nz(align));
     assert_eq!(splitter.split(&vec![0.0_f32; waveform]).unwrap(), expected);
     assert_eq!(splitter.max_chunk_samples(), max_chunk);
 }
@@ -558,7 +602,7 @@ fn fixed_length_splitter_strides(
 #[test]
 fn asr_composes_split_and_transcribe() {
     // 3 fixed windows → 3 preset decodes → stitched.
-    let splitter = FixedLengthSplitter::new(10, 1);
+    let splitter = FixedLengthSplitter::new(nz(10), nz(1));
     let transcriber = PresetTranscriber {
         out: vec![
             decode("", vec![word("one", 1.0, 2.0)]),
@@ -572,51 +616,47 @@ fn asr_composes_split_and_transcribe() {
     assert_eq!(out.words(), vec![word("one", 1.0, 2.0), word("two", 11.0, 12.0), word("three", 21.0, 22.0)]);
 }
 
-// ─── Profile merge (default transcribe_windows over a single-window model) ─────
+// ─── Window profiles ─────────────────────────────────────────────────────────
 
-/// Single-window transcriber: one decode per window saying its length, plus a
-/// 1 ms `decode` stage when asked — the default `transcribe_windows` must keep
-/// the decodes in order and merge the stages, not drop them.
+/// Batch transcriber: one decode per window saying its length, plus a 1 ms
+/// `decode` stage per window when asked.
 struct ProfilingTranscriber;
 
 impl Transcriber for ProfilingTranscriber {
     type Error = Infallible;
-    fn sample_rate(&self) -> u32 {
-        1
+    fn sample_rate(&self) -> NonZeroU32 {
+        NonZeroU32::new(1).unwrap()
     }
-    fn transcribe_window(
+    fn transcribe_windows(
         &mut self,
-        window: &[f32],
+        windows: &[&[f32]],
         opts: RunOptions,
-    ) -> Result<(Decode, Option<RunProfile>), Infallible> {
-        // Emit the stage only when this call asked for a profile.
+    ) -> Result<(Vec<Decode>, Option<RunProfile>), Infallible> {
         let prof = opts.profile.then(|| {
             let mut p = RunProfile::default();
-            p.push(svod_runtime::StageProfile::host("decode", std::time::Duration::from_millis(1)));
+            p.push(svod_runtime::StageProfile::host("decode", std::time::Duration::from_millis(windows.len() as u64)));
             p
         });
-        Ok((decode(&window.len().to_string(), Vec::new()), prof))
+        Ok((windows.iter().map(|window| decode(&window.len().to_string(), Vec::new())).collect(), prof))
     }
 }
 
 #[test]
-fn transcribe_windows_default_merges_per_window_profiles() {
-    // Two windows, no batch override → the default loops transcribe_window and
-    // merges both `decode` stages into one with summed wall (1 ms × 2).
+fn transcribe_windows_reports_the_batch_profile() {
+    // Two windows contribute 2 ms to the batch's decode stage.
     let waveform = vec![0.0_f32; 20];
     let chunks = vec![AudioChunk::new(0, 10), AudioChunk::new(10, 20)];
     let out = ProfilingTranscriber
         .transcribe_chunks(&waveform, &chunks, RunOptions { profile: true, ..Default::default() })
         .unwrap();
-    let profile = out.profile.expect("profile collected");
+    let profile = out.profile().expect("profile collected");
     assert_eq!(profile.stages.len(), 1, "stages merged by name");
     assert_eq!(profile.stage("decode").unwrap().wall, std::time::Duration::from_millis(2));
 }
 
 #[test]
-fn transcribe_windows_default_keeps_each_window_s_decode_in_order() {
-    // The same default loops the single-window method over a batch: one decode
-    // per window, each its own, in the order the windows were given.
+fn transcribe_windows_keeps_each_window_s_decode_in_order() {
+    // One decode per window, each its own, in the order the windows were given.
     let windows: Vec<Vec<f32>> = (1..=3).map(|len| vec![0.0_f32; len * 10]).collect();
     let refs: Vec<&[f32]> = windows.iter().map(|w| w.as_slice()).collect();
     let (decodes, profile) = ProfilingTranscriber.transcribe_windows(&refs, RunOptions::default()).unwrap();
@@ -632,8 +672,8 @@ fn transcribe_window_default_hands_back_the_lone_decode_whole() {
     struct BatchOnly;
     impl Transcriber for BatchOnly {
         type Error = Infallible;
-        fn sample_rate(&self) -> u32 {
-            1
+        fn sample_rate(&self) -> NonZeroU32 {
+            NonZeroU32::new(1).unwrap()
         }
         fn transcribe_windows(
             &mut self,
@@ -644,10 +684,10 @@ fn transcribe_window_default_hands_back_the_lone_decode_whole() {
                 windows
                     .iter()
                     .map(|w| Decode {
-                        transcripts: Transcripts {
-                            primary: Transcript::new(format!("{} samples", w.len()), Vec::new(), Vec::new()),
-                            alternatives: vec![alternative("raw", "other", Vec::new())],
-                        },
+                        transcripts: Transcripts::new(
+                            Transcript::new(format!("{} samples", w.len()), Vec::new(), Vec::new()),
+                            vec![alternative("raw", "other", Vec::new())],
+                        ),
                         language: Some("ru".to_string()),
                         consumed_sec: Some(w.len() as f32),
                     })
@@ -660,8 +700,39 @@ fn transcribe_window_default_hands_back_the_lone_decode_whole() {
     assert_eq!(decode.text(), "7 samples");
     assert_eq!(decode.language.as_deref(), Some("ru"));
     assert_eq!(decode.consumed_sec, Some(7.0));
-    assert_eq!(decode.alternative("raw").map(|t| t.text.as_str()), Some("other"));
+    assert_eq!(decode.alternative("raw").map(|t| t.text()), Some("other"));
     assert!(profile.is_none());
+}
+
+#[test]
+fn a_bad_decode_count_is_an_error_not_a_default_or_truncation() {
+    struct WrongCount(usize);
+    impl Transcriber for WrongCount {
+        type Error = Infallible;
+
+        fn sample_rate(&self) -> NonZeroU32 {
+            NonZeroU32::new(1).unwrap()
+        }
+
+        fn transcribe_windows(
+            &mut self,
+            _windows: &[&[f32]],
+            _opts: RunOptions,
+        ) -> Result<(Vec<Decode>, Option<RunProfile>), Infallible> {
+            Ok((vec![Decode::new(Transcripts::default()); self.0], None))
+        }
+    }
+
+    let error = WrongCount(0).transcribe_window(&[0.0], ().into()).unwrap_err();
+    assert!(matches!(error, crate::pipelines::audio::TranscriptionError::DecodeCountMismatch { .. }));
+
+    let error = WrongCount(1)
+        .transcribe_chunks(&[0.0; 20], &[AudioChunk::new(0, 10), AudioChunk::new(10, 20)], ().into())
+        .unwrap_err();
+    assert!(matches!(error, crate::pipelines::audio::TranscriptionError::DecodeCountMismatch { .. }));
+
+    let error = WrongCount(2).transcribe_window(&[0.0], ().into()).unwrap_err();
+    assert!(matches!(error, crate::pipelines::audio::TranscriptionError::DecodeCountMismatch { .. }));
 }
 
 #[test]
@@ -669,26 +740,28 @@ fn asr_profiles_per_call_without_rebuild() {
     // One built Asr serves both modes: a profiled call surfaces the splitter's
     // `vad` stage ahead of the transcriber's `decode`; an unprofiled call on the
     // same instance yields no profile (no rebuild to toggle).
-    let splitter = VadSplitter::new(MockVad { probs: vec![1.0; 4], samples_per_prob: 1 }, fast_chunker_opts());
+    let splitter =
+        VadSplitter::from_opts(MockVad { probs: vec![1.0; 4], samples_per_prob: 1 }, fast_chunker_opts()).unwrap();
     let mut asr = Asr::new(splitter, ProfilingTranscriber);
 
     let profiled = asr.transcribe(&[0.0_f32; 4], RunOptions { profile: true, ..Default::default() }).unwrap();
-    let profile = profiled.profile.expect("profile");
+    let profile = profiled.profile().expect("profile");
     let stages: Vec<&str> = profile.stages.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(stages, vec!["vad", "decode"], "VAD stage leads the merged profile");
 
-    assert!(asr.transcribe(&[0.0_f32; 4], ()).unwrap().profile.is_none());
+    assert!(asr.transcribe(&[0.0_f32; 4], ()).unwrap().profile().is_none());
 }
 
 #[test]
 fn asr_surfaces_split_stage_even_when_transcriber_does_not() {
     // Profiled run, but the transcriber emits no profile: the `vad` stage still
     // surfaces on its own.
-    let splitter = VadSplitter::new(MockVad { probs: vec![1.0; 4], samples_per_prob: 1 }, fast_chunker_opts());
+    let splitter =
+        VadSplitter::from_opts(MockVad { probs: vec![1.0; 4], samples_per_prob: 1 }, fast_chunker_opts()).unwrap();
     let transcriber = PresetTranscriber { out: vec![decode("", vec![word("a", 1.0, 2.0)])] };
     let mut asr = Asr::new(splitter, transcriber);
     let out = asr.transcribe(&[0.0_f32; 4], RunOptions { profile: true, ..Default::default() }).unwrap();
-    let profile = out.profile.expect("vad-only profile surfaces");
+    let profile = out.profile().expect("vad-only profile surfaces");
     let stages: Vec<&str> = profile.stages.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(stages, vec!["vad"]);
 }
@@ -698,7 +771,7 @@ fn assemble_sizes_transcriber_from_splitter_bound() {
     // Asr::assemble passes the splitter's max_chunk_samples into the eager
     // transcriber builder — no caller-threaded buffer size.
     let seen = std::cell::Cell::new(0usize);
-    let splitter = FixedLengthSplitter::new(10, 4); // max_chunk = max(10, 4) = 10
+    let splitter = FixedLengthSplitter::new(nz(10), nz(4)); // max_chunk = max(10, 4) = 10
     let _asr: Asr<_, PresetTranscriber> = Asr::assemble(splitter, |max_chunk| {
         seen.set(max_chunk);
         Ok::<_, Infallible>(PresetTranscriber { out: Vec::new() })
@@ -734,10 +807,7 @@ impl WalkTranscriber {
 /// One window's decoded text, reaching `covered` seconds into it — said by its
 /// segments alone (`consumed_sec` unset).
 fn reached(text: &str, covered: f32) -> Decode {
-    Decode {
-        transcripts: Transcripts::primary_only(Transcript::new(text, Vec::new(), vec![segment(text, 0.0, covered)])),
-        ..Default::default()
-    }
+    Decode::new(Transcripts::primary_only(Transcript::new(text, Vec::new(), vec![segment(text, 0.0, covered)])))
 }
 
 /// A decode that consumed `consumed` seconds of its window while its segments
@@ -748,8 +818,8 @@ fn consumed(text: &str, consumed: f32, segment_end: f32) -> Decode {
 
 impl Transcriber for WalkTranscriber {
     type Error = Infallible;
-    fn sample_rate(&self) -> u32 {
-        self.rate
+    fn sample_rate(&self) -> NonZeroU32 {
+        NonZeroU32::new(self.rate).unwrap()
     }
     fn window_advance(&self) -> Option<WindowAdvance> {
         self.advance
@@ -760,7 +830,13 @@ impl Transcriber for WalkTranscriber {
         _opts: RunOptions,
     ) -> Result<(Vec<Decode>, Option<RunProfile>), Infallible> {
         self.window_lens.extend(windows.iter().map(|w| w.len()));
-        Ok((windows.iter().map(|_| self.answers.pop_front().unwrap_or_default()).collect(), None))
+        Ok((
+            windows
+                .iter()
+                .map(|_| self.answers.pop_front().unwrap_or_else(|| Decode::new(Transcripts::default())))
+                .collect(),
+            None,
+        ))
     }
 }
 
@@ -776,22 +852,18 @@ fn a_seek_window_keeps_only_what_lies_before_its_advance() {
         Some(WindowAdvance::default()),
         vec![
             Decode {
-                transcripts: Transcripts {
-                    primary: Transcript::new(
-                        "a b",
-                        spans.clone(),
-                        vec![segment("a", 1.0, 2.0), segment("b", 21.0, 22.0)],
-                    ),
-                    alternatives: vec![alternative("raw", "", spans.clone())],
-                },
+                transcripts: Transcripts::new(
+                    Transcript::new("a b", spans.clone(), vec![segment("a", 1.0, 2.0), segment("b", 21.0, 22.0)]),
+                    vec![alternative("raw", "", spans.clone())],
+                ),
                 language: None,
                 consumed_sec: Some(20.0),
             },
             Decode {
-                transcripts: Transcripts {
-                    primary: Transcript::new("b", vec![word(" b", 1.0, 2.0)], vec![segment("b", 1.0, 2.0)]),
-                    alternatives: vec![alternative("raw", "", vec![word(" y", 1.0, 2.0)])],
-                },
+                transcripts: Transcripts::new(
+                    Transcript::new("b", vec![word(" b", 1.0, 2.0)], vec![segment("b", 1.0, 2.0)]),
+                    vec![alternative("raw", "", vec![word(" y", 1.0, 2.0)])],
+                ),
                 language: None,
                 consumed_sec: Some(30.0),
             },
@@ -803,21 +875,41 @@ fn a_seek_window_keeps_only_what_lies_before_its_advance() {
     // stopped and the third is the remainder the waveform allows.
     assert_eq!(t.window_lens, vec![30, 30, 10]);
     assert_eq!(
-        out.chunks.iter().map(|c| (c.start_sec, c.end_sec)).collect::<Vec<_>>(),
+        out.chunks().iter().map(|c| (c.start_sec(), c.end_sec())).collect::<Vec<_>>(),
         vec![(0.0, 20.0), (20.0, 50.0), (50.0, 60.0)]
     );
 
     // The first chunk's text is spelled by the words before its advance only.
-    assert_eq!(out.chunks.iter().map(|c| c.text()).collect::<Vec<_>>(), vec!["a", "b", ""]);
-    assert_eq!(out.chunks[0].words(), vec![word(" a", 1.0, 2.0)]);
-    assert_eq!(out.chunks[0].segments(), vec![segment("a", 1.0, 2.0)]);
+    assert_eq!(out.chunks().iter().map(|c| c.text()).collect::<Vec<_>>(), vec!["a", "b", ""]);
+    assert_eq!(out.chunks()[0].words(), vec![word(" a", 1.0, 2.0)]);
+    assert_eq!(out.chunks()[0].segments(), vec![segment("a", 1.0, 2.0)]);
 
     assert_eq!(out.text(), "a b");
     assert_eq!(out.words(), vec![word(" a", 1.0, 2.0), word(" b", 21.0, 22.0)]);
     assert_eq!(out.segments(), vec![segment("a", 1.0, 2.0), segment("b", 21.0, 22.0)]);
     let raw = out.alternative("raw").unwrap();
-    assert_eq!(raw.text, "a y");
-    assert_eq!(raw.words, vec![word(" a", 1.0, 2.0), word(" y", 21.0, 22.0)]);
+    assert_eq!(raw.text(), "a y");
+    assert_eq!(raw.words(), vec![word(" a", 1.0, 2.0), word(" y", 21.0, 22.0)]);
+}
+
+#[test]
+fn seek_walk_clamps_decode_end_to_region_across_silence_gap() {
+    // Region 0..20 followed by a gap before 25..45. A partial advance to 15 in
+    // the first region must decode 15..20 (len 5), never crossing the gap into
+    // 15..35 (len 20).
+    let waveform = vec![0.0_f32; 50];
+    let chunks = vec![AudioChunk::new(0, 20), AudioChunk::new(25, 45)];
+    let mut t = WalkTranscriber::new(
+        Some(WindowAdvance::default()),
+        vec![consumed("a", 15.0, 15.0), consumed("b", 5.0, 5.0), consumed("c", 20.0, 20.0)],
+    );
+    let out = t.transcribe_chunks(&waveform, &chunks, RunOptions { profile: true, ..Default::default() }).unwrap();
+    assert_eq!(t.window_lens, vec![20, 5, 20]);
+    assert_eq!(
+        out.chunks().iter().map(|c| (c.start_sec(), c.end_sec())).collect::<Vec<_>>(),
+        vec![(0.0, 15.0), (15.0, 20.0), (25.0, 45.0)]
+    );
+    assert!(out.profile().is_some(), "opts.profile == true yields Some(RunProfile) in seek-walk path");
 }
 
 /// One seek walk: `chunks` over a waveform of `samples` samples (a sample a
@@ -831,7 +923,7 @@ fn a_seek_window_keeps_only_what_lies_before_its_advance() {
     vec![reached("a", 20.0), reached("b", 25.0), reached("c", 30.0)],
     vec![30, 30, 15],
     vec![0.0, 20.0, 45.0],
-    "a b c";
+    "a b";
     "the next window starts where the last decode stopped"
 )]
 #[test_case(
@@ -906,7 +998,7 @@ fn the_seek_walk(
     let chunks: Vec<AudioChunk> = chunks.iter().map(|&(start, end)| AudioChunk::new(start, end)).collect();
     let mut t = WalkTranscriber::new(advance, decodes);
     let out = t.transcribe_chunks(&vec![0.0_f32; samples], &chunks, RunOptions::default()).unwrap();
-    assert_eq!(out.chunks.iter().map(|c| c.start_sec).collect::<Vec<_>>(), starts);
+    assert_eq!(out.chunks().iter().map(|c| c.start_sec()).collect::<Vec<_>>(), starts);
     assert_eq!(out.text(), text);
     assert_eq!(t.window_lens, window_lens);
 }
@@ -930,7 +1022,7 @@ fn the_walk_advances_in_whole_samples_at_16_khz(covered_sec: f32, window_lens: V
     let out =
         t.transcribe_chunks(&vec![0.0_f32; 4 * RATE], &[AudioChunk::new(0, 4 * RATE)], RunOptions::default()).unwrap();
     assert_eq!(t.window_lens, window_lens);
-    assert_eq!(out.chunks.iter().map(|c| (c.start_sec, c.end_sec)).collect::<Vec<_>>(), spans);
+    assert_eq!(out.chunks().iter().map(|c| (c.start_sec(), c.end_sec())).collect::<Vec<_>>(), spans);
 }
 
 /// A chunk without samples is no window, on either path: never handed to the
@@ -943,14 +1035,14 @@ fn a_chunk_without_samples_opens_no_window() {
     let mut walk = WalkTranscriber::new(Some(WindowAdvance::default()), vec![a.clone(), b.clone()]);
     let out = walk.transcribe_chunks(&[0.0_f32; 30], &chunks, RunOptions::default()).unwrap();
     assert_eq!(walk.window_lens, vec![10, 10], "the empty chunk opens no window");
-    assert_eq!(out.chunks.iter().map(|c| c.start_sec).collect::<Vec<_>>(), vec![0.0, 20.0]);
+    assert_eq!(out.chunks().iter().map(|c| c.start_sec()).collect::<Vec<_>>(), vec![0.0, 20.0]);
     assert_eq!(out.text(), "a b");
 
     let mut striding = WalkTranscriber::new(None, vec![a, b]);
     let out = striding.transcribe_chunks(&[0.0_f32; 30], &chunks, RunOptions::default()).unwrap();
     assert_eq!(striding.window_lens, vec![10, 10], "the empty chunk's window is handed to the model");
     assert_eq!(
-        out.chunks.iter().map(|c| (c.start_sec, c.end_sec)).collect::<Vec<_>>(),
+        out.chunks().iter().map(|c| (c.start_sec(), c.end_sec())).collect::<Vec<_>>(),
         vec![(0.0, 10.0), (20.0, 30.0)]
     );
     assert_eq!(out.text(), "a b");
@@ -971,7 +1063,10 @@ fn overlapping_chunks_are_decoded_twice(advance: Option<WindowAdvance>) {
     );
     let out = t.transcribe_chunks(&[0.0_f32; 20], &chunks, RunOptions::default()).unwrap();
     assert_eq!(t.window_lens, vec![10, 10]);
-    assert_eq!(out.chunks.iter().map(|c| (c.start_sec, c.end_sec)).collect::<Vec<_>>(), vec![(0.0, 10.0), (5.0, 15.0)]);
+    assert_eq!(
+        out.chunks().iter().map(|c| (c.start_sec(), c.end_sec())).collect::<Vec<_>>(),
+        vec![(0.0, 10.0), (5.0, 15.0)]
+    );
     assert_eq!(out.words(), vec![word(" w", 6.0, 7.0), word(" w", 6.0, 7.0)]);
     assert_eq!(out.text(), "w w");
 }
@@ -986,8 +1081,8 @@ struct OptsRecorder {
 
 impl Transcriber for OptsRecorder {
     type Error = Infallible;
-    fn sample_rate(&self) -> u32 {
-        1
+    fn sample_rate(&self) -> NonZeroU32 {
+        NonZeroU32::new(1).unwrap()
     }
     fn transcribe_windows(
         &mut self,
@@ -995,7 +1090,7 @@ impl Transcriber for OptsRecorder {
         opts: RunOptions,
     ) -> Result<(Vec<Decode>, Option<RunProfile>), Infallible> {
         self.seen.push(opts);
-        Ok((windows.iter().map(|_| Decode::default()).collect(), None))
+        Ok((windows.iter().map(|_| Decode::new(Transcripts::default())).collect(), None))
     }
 }
 
@@ -1004,7 +1099,7 @@ impl Transcriber for OptsRecorder {
 #[test]
 fn window_calls_carry_the_run_options() {
     let waveform = vec![0.0_f32; 10];
-    let mut asr = Asr::new(FixedLengthSplitter::new(5, 1), OptsRecorder::default());
+    let mut asr = Asr::new(FixedLengthSplitter::new(nz(5), nz(1)), OptsRecorder::default());
     let opts = RunOptions { words: true, segments: false, profile: true };
     asr.transcribe(&waveform, opts).unwrap();
     let seen = &asr.transcriber_mut().seen;
@@ -1055,30 +1150,30 @@ fn arb_chunk() -> impl Strategy<Value = ChunkResult> {
         prop::option::of(arb_core_transcript()),
         prop::option::of(arb_core_transcript()),
     )
-        .prop_map(|(start, len, primary, raw, e2e, other)| ChunkResult {
-            start_sec: grid(start),
-            end_sec: grid(start + len),
-            transcripts: Transcripts {
-                primary,
-                alternatives: [("raw", raw), ("e2e", e2e), ("other", other)]
-                    .into_iter()
-                    .filter_map(|(name, transcript)| {
-                        transcript.map(|transcript| Alternative { name: name.to_string(), transcript })
-                    })
-                    .collect(),
-            },
+        .prop_map(|(start, len, primary, raw, e2e, other)| {
+            let alternatives = [("raw", raw), ("e2e", e2e), ("other", other)]
+                .into_iter()
+                .filter_map(|(name, transcript)| {
+                    transcript.map(|transcript| Alternative::from_parts(name.to_string(), transcript))
+                })
+                .collect();
+            ChunkResult::from_parts(
+                grid(start),
+                grid(start + len),
+                Transcripts::from_parts(primary, alternatives),
+                None,
+            )
         })
 }
 
 /// The stitch as defined, written out: texts joined by single spaces with the
 /// empties dropped; spans concatenated, each part's placed `at` seconds in.
 fn stitched(parts: &[(&Transcript<Core>, f32)]) -> Transcript<Audio> {
-    let text =
-        parts.iter().filter(|(p, _)| !p.text.is_empty()).map(|(p, _)| p.text.as_str()).collect::<Vec<_>>().join(" ");
+    let text = parts.iter().filter(|(p, _)| !p.text().is_empty()).map(|(p, _)| p.text()).collect::<Vec<_>>().join(" ");
     let (mut words, mut segments) = (Vec::new(), Vec::new());
     for &(part, at) in parts {
-        words.extend(part.words.iter().map(|w| Word { text: w.text.clone(), start: w.start + at, end: w.end + at }));
-        segments.extend(part.segments.iter().map(|s| Segment {
+        words.extend(part.words().iter().map(|w| Word { text: w.text.clone(), start: w.start + at, end: w.end + at }));
+        segments.extend(part.segments().iter().map(|s| Segment {
             text: s.text.clone(),
             start: s.start + at,
             end: s.end + at,
@@ -1093,10 +1188,12 @@ proptest! {
     #[test]
     fn prop_joined_is_the_naive_stitch(parts in prop::collection::vec(arb_window_transcript(), 0..8)) {
         let folded = parts.iter().cloned().fold(Transcript::<Window>::default(), Transcript::joined);
-        let text = parts.iter().filter(|p| !p.text.is_empty()).map(|p| p.text.as_str()).collect::<Vec<_>>().join(" ");
-        prop_assert_eq!(&folded.text, &text);
-        prop_assert_eq!(&folded.words, &parts.iter().flat_map(|p| p.words.clone()).collect::<Vec<_>>());
-        prop_assert_eq!(&folded.segments, &parts.iter().flat_map(|p| p.segments.clone()).collect::<Vec<_>>());
+        let text = parts.iter().filter(|p| !p.text().is_empty()).map(|p| p.text()).collect::<Vec<_>>().join(" ");
+        let expected_words: Vec<Word> = parts.iter().flat_map(|p| p.words().to_vec()).collect();
+        let expected_segments: Vec<Segment> = parts.iter().flat_map(|p| p.segments().to_vec()).collect();
+        prop_assert_eq!(folded.text(), text.as_str());
+        prop_assert_eq!(folded.words(), expected_words.as_slice());
+        prop_assert_eq!(folded.segments(), expected_segments.as_slice());
         // An empty transcript is therefore an identity on either side.
         let empty = Transcript::<Window>::default().joined(Transcript::default());
         prop_assert_eq!(folded.clone().joined(empty.clone()), folded.clone());
@@ -1135,10 +1232,10 @@ proptest! {
             for (core_index, (core, &tile)) in cores.iter().zip(&tiles).enumerate() {
                 // Core 0 starts at the window's start, core 1 `duration` in.
                 let offset = grid(duration_q * core_index as i32);
-                let survivors = core.words.iter().filter(|k| k.text == original.text).collect::<Vec<_>>();
+                let survivors = core.words().iter().filter(|k| k.text == original.text).collect::<Vec<_>>();
                 prop_assert_eq!(survivors.len(), usize::from(tile), "word {} at {:?}", i, (original.start, original.end));
                 // Its segment follows it.
-                prop_assert_eq!(core.segments.iter().any(|s| s.text == original.text), tile, "segment of word {}", i);
+                prop_assert_eq!(core.segments().iter().any(|s| s.text == original.text), tile, "segment of word {}", i);
                 let Some(&survivor) = survivors.first() else { continue };
                 prop_assert!(
                     (0.0..=duration).contains(&survivor.start) && survivor.start <= survivor.end && survivor.end <= duration,
@@ -1155,9 +1252,9 @@ proptest! {
 
         // The text rule, both branches.
         for core in &cores {
-            let spelled = core.words.iter().map(|w| w.text.as_str()).collect::<String>();
-            let expected = if core.words.is_empty() { "whole window".to_string() } else { spelled.trim().to_string() };
-            prop_assert_eq!(&core.text, &expected);
+            let spelled = core.words().iter().map(|w| w.text.as_str()).collect::<String>();
+            let expected = if words.is_empty() { "whole window".to_string() } else { spelled.trim().to_string() };
+            prop_assert_eq!(core.text(), expected.as_str());
         }
     }
 
@@ -1168,22 +1265,22 @@ proptest! {
     fn prop_from_chunks_stitches_the_primary_and_first_seen_alternatives(chunks in prop::collection::vec(arb_chunk(), 0..6)) {
         let out = Transcription::from_chunks(chunks.clone(), None);
 
-        prop_assert_eq!(out.chunks.len(), chunks.len());
-        let primary = chunks.iter().map(|c| (&c.transcripts.primary, c.start_sec)).collect::<Vec<_>>();
-        prop_assert_eq!(&out.transcripts.primary, &stitched(&primary));
+        prop_assert_eq!(out.chunks().len(), chunks.len());
+        let primary = chunks.iter().map(|c| (c.transcripts().primary(), c.start_sec())).collect::<Vec<_>>();
+        prop_assert_eq!(out.transcripts().primary(), &stitched(&primary));
 
         let mut first_seen: Vec<&str> = Vec::new();
-        for name in chunks.iter().flat_map(|c| &c.transcripts.alternatives).map(|a| a.name.as_str()) {
+        for name in chunks.iter().flat_map(|c| c.alternatives()).map(|a| a.name()) {
             if !first_seen.contains(&name) {
                 first_seen.push(name);
             }
         }
-        let named = out.alternatives().iter().map(|a| a.name.as_str()).collect::<Vec<_>>();
+        let named = out.alternatives().iter().map(|a| a.name()).collect::<Vec<_>>();
         prop_assert_eq!(&named, &first_seen);
         for name in &first_seen {
             let parts = chunks
                 .iter()
-                .filter_map(|c| c.transcripts.alternatives.iter().find(|a| a.name == *name).map(|a| (&a.transcript, c.start_sec)))
+                .filter_map(|c| c.alternatives().iter().find(|a| a.name() == *name).map(|a| (a.transcript(), c.start_sec())))
                 .collect::<Vec<_>>();
             prop_assert_eq!(out.alternative(name), Some(&stitched(&parts)), "alternative {}", name);
         }

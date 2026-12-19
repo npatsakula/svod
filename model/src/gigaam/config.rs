@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::Path;
 
 use serde::Deserialize;
@@ -17,6 +18,7 @@ use serde::de::Error as _;
 use serde_json::Value;
 use snafu::ResultExt;
 use svod_arch::ctc::{CtcDecoder, GreedyDecoder};
+use svod_arch::rnnt::Vocabulary;
 
 use super::error::{ConfigIoSnafu, ConfigSnafu, Error, Result};
 
@@ -32,7 +34,7 @@ pub enum Activation {
 /// The model's shape and decoders, as `config.json` describes them.
 #[derive(Clone, Debug)]
 pub struct GigaAmConfig {
-    pub sample_rate: usize,
+    pub sample_rate: NonZeroU32,
     pub n_mels: usize,
     pub n_fft: usize,
     pub hop_length: usize,
@@ -129,6 +131,12 @@ impl fmt::Display for HeadName {
     }
 }
 
+impl AsRef<str> for HeadName {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
 /// The two heads, always of one kind.
 #[derive(Clone, Debug)]
 pub enum HeadsConfig {
@@ -176,6 +184,15 @@ impl HeadsConfig {
     }
 }
 
+/// Source of an RNN-T head's piece vocabulary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VocabSource {
+    /// Resolved vocabulary pieces; invariant: `vocab.len() + 1 == num_classes`.
+    Resolved(Vocabulary),
+    /// SentencePiece `.model` file name declared in `config.json`, not yet loaded from disk.
+    ModelFile(String),
+}
+
 /// An RNN-T head with its greedy decoder.
 #[derive(Clone, Debug)]
 pub struct TransducerConfig {
@@ -184,12 +201,25 @@ pub struct TransducerConfig {
     pub joint_hidden: usize,
     /// `vocabulary.len() + 1`: the blank is the last class.
     pub num_classes: usize,
-    pub max_symbols_per_step: usize,
-    /// Token strings by class; empty until a SentencePiece vocabulary is read over it.
-    pub vocabulary: Vec<String>,
-    /// The SentencePiece model the vocabulary is read from, by file name;
-    /// `None` when the vocabulary is the config's own.
-    pub tokenizer: Option<String>,
+    pub max_symbols_per_step: NonZeroUsize,
+    /// Resolved pieces or the SentencePiece `.model` file name awaiting load.
+    pub vocab: VocabSource,
+}
+
+impl TransducerConfig {
+    pub fn vocabulary(&self) -> Option<&Vocabulary> {
+        match &self.vocab {
+            VocabSource::Resolved(vocab) => Some(vocab),
+            VocabSource::ModelFile(_) => None,
+        }
+    }
+
+    pub fn tokenizer_file(&self) -> Option<&str> {
+        match &self.vocab {
+            VocabSource::ModelFile(name) => Some(name.as_str()),
+            VocabSource::Resolved(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -260,6 +290,9 @@ impl GigaAmConfig {
         let dims = at(enc.encoder_dim, "encoder_dim")?;
         let layer_counts = at(enc.num_encoder_layers, "num_encoder_layers")?;
         let head_counts = at(enc.num_heads, "num_heads")?;
+        if head_counts.contains(&0) {
+            return Err(invalid("num_heads must be > 0 for every stack"));
+        }
         let value_dims = at(enc.value_head_dim, "value_head_dim")?;
         let query_dims = match enc.query_head_dim {
             Some(list) => at(list, "query_head_dim")?,
@@ -325,7 +358,17 @@ impl GigaAmConfig {
                             film.layers.clone().ok_or_else(|| invalid("film placement \"custom\" needs `layers`"))?
                         }
                         Some("all") => (0..layers).collect(),
-                        _ => (film.every_n.saturating_sub(1)..layers).step_by(film.every_n.max(1)).collect(),
+                        None | Some("every_n") => {
+                            if film.every_n == 0 {
+                                return Err(invalid("film.every_n must be > 0"));
+                            }
+                            (film.every_n - 1..layers).step_by(film.every_n).collect()
+                        }
+                        Some(other) => {
+                            return Err(invalid(format!(
+                                "unknown film placement {other:?}: expected \"every_n\", \"all\", or \"custom\""
+                            )));
+                        }
                     },
                     _ => Vec::new(),
                 };
@@ -351,7 +394,7 @@ impl GigaAmConfig {
             .transpose()?;
 
         let max_encoder_frames = enc.max_seq_len * downsamples.iter().copied().min().unwrap_or(1);
-        Ok(Self {
+        let config = Self {
             sample_rate: pre.sample_rate,
             n_mels: pre.features,
             n_fft: pre.n_fft,
@@ -366,7 +409,142 @@ impl GigaAmConfig {
             max_mel_frames: max_encoder_frames * 4,
             max_encoder_frames,
             max_batch_size: 32,
-        })
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.n_mels < 7 {
+            return Err(invalid(format!("n_mels ({}) must be >= 7 for two stride-2 3x3 convolutions", self.n_mels)));
+        }
+        if self.n_fft == 0 {
+            return Err(invalid("n_fft must be > 0"));
+        }
+        if self.hop_length == 0 {
+            return Err(invalid("hop_length must be > 0"));
+        }
+        if self.win_length == 0 {
+            return Err(invalid("win_length must be > 0"));
+        }
+        if self.n_fft != self.win_length {
+            return Err(invalid(format!(
+                "unsupported n_fft ({}) != win_length ({}): the front end needs equal lengths",
+                self.n_fft, self.win_length
+            )));
+        }
+        if self.subsampling_factor == 0 {
+            return Err(invalid("subsampling_factor must be > 0"));
+        }
+        if self.d_model == 0 {
+            return Err(invalid("d_model must be > 0"));
+        }
+        if self.max_mel_frames == 0 {
+            return Err(invalid("max_mel_frames must be > 0"));
+        }
+        if self.max_encoder_frames == 0 {
+            return Err(invalid("max_encoder_frames must be > 0"));
+        }
+        if self.max_batch_size == 0 {
+            return Err(invalid("max_batch_size must be > 0"));
+        }
+        if self.encoder.embed_dim == 0 {
+            return Err(invalid("encoder.embed_dim must be > 0"));
+        }
+        if self.encoder.max_seq_len == 0 {
+            return Err(invalid("encoder.max_seq_len must be > 0"));
+        }
+        if self.encoder.frontend.channels.contains(&0) {
+            return Err(invalid("encoder.frontend.channels must all be > 0"));
+        }
+        if self.encoder.stacks.is_empty() {
+            return Err(invalid("encoder.stacks must not be empty"));
+        }
+        for (i, stack) in self.encoder.stacks.iter().enumerate() {
+            if stack.downsample == 0 {
+                return Err(invalid(format!("stack {i}: downsample must be > 0")));
+            }
+            if stack.dim == 0 {
+                return Err(invalid(format!("stack {i}: dim must be > 0")));
+            }
+            if stack.heads == 0 {
+                return Err(invalid(format!("stack {i}: heads must be > 0")));
+            }
+            if stack.head_dim == 0 || !stack.head_dim.is_multiple_of(2) {
+                return Err(invalid(format!(
+                    "stack {i}: head_dim ({}) must be a positive even integer",
+                    stack.head_dim
+                )));
+            }
+            if stack.ffn_multiple == 0 {
+                return Err(invalid(format!("stack {i}: ffn_multiple must be > 0")));
+            }
+            if stack.conv_kernel != 0 && stack.conv_kernel.is_multiple_of(2) {
+                return Err(invalid(format!("stack {i}: conv_kernel ({}) must be 0 or odd", stack.conv_kernel)));
+            }
+        }
+        if let Some(language) = &self.language {
+            if language.embedding_dim == 0 {
+                return Err(invalid("language.embedding_dim must be > 0"));
+            }
+            if language.num_slots <= language.languages.len() {
+                return Err(invalid(format!(
+                    "num_slots ({}) leaves no slot beside the {} languages",
+                    language.num_slots,
+                    language.languages.len()
+                )));
+            }
+            if language.fusion_hidden.is_some_and(|h| h == 0) {
+                return Err(invalid("language.fusion_hidden must be > 0"));
+            }
+            let layers = self.encoder.layers();
+            if language.film_layers.iter().any(|&layer| layer >= layers) {
+                return Err(invalid(format!(
+                    "film layers {:?} run past the encoder's {layers} layers",
+                    language.film_layers
+                )));
+            }
+            language.parse_tag(&language.default_tag)?;
+        }
+        match &self.heads {
+            HeadsConfig::Ctc { e2e, raw } => {
+                for (name, dec) in [(HeadName::E2e, e2e), (HeadName::Raw, raw)] {
+                    if dec.total_vocab() < 2 {
+                        return Err(invalid(format!("heads.{name}: total_vocab ({}) must be >= 2", dec.total_vocab())));
+                    }
+                }
+            }
+            HeadsConfig::Rnnt { e2e, raw } => {
+                for (name, t) in [(HeadName::E2e, e2e), (HeadName::Raw, raw)] {
+                    if t.pred_hidden == 0 {
+                        return Err(invalid(format!("heads.{name}: pred_hidden must be > 0")));
+                    }
+                    if t.pred_rnn_layers == 0 {
+                        return Err(invalid(format!("heads.{name}: pred_rnn_layers must be > 0")));
+                    }
+                    if t.joint_hidden == 0 {
+                        return Err(invalid(format!("heads.{name}: joint_hidden must be > 0")));
+                    }
+                    if t.num_classes == 0 {
+                        return Err(invalid(format!("heads.{name}: num_classes must be > 0")));
+                    }
+                    match &t.vocab {
+                        VocabSource::Resolved(v) if v.len() + 1 != t.num_classes => {
+                            return Err(invalid(format!(
+                                "heads.{name}: vocabulary length + 1 ({}) != num_classes ({})",
+                                v.len() + 1,
+                                t.num_classes
+                            )));
+                        }
+                        VocabSource::ModelFile(f) if f.is_empty() => {
+                            return Err(invalid(format!("heads.{name}: tokenizer model file name must not be empty")));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -401,22 +579,55 @@ fn parse_head(name: HeadName, head: &Value, decoding: &Value, embed_dim: usize) 
                 joint.enc_hidden
             )));
         }
-        let vocabulary = options.vocabulary.unwrap_or_default();
-        if !vocabulary.is_empty() && vocabulary.len() + 1 != joint.num_classes {
-            return Err(invalid(format!(
-                "decodings.{name}: vocabulary length + 1 ({}) != num_classes ({}); the blank is the class after the vocabulary",
-                vocabulary.len() + 1,
-                joint.num_classes
-            )));
+        if head.decoder.pred_hidden == 0 {
+            return Err(invalid(format!("heads.{name}: pred_hidden must be > 0")));
         }
+        if head.decoder.pred_rnn_layers == 0 {
+            return Err(invalid(format!("heads.{name}: pred_rnn_layers must be > 0")));
+        }
+        if joint.joint_hidden == 0 {
+            return Err(invalid(format!("heads.{name}: joint_hidden must be > 0")));
+        }
+        if joint.num_classes == 0 {
+            return Err(invalid(format!("heads.{name}: num_classes must be > 0")));
+        }
+        let max_symbols_per_step = match options.max_symbols_per_step {
+            Some(n) => NonZeroUsize::new(n)
+                .ok_or_else(|| invalid(format!("decodings.{name}: max_symbols_per_step must be > 0")))?,
+            None => NonZeroUsize::new(10).expect("10 > 0"),
+        };
+        let vocabulary: Vocabulary = options.vocabulary.unwrap_or_default().into();
+        let vocab = if let Some(raw_path) = options.model_path.filter(|path| !path.is_empty()) {
+            let file_name = Path::new(raw_path.trim())
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+                .ok_or_else(|| invalid(format!("decodings.{name}: invalid model_path {raw_path:?}")))?;
+            if !vocabulary.is_empty() && vocabulary.len() + 1 != joint.num_classes {
+                return Err(invalid(format!(
+                    "decodings.{name}: vocabulary length + 1 ({}) != num_classes ({}); the blank is the class after the vocabulary",
+                    vocabulary.len() + 1,
+                    joint.num_classes
+                )));
+            }
+            VocabSource::ModelFile(file_name.to_string())
+        } else {
+            if vocabulary.len() + 1 != joint.num_classes {
+                return Err(invalid(format!(
+                    "decodings.{name}: vocabulary length + 1 ({}) != num_classes ({}); the blank is the class after the vocabulary",
+                    vocabulary.len() + 1,
+                    joint.num_classes
+                )));
+            }
+            VocabSource::Resolved(vocabulary)
+        };
         return Ok(Head::Rnnt(Box::new(TransducerConfig {
             pred_hidden: head.decoder.pred_hidden,
             pred_rnn_layers: head.decoder.pred_rnn_layers,
             joint_hidden: joint.joint_hidden,
             num_classes: joint.num_classes,
-            max_symbols_per_step: options.max_symbols_per_step.unwrap_or(10),
-            vocabulary,
-            tokenizer: options.model_path.filter(|path| !path.is_empty()),
+            max_symbols_per_step,
+            vocab,
         })));
     }
     if target.contains("CTCHead") {
@@ -466,7 +677,7 @@ struct RawCfg {
 #[derive(Deserialize)]
 struct RawPreprocessor {
     features: usize,
-    sample_rate: usize,
+    sample_rate: NonZeroU32,
     n_fft: usize,
     hop_length: usize,
     win_length: usize,

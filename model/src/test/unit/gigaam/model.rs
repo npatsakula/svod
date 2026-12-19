@@ -453,16 +453,11 @@ fn every_encoder_float_loads_in_the_encoder_dtype_and_nothing_else_does(config: 
     assert_eq!(groups, expected);
 }
 
-/// An encoder dtype that is not f16, bf16 or f32 is refused before anything
-/// is read from the checkpoint: an empty one draws the same error.
+/// An encoder dtype that is not f16, bf16 or f32 is refused by `EncoderDtype::try_from`.
 #[test_case(DType::Int32; "i32")]
 #[test_case(DType::Int8; "i8")]
 fn an_encoder_dtype_that_is_not_a_float_is_refused(requested: DType) {
-    let checkpoint =
-        Checkpoint::StateDict { dict: &StateDict::new(), config: test_config(), tokenizers: Tokenizers::default() };
-    let err = GigaAm::load(checkpoint, LoadOpts::builder().encoder_dtype(requested.clone()).build())
-        .err()
-        .expect("an integer encoder dtype loaded");
+    let err = EncoderDtype::try_from(requested.clone()).expect_err("an integer encoder dtype converted");
     assert!(matches!(&err, Error::EncoderDtype { dtype } if *dtype == requested), "{err:?}");
     assert!(err.to_string().contains("expected f16, bf16, or f32"), "{err}");
 }
@@ -599,9 +594,11 @@ fn an_f16_encoder_tensor_loads() {
 #[test_case(HeadName::Raw, 5, "heads.raw: vocabulary length + 1 (6) != num_classes (5)"; "a piece past the blank")]
 fn an_rnnt_vocabulary_must_leave_the_blank_a_class(head: HeadName, pieces: usize, needle: &str) {
     let mut config = rnnt_test_config();
+    let sd = random_state_dict(&config);
     let (e2e, raw) = config.heads.rnnt_mut().expect("RNN-T heads");
-    pick_mut(head, e2e, raw).vocabulary = (0..pieces).map(|piece| piece.to_string()).collect();
-    let err = GigaAm::from_state_dict(&random_state_dict(&config), config, &Tokenizers::default())
+    pick_mut(head, e2e, raw).vocab =
+        VocabSource::Resolved((0..pieces).map(|piece| piece.to_string()).collect::<Vec<_>>().into());
+    let err = GigaAm::from_state_dict(&sd, config, &Tokenizers::default())
         .err()
         .expect("a vocabulary of {pieces} pieces loaded");
     assert!(matches!(err, Error::DecoderConfig { .. }), "{err:?}");
@@ -631,12 +628,10 @@ fn a_models_heads_answer_for_their_kind_alone() {
     assert!(ctc.heads.as_ctc().is_some() && ctc.heads.as_rnnt().is_none());
     assert!(rnnt.heads.as_rnnt().is_some() && rnnt.heads.as_ctc().is_none());
     for head in HeadName::ALL {
-        let err = ctc.heads.rnnt(head).err().expect("a CTC model has an RNN-T head");
-        assert!(
-            matches!(err, Error::DecoderConfig { .. }) && err.to_string().contains("an RNN-T head of a CTC model"),
-            "{err:?}"
-        );
-        assert!(rnnt.heads.rnnt(head).is_ok());
+        assert!(ctc.heads.ctc(head).is_some());
+        assert!(ctc.heads.rnnt(head).is_none());
+        assert!(rnnt.heads.rnnt(head).is_some());
+        assert!(rnnt.heads.ctc(head).is_none());
     }
 }
 
@@ -668,18 +663,17 @@ fn sentencepiece_model(pieces: &[(&str, u8)]) -> Vec<u8> {
     model
 }
 
-/// The SentencePiece models' pieces are read over the config's vocabularies,
-/// head by head, into the loaded model's config; an `UNKNOWN` piece spells
-/// nothing.
+/// The SentencePiece models' pieces and type metadata are read over the
+/// config's vocabularies, head by head, into the loaded model's config.
 #[test]
 fn tokenizers_read_the_vocabularies_over_the_configs() {
     let (e2e_model, raw_model) = (temp_path("e2e", "model"), temp_path("raw", "model"));
-    std::fs::write(&e2e_model, sentencepiece_model(&[("<unk>", 2), ("▁а", 1), ("▁б", 1), ("▁", 4)])).unwrap();
+    std::fs::write(&e2e_model, sentencepiece_model(&[("<0xC3>", 6), ("▁а", 1), ("▁б", 1), ("▁", 4)])).unwrap();
     std::fs::write(&raw_model, sentencepiece_model(&[("д", 1), ("е", 1), (" ", 1), ("ж", 1)])).unwrap();
     let mut config = rnnt_test_config();
     let (e2e, raw) = config.heads.rnnt_mut().expect("RNN-T heads");
-    e2e.vocabulary.clear();
-    raw.vocabulary.clear();
+    e2e.vocab = VocabSource::ModelFile("e2e.model".into());
+    raw.vocab = VocabSource::ModelFile("raw.model".into());
 
     let model = GigaAm::from_state_dict(
         &random_state_dict(&config),
@@ -688,15 +682,22 @@ fn tokenizers_read_the_vocabularies_over_the_configs() {
     )
     .expect("load");
     let (e2e, raw) = model.config.heads.rnnt().expect("RNN-T heads");
-    assert_eq!(e2e.vocabulary, ["", "▁а", "▁б", "▁"]);
-    assert_eq!(raw.vocabulary, ["д", "е", " ", "ж"]);
+    let e2e_vocab = e2e.vocabulary().expect("resolved e2e vocab");
+    let raw_vocab = raw.vocabulary().expect("resolved raw vocab");
+    assert_eq!(e2e_vocab.get(0), Some(&svod_arch::rnnt::Piece::byte("<0xC3>")));
+    assert_eq!(e2e_vocab.detokenize([0, 0]), "��");
+    assert_eq!(
+        e2e_vocab.pieces().iter().map(|piece| piece.text.as_str()).collect::<Vec<_>>(),
+        ["<0xC3>", "▁а", "▁б", "▁"]
+    );
+    assert_eq!(raw_vocab.pieces().iter().map(|piece| piece.text.as_str()).collect::<Vec<_>>(), ["д", "е", " ", "ж"]);
     // The config handed in is not the one edited.
-    assert!(config.heads.rnnt().expect("RNN-T heads").0.vocabulary.is_empty());
+    assert!(config.heads.rnnt().expect("RNN-T heads").0.vocabulary().is_none());
 
-    // A head without its model keeps the config's empty vocabulary.
+    // A head without its model fails naming the missing model file.
     for (tokenizers, needle) in [
-        (Tokenizers::new(Some(&e2e_model), None), "heads.raw: vocabulary length + 1 (1) != num_classes (5)"),
-        (Tokenizers::new(None, Some(&raw_model)), "heads.e2e: vocabulary length + 1 (1) != num_classes (5)"),
+        (Tokenizers::new(Some(&e2e_model), None), "heads.raw: SentencePiece model \"raw.model\" was not provided"),
+        (Tokenizers::new(None, Some(&raw_model)), "heads.e2e: SentencePiece model \"e2e.model\" was not provided"),
     ] {
         let err = GigaAm::from_state_dict(&random_state_dict(&config), config.clone(), &tokenizers)
             .err()
@@ -734,6 +735,71 @@ fn tokenizers_read_the_vocabularies_over_the_configs() {
     for file in [e2e_model, raw_model, short] {
         std::fs::remove_file(file).unwrap();
     }
+}
+
+#[test]
+fn checkpoint_dir_fails_naming_missing_sentencepiece_model() {
+    let dir = temp_path("dir_missing_sp", "d");
+    std::fs::create_dir_all(&dir).unwrap();
+    let config_json = serde_json::json!({
+        "cfg": {
+            "preprocessor": { "features": 64, "sample_rate": 16000, "n_fft": 320, "hop_length": 160, "win_length": 320, "center": false },
+            "encoder": {
+                "_target_": "gigaam.encoder.ZapformerEncoder",
+                "in_channels": 64,
+                "embed_dim": 32,
+                "frontend_channels": [4, 8, 16],
+                "causal_frontend": true,
+                "encoder_dim": [32],
+                "num_encoder_layers": [1],
+                "num_heads": [2],
+                "query_head_dim": [16],
+                "value_head_dim": [16],
+                "feedforward_multiple": [4],
+                "conv_params": [5],
+                "downsampling_factor": [1],
+                "activation": "silu",
+                "max_seq_len": 64
+            },
+            "heads": {
+                "e2e": { "_target_": "gigaam.decoder.RNNTHead", "decoder": { "pred_hidden": 8, "pred_rnn_layers": 1 }, "joint": { "enc_hidden": 32, "joint_hidden": 8, "num_classes": 5 } },
+                "raw": { "_target_": "gigaam.decoder.RNNTHead", "decoder": { "pred_hidden": 8, "pred_rnn_layers": 1 }, "joint": { "enc_hidden": 32, "joint_hidden": 8, "num_classes": 5 } }
+            },
+            "decodings": {
+                "e2e": { "_target_": "gigaam.decoding.RNNTGreedyDecoding", "model_path": "sub/e2e.model" },
+                "raw": { "_target_": "gigaam.decoding.RNNTGreedyDecoding", "model_path": "raw.model" }
+            }
+        }
+    });
+    std::fs::write(dir.join("config.json"), config_json.to_string()).unwrap();
+    let cfg = GigaAmConfig::from_json(&dir.join("config.json")).unwrap();
+    let sd = random_state_dict(&cfg);
+    let data: Vec<(String, Vec<usize>, Vec<u8>)> = sd
+        .iter()
+        .map(|(k, t)| {
+            let dims = t.dims().unwrap();
+            let vals = t.cast(DType::Float32).to_vec::<f32>().unwrap();
+            let raw: Vec<u8> = bytemuck::cast_slice(&vals).to_vec();
+            (k.clone(), dims, raw)
+        })
+        .collect();
+    let views: std::collections::HashMap<String, safetensors::tensor::TensorView<'_>> = data
+        .iter()
+        .map(|(k, dims, raw)| {
+            (k.clone(), safetensors::tensor::TensorView::new(safetensors::Dtype::F32, dims.clone(), raw).unwrap())
+        })
+        .collect();
+    let bytes = safetensors::serialize(&views, None).unwrap();
+    std::fs::write(dir.join(LoadOpts::WEIGHTS), bytes).unwrap();
+
+    let err =
+        GigaAm::load(Checkpoint::Dir(&dir), LoadOpts::default()).err().expect("missing SentencePiece model must fail");
+    let expected_path = dir.join("e2e.model");
+    assert!(
+        matches!(err, Error::DecoderConfig { .. }) && err.to_string().contains(&expected_path.display().to_string()),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `Tokenizers::default` is no model for either head; `get` hands a head its own.

@@ -24,16 +24,15 @@
 //! Env knobs (all optional):
 //!   SVOD_VAD_THRESHOLD=f       FireRedVAD speech threshold (default 0.4).
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use clap::{Parser, ValueEnum};
 
 use svod_arch::pipelines::audio::{Asr, RunOptions, Transcribed};
-use svod_dtype::DType;
-use svod_model::audio::EncoderBounds;
 use svod_model::firered_vad::FireRedVadSplitter;
-use svod_model::gigaam::{Checkpoint, GigaAm, GigaAmTranscriber, LoadOpts, TranscribeOpts};
+use svod_model::gigaam::{Checkpoint, EncoderDtype, GigaAm, GigaAmTranscriber, LoadOpts, TranscribeOpts};
 
 #[derive(Parser, Debug)]
 #[command(about = "GigaAM-v4 transcription demo (CTC + RN-T, e2e and raw heads)", long_about = None)]
@@ -79,12 +78,12 @@ struct Args {
     origin_depth: Option<usize>,
 
     /// SDPA scores buffer budget (MiB).
-    #[arg(long, default_value_t = 256)]
-    max_scores_mib: usize,
+    #[arg(long)]
+    max_scores_mib: Option<NonZeroUsize>,
 
     /// The dtype the encoder computes in (default: FP16; the heads always run in FP32).
     #[arg(long, value_enum)]
-    encoder_dtype: Option<EncoderDtype>,
+    encoder_dtype: Option<CliEncoderDtype>,
 
     /// Override the safetensors file name.
     #[arg(long, default_value = "model.safetensors")]
@@ -92,18 +91,18 @@ struct Args {
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
-enum EncoderDtype {
+enum CliEncoderDtype {
     F32,
     F16,
     Bf16,
 }
 
-impl EncoderDtype {
-    fn compute_dtype(self) -> DType {
-        match self {
-            EncoderDtype::F32 => DType::Float32,
-            EncoderDtype::F16 => DType::Float16,
-            EncoderDtype::Bf16 => DType::BFloat16,
+impl From<CliEncoderDtype> for EncoderDtype {
+    fn from(value: CliEncoderDtype) -> Self {
+        match value {
+            CliEncoderDtype::F32 => EncoderDtype::F32,
+            CliEncoderDtype::F16 => EncoderDtype::F16,
+            CliEncoderDtype::Bf16 => EncoderDtype::Bf16,
         }
     }
 }
@@ -113,8 +112,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let t_total = Instant::now();
     let args = Args::parse();
-    let encoder_dtype = args.encoder_dtype.map_or(DType::Float16, EncoderDtype::compute_dtype);
-    let opts = TranscribeOpts::builder().beam_decode(args.beam_decode).max_scores_mib(args.max_scores_mib).build();
+    let encoder_dtype = args.encoder_dtype.map_or(EncoderDtype::F16, EncoderDtype::from);
+    let mut opts = TranscribeOpts::from_env();
+    if args.beam_decode {
+        opts = opts.with_beam_decode(true);
+    }
+    if let Some(max_scores_mib) = args.max_scores_mib {
+        opts.max_scores_mib = max_scores_mib;
+    }
 
     println!("Loading audio: {}", args.wav.display());
     let (waveform, sample_rate) = load_wav(&args.wav)?;
@@ -137,7 +142,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(tag) => model.with_language(tag)?,
         None => model,
     };
-    if sample_rate as usize != model.config.sample_rate {
+    if sample_rate != model.config.sample_rate.get() {
         return Err(format!("WAV is {sample_rate} Hz; model expects {} Hz", model.config.sample_rate).into());
     }
     let heads = match model.heads.as_ctc() {
@@ -147,15 +152,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let language = model.language.as_ref().map_or("single-language", |language| language.tag.as_str());
     println!("Heads: {heads} (e2e, raw); language: {language}");
 
-    // Encoder bounds (capacity / frame stride) drive both the splitter's chunk
-    // sizing and the transcriber's eager JIT prepare.
-    let bounds = EncoderBounds {
-        sample_rate: model.config.sample_rate as u32,
-        hop_length: model.config.hop_length,
-        subsampling_factor: model.config.subsampling_factor,
-        max_mel_frames: model.config.max_mel_frames,
-        recommended_target_secs: model.recommended_chunk_secs(),
-    };
+    let bounds = model.encoder_bounds();
     // `assemble` sizes the (eagerly JIT-prepared) transcriber from the
     // splitter's chunk ceiling — no hand-threaded buffer size.
     let splitter = FireRedVadSplitter::from_hub(&bounds)?;
@@ -170,20 +167,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dt_transcribe = t_transcribe.elapsed();
 
     if args.timestamps {
-        for chunk in &result.chunks {
-            let off = chunk.start_sec;
+        for chunk in result.chunks() {
+            let off = chunk.start_sec();
             for w in chunk.words() {
                 println!("  [{:>6.2} - {:6.2}] {}", w.start + off, w.end + off, w.text);
             }
         }
     } else {
-        for chunk in &result.chunks {
+        for chunk in result.chunks() {
             if !chunk.text().is_empty() {
-                println!("  [{:>6.1}s] {}", chunk.start_sec, chunk.text());
+                println!("  [{:>6.1}s] {}", chunk.start_sec(), chunk.text());
             }
         }
     }
-    if let Some(profile) = &result.profile {
+    if let Some(profile) = result.profile() {
         // `--origin-depth` wins; otherwise the depth the profile was produced at,
         // falling back to `SVOD_ORIGIN_DEPTH` for profiles assembled stage by
         // stage rather than through `ExecutionPlan::profile`.
@@ -202,12 +199,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("\n--- Transcript (e2e) ---\n{}", result.text());
     for alternative in result.alternatives() {
-        println!("\n--- {} ---\n{}", alternative.name, alternative.transcript.text);
+        println!("\n--- {} ---\n{}", alternative.name(), alternative.transcript().text());
     }
     if args.timestamps {
         for alternative in result.alternatives() {
-            println!("\n--- {} words ---", alternative.name);
-            for w in &alternative.transcript.words {
+            println!("\n--- {} words ---", alternative.name());
+            for w in alternative.transcript().words() {
                 println!("  [{:>6.2} - {:6.2}] {}", w.start, w.end, w.text);
             }
         }
@@ -224,11 +221,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn load_wav(path: &PathBuf) -> Result<(Vec<f32>, u32), Box<dyn std::error::Error>> {
     let mut reader = hound::WavReader::open(path)?;
     let spec = reader.spec();
-    let samples: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Float => reader.samples::<f32>().collect::<Result<_, _>>()?,
-        hound::SampleFormat::Int => {
-            reader.samples::<i16>().map(|s| s.map(|v| v as f32 / 32768.0)).collect::<Result<_, _>>()?
+    if spec.channels != 1 {
+        return Err(format!("expected mono (1-channel) WAV, got {} channels", spec.channels).into());
+    }
+    let samples: Vec<f32> = match (spec.sample_format, spec.bits_per_sample) {
+        (hound::SampleFormat::Float, 32) => reader.samples::<f32>().collect::<Result<_, _>>()?,
+        (hound::SampleFormat::Int, bits @ (8 | 16 | 24 | 32)) => {
+            let scale = (1u64 << (bits - 1)) as f32;
+            reader.samples::<i32>().map(|s| s.map(|v| v as f32 / scale)).collect::<Result<_, _>>()?
         }
+        (fmt, bits) => return Err(format!("unsupported WAV format: {fmt:?} {bits}-bit").into()),
     };
     Ok((samples, spec.sample_rate))
 }

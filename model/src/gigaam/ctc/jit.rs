@@ -24,3 +24,21 @@ jit_wrapper! {
         }
     }
 }
+
+jit_wrapper! {
+    GigaAmLangCtcJit(GigaAm) {
+        mel: Tensor,
+        lengths: Tensor,
+        language: Tensor,
+
+        outputs { e2e, raw },
+
+        build(mel, lengths, language) {
+            let out: Result<_> = (|| {
+                let frames = model.encode_with_embedding(mel, lengths, Some(language))?.try_transpose(1, 2)?;
+                model.heads.forward_ctc(&frames)
+            })();
+            out
+        }
+    }
+}

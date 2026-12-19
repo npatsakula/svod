@@ -53,13 +53,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // GigaAM-like encoder bounds (10 ms hop, 4x subsampling, ~30 s capacity) —
     // the same shape Transcriber would hand the splitter.
-    let bounds = EncoderBounds {
-        sample_rate,
-        hop_length: 160,
-        subsampling_factor: 4,
-        max_mel_frames: 3000,
-        recommended_target_secs: None,
-    };
+    let bounds = EncoderBounds::new(
+        std::num::NonZeroU32::new(sample_rate).expect("sample rate must be non-zero"),
+        std::num::NonZeroUsize::new(160).unwrap(),
+        std::num::NonZeroUsize::new(4).unwrap(),
+        std::num::NonZeroUsize::new(3000).unwrap(),
+    );
 
     if !args.skip_silero {
         println!("\n=== Silero VAD ===");

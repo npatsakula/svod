@@ -112,7 +112,10 @@ pub(super) fn head(model: &GigaAm, name: HeadName) -> RnntHead {
 
 pub(super) fn decoder(model: &GigaAm, name: HeadName) -> RnntDecoder {
     let transducer = model.config.heads.transducer(name).expect("an RNN-T head's transducer");
-    RnntDecoder::new(transducer.vocabulary.clone(), RnntOpts { max_symbols_per_step: transducer.max_symbols_per_step })
+    RnntDecoder::new(
+        transducer.vocabulary().expect("resolved vocab").clone(),
+        RnntOpts { max_symbols_per_step: transducer.max_symbols_per_step },
+    )
 }
 
 /// Two lanes through the encoder JIT, as the transcriber hands them to a
@@ -147,7 +150,7 @@ fn decoding_fixture(sparse: bool) -> (GigaAm, Staged) {
 
 /// One head's block backend over the staged lanes, bound as the transcriber
 /// binds them: the encoder plan's output, projected on the device.
-fn backend<const W: usize>(staged: &Staged, head: RnntHead, max_symbols: usize) -> RnntBlockBackend<W> {
+fn backend<const W: usize>(staged: &Staged, head: RnntHead, max_symbols: NonZeroUsize) -> RnntBlockBackend<W> {
     let mut backend = RnntBlockBackend::from_head(head, max_symbols, 2, 2, staged.valid[0]).expect("the block backend");
     backend.bind_frames(0, staged.jit.frames().expect("the encoder's frames")).expect("bind the frames");
     backend.set_valid(&staged.valid).expect("the lanes' frame counts");
@@ -156,7 +159,12 @@ fn backend<const W: usize>(staged: &Staged, head: RnntHead, max_symbols: usize) 
 
 type LaneDecodes = Vec<LaneDecode>;
 
-fn decode_with<const W: usize>(dec: &RnntDecoder, staged: &Staged, head: &RnntHead, max_symbols: usize) -> LaneDecodes {
+fn decode_with<const W: usize>(
+    dec: &RnntDecoder,
+    staged: &Staged,
+    head: &RnntHead,
+    max_symbols: NonZeroUsize,
+) -> LaneDecodes {
     dec.decode_batch_blocks(&staged.valid, &mut backend::<W>(staged, head.clone(), max_symbols))
         .expect("the block decode")
 }
@@ -172,11 +180,12 @@ fn the_block_plan_reduces_over_padded_classes_only() {
     let mut config = rnnt_test_config();
     let HeadsConfig::Rnnt { e2e, .. } = &mut config.heads else { panic!("an RNN-T config") };
     e2e.num_classes = CLASSES;
-    e2e.vocabulary = (0..CLASSES - 1).map(|piece| piece.to_string()).collect();
-    e2e.max_symbols_per_step = 3;
+    e2e.vocab = VocabSource::Resolved((0..CLASSES - 1).map(|piece| piece.to_string()).collect::<Vec<_>>().into());
+    e2e.max_symbols_per_step = NonZeroUsize::new(3).unwrap();
     let model = decoding_model(&config, 0.0);
     let staged = staged(&model, [SIGNALS[0], SIGNALS[1]]);
-    let mut backend: RnntBlockBackend = backend::<DECODE_WINDOW>(&staged, head(&model, HeadName::E2e), 3);
+    let mut backend: RnntBlockBackend =
+        backend::<DECODE_WINDOW>(&staged, head(&model, HeadName::E2e), NonZeroUsize::new(3).unwrap());
 
     let names = backend.kernel_names().expect("kernel names");
     let with_dim = |d: usize| names.iter().filter(|n| n.split('_').any(|dim| dim == d.to_string())).collect::<Vec<_>>();
@@ -382,7 +391,7 @@ fn the_block_decode_is_window_invariant_and_matches_the_eager_loop(sparse: bool)
     /// Measured: 1.9e-3 dense, 2.0e-4 sparse — the float noise is 1e-6.
     const MARGIN: f32 = 1e-4;
     let (model, staged) = decoding_fixture(sparse);
-    let cap = 3;
+    let cap = NonZeroUsize::new(3).unwrap();
     for name in HeadName::ALL {
         let (dec, head) = (decoder(&model, name), head(&model, name));
         let mut eager = EagerLabels::new(head.clone(), staged.rows.clone());
@@ -394,7 +403,10 @@ fn the_block_decode_is_window_invariant_and_matches_the_eager_loop(sparse: bool)
             reference.iter().zip(staged.valid).map(|(lane, frames)| Profile::of(classes, &lane.1, frames)).collect();
         let counts: Vec<usize> =
             (0..classes).map(|class| profiles.iter().map(|profile| profile.counts[class]).sum()).collect();
-        assert!(profiles.iter().all(|profile| profile.capped_frames(cap) > 0), "{name}: a lane without a capped frame");
+        assert!(
+            profiles.iter().all(|profile| profile.capped_frames(cap.get()) > 0),
+            "{name}: a lane without a capped frame"
+        );
         if sparse {
             assert!(
                 profiles.iter().all(|profile| longest_run(&profile.per_frame, 0) >= 4),
@@ -434,6 +446,7 @@ fn the_block_decode_is_window_invariant_and_matches_the_eager_loop(sparse: bool)
 #[test_case(2, 8; "two a frame, W=8")]
 #[ignore = "heavy: an encoder JIT and a block JIT per case, 3-5 s in release per case"]
 fn max_symbols_per_step_caps_a_frame(max_symbols: usize, w: usize) {
+    let max_symbols_nz = NonZeroUsize::new(max_symbols).unwrap();
     let (model, staged) = decoding_fixture(false);
     let mut head = RnntHead::empty(model.config.d_model, RNNT_HIDDEN, 1, RNNT_HIDDEN, RNNT_CLASSES);
     // Class 0 wins every argmax, the blank's included: the frames do not matter.
@@ -442,14 +455,14 @@ fn max_symbols_per_step_caps_a_frame(max_symbols: usize, w: usize) {
     );
     head.predictor.prepare_for_inference().expect("the blank row");
     let dec = RnntDecoder::new(
-        (0..RNNT_CLASSES - 1).map(|piece| piece.to_string()).collect(),
-        RnntOpts { max_symbols_per_step: max_symbols },
+        (0..RNNT_CLASSES - 1).map(|piece| piece.to_string()).collect::<Vec<_>>(),
+        RnntOpts { max_symbols_per_step: max_symbols_nz },
     );
 
     let decoded = match w {
-        1 => decode_with::<1>(&dec, &staged, &head, max_symbols),
-        DECODE_WINDOW => decode_with::<DECODE_WINDOW>(&dec, &staged, &head, max_symbols),
-        _ => decode_with::<8>(&dec, &staged, &head, max_symbols),
+        1 => decode_with::<1>(&dec, &staged, &head, max_symbols_nz),
+        DECODE_WINDOW => decode_with::<DECODE_WINDOW>(&dec, &staged, &head, max_symbols_nz),
+        _ => decode_with::<8>(&dec, &staged, &head, max_symbols_nz),
     };
     let mut eager = EagerLabels::new(head, staged.rows.clone());
     assert_eq!(decoded, dec.decode_batch_labels(&staged.valid, &mut eager).expect("the eager label loop"));
@@ -474,7 +487,7 @@ fn the_block_state_recycles_across_blocks_and_resets() {
     let model = rnnt_decoding_model(false);
     let staged = staged(&model, [4 * frames, 4 * shorter]);
     assert_eq!(staged.valid, [frames, shorter]);
-    let mut backend = backend::<DECODE_WINDOW>(&staged, head(&model, HeadName::E2e), 3);
+    let mut backend = backend::<DECODE_WINDOW>(&staged, head(&model, HeadName::E2e), NonZeroUsize::new(3).unwrap());
 
     let wave = |backend: &mut RnntBlockBackend| -> Vec<(Vec<i32>, Vec<i32>, Vec<i32>)> {
         backend.reset().expect("reset");
@@ -505,7 +518,7 @@ fn a_lane_without_frames_decodes_to_nothing() {
     let reference = dec.decode_batch_labels(&staged.valid, &mut eager).expect("the eager label loop");
     assert!(!reference[0].1.is_empty() && !reference[1].1.is_empty(), "the fixture decodes nothing");
 
-    let mut backend = backend::<DECODE_WINDOW>(&staged, head(&model, HeadName::Raw), 3);
+    let mut backend = backend::<DECODE_WINDOW>(&staged, head(&model, HeadName::Raw), NonZeroUsize::new(3).unwrap());
     backend.set_valid(&[staged.valid[0], 0]).expect("the lanes' frame counts");
     let decoded = dec.decode_batch_blocks(&[staged.valid[0], 0], &mut backend).expect("the block decode");
     assert_eq!(decoded[1], (String::new(), Vec::new()), "a lane without frames decoded something");
@@ -529,10 +542,14 @@ fn bind_rows_stages_every_lane() {
     for name in HeadName::ALL {
         let (dec, head) = (decoder(&model, name), head(&model, name));
         let from_device = dec
-            .decode_batch_blocks(&staged.valid, &mut backend::<DECODE_WINDOW>(&staged, head.clone(), 3))
+            .decode_batch_blocks(
+                &staged.valid,
+                &mut backend::<DECODE_WINDOW>(&staged, head.clone(), NonZeroUsize::new(3).unwrap()),
+            )
             .expect("the block decode");
         let mut from_host: RnntBlockBackend =
-            RnntBlockBackend::from_head(head, 3, 2, 2, staged.valid[0]).expect("the block backend");
+            RnntBlockBackend::from_head(head, NonZeroUsize::new(3).unwrap(), 2, 2, staged.valid[0])
+                .expect("the block backend");
         from_host.bind_rows(&staged.rows).expect("stage the rows");
         from_host.set_valid(&staged.valid).expect("the lanes' frame counts");
         let from_host = dec.decode_batch_blocks(&staged.valid, &mut from_host).expect("the block decode");

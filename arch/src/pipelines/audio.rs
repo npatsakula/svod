@@ -34,6 +34,7 @@
 
 use std::fmt::Debug;
 use std::marker::PhantomData;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::Range;
 use std::time::Instant;
 
@@ -43,10 +44,35 @@ use svod_ir::origin::OriginScope;
 pub use svod_runtime::RunProfile;
 use svod_runtime::StageProfile;
 
-pub use crate::rnnt::{Segment, Word};
-use crate::vad::{AudioChunk, ChunkerOpts, chunks_from_probs, strict_chunk_sample_bound};
+pub use crate::vad::ChunkerConfig;
+use crate::vad::{AudioChunk, ChunkerOpts};
 
 // ─── Results ────────────────────────────────────────────────────────────────
+
+/// An exact transcript fragment and its `[start, end)` time span in seconds.
+///
+/// `text` retains tokenizer-provided boundary whitespace and punctuation.
+/// Concatenate fragments directly, then trim only the complete transcript or
+/// chunk boundary. Whitespace-only fragments are not emitted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Word {
+    pub text: String,
+    pub start: f32,
+    pub end: f32,
+}
+
+/// A phrase-level segment of a transcript with `[start, end)` time in seconds.
+/// Produced by timestamp-token splitting (e.g. Whisper's `<|t0|> text <|t1|>`
+/// pairs). The containing transcript defines the time origin through its
+/// [`TimeBase`]: decode-window-relative on a `Transcript<Window>`,
+/// core-relative on a `Transcript<Core>` (a `ChunkResult`), from the audio's
+/// start on a `Transcript<Audio>` (a `Transcription`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Segment {
+    pub text: String,
+    pub start: f32,
+    pub end: f32,
+}
 
 /// Where a transcript's seconds are counted from.
 ///
@@ -84,18 +110,30 @@ impl TimeBase for Audio {}
 /// One head's transcript of one span of audio. Times are seconds on the base
 /// `T` ([`TimeBase`]); `words` and `segments` are empty for a model that
 /// produced none.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Transcript<T: TimeBase = Window> {
-    pub text: String,
+    text: String,
     /// Word timings on base `T`.
-    pub words: Vec<Word>,
+    words: Vec<Word>,
     /// Phrase-level segments from timestamp-token splitting (Whisper), on base
     /// `T`. Empty for models that don't produce them.
-    pub segments: Vec<Segment>,
+    segments: Vec<Segment>,
     /// The base, as the type. Private, so no struct literal can claim a base:
     /// [`Core`] is reached through [`Transcript::to_core`] and [`Audio`]
     /// through [`Transcript::onto`].
     base: PhantomData<T>,
+}
+
+impl Default for Transcript<Window> {
+    fn default() -> Self {
+        Self::new("", Vec::new(), Vec::new())
+    }
+}
+
+impl Transcript<Audio> {
+    fn empty() -> Self {
+        Self { text: String::new(), words: Vec::new(), segments: Vec::new(), base: PhantomData }
+    }
 }
 
 impl Transcript<Window> {
@@ -109,13 +147,21 @@ impl Transcript<Window> {
     /// window and spans `core_duration_sec`: the words and segments whose
     /// midpoint lies in it are kept and re-based to the core start, clamped to
     /// its bounds — so a word decoded in the pad or pre-roll context (or
-    /// duplicated in two adjacent windows) survives in at most one chunk. The
-    /// text is what the cropped words spell, or the whole text trimmed when no
-    /// word survived (a model that only gives whole-window text).
+    /// duplicated in two adjacent windows) survives in at most one chunk. Text
+    /// comes from surviving timed fragments; the whole-window text is used only
+    /// when the model supplied no word or segment timings at all.
     pub fn to_core(self, core_offset_sec: f32, core_duration_sec: f32) -> Transcript<Core> {
+        let had_words = !self.words.is_empty();
+        let had_segments = !self.segments.is_empty();
         let words = crop_words_to_core(self.words, core_offset_sec, core_duration_sec);
         let segments = crop_segments_to_core(self.segments, core_offset_sec, core_duration_sec);
-        let text = if words.is_empty() { self.text.trim().to_string() } else { words_to_text(&words) };
+        let text = if had_words {
+            words_to_text(&words)
+        } else if had_segments {
+            segments_to_text(&segments)
+        } else {
+            self.text.trim().to_string()
+        };
         Transcript { text, words, segments, base: PhantomData }
     }
 }
@@ -136,6 +182,31 @@ impl Transcript<Core> {
 }
 
 impl<T: TimeBase> Transcript<T> {
+    #[cfg(test)]
+    pub(crate) fn from_parts(text: String, words: Vec<Word>, segments: Vec<Segment>) -> Self {
+        Self { text, words, segments, base: PhantomData }
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn words(&self) -> &[Word] {
+        &self.words
+    }
+
+    pub fn segments(&self) -> &[Segment] {
+        &self.segments
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.words.is_empty() && self.segments.is_empty()
+    }
+
+    pub fn into_parts(self) -> (String, Vec<Word>, Vec<Segment>) {
+        (self.text, self.words, self.segments)
+    }
+
     /// This transcript, then `later`: texts joined by one space with the
     /// empties dropped; words and segments concatenated.
     pub fn joined(mut self, later: Self) -> Self {
@@ -198,45 +269,132 @@ fn crop_segments_to_core(segments: Vec<Segment>, core_offset_sec: f32, core_dura
 /// Whitespace-only fragments are ignored; meaningful internal whitespace stays
 /// exactly where the producing tokenizer placed it.
 pub fn words_to_text(words: &[Word]) -> String {
+    fragments_to_text(words.iter().map(|word| word.text.as_str()))
+}
+
+fn fragments_to_text<'a>(fragments: impl IntoIterator<Item = &'a str>) -> String {
     let mut text = String::new();
-    for word in words {
-        if !word.text.trim().is_empty() {
-            text.push_str(&word.text);
+    for fragment in fragments {
+        if !fragment.trim().is_empty() {
+            text.push_str(fragment);
         }
     }
     text.trim().to_string()
 }
 
+fn segments_to_text(segments: &[Segment]) -> String {
+    segments.iter().map(|segment| segment.text.trim()).filter(|text| !text.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
 /// A transcript under a head's name, beside the primary one: a dual-head
 /// model's further head decoding the same audio (GigaAM's `raw` next to its
 /// `e2e`). Cropped and stitched exactly like the primary.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Alternative<T: TimeBase> {
-    pub name: String,
-    pub transcript: Transcript<T>,
+    name: String,
+    transcript: Transcript<T>,
+}
+
+impl Alternative<Window> {
+    pub fn new(name: impl Into<String>, transcript: Transcript<Window>) -> Self {
+        Self { name: name.into(), transcript }
+    }
+}
+
+impl<T: TimeBase> Alternative<T> {
+    #[cfg(test)]
+    pub(crate) fn from_parts(name: String, transcript: Transcript<T>) -> Self {
+        Self { name, transcript }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn transcript(&self) -> &Transcript<T> {
+        &self.transcript
+    }
+
+    pub fn into_parts(self) -> (String, Transcript<T>) {
+        (self.name, self.transcript)
+    }
 }
 
 /// The primary transcript and the alternatives beside it, on one time base.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Transcripts<T: TimeBase> {
-    pub primary: Transcript<T>,
+    primary: Transcript<T>,
     /// Empty for a single-head model.
-    pub alternatives: Vec<Alternative<T>>,
+    alternatives: Vec<Alternative<T>>,
+}
+
+impl Default for Transcripts<Window> {
+    fn default() -> Self {
+        Self::primary_only(Transcript::default())
+    }
+}
+
+impl Transcripts<Audio> {
+    fn empty() -> Self {
+        Self::primary_only(Transcript::empty())
+    }
 }
 
 impl<T: TimeBase> Transcripts<T> {
+    #[cfg(test)]
+    pub(crate) fn from_parts(primary: Transcript<T>, alternatives: Vec<Alternative<T>>) -> Self {
+        let mut out = Self::primary_only(primary);
+        for alt in alternatives {
+            match out.alternatives.iter_mut().find(|a| a.name == alt.name) {
+                Some(existing) => existing.transcript = alt.transcript,
+                None => out.alternatives.push(alt),
+            }
+        }
+        out
+    }
+
     /// `primary`, and nothing beside it.
     pub fn primary_only(primary: Transcript<T>) -> Self {
         Self { primary, alternatives: Vec::new() }
     }
 
+    pub fn primary(&self) -> &Transcript<T> {
+        &self.primary
+    }
+
+    pub fn alternatives(&self) -> &[Alternative<T>] {
+        &self.alternatives
+    }
+
     /// The alternative named `name`.
-    pub fn alternative(&self, name: &str) -> Option<&Transcript<T>> {
+    pub fn alternative(&self, name: impl AsRef<str>) -> Option<&Transcript<T>> {
+        let name = name.as_ref();
         self.alternatives.iter().find(|a| a.name == name).map(|a| &a.transcript)
+    }
+
+    pub fn into_parts(self) -> (Transcript<T>, Vec<Alternative<T>>) {
+        (self.primary, self.alternatives)
     }
 }
 
 impl Transcripts<Window> {
+    pub fn new(primary: Transcript<Window>, alternatives: impl IntoIterator<Item = Alternative<Window>>) -> Self {
+        let mut out = Self::primary_only(primary);
+        for alt in alternatives {
+            out = out.with_alternative(alt.name, alt.transcript);
+        }
+        out
+    }
+
+    pub fn with_alternative(mut self, name: impl Into<String>, transcript: Transcript<Window>) -> Self {
+        let name = name.into();
+        match self.alternatives.iter_mut().find(|a| a.name == name) {
+            Some(existing) => existing.transcript = transcript,
+            None => self.alternatives.push(Alternative { name, transcript }),
+        }
+        self
+    }
+
     /// Every track cropped to the core ([`Transcript::to_core`]): one code path
     /// for the primary and each alternative.
     pub fn to_core(self, core_offset_sec: f32, core_duration_sec: f32) -> Transcripts<Core> {
@@ -260,11 +418,14 @@ impl Transcripts<Audio> {
     /// [`Transcript::joined`]). An alternative sits where a chunk first named
     /// it; a chunk lacking the name adds nothing to it.
     fn stitch(&mut self, later: &Transcripts<Core>, at_sec: f32) {
-        self.primary = std::mem::take(&mut self.primary).joined(later.primary.clone().onto(at_sec));
+        self.primary =
+            std::mem::replace(&mut self.primary, Transcript::empty()).joined(later.primary.clone().onto(at_sec));
         for alternative in &later.alternatives {
             let transcript = alternative.transcript.clone().onto(at_sec);
             match self.alternatives.iter_mut().find(|a| a.name == alternative.name) {
-                Some(seen) => seen.transcript = std::mem::take(&mut seen.transcript).joined(transcript),
+                Some(seen) => {
+                    seen.transcript = std::mem::replace(&mut seen.transcript, Transcript::empty()).joined(transcript)
+                }
                 None => self.alternatives.push(Alternative { name: alternative.name.clone(), transcript }),
             }
         }
@@ -273,7 +434,7 @@ impl Transcripts<Audio> {
 
 /// One decode window's output: its transcripts — seconds from the window's
 /// start — and what the decode says of itself.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Decode {
     pub transcripts: Transcripts<Window>,
     /// Detected/source language code (e.g. `"ru"`) when the transcriber resolves
@@ -286,27 +447,76 @@ pub struct Decode {
     pub consumed_sec: Option<f32>,
 }
 
+impl Decode {
+    pub fn new(transcripts: Transcripts<Window>) -> Self {
+        Self { transcripts, language: None, consumed_sec: None }
+    }
+}
+
 /// One speech region's share of the decode: its transcripts cropped to the
 /// chunk's core, times in seconds from the core's start. `start_sec`/`end_sec`
 /// reference the original audio — add `start_sec` to get there.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ChunkResult {
-    pub start_sec: f32,
-    pub end_sec: f32,
-    pub transcripts: Transcripts<Core>,
+    start_sec: f32,
+    end_sec: f32,
+    transcripts: Transcripts<Core>,
+    language: Option<String>,
+}
+
+impl ChunkResult {
+    #[cfg(test)]
+    pub(crate) fn from_parts(
+        start_sec: f32,
+        end_sec: f32,
+        transcripts: Transcripts<Core>,
+        language: Option<String>,
+    ) -> Self {
+        Self { start_sec, end_sec, transcripts, language }
+    }
+
+    pub fn start_sec(&self) -> f32 {
+        self.start_sec
+    }
+
+    pub fn end_sec(&self) -> f32 {
+        self.end_sec
+    }
+
+    pub fn duration_sec(&self) -> f32 {
+        self.end_sec - self.start_sec
+    }
+
+    pub fn transcripts(&self) -> &Transcripts<Core> {
+        &self.transcripts
+    }
+
+    pub fn language(&self) -> Option<&str> {
+        self.language.as_deref()
+    }
+
+    pub fn into_parts(self) -> (f32, f32, Transcripts<Core>, Option<String>) {
+        (self.start_sec, self.end_sec, self.transcripts, self.language)
+    }
 }
 
 /// Aggregated pipeline output: the whole utterance's transcripts on the
 /// audio's timeline, the per-chunk results, and the optional per-stage
 /// [`RunProfile`] the transcriber collected. Profile stages are free-form and
 /// extensible, so any model or caller can add custom ones.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Transcription {
     /// Times are seconds from the audio's start: each chunk's share placed at
     /// its `start_sec`, for the primary and every alternative alike.
-    pub transcripts: Transcripts<Audio>,
-    pub chunks: Vec<ChunkResult>,
-    pub profile: Option<RunProfile>,
+    transcripts: Transcripts<Audio>,
+    chunks: Vec<ChunkResult>,
+    profile: Option<RunProfile>,
+}
+
+impl Default for Transcription {
+    fn default() -> Self {
+        Self { transcripts: Transcripts::empty(), chunks: Vec::new(), profile: None }
+    }
 }
 
 impl Transcription {
@@ -315,11 +525,33 @@ impl Transcription {
     /// segments each chunk's share placed at its `start_sec`. Alternatives sit
     /// in the order the chunks first named them.
     pub fn from_chunks(chunks: Vec<ChunkResult>, profile: Option<RunProfile>) -> Self {
-        let mut transcripts = Transcripts::default();
+        let mut transcripts = Transcripts::empty();
         for chunk in &chunks {
             transcripts.stitch(&chunk.transcripts, chunk.start_sec);
         }
         Self { transcripts, chunks, profile }
+    }
+
+    pub fn transcripts(&self) -> &Transcripts<Audio> {
+        &self.transcripts
+    }
+
+    pub fn chunks(&self) -> &[ChunkResult] {
+        &self.chunks
+    }
+
+    pub fn profile(&self) -> Option<&RunProfile> {
+        self.profile.as_ref()
+    }
+
+    pub fn into_parts(self) -> (Transcripts<Audio>, Vec<ChunkResult>, Option<RunProfile>) {
+        (self.transcripts, self.chunks, self.profile)
+    }
+
+    /// The language reported by each chunk, in chunk order. Unknown and mixed
+    /// languages remain distinct; no aggregate language is guessed.
+    pub fn languages(&self) -> impl Iterator<Item = Option<&str>> {
+        self.chunks.iter().map(|chunk| chunk.language.as_deref())
     }
 }
 
@@ -329,19 +561,25 @@ impl Transcription {
 pub trait Transcribed<T: TimeBase> {
     fn transcripts(&self) -> &Transcripts<T>;
     fn text(&self) -> &str {
-        &self.transcripts().primary.text
+        self.transcripts().primary().text()
     }
     fn words(&self) -> &[Word] {
-        &self.transcripts().primary.words
+        self.transcripts().primary().words()
     }
     fn segments(&self) -> &[Segment] {
-        &self.transcripts().primary.segments
+        self.transcripts().primary().segments()
     }
-    fn alternative(&self, name: &str) -> Option<&Transcript<T>> {
+    fn alternative(&self, name: impl AsRef<str>) -> Option<&Transcript<T>>
+    where
+        Self: Sized,
+    {
+        self.transcripts().alternative(name)
+    }
+    fn alternative_by_name(&self, name: &str) -> Option<&Transcript<T>> {
         self.transcripts().alternative(name)
     }
     fn alternatives(&self) -> &[Alternative<T>] {
-        &self.transcripts().alternatives
+        self.transcripts().alternatives()
     }
 }
 
@@ -479,54 +717,36 @@ pub trait Splitter {
     }
 }
 
-/// VAD-driven splitter: `vad.probs(wav)` → [`chunks_from_probs`] with `opts`.
+/// VAD-driven splitter: `vad.probs(wav)` → [`ChunkerConfig::chunk`].
 /// The chunker config (sample rate, `align_to`, pad, pre-roll, durations) is
-/// baked in at assembly — typically from a [`Transcriber`]'s primitive bounds.
+/// validated at construction — typically from a [`Transcriber`]'s primitive
+/// bounds.
 pub struct VadSplitter<V: Vad> {
     vad: V,
-    opts: ChunkerOpts,
+    config: ChunkerConfig,
 }
 
 impl<V: Vad> VadSplitter<V> {
-    pub fn new(vad: V, opts: ChunkerOpts) -> Self {
-        Self { vad, opts }
+    pub fn new(vad: V, config: ChunkerConfig) -> Self {
+        Self { vad, config }
+    }
+
+    pub fn from_opts(vad: V, opts: ChunkerOpts) -> Result<Self, crate::vad::Error> {
+        Ok(Self::new(vad, ChunkerConfig::parse(opts)?))
+    }
+
+    pub fn config(&self) -> &ChunkerConfig {
+        &self.config
     }
 }
 
-#[derive(Debug, Snafu)]
-pub enum VadSplitError<E: std::error::Error + 'static> {
-    #[snafu(display("running VAD: {source}"))]
-    Probs { source: E },
-    #[snafu(display("chunking: {source}"))]
-    Chunk { source: crate::vad::Error },
-}
-
 impl<V: Vad> Splitter for VadSplitter<V> {
-    type Error = VadSplitError<V::Error>;
+    type Error = V::Error;
 
     /// Upper bound (in samples) on the longest chunk under the baked
-    /// [`ChunkerOpts`] — the same math the chunker uses internally (see
-    /// [`strict_chunk_sample_bound`]). When a soft `target_duration` engages,
-    /// chunks are re-split at `1.5·target` (≤ max), so the ceiling is that, not
-    /// `strict_limit` — letting the transcriber size to the real chunk length
-    /// instead of padding every small target chunk up to `strict_limit` (which
-    /// otherwise inflates RTF on long audio).
+    /// [`ChunkerConfig`] (single source of truth).
     fn max_chunk_samples(&self) -> usize {
-        let o = &self.opts;
-        let probs_per_sec = o.sample_rate as f32 / o.samples_per_prob.max(1) as f32;
-        let strict_limit_probs = (o.strict_limit_duration * probs_per_sec).ceil() as usize;
-        let max_probs = (o.max_duration * probs_per_sec).ceil() as usize;
-        // Mirror chunks_from_probs's split_cap exactly: a target engages when
-        // 0 < target_probs < max_probs, and re-splits at (1.5·target).min(max),
-        // so the bound matches the real ceiling (never under-sizes the JIT).
-        let cap_probs = o
-            .target_duration
-            .map(|d| (d * probs_per_sec).ceil() as usize)
-            .filter(|&t| t > 0 && t < max_probs)
-            .map(|t| (t + t / 2).min(max_probs))
-            .unwrap_or(strict_limit_probs);
-        let radius = o.trough_search_probs.unwrap_or(o.min_silence_probs);
-        strict_chunk_sample_bound(cap_probs, radius, o.samples_per_prob, o.pad_samples, o.align_to)
+        self.config.max_chunk_samples()
     }
 
     fn profile_label(&self) -> &'static str {
@@ -534,32 +754,24 @@ impl<V: Vad> Splitter for VadSplitter<V> {
     }
 
     fn split(&mut self, waveform: &[f32]) -> Result<Vec<AudioChunk>, Self::Error> {
-        // The stage name the profiler groups by is also the root of every
-        // origin path the VAD graph mints, so its kernels roll up under the
-        // same label the pipeline records the split wall under.
         let probs = {
             let _origin = OriginScope::label(self.profile_label());
-            self.vad.probs(waveform).context(ProbsSnafu)?
+            self.vad.probs(waveform)?
         };
-        // The chunker clamps chunk ends to the real audio (the final VAD window
-        // is zero-padded, so the prob grid overshoots the waveform). The length
-        // is only known here, so set it per call over the baked sentinel.
-        let mut opts = self.opts.clone();
-        opts.max_total_samples = Some(waveform.len());
-        chunks_from_probs(&probs, &opts).context(ChunkSnafu)
+        Ok(self.config.chunk(&probs, Some(waveform.len())))
     }
 }
 
 /// No-VAD splitter: fixed-length non-overlapping windows (decode == core).
 /// Non-final chunks are aligned to `align_to`; the last keeps its tail.
 pub struct FixedLengthSplitter {
-    window_samples: usize,
-    align_to: usize,
+    window_samples: NonZeroUsize,
+    align_to: NonZeroUsize,
 }
 
 impl FixedLengthSplitter {
-    pub fn new(window_samples: usize, align_to: usize) -> Self {
-        Self { window_samples: window_samples.max(1), align_to: align_to.max(1) }
+    pub fn new(window_samples: NonZeroUsize, align_to: NonZeroUsize) -> Self {
+        Self { window_samples, align_to }
     }
 }
 
@@ -570,19 +782,21 @@ impl Splitter for FixedLengthSplitter {
     /// `align_to` when `align_to > window_samples` (the `span.max(align_to)`
     /// floor), so the ceiling is the larger of the two.
     fn max_chunk_samples(&self) -> usize {
-        self.window_samples.max(self.align_to)
+        self.window_samples.get().max(self.align_to.get())
     }
 
     fn split(&mut self, waveform: &[f32]) -> Result<Vec<AudioChunk>, Self::Error> {
+        let window_samples = self.window_samples.get();
+        let align_to = self.align_to.get();
         let mut chunks = Vec::new();
         let mut start = 0usize;
         while start < waveform.len() {
-            let nominal_end = start.saturating_add(self.window_samples).min(waveform.len());
+            let nominal_end = start.saturating_add(window_samples).min(waveform.len());
             let end = if nominal_end == waveform.len() {
                 nominal_end
             } else {
-                let span = ((nominal_end - start) / self.align_to) * self.align_to;
-                start + span.max(self.align_to)
+                let span = ((nominal_end - start) / align_to) * align_to;
+                start + span.max(align_to)
             };
             chunks.push(AudioChunk::new(start, end));
             start = end;
@@ -593,10 +807,62 @@ impl Splitter for FixedLengthSplitter {
 
 // ─── Transcriber (per-window model) ───────────────────────────────────────────
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
+#[snafu(display("transcriber returned {actual} decodes for {expected} windows"))]
+pub struct DecodeCountMismatch {
+    pub expected: usize,
+    pub actual: usize,
+}
+
+/// A decode batch checked against the number of input windows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowDecodes {
+    decodes: Vec<Decode>,
+}
+
+impl WindowDecodes {
+    pub fn parse(expected: usize, decodes: Vec<Decode>) -> Result<Self, DecodeCountMismatch> {
+        if decodes.len() == expected {
+            Ok(Self { decodes })
+        } else {
+            Err(DecodeCountMismatch { expected, actual: decodes.len() })
+        }
+    }
+
+    pub fn as_slice(&self) -> &[Decode] {
+        &self.decodes
+    }
+
+    pub fn into_vec(self) -> Vec<Decode> {
+        self.decodes
+    }
+
+    fn into_one(self) -> Decode {
+        self.decodes.into_iter().next().expect("parsed one-window decode batch")
+    }
+}
+
+impl IntoIterator for WindowDecodes {
+    type Item = Decode;
+    type IntoIter = std::vec::IntoIter<Decode>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.decodes.into_iter()
+    }
+}
+
+#[derive(Debug, Snafu)]
+pub enum TranscriptionError<E: std::error::Error + 'static> {
+    #[snafu(display("{source}"))]
+    Model { source: E },
+    #[snafu(display("{source}"), context(false))]
+    DecodeCountMismatch { source: DecodeCountMismatch },
+}
+
 /// Transcribes a decode-window of audio → a [`Decode`]: text + word times
 /// relative to the window, under the model's heads. Implement
 /// [`transcribe_windows`](Transcriber::transcribe_windows) (batched, the model
-/// owns its batch geometry); the single-window method is a sequential fallback.
+/// owns its batch geometry); the single-window method is a checked convenience.
 /// The pipeline machinery — decode-window slicing, core-crop, and stitching —
 /// is the [`transcribe_chunks`](Transcriber::transcribe_chunks) default and
 /// needs no model code.
@@ -607,43 +873,30 @@ pub trait Transcriber {
     /// to seconds — the pipeline does **not** validate the input against it.
     /// Waveforms cross the boundary as rate-less `&[f32]`, so the caller is
     /// responsible for feeding audio at this rate (resample first otherwise).
-    fn sample_rate(&self) -> u32;
+    fn sample_rate(&self) -> NonZeroU32;
 
     /// Transcribe every decode window (the model owns internal batching),
     /// returning each window's uncropped [`Decode`] — its transcripts on
     /// [`Window`] time, plus the language and consumed seconds the decode
     /// reports — and the per-stage [`RunProfile`], populated only when
-    /// `opts.profile` is set. `opts` carries the per-call switches, so one
-    /// transcriber serves profiled/unprofiled and words-on/off runs. Defaults to
-    /// looping [`Self::transcribe_window`] and **merging** its per-window
-    /// profiles (via [`RunProfile::merge`]); override for a model that batches
-    /// the encoder and profiles the batch as a whole.
+    /// `opts.profile` is set. Implementations must return exactly one decode
+    /// per input window; pipeline boundaries check that contract.
     fn transcribe_windows(
         &mut self,
         windows: &[&[f32]],
         opts: RunOptions,
-    ) -> Result<(Vec<Decode>, Option<RunProfile>), Self::Error> {
-        let mut decodes = Vec::with_capacity(windows.len());
-        let mut prof: Option<RunProfile> = None;
-        for w in windows {
-            let (decode, stage) = self.transcribe_window(w, opts)?;
-            decodes.push(decode);
-            if let Some(stage) = stage {
-                prof.get_or_insert_with(RunProfile::default).merge(stage);
-            }
-        }
-        Ok((decodes, prof))
-    }
+    ) -> Result<(Vec<Decode>, Option<RunProfile>), Self::Error>;
 
-    /// Transcribe one window + its optional profile (sequential fallback).
-    /// Implement this OR [`Self::transcribe_windows`].
+    /// Transcribe one window + its optional profile.
     fn transcribe_window(
         &mut self,
         window: &[f32],
         opts: RunOptions,
-    ) -> Result<(Decode, Option<RunProfile>), Self::Error> {
-        let (mut decodes, prof) = self.transcribe_windows(&[window], opts)?;
-        Ok((decodes.pop().unwrap_or_default(), prof))
+    ) -> Result<(Decode, Option<RunProfile>), TranscriptionError<Self::Error>> {
+        let (decodes, prof) =
+            self.transcribe_windows(&[window], opts).map_err(|source| TranscriptionError::Model { source })?;
+        let decodes = WindowDecodes::parse(1, decodes)?;
+        Ok((decodes.into_one(), prof))
     }
 
     /// Opt in to advancing by what each window decoded rather than by the
@@ -663,7 +916,7 @@ pub trait Transcriber {
         waveform: &[f32],
         chunks: &[AudioChunk],
         opts: RunOptions,
-    ) -> Result<Transcription, Self::Error> {
+    ) -> Result<Transcription, TranscriptionError<Self::Error>> {
         // A chunk without a sample inside the waveform has nothing to decode: no
         // window opens for it, on either path. (Some models index off the batch
         // count and would underflow on zero windows.)
@@ -671,9 +924,10 @@ pub trait Transcriber {
         let chunks: Vec<AudioChunk> =
             chunks.iter().copied().filter(|chunk| within(chunk.start_sample) < within(chunk.end_sample)).collect();
         if chunks.is_empty() {
-            return Ok(Transcription::default());
+            return Ok(Transcription::from_chunks(Vec::new(), opts.profile.then(RunProfile::default)));
         }
-        let sample_rate = self.sample_rate() as f32;
+        let sample_rate_nz = self.sample_rate();
+        let sample_rate = sample_rate_nz.get() as f32;
         let Some(advance) = self.window_advance() else {
             return self.transcribe_windows_striding(waveform, &chunks, opts);
         };
@@ -682,19 +936,22 @@ pub trait Transcriber {
         // across them: a splitter's boundary is where the *region* ends, not
         // where a window must. A gap between chunks (a VAD's silence) ends one.
         let mut results: Vec<ChunkResult> = Vec::with_capacity(chunks.len());
-        let mut prof: Option<RunProfile> = None;
+        let mut prof: Option<RunProfile> = opts.profile.then(RunProfile::default);
         for region in coalesce_regions(&chunks, waveform.len()) {
             let mut seek = region.start;
             while seek < region.end {
-                let decode_end = seek.saturating_add(region.window_len).min(waveform.len());
-                let (mut decodes, window_profile) = self.transcribe_windows(&[&waveform[seek..decode_end]], opts)?;
+                let decode_end = seek.saturating_add(region.window_len).min(region.decode_end);
+                let (decodes, window_profile) = self
+                    .transcribe_windows(&[&waveform[seek..decode_end]], opts)
+                    .map_err(|source| TranscriptionError::Model { source })?;
+                let decodes = WindowDecodes::parse(1, decodes)?;
                 if let Some(stage) = window_profile {
                     prof.get_or_insert_with(RunProfile::default).merge(stage);
                 }
-                let decode = decodes.pop().unwrap_or_default();
+                let decode = decodes.into_one();
 
                 let window_sec = (decode_end - seek) as f32 / sample_rate;
-                let segments = &decode.transcripts.primary.segments;
+                let segments = decode.transcripts.primary().segments();
                 let covered = decode.consumed_sec.unwrap_or_else(|| segments.last().map_or(0.0, |s| s.end));
                 let step = advance.advance_sec(covered, window_sec);
                 let step = (((step * sample_rate) as usize).max(1)).min(decode_end - seek);
@@ -705,7 +962,7 @@ pub trait Transcriber {
                 let geom = ChunkWindow::new(
                     &AudioChunk::with_decode(seek, core_end, seek, decode_end),
                     waveform.len(),
-                    sample_rate,
+                    sample_rate_nz,
                 );
                 results.push(geom.finish(decode));
                 seek = seek.saturating_add(step);
@@ -722,12 +979,14 @@ pub trait Transcriber {
         waveform: &[f32],
         chunks: &[AudioChunk],
         opts: RunOptions,
-    ) -> Result<Transcription, Self::Error> {
-        let sample_rate = self.sample_rate() as f32;
+    ) -> Result<Transcription, TranscriptionError<Self::Error>> {
+        let sample_rate_nz = self.sample_rate();
         let metas: Vec<ChunkWindow> =
-            chunks.iter().map(|chunk| ChunkWindow::new(chunk, waveform.len(), sample_rate)).collect();
+            chunks.iter().map(|chunk| ChunkWindow::new(chunk, waveform.len(), sample_rate_nz)).collect();
         let windows: Vec<&[f32]> = metas.iter().map(|m| &waveform[m.decode_range()]).collect();
-        let (decodes, prof) = self.transcribe_windows(&windows, opts)?;
+        let (decodes, prof) =
+            self.transcribe_windows(&windows, opts).map_err(|source| TranscriptionError::Model { source })?;
+        let decodes = WindowDecodes::parse(metas.len(), decodes)?;
         let results: Vec<ChunkResult> = decodes.into_iter().zip(&metas).map(|(d, m)| m.finish(d)).collect();
         Ok(Transcription::from_chunks(results, prof))
     }
@@ -737,6 +996,7 @@ pub trait Transcriber {
 struct Region {
     start: usize,
     end: usize,
+    decode_end: usize,
     window_len: usize,
 }
 
@@ -750,13 +1010,15 @@ fn coalesce_regions(chunks: &[AudioChunk], waveform_len: usize) -> Vec<Region> {
         if end <= start {
             continue;
         }
+        let decode_end = chunk.decode_end_sample.min(waveform_len).max(end);
         let window_len = chunk.decode_len().max(end - start);
         match regions.last_mut() {
             Some(last) if last.end == start => {
                 last.end = end;
+                last.decode_end = last.decode_end.max(decode_end);
                 last.window_len = last.window_len.max(window_len);
             }
-            _ => regions.push(Region { start, end, window_len }),
+            _ => regions.push(Region { start, end, decode_end, window_len }),
         }
     }
     regions
@@ -776,7 +1038,8 @@ pub struct ChunkWindow {
 }
 
 impl ChunkWindow {
-    pub fn new(chunk: &AudioChunk, waveform_len: usize, sample_rate: f32) -> Self {
+    pub fn new(chunk: &AudioChunk, waveform_len: usize, sample_rate: NonZeroU32) -> Self {
+        let sample_rate = sample_rate.get() as f32;
         let decode_end = chunk.decode_end_sample.min(waveform_len);
         Self {
             decode_start: chunk.decode_start_sample.min(decode_end),
@@ -797,14 +1060,14 @@ impl ChunkWindow {
     }
 
     /// Crop this window's transcripts to the core — the primary and each of its
-    /// alternatives alike — and emit the chunk's result. What the decode says
-    /// of itself (`language`, `consumed_sec`) is the walk's to use, not the
-    /// chunk's to carry.
+    /// alternatives alike — and emit the chunk's result. `consumed_sec` belongs
+    /// to the seek walk; the detected language stays with the chunk.
     pub fn finish(&self, decode: Decode) -> ChunkResult {
         ChunkResult {
             start_sec: self.start_sec,
             end_sec: self.end_sec,
             transcripts: decode.transcripts.to_core(self.core_offset_sec, self.core_duration()),
+            language: decode.language,
         }
     }
 }
@@ -828,7 +1091,7 @@ pub enum AsrError<SE: std::error::Error + 'static, TE: std::error::Error + 'stat
     #[snafu(display("splitting: {source}"))]
     Split { source: SE },
     #[snafu(display("transcribing: {source}"))]
-    Transcribe { source: TE },
+    Transcribe { source: TranscriptionError<TE> },
 }
 
 impl<S: Splitter, T: Transcriber> Asr<S, T> {
@@ -873,11 +1136,23 @@ impl<S: Splitter, T: Transcriber> Asr<S, T> {
         Ok(transcription)
     }
 
+    pub fn splitter(&self) -> &S {
+        &self.splitter
+    }
+
     pub fn splitter_mut(&mut self) -> &mut S {
         &mut self.splitter
     }
 
+    pub fn transcriber(&self) -> &T {
+        &self.transcriber
+    }
+
     pub fn transcriber_mut(&mut self) -> &mut T {
         &mut self.transcriber
+    }
+
+    pub fn into_parts(self) -> (S, T) {
+        (self.splitter, self.transcriber)
     }
 }

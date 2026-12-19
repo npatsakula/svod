@@ -24,6 +24,7 @@ mod transcribe;
 mod zapformer;
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -34,8 +35,9 @@ use svod_tensor::nn::Module as _;
 use svod_tensor::{PrepareConfig, Tensor};
 
 use crate::gigaam::{
-    Activation, Checkpoint, FrontendConfig, GigaAm, GigaAmConfig, GigaAmEncoderJit, GigaAmTranscriber, HeadName,
-    HeadsConfig, LanguageConfig, LoadOpts, StackConfig, Tokenizers, TransducerConfig, ZapformerConfig, subsampled_len,
+    Activation, Checkpoint, EncoderDtype, FrontendConfig, GigaAm, GigaAmConfig, GigaAmEncoderJit, GigaAmTranscriber,
+    HeadName, HeadsConfig, LanguageConfig, LoadOpts, StackConfig, Tokenizers, TransducerConfig, VocabSource,
+    ZapformerConfig, subsampled_len,
 };
 use crate::jit::InputSpec;
 use crate::state::StateDict;
@@ -83,7 +85,7 @@ pub(super) fn stack(downsample: usize, layers: usize, conv_kernel: usize) -> Sta
 /// checkpoints' are, and spell different alphabets, as the checkpoints' do.
 pub(super) fn test_config() -> GigaAmConfig {
     GigaAmConfig {
-        sample_rate: 16000,
+        sample_rate: std::num::NonZeroU32::new(16000).unwrap(),
         n_mels: 64,
         n_fft: 320,
         hop_length: 160,
@@ -119,9 +121,8 @@ pub(super) fn rnnt_test_config() -> GigaAmConfig {
         pred_rnn_layers: layers,
         joint_hidden: 8,
         num_classes: pieces.len() + 1,
-        max_symbols_per_step: 3,
-        vocabulary: pieces.map(String::from).to_vec(),
-        tokenizer: None,
+        max_symbols_per_step: NonZeroUsize::new(3).unwrap(),
+        vocab: VocabSource::Resolved(pieces.map(String::from).to_vec().into()),
     };
     GigaAmConfig {
         heads: HeadsConfig::Rnnt {
@@ -399,7 +400,9 @@ pub(super) fn decoding_model(config: &GigaAmConfig, blank_bias: f32) -> GigaAm {
 /// The model `sd` builds at `config`'s shape, its encoder computing in `dtype`.
 pub(super) fn from_state_dict(sd: &StateDict, config: &GigaAmConfig, dtype: DType) -> GigaAm {
     let checkpoint = Checkpoint::StateDict { dict: sd, config: config.clone(), tokenizers: Tokenizers::default() };
-    GigaAm::load(checkpoint, LoadOpts::builder().encoder_dtype(dtype).build()).expect("the deterministic weights load")
+    let encoder_dtype = EncoderDtype::try_from(dtype).expect("valid encoder dtype");
+    GigaAm::load(checkpoint, LoadOpts::builder().encoder_dtype(encoder_dtype).build())
+        .expect("the deterministic weights load")
 }
 
 /// The CTC model on heads a decode can be read through.

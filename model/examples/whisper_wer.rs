@@ -84,7 +84,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The fixed-length splitter under `Asr` hands over one window at a time.
     let plan = WhisperPlan::sequential(&model.dims, size);
     let transcriber = WhisperAlignedTranscriber::new_with_plan(model, tokenizer, options, size, window, plan)?;
-    let mut asr = Asr::new(FixedLengthSplitter::new(window, SAMPLE_RATE), transcriber);
+    let mut asr = Asr::new(
+        FixedLengthSplitter::new(
+            std::num::NonZeroUsize::new(window).expect("window > 0"),
+            std::num::NonZeroUsize::new(SAMPLE_RATE).expect("SAMPLE_RATE > 0"),
+        ),
+        transcriber,
+    );
 
     let started = Instant::now();
     let mut audio_seconds = 0.0f64;

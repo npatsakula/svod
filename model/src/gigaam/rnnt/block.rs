@@ -30,6 +30,8 @@
 //! entirely; that is out of scope here — the host drives the block loop on the
 //! `active_any` flag.
 
+use std::num::NonZeroUsize;
+
 use svod_dtype::DType;
 use svod_tensor::Tensor;
 
@@ -52,7 +54,7 @@ pub const DECODE_WINDOW: usize = 4;
 pub(crate) struct RnntBlock {
     pub head: RnntHead,
     /// The most tokens one encoder frame may emit before the search moves on.
-    pub max_symbols: usize,
+    pub max_symbols: NonZeroUsize,
 }
 
 /// `RnntBlockJit`'s build tuple: the four read-back tapes/flag followed by the
@@ -78,12 +80,12 @@ pub(crate) fn forward_block<const W: usize>(
 ) -> Result<BlockOutputs> {
     const { assert!(W >= 1, "WIND window W must be >= 1") };
     let head = &block.head;
-    let max_symbols = block.max_symbols.max(1);
+    let max_symbols = block.max_symbols.get();
     let blank = head.predictor.blank_id as i64;
     let (l, p) = (head.pred_rnn_layers as isize, head.pred_hidden as isize);
     let (b, j) = (enc_proj.dim_const(0)? as isize, enc_proj.dim_const(2)? as isize);
     let valid64 = valid.cast(DType::Int64);
-    let last = valid64.try_sub(1i64)?;
+    let last = valid64.try_sub(1i64)?.maximum(0i64)?;
     // Window offsets `[0, W)` as a row vector, broadcast onto each lane's frame
     // cursor. At `W == 1` the window collapses to the single current frame and
     // every step below reduces to the per-frame greedy update.

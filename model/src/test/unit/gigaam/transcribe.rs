@@ -1,15 +1,16 @@
 //! The transcriber: CTC's frame-to-word timing, and both heads' decodes end
 //! to end — against the same heads run eagerly over the same audio.
 
-use svod_arch::pipelines::audio::{Decode, RunOptions, Transcribed, Transcriber};
-use svod_arch::rnnt::Word;
+use std::num::NonZeroUsize;
+
+use svod_arch::pipelines::audio::{Decode, RunOptions, Transcribed, Transcriber, Word};
 use svod_tensor::Tensor;
 use test_case::test_case;
 
 use super::rnnt::{EagerLabels, decoder, head};
 use super::*;
 use crate::gigaam::transcribe::{ctc_frames_to_words, pack_lengths_buffer};
-use crate::gigaam::{GigaAmTranscriber, Heads, TranscribeError, TranscribeOpts};
+use crate::gigaam::{CtcDecodeStrategy, GigaAmTranscriber, Heads, TranscribeError, TranscribeOpts};
 
 // ─── CTC frame timing ─────────────────────────────────────────────────────
 
@@ -93,18 +94,28 @@ fn a_word_spans_its_first_to_its_last_emission() {
 
 // ─── Options ──────────────────────────────────────────────────────────────
 
-// `from_env()` reads `SVOD_*` variables, which no test may set: the builder's
-// defaults are its fallbacks, and each field flows through to the struct.
 #[test]
 fn transcribe_opts_builder_overrides_fields() {
-    let opts = TranscribeOpts::builder().beam_decode(true).max_scores_mib(512).build();
-    assert!(opts.beam_decode);
-    assert_eq!(opts.max_scores_mib, 512);
-    let fallbacks = TranscribeOpts::builder().max_scores_mib(8).build();
-    assert_eq!(
-        (fallbacks.beam_decode, fallbacks.max_scores_mib),
-        (std::env::var("SVOD_BEAM_DECODE").as_deref() == Ok("1"), 8)
-    );
+    let default_opts = TranscribeOpts::default();
+    assert!(matches!(default_opts.ctc_decode, CtcDecodeStrategy::FromConfig));
+    assert_eq!(default_opts.max_scores_mib.get(), 256);
+    assert_eq!(default_opts.max_batch, None);
+    assert_eq!(default_opts.rnnt_min_lanes, None);
+
+    let opts = TranscribeOpts::builder()
+        .ctc_decode(CtcDecodeStrategy::Greedy)
+        .max_scores_mib(NonZeroUsize::new(512).unwrap())
+        .max_batch(NonZeroUsize::new(4).unwrap())
+        .rnnt_min_lanes(NonZeroUsize::new(16).unwrap())
+        .build();
+    assert!(matches!(opts.ctc_decode, CtcDecodeStrategy::Greedy));
+    assert_eq!(opts.max_scores_mib.get(), 512);
+    assert_eq!(opts.max_batch.map(NonZeroUsize::get), Some(4));
+    assert_eq!(opts.rnnt_min_lanes.map(NonZeroUsize::get), Some(16));
+
+    let beam = TranscribeOpts::builder().max_scores_mib(NonZeroUsize::new(8).unwrap()).build().with_beam_decode(true);
+    assert!(matches!(beam.ctc_decode, CtcDecodeStrategy::Beam(_)));
+    assert_eq!(beam.max_scores_mib.get(), 8);
 }
 
 // ─── Lengths ──────────────────────────────────────────────────────────────
@@ -198,8 +209,8 @@ fn language_decoding() -> GigaAm {
 /// The transcriber as a pipeline assembles it for a splitter that emits at
 /// most `samples` at a time, decoding greedily or, for CTC, with a beam.
 pub(super) fn transcriber(model: GigaAm, samples: usize, beam: bool) -> GigaAmTranscriber {
-    GigaAmTranscriber::new(model, TranscribeOpts { beam_decode: beam, max_scores_mib: 64 }, samples)
-        .expect("the transcriber")
+    let opts = TranscribeOpts::builder().max_scores_mib(NonZeroUsize::new(64).unwrap()).build().with_beam_decode(beam);
+    GigaAmTranscriber::new(model, opts, samples).expect("the transcriber")
 }
 
 /// A window's log-mel, framed on the host as the model's front end frames
@@ -252,10 +263,10 @@ pub(super) fn eager_decode(model: &GigaAm, wave: &[f32]) -> EagerDecode {
             Heads::Rnnt { .. } => {
                 let mut eager = EagerLabels::new(head(model, name), lanes(&encoded));
                 let dec = decoder(model, name);
-                let (_, emissions) =
+                let (text, emissions) =
                     dec.decode_batch_labels(&[frames], &mut eager).expect("the eager label loop").remove(0);
                 let words = dec.frames_to_words(&emissions, frame_shift);
-                ((svod_arch::pipelines::audio::words_to_text(&words), words), eager.min_margin)
+                ((text, words), eager.min_margin)
             }
         }
     };
@@ -266,10 +277,10 @@ pub(super) fn eager_decode(model: &GigaAm, wave: &[f32]) -> EagerDecode {
 /// Both heads' transcripts of one window: the primary's, then the one
 /// alternative's, which is `"raw"`.
 fn tracks(decode: &Decode) -> [Track; 2] {
-    assert_eq!(decode.transcripts.alternatives.len(), 1, "one alternative beside the primary");
-    assert_eq!(decode.transcripts.alternatives[0].name, "raw");
-    let (primary, raw) = (&decode.transcripts.primary, &decode.transcripts.alternatives[0].transcript);
-    [(primary.text.clone(), primary.words.clone()), (raw.text.clone(), raw.words.clone())]
+    assert_eq!(decode.transcripts.alternatives().len(), 1, "one alternative beside the primary");
+    assert_eq!(decode.transcripts.alternatives()[0].name(), "raw");
+    let (primary, raw) = (decode.transcripts.primary(), decode.transcripts.alternatives()[0].transcript());
+    [(primary.text().to_string(), primary.words().to_vec()), (raw.text().to_string(), raw.words().to_vec())]
 }
 
 /// Every word lies inside its window and starts no earlier than the one
@@ -334,6 +345,22 @@ fn every_window_decodes_under_both_heads(model: fn() -> GigaAm, beam: bool, lang
 }
 
 /// The RNN-T heads', over a block JIT per head.
+#[test]
+#[ignore = "heavy: an encoder JIT and two block JITs"]
+fn an_empty_call_abandons_a_stale_rnnt_wave() {
+    let mut transcriber = transcriber(dense_rnnt(), RATE, false);
+    transcriber.seed_stale_wave_for_test();
+
+    let (empty, _) = transcriber.transcribe_windows(&[], RunOptions::default()).expect("reset on an empty call");
+    assert!(empty.is_empty());
+    assert_eq!(transcriber.rnnt_wave_state_for_test(), (0, 0));
+
+    let window = window(3, RATE / 2 + 1234);
+    let (decoded, _) = transcriber.transcribe_windows(&[window.as_slice()], RunOptions::default()).expect("fresh wave");
+    assert_eq!(decoded.len(), 1);
+    assert!(!decoded[0].text().is_empty());
+}
+
 #[test_case(dense_rnnt, false, None; "RNN-T")]
 #[test_case(language_decoding, false, Some("auto"); "RNN-T with a language")]
 #[ignore = "heavy: the transcriber's encoder JIT and a block JIT per head, ~3-4 s in release per case"]
@@ -392,8 +419,12 @@ fn assert_sized_by_its_splitter(model: fn() -> GigaAm, stage: &str) {
     let model = model();
     let config = model.config.clone();
     let mut transcriber = transcriber(model, RATE, false);
-    assert_eq!(transcriber.sample_rate(), RATE as u32);
+    assert_eq!(transcriber.sample_rate().get(), RATE as u32);
     assert_eq!(transcriber.max_batch(), config.max_batch_size);
+    let max_win = transcriber.max_window_samples();
+    let mel = transcriber.model().mel_spectrogram();
+    assert_eq!(mel.num_frames(max_win), transcriber.max_t_mel());
+    assert_eq!(mel.num_frames(max_win + 1), transcriber.max_t_mel() + 1);
 
     let (decodes, profile) = transcriber.transcribe_windows(&[], RunOptions::default()).expect("transcribe nothing");
     assert!(decodes.is_empty() && profile.is_none());
@@ -417,7 +448,11 @@ fn assert_sized_by_its_splitter(model: fn() -> GigaAm, stage: &str) {
         .expect("transcribe");
     assert_eq!(decodes.len(), windows.len());
     let stages: Vec<String> = profile.expect("a profile").stages.iter().map(|stage| stage.name.clone()).collect();
-    assert_eq!(stages, ["mel".to_string(), stage.to_string()], "the mel stage, then the encoder's with the heads'");
+    assert_eq!(
+        stages,
+        ["mel".to_string(), stage.to_string(), "decode".to_string()],
+        "the mel stage, then the encoder's with the heads', then decode"
+    );
 
     // A window no front end covers, shorter than a single frame, decodes
     // nothing rather than failing.
@@ -472,4 +507,56 @@ fn a_partial_last_batch_decodes_like_the_window_alone(model: fn() -> GigaAm) {
 #[ignore = "heavy: the transcriber's encoder JIT and two block JITs, ~4 s in release"]
 fn a_partial_last_batch_decodes_like_the_window_alone_rnnt(model: fn() -> GigaAm) {
     assert_partial_last_batch(model);
+}
+
+#[test]
+fn reflect_pad_short_window_returns_err_instead_of_panicking() {
+    let mut config = test_config();
+    config.mel_center = true;
+    let model = random_model(&config);
+    let mut transcriber = transcriber(model, RATE, false);
+    let short = window(7, config.n_fft / 2);
+    let err = transcriber.transcribe_windows(&[short.as_slice()], RunOptions::default()).expect_err("must error");
+    assert!(matches!(err, TranscribeError::Tensor { .. }), "{err:?}");
+}
+
+#[test]
+fn transcriber_rejects_unresolved_rnnt_vocab() {
+    let mut model = rnnt_decoding_model(false);
+    let (e2e, _) = model.config.heads.rnnt_mut().expect("RNN-T heads");
+    e2e.vocab = VocabSource::ModelFile("missing.model".into());
+    let err =
+        GigaAmTranscriber::new(model, TranscribeOpts::default(), RATE).err().expect("must reject unresolved vocab");
+    assert!(matches!(err, TranscribeError::Model { .. }), "{err:?}");
+    assert!(err.to_string().contains("unresolved SentencePiece model"), "{err}");
+}
+
+#[test]
+fn dynamic_language_switch_matches_fresh_transcribers() {
+    let mut config = multilingual_test_config();
+    config.heads = test_config().heads;
+    let model = decoding_model(&config, 0.0);
+    let wins = windows();
+    let slices = as_slices(&wins);
+
+    let mut reused = transcriber(model.clone(), RATE, false);
+    reused.set_language("ru").expect("set ru");
+    assert_eq!(reused.language(), Some("ru"));
+    let (ru_reused, _) = reused.transcribe_windows(&slices, RunOptions::default()).expect("ru reused");
+
+    reused.set_language("en").expect("set en");
+    assert_eq!(reused.language(), Some("en"));
+    let (en_reused, _) = reused.transcribe_windows(&slices, RunOptions::default()).expect("en reused");
+
+    let mut ru_fresh = transcriber(model.clone().with_language("ru").expect("ru"), RATE, false);
+    let (ru_expected, _) = ru_fresh.transcribe_windows(&slices, RunOptions::default()).expect("ru fresh");
+    let mut en_fresh = transcriber(model.with_language("en").expect("en"), RATE, false);
+    let (en_expected, _) = en_fresh.transcribe_windows(&slices, RunOptions::default()).expect("en fresh");
+
+    for (a, b) in ru_reused.iter().zip(&ru_expected) {
+        assert_eq!(tracks(a), tracks(b));
+    }
+    for (a, b) in en_reused.iter().zip(&en_expected) {
+        assert_eq!(tracks(a), tracks(b));
+    }
 }

@@ -38,13 +38,15 @@ pub(crate) mod zapformer;
 pub(crate) use config::subsampled_len;
 pub use config::{
     Activation, FrontendConfig, GigaAmConfig, HeadName, HeadsConfig, LanguageConfig, StackConfig, TransducerConfig,
-    ZapformerConfig,
+    VocabSource, ZapformerConfig,
 };
+pub use ctc::CTCHead;
 pub use error::{Error, Result};
 pub use jit::GigaAmEncoderJit;
-pub use language::Language;
-pub use model::{Checkpoint, GigaAm, Heads, LoadOpts, TUNED_TARGET_SECS, Tokenizers};
-pub use transcribe::{GigaAmTranscriber, TranscribeError, TranscribeOpts, Word};
+pub use language::{Language, LanguageTag};
+pub use model::{Checkpoint, EncoderDtype, GigaAm, Heads, LoadOpts, TUNED_TARGET_SECS, Tokenizers};
+pub use rnnt::RnntHead;
+pub use transcribe::{CtcDecodeStrategy, GigaAmTranscriber, TranscribeError, TranscribeOpts, Word};
 
 /// `x·wᵀ + b` for a `[out, in]` weight: the bias in the GEMM's epilogue.
 pub(crate) fn affine(x: &Tensor, weight: &Tensor, bias: &Tensor) -> Result<Tensor> {

@@ -77,8 +77,9 @@ impl Golden {
     /// The checkpoint's model under `language`, its encoder computing in `dtype`.
     fn model(&self, dtype: DType, language: Option<&str>) -> GigaAm {
         let checkpoint = Checkpoint::Hub { repo: self.repo, revision: self.revision };
-        let model =
-            GigaAm::load(checkpoint, LoadOpts::builder().encoder_dtype(dtype).build()).expect("the checkpoint loads");
+        let encoder_dtype = crate::gigaam::EncoderDtype::try_from(dtype).expect("valid encoder dtype");
+        let model = GigaAm::load(checkpoint, LoadOpts::builder().encoder_dtype(encoder_dtype).build())
+            .expect("the checkpoint loads");
         match language {
             Some(tag) => model.with_language(tag).expect("the golden's language"),
             None => model,
@@ -376,7 +377,10 @@ fn rnnt_decode(model: &GigaAm, mel: &[f32], mels: usize, frames: usize) -> Vec<D
                 RnntBlockBackend::from_head(weights, symbols, 4, 1, valid[0]).expect("the head's backend");
             backend.bind_frames(0, jit.frames().expect("the encoder's frames")).expect("the frames on the device");
             backend.set_valid(&valid).expect("the lane's length");
-            let decoder = RnntDecoder::new(transducer.vocabulary.clone(), RnntOpts { max_symbols_per_step: symbols });
+            let decoder = RnntDecoder::new(
+                transducer.vocabulary().expect("resolved vocab").clone(),
+                RnntOpts { max_symbols_per_step: symbols },
+            );
             let mut decoded = decoder.decode_batch_blocks(&valid, &mut backend).expect("the decode");
             let emissions = decoded.remove(0).1.iter().map(|emission| (emission.token_id, emission.frame)).collect();
             Decoded { head, decoder, emissions }
@@ -424,7 +428,10 @@ fn assert_emissions(
         emissions
             .iter()
             .map(|(token, frame)| {
-                format!("{:?}@{frame}", decoder.vocabulary().get(*token).map(String::as_str).unwrap_or("?"))
+                format!(
+                    "{:?}@{frame}",
+                    decoder.vocabulary().get(*token).map(|piece| piece.text.as_str()).unwrap_or("?")
+                )
             })
             .collect::<Vec<_>>()
             .join(" ")
@@ -444,7 +451,7 @@ fn assert_emissions(
         .map(|((token, frame), (_, reference))| {
             format!(
                 "{:?} at {frame}, the reference's {reference}",
-                decoder.vocabulary().get(*token).map(String::as_str).unwrap_or("?")
+                decoder.vocabulary().get(*token).map(|piece| piece.text.as_str()).unwrap_or("?")
             )
         })
         .collect();
@@ -529,20 +536,20 @@ fn transcriber_spells_the_reference_text(golden: Golden) {
     for language in languages(golden) {
         let model = golden.model(DType::Float32, language);
         let mut transcriber =
-            GigaAmTranscriber::new(model, TranscribeOpts { beam_decode: false, max_scores_mib: 64 }, samples.len())
+            GigaAmTranscriber::new(model, TranscribeOpts::default().with_beam_decode(false), samples.len())
                 .expect("the transcriber");
         let (decodes, _) =
             transcriber.transcribe_windows(&[&samples], RunOptions::default()).expect("the transcription");
         let transcripts = &decodes[0].transcripts;
         assert_eq!(
-            transcripts.primary.text,
+            transcripts.primary().text(),
             golden.text(HeadName::E2e, language),
             "{}e2e: the reference's text",
             language.map(|tag| format!("{tag}: ")).unwrap_or_default()
         );
-        let raw = transcripts.alternative("raw").expect("the raw alternative");
+        let raw = transcripts.alternative(HeadName::Raw).expect("the raw alternative");
         assert_eq!(
-            raw.text,
+            raw.text(),
             golden.text(HeadName::Raw, language),
             "{}raw: the reference's text",
             language.map(|tag| format!("{tag}: ")).unwrap_or_default()

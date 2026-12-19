@@ -28,7 +28,7 @@ use super::plan::WhisperPlan;
 use super::profile::{CopyProfile, GraphProfile};
 use super::tokenizer::WhisperTokenizer;
 
-pub use svod_arch::rnnt::Word;
+pub use svod_arch::pipelines::audio::Word;
 
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub(crate)))]
@@ -409,8 +409,8 @@ impl WhisperRecognizer {
 impl Transcriber for WhisperRecognizer {
     type Error = TranscribeError;
 
-    fn sample_rate(&self) -> u32 {
-        SAMPLE_RATE as u32
+    fn sample_rate(&self) -> std::num::NonZeroU32 {
+        std::num::NonZeroU32::new(SAMPLE_RATE as u32).expect("Whisper sample rate is positive")
     }
 
     /// Whisper ends a window at its last emitted timestamp, which routinely
@@ -518,8 +518,8 @@ impl WhisperAlignedTranscriber {
 impl Transcriber for WhisperAlignedTranscriber {
     type Error = TranscribeError;
 
-    fn sample_rate(&self) -> u32 {
-        SAMPLE_RATE as u32
+    fn sample_rate(&self) -> std::num::NonZeroU32 {
+        std::num::NonZeroU32::new(SAMPLE_RATE as u32).expect("Whisper sample rate is positive")
     }
 
     /// Whisper ends a window at its last emitted timestamp, which routinely

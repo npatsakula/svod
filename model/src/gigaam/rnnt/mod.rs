@@ -11,4 +11,4 @@ pub(crate) mod joint;
 pub(crate) mod predictor;
 
 pub(crate) use block_backend::RnntBlockBackend;
-pub(crate) use head::RnntHead;
+pub use head::RnntHead;
