@@ -7,13 +7,12 @@
 //! `(b, l, num_labels)` logits.
 
 use svod_macros::jit_wrapper;
-use svod_tensor::jit::shrink_axis;
 
 use super::classifier::XlmRobertaClassificationModel;
 use super::embedder::XlmRobertaEmbeddingModel;
 use super::model::XlmRobertaModel;
 use super::token_classifier::XlmRobertaTokenClassificationModel;
-use crate::encoder_head::head_jit;
+use crate::encoder_head::{head_jit, shrink_id_mask_seq};
 
 jit_wrapper! {
     XlmRobertaJit(XlmRobertaModel) {
@@ -27,8 +26,7 @@ jit_wrapper! {
         outputs { hidden }
 
         build(input_ids, attention_mask, l) {
-            let ids = shrink_axis(input_ids, 1, &l)?;
-            let mask = shrink_axis(attention_mask, 1, &l)?;
+            let (ids, mask) = shrink_id_mask_seq(input_ids, attention_mask, &l)?;
             model.forward(&ids, Some(&mask))
         }
     }
@@ -46,8 +44,7 @@ jit_wrapper! {
         outputs { logits }
 
         build(input_ids, attention_mask, l) {
-            let ids = shrink_axis(input_ids, 1, &l)?;
-            let mask = shrink_axis(attention_mask, 1, &l)?;
+            let (ids, mask) = shrink_id_mask_seq(input_ids, attention_mask, &l)?;
             model.forward(&ids, &mask)
         }
     }
@@ -67,8 +64,7 @@ jit_wrapper! {
         outputs { embeddings }
 
         build(input_ids, attention_mask, l) {
-            let ids = shrink_axis(input_ids, 1, &l)?;
-            let mask = shrink_axis(attention_mask, 1, &l)?;
+            let (ids, mask) = shrink_id_mask_seq(input_ids, attention_mask, &l)?;
             model.forward(&ids, &mask)
         }
     }
@@ -88,8 +84,7 @@ jit_wrapper! {
         outputs { logits }
 
         build(input_ids, attention_mask, l) {
-            let ids = shrink_axis(input_ids, 1, &l)?;
-            let mask = shrink_axis(attention_mask, 1, &l)?;
+            let (ids, mask) = shrink_id_mask_seq(input_ids, attention_mask, &l)?;
             model.forward(&ids, &mask)
         }
     }

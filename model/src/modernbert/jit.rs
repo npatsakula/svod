@@ -6,7 +6,8 @@
 //! on-device and reading back only the `(b, l, V)` logits.
 
 use svod_macros::jit_wrapper;
-use svod_tensor::jit::shrink_axis;
+
+use crate::encoder_head::shrink_id_mask_seq;
 
 use super::head::ModernBertForMaskedLm;
 use super::model::ModernBert;
@@ -23,8 +24,7 @@ jit_wrapper! {
         outputs { hidden }
 
         build(input_ids, attention_mask, l) {
-            let ids = shrink_axis(input_ids, 1, &l)?;
-            let mask = shrink_axis(attention_mask, 1, &l)?;
+            let (ids, mask) = shrink_id_mask_seq(input_ids, attention_mask, &l)?;
             model.forward(&ids, Some(&mask))
         }
     }
@@ -42,8 +42,7 @@ jit_wrapper! {
         outputs { logits }
 
         build(input_ids, attention_mask, l) {
-            let ids = shrink_axis(input_ids, 1, &l)?;
-            let mask = shrink_axis(attention_mask, 1, &l)?;
+            let (ids, mask) = shrink_id_mask_seq(input_ids, attention_mask, &l)?;
             model.forward(&ids, Some(&mask))
         }
     }

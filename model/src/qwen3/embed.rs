@@ -13,35 +13,38 @@
 
 use std::time::Instant;
 
+use snafu::ensure;
 use svod_runtime::{RunProfile, StageProfile};
 use svod_tensor::PrepareConfig;
 
 use crate::jit::InputSpec;
 
 use super::embedder::Qwen3Embedding;
-use super::error::Result;
+use super::error::{ContextLengthSnafu, EmptyCapacitySnafu, Result};
 use super::jit::Qwen3EmbeddingJit;
 use super::model::SEQUENCE_TILE;
 
 /// Tokens of row capacity per pooled slot: a plan row of `bucket` tokens holds
-/// at most `bucket / SLOT_TOKENS` sequences.
-const SLOT_TOKENS: usize = 16;
+/// at most `(bucket / SLOT_TOKENS).max(1)` sequences.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) const SLOT_TOKENS: usize = 16;
 
 /// One plan execution: the packing bucket, the live sequence length and slot
 /// count, and the live plan rows (empty tail rows removed), each the input rows
 /// (indices into the caller's set) packed into it in order.
-struct Batch {
-    bucket: usize,
-    live_len: usize,
-    live_slots: usize,
-    rows: Vec<Vec<usize>>,
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct Batch {
+    pub(crate) bucket: usize,
+    pub(crate) live_len: usize,
+    pub(crate) live_slots: usize,
+    pub(crate) rows: Vec<Vec<usize>>,
 }
 
 /// Pack `lens` (every entry at least 1) into batches of at most `max_batch`
 /// plan rows: longest first, each batch's bucket sized to its longest row, the
 /// rest first-fit by tokens and by pooled slots. Empty trailing rows are
 /// trimmed and the live length and slot counts recorded for symbolic execution.
-fn pack(lens: &[usize], max_batch: usize) -> Vec<Batch> {
+pub(crate) fn pack(lens: &[usize], max_batch: usize) -> Vec<Batch> {
     let mut pending: Vec<usize> = (0..lens.len()).collect();
     pending.sort_by_key(|&i| std::cmp::Reverse(lens[i]));
     let mut batches = Vec::new();
@@ -83,11 +86,14 @@ impl Qwen3Embedder {
     }
 
     /// Eagerly prepare the single symbolic plan at `(max_batch, max_len,
-    /// max_slots)`. `max_len` is rounded up to a whole [`SEQUENCE_TILE`];
-    /// longer rows are truncated to it.
+    /// max_slots)`. `max_len` is rounded up to a whole [`SEQUENCE_TILE`] and
+    /// must not exceed the model's `max_position_embeddings`; longer input rows
+    /// are truncated to `max_len`.
     pub fn new(model: Qwen3Embedding, max_batch: usize, max_len: usize) -> Result<Self> {
-        let max_batch = max_batch.max(1);
+        ensure!(max_batch > 0 && max_len > 0, EmptyCapacitySnafu { max_batch, max_len });
         let max_len = Self::round_max_len(max_len);
+        let max_position_embeddings = model.model.config.max_position_embeddings;
+        ensure!(max_len <= max_position_embeddings, ContextLengthSnafu { seq_len: max_len, max_position_embeddings });
         let max_slots = (max_len / SLOT_TOKENS).max(1);
         let pad_id = model.model.config.pad_token_id as i32;
         let mut plan =
@@ -115,16 +121,19 @@ impl Qwen3Embedder {
         self.run(rows, None)
     }
 
-    /// [`embed`](Self::embed) with one profiled stage per batch.
+    /// [`embed`](Self::embed) with one profiled stage per batch, named
+    /// `embed[{live_rows}x{live_len}]` after the executed live shape.
     pub fn embed_profiled<R: AsRef<[u32]>>(&mut self, rows: &[R]) -> Result<(Vec<Vec<f32>>, RunProfile)> {
         let mut profile = RunProfile::default();
         let embeddings = self.run(rows, Some(&mut profile))?;
         Ok((embeddings, profile))
     }
 
-    /// The length bucket of each plan execution [`embed`](Self::embed) makes
-    /// for `rows`, in order. All batches share the single symbolic plan and
-    /// execute at their live `(rows, len, slots)`.
+    /// The rounded packing bucket (a multiple of [`SEQUENCE_TILE`]) of each
+    /// plan execution [`embed`](Self::embed) makes for `rows`, in order. All
+    /// batches share the single symbolic plan and execute at their live
+    /// `(rows, len, slots)` (reported in [`embed_profiled`](Self::embed_profiled)
+    /// stage names as `embed[{live_rows}x{live_len}]`).
     pub fn buckets<R: AsRef<[u32]>>(&self, rows: &[R]) -> Vec<usize> {
         pack(&self.lens(rows), self.max_batch).iter().map(|batch| batch.bucket).collect()
     }
@@ -181,33 +190,66 @@ impl Qwen3Embedder {
         let live_slots = batch.live_slots.clamp(1, max_slots);
         let jit = &mut self.plan;
         // Padding: pad tokens at position 0, each its own segment (a token
-        // always sees itself), pooled nowhere.
+        // always sees itself), pooled nowhere. Write directly into the plan's
+        // host-write buffers to avoid temporary host allocations per batch.
         let ids_len = live_rows * max_len;
         let pool_len = live_rows * max_slots;
-        let mut ids = vec![pad_id; ids_len];
-        let mut positions = vec![0i32; ids_len];
-        let mut seg_start: Vec<i32> = (0..ids_len).map(|j| (j % max_len) as i32).collect();
-        let mut pool_idx = vec![0i32; pool_len];
-        for (r, packed) in batch.rows.iter().enumerate() {
-            let row_base = r * max_len;
-            let mut col = 0usize;
-            for (slot, &i) in packed.iter().enumerate() {
-                for (j, &id) in rows[i].iter().enumerate() {
-                    ids[row_base + col + j] = id as i32;
-                    positions[row_base + col + j] = j as i32;
+        {
+            let mut guard = jit.input_ids_host_write::<i32>()?;
+            let ids = &mut guard.as_mut_slice()[..ids_len];
+            ids.fill(pad_id);
+            for (r, packed) in batch.rows.iter().enumerate() {
+                let mut col = r * max_len;
+                for &i in packed {
+                    for (j, &id) in rows[i].iter().enumerate() {
+                        ids[col + j] = id as i32;
+                    }
+                    col += lens[i];
                 }
-                seg_start[row_base + col..row_base + col + lens[i]].fill(col as i32);
-                col += lens[i];
-                pool_idx[r * max_slots + slot] = (col - 1) as i32;
             }
         }
-        let write = |input: crate::jit::Result<crate::jit::rt::HostWrite<'_, i32>>, data: &[i32]| {
-            input?.copy_at(0, data).map_err(crate::jit::JitError::from)
-        };
-        write(jit.input_ids_host_write::<i32>(), &ids)?;
-        write(jit.positions_host_write::<i32>(), &positions)?;
-        write(jit.seg_start_host_write::<i32>(), &seg_start)?;
-        write(jit.pool_idx_host_write::<i32>(), &pool_idx)?;
+        {
+            let mut guard = jit.positions_host_write::<i32>()?;
+            let positions = &mut guard.as_mut_slice()[..ids_len];
+            positions.fill(0);
+            for (r, packed) in batch.rows.iter().enumerate() {
+                let mut col = r * max_len;
+                for &i in packed {
+                    for j in 0..rows[i].len() {
+                        positions[col + j] = j as i32;
+                    }
+                    col += lens[i];
+                }
+            }
+        }
+        {
+            let mut guard = jit.seg_start_host_write::<i32>()?;
+            let seg_start = &mut guard.as_mut_slice()[..ids_len];
+            for (r, row_seg) in seg_start.chunks_exact_mut(max_len).enumerate() {
+                for (j, slot) in row_seg.iter_mut().enumerate() {
+                    *slot = j as i32;
+                }
+                if let Some(packed) = batch.rows.get(r) {
+                    let mut col = 0usize;
+                    for &i in packed {
+                        row_seg[col..col + lens[i]].fill(col as i32);
+                        col += lens[i];
+                    }
+                }
+            }
+        }
+        {
+            let mut guard = jit.pool_idx_host_write::<i32>()?;
+            let pool_idx = &mut guard.as_mut_slice()[..pool_len];
+            pool_idx.fill(0);
+            for (r, packed) in batch.rows.iter().enumerate() {
+                let mut col = 0usize;
+                for (slot, &i) in packed.iter().enumerate() {
+                    col += lens[i];
+                    pool_idx[r * max_slots + slot] = (col - 1) as i32;
+                }
+            }
+        }
         let started = Instant::now();
         match profile {
             Some(profile) => {

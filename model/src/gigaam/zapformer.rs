@@ -20,11 +20,9 @@
 //! `layers.{l}.*`), `rope.{r}.{cos,sin}` and `out_norm.{scale,eps}`.
 //! Every origin scope is a state-key segment.
 
-use std::sync::Arc;
-
 use svod_dtype::DType;
+use svod_ir::SInt;
 use svod_ir::origin::OriginScope;
-use svod_ir::{BinaryOp, ConstValue, Op, SInt, UOp};
 use svod_tensor::Tensor;
 use svod_tensor::nn::{Linear, Module, RmsNorm, StateDict, get_tensor, prefixed};
 use svod_tk::ops::{self, Act, Attn, KeyMask};
@@ -37,27 +35,6 @@ use super::config::{Activation, StackConfig, ZapformerConfig};
 use super::error::Error;
 
 type Result<T> = super::Result<T>;
-
-/// Decompose a symbolic `SInt` into `(scale, base_var)` where `sint == scale * base_var`.
-/// Returns `None` if `sint` is not symbolic.
-fn factor_symbolic(sint: &SInt) -> Option<(usize, Arc<UOp>)> {
-    let uop = sint.as_symbolic()?;
-    if let Op::Binary(BinaryOp::Mul, a, b) = uop.op() {
-        if let Op::Const(cv) = a.op()
-            && let ConstValue::Int(k) = cv.0
-            && k > 0
-        {
-            return Some((k as usize, b.clone()));
-        }
-        if let Op::Const(cv) = b.op()
-            && let ConstValue::Int(k) = cv.0
-            && k > 0
-        {
-            return Some((k as usize, a.clone()));
-        }
-    }
-    Some((1, uop.clone()))
-}
 
 /// `RMSNormTorch`'s epsilon.
 const RMS_EPS: f64 = 1e-6;
@@ -173,20 +150,29 @@ impl Conv {
             let (t_out, slack_t) = match t_in.as_const() {
                 Some(n) => {
                     let padded = n.checked_sub(rows).expect("the padding covers the kernel");
-                    let t_out = padded / stride + 1;
-                    let slack_t = (t_out * stride + rows - 1).saturating_sub(n);
-                    (SInt::Const(t_out), slack_t)
+                    let t_out_computed = padded / stride + 1;
+                    if let Some(expected) = out_t
+                        && expected.as_const() != Some(t_out_computed)
+                    {
+                        return Err(Error::EncoderConfig {
+                            message: format!(
+                                "conv out_t {expected} does not match concrete output length {t_out_computed}"
+                            ),
+                        });
+                    }
+                    let slack_t = (t_out_computed * stride + rows - 1).saturating_sub(n);
+                    (SInt::Const(t_out_computed), slack_t)
                 }
                 None => {
                     let t_out = match out_t {
                         Some(t_out) => t_out,
                         None => {
                             let base = &t_in - (rows - 1);
-                            let (scale, var) = factor_symbolic(&base).ok_or_else(|| Error::DecoderConfig {
+                            let (scale, var) = base.factor_positive_scale().ok_or_else(|| Error::EncoderConfig {
                                 message: "expected symbolic time axis in strided convolution".into(),
                             })?;
                             if !scale.is_multiple_of(stride) {
-                                return Err(Error::DecoderConfig {
+                                return Err(Error::EncoderConfig {
                                     message: format!(
                                         "symbolic time scale {scale} is not divisible by conv stride {stride}"
                                     ),
@@ -195,6 +181,25 @@ impl Conv {
                             SInt::Symbolic(var) * (scale / stride)
                         }
                     };
+                    if let (Some(t_in_max), Some(t_out_max)) = (t_in.vmax(), t_out.vmax()) {
+                        let required =
+                            t_out_max.checked_mul(stride).and_then(|v| v.checked_add(rows - 1)).ok_or_else(|| {
+                                Error::EncoderConfig {
+                                    message: "strided convolution output extent overflows usize".into(),
+                                }
+                            })?;
+                        if required > t_in_max {
+                            return Err(Error::EncoderConfig {
+                                message: format!(
+                                    "symbolic strided convolution requires time extent {required} (t_out_vmax={t_out_max}, stride={stride}, rows={rows}) > t_in_vmax={t_in_max}"
+                                ),
+                            });
+                        }
+                    } else {
+                        return Err(Error::EncoderConfig {
+                            message: "symbolic strided convolution requires bounded time extents".into(),
+                        });
+                    }
                     (t_out, 0)
                 }
             };
@@ -336,17 +341,18 @@ impl Frontend {
     /// The log-mel `mel [B, n_mels, T]` over `lengths [B]` valid mel frames, as
     /// `[B, T/4, E]` (zero past a length) and the frame counts.
     pub fn forward(&self, mel: &Tensor, lengths: &Tensor) -> Result<(Tensor, Tensor)> {
+        const FRONTEND_SUBSAMPLING: usize = 2 * 2;
         let mut lengths = lengths.clone();
         let mut x = mel.try_transpose(-1, -2)?.cast(self.out.weight.dtype());
         let symbolic_t = match x.dim(1)? {
             SInt::Const(_) => None,
             ref t => {
-                let (scale, var) = factor_symbolic(t).ok_or_else(|| Error::DecoderConfig {
+                let (scale, var) = t.factor_positive_scale().ok_or_else(|| Error::EncoderConfig {
                     message: "expected symbolic time axis in frontend".into(),
                 })?;
-                if !scale.is_multiple_of(4) {
-                    return Err(Error::DecoderConfig {
-                        message: format!("symbolic mel time scale {scale} must be divisible by 4"),
+                if !scale.is_multiple_of(FRONTEND_SUBSAMPLING) {
+                    return Err(Error::EncoderConfig {
+                        message: format!("symbolic mel time scale {scale} must be divisible by {FRONTEND_SUBSAMPLING}"),
                     });
                 }
                 Some((scale, var))
@@ -719,11 +725,11 @@ impl Rope {
     /// stack shares them.
     fn rows(&self, frames: &SInt, dtype: DType) -> Result<(Tensor, Tensor)> {
         let positions = self.cos.dim_const(2)?;
-        let max_frames = frames.vmax().ok_or_else(|| Error::DecoderConfig {
+        let max_frames = frames.vmax().ok_or_else(|| Error::EncoderConfig {
             message: "rotary embedding frame count has no upper bound".into(),
         })?;
         if max_frames > positions {
-            return Err(Error::DecoderConfig {
+            return Err(Error::EncoderConfig {
                 message: format!("sequence length {max_frames} exceeds rotary table length {positions}"),
             });
         }
@@ -823,7 +829,7 @@ pub(crate) struct Zapformer {
     #[module(skip)]
     pub embed_dim: usize,
     #[module(skip)]
-    max_downsample: usize,
+    lcm_downsample: usize,
 }
 
 impl Zapformer {
@@ -858,7 +864,7 @@ impl Zapformer {
             out_norm,
             rope: tables.into_iter().map(|(_, rope)| rope).collect(),
             embed_dim: encoder.embed_dim,
-            max_downsample: encoder.stacks.iter().map(|stack| stack.downsample).max().unwrap_or(1),
+            lcm_downsample: encoder.lcm_downsample(),
         })
     }
 
@@ -895,18 +901,18 @@ impl Zapformer {
         let (b, t) = (x.dim(0)?, x.dim(1)?);
         let (x, padded, symbolic_t) = match t.as_const() {
             Some(t_const) => {
-                // Zero-padded time to whole frames for the widest-downsampling stack.
-                let padded = t_const.div_ceil(self.max_downsample) * self.max_downsample;
+                // Zero-padded time to whole frames for the LCM of every stack's downsample.
+                let padded = t_const.div_ceil(self.lcm_downsample) * self.lcm_downsample;
                 let x =
                     if padded == t_const { x } else { x.try_pad(&[(0, 0), (0, (padded - t_const) as isize), (0, 0)])? };
                 (x, SInt::Const(padded), None)
             }
             None => {
-                let (scale, var) = factor_symbolic(&t).ok_or_else(|| Error::DecoderConfig {
+                let (scale, var) = t.factor_positive_scale().ok_or_else(|| Error::EncoderConfig {
                     message: "expected symbolic time axis in Zapformer".into(),
                 })?;
                 if let Some(bad) = self.stacks.iter().find(|stack| !scale.is_multiple_of(stack.downsample)) {
-                    return Err(Error::DecoderConfig {
+                    return Err(Error::EncoderConfig {
                         message: format!(
                             "symbolic encoder time scale {scale} is not divisible by stack downsample {}",
                             bad.downsample

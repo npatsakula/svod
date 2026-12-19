@@ -319,3 +319,69 @@ fn jit_rebinds_batch_and_sequence_length_bf16_tk() {
         assert!(worst < 5e-2, "bf16 tk ({b_live}, {l_live}): max abs diff {worst}");
     }
 }
+
+#[test]
+fn symbolic_bl_ignores_poisoned_tail_positions() {
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config, TestRunner};
+
+    let mut cfg = tiny_cfg();
+    cfg.local_attention = 8;
+    let model = ModernBert::empty(cfg.clone());
+    let mut jit = LenJit::new(model.clone());
+    let (b_cap, l_cap, d) = (4usize, 16usize, cfg.hidden_size);
+    jit.prepare_with_config(
+        InputSpec::i64(&[b_cap, l_cap]),
+        InputSpec::i64(&[b_cap, l_cap]),
+        &PrepareConfig::default(),
+    )
+    .expect("prepare");
+
+    let vocab = cfg.vocab_size as i64;
+    let strat = (
+        1usize..=b_cap,
+        4usize..=l_cap,
+        proptest::collection::vec(1i64..vocab, b_cap * l_cap),
+        proptest::collection::vec(1i64..vocab, b_cap * l_cap),
+        proptest::collection::vec(0i64..=1i64, b_cap * l_cap),
+    );
+
+    let jit = std::cell::RefCell::new(jit);
+    let mut runner = TestRunner::new(Config::with_cases(8));
+    runner
+        .run(&strat, |(b_live, l_live, live_src, poison_src, mask_src)| {
+            let mut ids_cap = poison_src;
+            let mut mask_cap = vec![1i64; b_cap * l_cap];
+            for row in 0..b_live {
+                let base = row * l_cap;
+                ids_cap[base..base + l_live].copy_from_slice(&live_src[base..base + l_live]);
+                mask_cap[base..base + l_live].copy_from_slice(&mask_src[base..base + l_live]);
+                // Guarantee at least one attended token per live row so softmax is defined.
+                mask_cap[base] = 1;
+            }
+
+            let mut jit = jit.borrow_mut();
+            jit.input_ids_host_write::<i64>().unwrap().copy_from(&ids_cap).unwrap();
+            jit.attention_mask_host_write::<i64>().unwrap().copy_from(&mask_cap).unwrap();
+            jit.execute_bound(b_live as i64, l_live as i64).expect("execute_bound");
+            let got = jit.hidden_to_vec::<f32>().unwrap();
+            prop_assert_eq!(got.len(), b_live * l_live * d);
+
+            let mut ids_live = Vec::with_capacity(b_live * l_live);
+            let mut mask_live = Vec::with_capacity(b_live * l_live);
+            for row in 0..b_live {
+                let base = row * l_cap;
+                ids_live.extend_from_slice(&ids_cap[base..base + l_live]);
+                mask_live.extend_from_slice(&mask_cap[base..base + l_live]);
+            }
+            let ids_t = Tensor::from_slice(&ids_live).try_reshape([b_live, l_live]).unwrap();
+            let mask_t = Tensor::from_slice(&mask_live).try_reshape([b_live, l_live]).unwrap();
+            let want_t = model.forward(&ids_t, Some(&mask_t)).unwrap();
+            want_t.realize().unwrap();
+            let want = want_t.as_vec::<f32>().unwrap();
+            let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            prop_assert!(worst < 1e-4, "poisoned ({b_live}, {l_live}): max abs diff {worst}");
+            Ok(())
+        })
+        .unwrap();
+}

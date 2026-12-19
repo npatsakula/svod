@@ -30,7 +30,6 @@ pub struct RnntBlockBackend<const W: usize = DECODE_WINDOW> {
     /// Decode lanes: the width of a wave one block runs over.
     lanes: usize,
     /// Encoder batch: the lanes one projection covers.
-    #[cfg(test)]
     batch: usize,
     max_t: usize,
     enc_hidden: usize,
@@ -99,7 +98,6 @@ impl<const W: usize> RnntBlockBackend<W> {
             jit,
             proj,
             lanes,
-            #[cfg(test)]
             batch,
             max_t,
             enc_hidden,
@@ -119,8 +117,12 @@ impl<const W: usize> RnntBlockBackend<W> {
         Ok(self.jit.prepared_kernels()?.iter().map(|k| k.kernel.entry_point.clone()).collect())
     }
 
-    /// The encoder's frames `[batch, max_t, d_model]` on the device, into the
-    /// decode lanes from `lane`: projected for the joint, as device copies.
+    /// Project encoder frames `[active_batch, max_t, d_model]` from device buffer
+    /// `frames` into decode lanes `lane..lane + active_batch`, running the
+    /// projection with live time extent `live_t`.
+    ///
+    /// Requires `1 <= active_batch <= self.batch`, `1 <= live_t <= self.max_t`,
+    /// and `lane + active_batch <= self.lanes`.
     pub fn bind_frames(
         &mut self,
         lane: usize,
@@ -128,6 +130,22 @@ impl<const W: usize> RnntBlockBackend<W> {
         live_t: usize,
         frames: &svod_device::Buffer,
     ) -> crate::jit::Result<()> {
+        let invalid = |message: String| crate::jit::JitError::Build {
+            source: Box::new(super::super::error::Error::EncoderConfig { message }),
+        };
+        if active_batch == 0 || active_batch > self.batch {
+            return Err(invalid(format!("bind_frames: active_batch ({active_batch}) must be in 1..={}", self.batch)));
+        }
+        if live_t == 0 || live_t > self.max_t {
+            return Err(invalid(format!("bind_frames: live_t ({live_t}) must be in 1..={}", self.max_t)));
+        }
+        let end_lane = lane.checked_add(active_batch).filter(|&end| end <= self.lanes).ok_or_else(|| {
+            invalid(format!(
+                "bind_frames: lane ({lane}) + active_batch ({active_batch}) exceeds lanes ({})",
+                self.lanes
+            ))
+        })?;
+        debug_assert!(end_lane <= self.lanes);
         let in_row = self.max_t * self.enc_hidden * std::mem::size_of::<f32>();
         self.proj.enc_mut()?.copy_region_from(0, frames, 0, active_batch * in_row)?;
         self.proj.execute_bound(active_batch as i64, live_t as i64)?;
@@ -152,14 +170,17 @@ impl<const W: usize> RnntBlockBackend<W> {
     /// long, as one batch of lanes from lane 0: uploaded, then as [`Self::bind_frames`].
     #[cfg(test)]
     pub(crate) fn bind_rows(&mut self, rows: &[Vec<f32>]) -> crate::jit::Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let active_batch = rows.len();
         let row = self.max_t * self.enc_hidden;
-        let mut staged = vec![0f32; self.batch * row];
+        let mut staged = vec![0f32; active_batch * row];
         for (lane, frames) in rows.iter().enumerate() {
             staged[lane * row..lane * row + frames.len()].copy_from_slice(frames);
         }
-        let active_batch = rows.len().max(1);
         let live_t = rows.iter().map(|r| r.len() / self.enc_hidden).max().unwrap_or(1).max(1);
-        self.proj.enc_mut()?.copyin(bytemuck::cast_slice(&staged))?;
+        self.proj.enc_mut()?.copyin_at(0, bytemuck::cast_slice(&staged))?;
         self.proj.execute_bound(active_batch as i64, live_t as i64)?;
         let projected = active_batch * self.max_t * self.joint_hidden * std::mem::size_of::<f32>();
         Ok(self.jit.enc_mut()?.copy_region_from(0, self.proj.output()?, 0, projected)?)

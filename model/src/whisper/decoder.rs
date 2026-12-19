@@ -243,6 +243,18 @@ impl TextDecoder {
         cross_v: &Tensor,
         alignment_heads: &[(usize, usize)],
     ) -> Result<Tensor> {
+        for &(layer, head) in alignment_heads {
+            if layer >= self.blocks.len() {
+                return Err(super::error::Error::Decode {
+                    msg: format!("alignment head layer {layer} out of range for {} decoder blocks", self.blocks.len()),
+                });
+            }
+            if head >= self.n_head {
+                return Err(super::error::Error::Decode {
+                    msg: format!("alignment head {head} out of range for {} heads", self.n_head),
+                });
+            }
+        }
         let seq_len = tokens.dim(1)?;
         let pos_emb = match seq_len {
             SInt::Const(n) => self.positional_embedding.narrow(0, 0usize, n)?,
@@ -308,16 +320,7 @@ impl TextDecoder {
         }
         let selected_qk = selected_qk
             .into_iter()
-            .map(|qk| {
-                qk.ok_or_else(|| super::error::Error::Tensor {
-                    source: Box::new(
-                        svod_tensor::error::ErrorKind::SymbolicShapeUnsupported {
-                            operation: "alignment head layer out of range".into(),
-                        }
-                        .into(),
-                    ),
-                })
-            })
+            .map(|qk| qk.ok_or_else(|| super::error::Error::Decode { msg: "alignment head layer out of range".into() }))
             .collect::<Result<Vec<_>>>()?;
         Ok(Tensor::cat(&selected_qk.iter().collect::<Vec<_>>(), 1)?.cast(DType::Float32))
     }

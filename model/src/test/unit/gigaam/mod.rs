@@ -639,7 +639,7 @@ pub(super) fn run_encoder_jit(jit: &mut GigaAmEncoderJit, rows: &[Vec<f32>], len
     }
     drop(lengths_slot);
     let live_b = rows.len().max(1);
-    let live_t_q = frames / test_config().time_quantum();
+    let live_t_q = frames / jit.time_quantum();
     jit.execute_bound(live_b as i64, live_t_q as i64).expect("execute");
 
     let out = jit.frames_to_vec::<f32>().expect("read the frames");

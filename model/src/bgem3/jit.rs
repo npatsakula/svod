@@ -4,7 +4,8 @@
 //! ColBERT drops CLS leaving `l - 1 >= 1`).
 
 use svod_macros::jit_wrapper;
-use svod_tensor::jit::shrink_axis;
+
+use crate::encoder_head::shrink_id_mask_seq;
 
 use super::embedder::BgeM3;
 
@@ -20,8 +21,7 @@ jit_wrapper! {
         outputs { colbert }
 
         build(input_ids, attention_mask, l) {
-            let ids = shrink_axis(input_ids, 1, &l)?;
-            let mask = shrink_axis(attention_mask, 1, &l)?;
+            let (ids, mask) = shrink_id_mask_seq(input_ids, attention_mask, &l)?;
             model.encode_colbert(&ids, &mask)
         }
     }

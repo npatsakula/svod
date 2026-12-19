@@ -11,9 +11,8 @@
 //! activations on-device; only the `(b, l, num_labels)` logits are read back.
 
 use svod_macros::jit_wrapper;
-use svod_tensor::jit::shrink_axis;
 
-use crate::encoder_head::head_jit;
+use crate::encoder_head::{head_jit, shrink_id_mask_seq};
 
 use super::token_classifier::ModernBertTokenClassificationModel;
 
@@ -29,8 +28,7 @@ jit_wrapper! {
         outputs { logits }
 
         build(input_ids, attention_mask, l) {
-            let ids = shrink_axis(input_ids, 1, &l)?;
-            let mask = shrink_axis(attention_mask, 1, &l)?;
+            let (ids, mask) = shrink_id_mask_seq(input_ids, attention_mask, &l)?;
             model.forward(&ids, &mask)
         }
     }

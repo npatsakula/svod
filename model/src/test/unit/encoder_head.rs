@@ -328,3 +328,52 @@ fn a_head_compiles_for_the_device_it_was_built_on() {
     let logits = run.expect("the run stays on the CPU").expect("classify").0.logits;
     assert_eq!(logits.len(), chunk.len() * tiny_cfg().num_labels);
 }
+
+proptest::proptest! {
+    #[test]
+    fn pack_ids_and_mask_stride_invariants(
+        max_seq in 1usize..=32,
+        live_b in 1usize..=8,
+        pad_id in 0i64..=100,
+        row_lens in proptest::collection::vec(0usize..=32, 0..=8),
+        extra_unused in 0usize..=3,
+    ) {
+        let cap_b = live_b.min(row_lens.len()) + extra_unused;
+        let used_b = live_b.min(row_lens.len());
+        let encs: Vec<Encoding> = row_lens[..used_b]
+            .iter()
+            .enumerate()
+            .map(|(r, &raw_len)| {
+                let len = raw_len.min(max_seq);
+                let ids: Vec<u32> = (0..len).map(|j| ((r * 31 + j + 1) % 200) as u32).collect();
+                encoding(&ids, 0)
+            })
+            .collect();
+        let batch: Vec<&Encoding> = encs.iter().collect();
+
+        let mut ids_v = vec![-1i64; cap_b * max_seq];
+        let mut mask_v = vec![-1i64; cap_b * max_seq];
+        pack_ids(&mut ids_v, &batch, max_seq, pad_id);
+        pack_mask(&mut mask_v, &batch, max_seq);
+
+        for r in 0..cap_b {
+            let ids_row = &ids_v[r * max_seq..(r + 1) * max_seq];
+            let mask_row = &mask_v[r * max_seq..(r + 1) * max_seq];
+            if r < used_b {
+                let len = encs[r].input_ids.len();
+                for j in 0..len {
+                    proptest::prop_assert_eq!(ids_row[j], encs[r].input_ids[j] as i64);
+                    proptest::prop_assert_eq!(mask_row[j], encs[r].attention_mask[j] as i64);
+                }
+                for j in len..max_seq {
+                    proptest::prop_assert_eq!(ids_row[j], pad_id);
+                    proptest::prop_assert_eq!(mask_row[j], 0);
+                }
+            } else {
+                proptest::prop_assert!(ids_row.iter().all(|&x| x == pad_id));
+                proptest::prop_assert_eq!(mask_row[0], 1);
+                proptest::prop_assert!(mask_row[1..].iter().all(|&x| x == 0));
+            }
+        }
+    }
+}

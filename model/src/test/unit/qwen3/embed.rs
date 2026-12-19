@@ -194,3 +194,67 @@ fn single_plan_matches_eager_across_mixed_and_tail_batches() {
         }
     }
 }
+
+#[test]
+fn new_rejects_invalid_capacity() {
+    use crate::qwen3::Error;
+    let model = Qwen3Embedding::empty(tiny_cfg()).unwrap();
+
+    assert!(matches!(
+        Qwen3Embedder::new(model.clone(), 0, TILE),
+        Err(Error::EmptyCapacity { max_batch: 0, max_len: TILE })
+    ));
+    assert!(matches!(Qwen3Embedder::new(model.clone(), 1, 0), Err(Error::EmptyCapacity { max_batch: 1, max_len: 0 })));
+    assert!(matches!(
+        Qwen3Embedder::new(model.clone(), 1, 2 * TILE + 1),
+        Err(Error::ContextLength { seq_len, max_position_embeddings })
+            if seq_len == 3 * TILE && max_position_embeddings == 2 * TILE
+    ));
+}
+
+proptest::proptest! {
+    #[test]
+    fn pack_invariants_hold(
+        max_batch in 1usize..=8,
+        max_len_raw in 1usize..=512,
+        raw_lens in proptest::collection::vec(0usize..=512, 0..=40),
+    ) {
+        use crate::qwen3::{SLOT_TOKENS, pack};
+        let max_len = Qwen3Embedder::round_max_len(max_len_raw);
+        let lens: Vec<usize> = raw_lens.into_iter().map(|l| l.min(max_len_raw).clamp(1, max_len)).collect();
+        let batches = pack(&lens, max_batch);
+
+        if lens.is_empty() {
+            proptest::prop_assert!(batches.is_empty());
+            return Ok(());
+        }
+
+        let mut seen = vec![0usize; lens.len()];
+        for batch in &batches {
+            proptest::prop_assert!(batch.bucket >= 1);
+            proptest::prop_assert_eq!(batch.bucket % TILE, 0);
+            proptest::prop_assert!(!batch.rows.is_empty() && batch.rows.len() <= max_batch);
+
+            let max_slots = (batch.bucket / SLOT_TOKENS).max(1);
+            let mut max_fill = 0usize;
+            let mut max_row_slots = 0usize;
+            for r in &batch.rows {
+                proptest::prop_assert!(!r.is_empty());
+                proptest::prop_assert!(r.len() <= max_slots);
+                let mut fill = 0usize;
+                for &idx in r {
+                    seen[idx] += 1;
+                    fill += lens[idx];
+                    let pool_idx = fill - 1;
+                    proptest::prop_assert!(pool_idx < batch.live_len);
+                }
+                proptest::prop_assert!(fill <= batch.bucket);
+                max_fill = max_fill.max(fill);
+                max_row_slots = max_row_slots.max(r.len());
+            }
+            proptest::prop_assert_eq!(batch.live_len, max_fill);
+            proptest::prop_assert_eq!(batch.live_slots, max_row_slots);
+        }
+        proptest::prop_assert!(seen.into_iter().all(|c| c == 1));
+    }
+}

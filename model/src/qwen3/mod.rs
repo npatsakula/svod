@@ -26,13 +26,15 @@ pub use attention::Qwen3Attention;
 pub use config::{Qwen3Config, qwen3_embedding_0_6b};
 pub use decoder_layer::Qwen3DecoderLayer;
 pub use embed::Qwen3Embedder;
+#[cfg(test)]
+pub(crate) use embed::{SLOT_TOKENS, pack};
 pub use embedder::Qwen3Embedding;
 pub use error::{Error, Result};
 pub use feed_forward::Qwen3MLP;
 pub use jit::{Qwen3EmbeddingJit, Qwen3RerankerJit};
-#[cfg(test)]
-pub(crate) use model::SEQUENCE_TILE;
 pub use model::{Packing, Qwen3Model};
+#[cfg(test)]
+pub(crate) use model::{SEQUENCE_TILE, last_token};
 pub use reranker::Qwen3Reranker;
 
 use std::path::PathBuf;

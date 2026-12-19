@@ -49,16 +49,18 @@ pub struct Qwen3Model {
     inv_freq: Tensor,
 }
 
-/// The length multiple 16-bit sequences run at on a tk device, and the
-/// embedder's plan bucket: the JIT bucket granularity, bounding how many
-/// sequence lengths compile a plan. It is not a kernel tile; tk's kernels
-/// bound any length.
+/// The length multiple 16-bit concrete sequences pad to on a tk device, and
+/// the embedder's packing-bucket granularity. It is not a kernel tile; tk's
+/// kernels bound any length, and the symbolic sequence path executes at the
+/// live length without padding.
 pub(crate) const SEQUENCE_TILE: usize = 128;
 
 /// Positions the rope cache holds: the context rounded up to
-/// [`SEQUENCE_TILE`], because [`Qwen3Model::forward`] pads a sequence to that
-/// tile and narrows the cache to the padded length. The rows past the context
-/// are only ever read by that padding, which is causal-invisible.
+/// [`SEQUENCE_TILE`], because the concrete [`Qwen3Model::forward`] path pads a
+/// 16-bit sequence to that tile on tk devices and narrows the cache to the
+/// padded length. The symbolic path narrows to the upper bound and shrinks to
+/// the live length without padding; rows past the context are only ever read by
+/// concrete causal-invisible padding.
 fn rope_positions(config: &Qwen3Config) -> usize {
     config.max_position_embeddings.max(1).next_multiple_of(SEQUENCE_TILE)
 }

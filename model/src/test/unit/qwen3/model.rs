@@ -446,3 +446,41 @@ fn symbolic_batch_and_seq_match_static() {
     let want_r = realized(&reranker.forward(&ids_st, &len_st).unwrap().contiguous());
     assert!(max_err(&got_r, &want_r) < 1e-4, "Qwen3Reranker::forward symbolic drift");
 }
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(8))]
+    #[test]
+    fn last_token_saturates_over_symbolic_bl(
+        b_live in 1usize..=4,
+        l_live in 1usize..=8,
+        raw_lengths in proptest::collection::vec(-2i32..=10, 4..=4),
+    ) {
+        use crate::qwen3::last_token;
+        use svod_tensor::Variable;
+        use svod_tensor::jit::{shrink_axis, shrink_batch};
+
+        let (b_cap, l_cap, d) = (4usize, 8usize, 6usize);
+        let b_var = Variable::new("b", 1, b_cap as i64).bind(b_live as i64).unwrap();
+        let l_var = Variable::new("l", 1, l_cap as i64).bind(l_live as i64).unwrap();
+
+        let data: Vec<f32> = (0..b_cap * l_cap * d).map(|i| (i as f32) * 0.25 + 1.0).collect();
+        let hidden_full = Tensor::from_slice(&data).try_reshape([b_cap, l_cap, d]).unwrap();
+        let len_full = Tensor::from_slice(&raw_lengths);
+
+        let hidden_sym = shrink_axis(&shrink_batch(&hidden_full, &b_var).unwrap(), 1, &l_var).unwrap();
+        let len_sym = shrink_batch(&len_full, &b_var).unwrap();
+
+        let out = last_token(&hidden_sym, &len_sym).unwrap().contiguous();
+        let out_shape = svod_tensor::jit::OutputShape::capture(&out, &[&b_var]).unwrap();
+        out.realize().unwrap();
+        let layout = out_shape.layout(&[b_live as i64]).unwrap();
+        let got = svod_tensor::jit::to_vec_layout::<f32>(&out.buffer().unwrap(), &layout).unwrap();
+
+        for (r, &raw_len) in raw_lengths.iter().enumerate().take(b_live) {
+            let clamped = (raw_len - 1).clamp(0, l_live as i32 - 1) as usize;
+            let want_off = (r * l_cap + clamped) * d;
+            let got_off = r * d;
+            proptest::prop_assert_eq!(&got[got_off..got_off + d], &data[want_off..want_off + d]);
+        }
+    }
+}

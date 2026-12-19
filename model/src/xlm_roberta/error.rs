@@ -42,4 +42,6 @@ pub enum Error {
     Head { source: crate::encoder_head::HeadError },
     #[snafu(display("reading the embedding pooling failed: {source}"), context(false))]
     Pooling { source: crate::encoder_head::PoolingError },
+    #[snafu(display("sequence length {seq_len} is shorter than minimum {min}"))]
+    SequenceTooShort { seq_len: usize, min: usize },
 }

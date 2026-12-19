@@ -53,6 +53,11 @@ impl ColbertHead {
     /// token (position 0) is dropped.
     pub fn forward(&self, hidden: &Tensor, attention_mask: Option<&Tensor>) -> Result<Tensor> {
         let l = hidden.dim(1)?;
+        if let svod_ir::SInt::Const(n) = l
+            && n < 2
+        {
+            return Err(crate::xlm_roberta::Error::SequenceTooShort { seq_len: n, min: 2 });
+        }
         let hidden_no_cls = hidden.try_shrink([None, Some((1usize.into(), l.clone())), None])?;
 
         let vecs =

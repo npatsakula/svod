@@ -1,4 +1,4 @@
-//! Fixed-shape teacher-forced decoder alignment and host-side DTW.
+//! Symbolic `(b, l)` teacher-forced decoder alignment and host-side DTW.
 
 use std::time::{Duration, Instant};
 
@@ -122,9 +122,9 @@ impl WhisperAligner {
         Ok(Self { jit, n_heads: heads.len(), batch_size, text_ctx, cache_dtype, cache_bytes })
     }
 
-    /// Align up to the concrete batch capacity prepared at construction. The
-    /// window order is the audio order, so the pause clamp carries from one
-    /// input to the next.
+    /// Align up to the prepared batch capacity, rebinding the symbolic plan to
+    /// the live `(b, l)` for this batch. The window order is the audio order,
+    /// so the pause clamp carries from one input to the next.
     pub fn align_batch(
         &mut self,
         inputs: &[WhisperAlignmentInput<'_>],
@@ -195,7 +195,12 @@ impl WhisperAligner {
             tokens.push(tokenizer.no_timestamps());
             // Text the replay holds after the prompt, `<|notimestamps|>`, and
             // EOT. A longer lane is refused rather than silently truncated.
-            let capacity = text_ctx.saturating_sub(prompt_len + 2);
+            let Some(capacity) = text_ctx.checked_sub(prompt_len + 2) else {
+                let msg = format!(
+                    "alignment context {text_ctx} is too small for {prompt_len}-token prompt plus <|notimestamps|> and EOT"
+                );
+                return Err(decode_err(&msg));
+            };
             let (text, token_probs) =
                 lane_text_tokens(input.decoded_tokens, input.token_probs, tokenizer.eot(), capacity)?;
             tokens.extend_from_slice(&text);

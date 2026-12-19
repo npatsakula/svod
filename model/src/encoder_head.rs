@@ -304,7 +304,9 @@ pub(crate) fn dense_id2label(raw: &Option<HashMap<String, String>>) -> Vec<Strin
 
 /// What the `jit_wrapper!`-generated head types add to every plan
 /// ([`jit::JitPlan`], which the macro gives them: the inputs by name and the
-/// run): their model, their two-input `prepare`, and their one output read as f32.
+/// run): their model, their `with_bounds` bound setter, their two-input
+/// `prepare_with_config`, `execute_bound` / `execute_profiled_bound`, and their
+/// one output read as f32.
 pub(crate) trait HeadJit: jit::JitPlan + Sized {
     type Model: Clone;
     fn new(model: Self::Model) -> Self;
@@ -314,6 +316,15 @@ pub(crate) trait HeadJit: jit::JitPlan + Sized {
     fn execute_profiled_bound(&mut self, b: i64, l: i64) -> jit::Result<Vec<KernelProfile>>;
     /// The declared output's live elements, as f32.
     fn read_output(&self) -> jit::Result<Vec<f32>>;
+}
+
+/// Shrink `input_ids` and `attention_mask` along the sequence axis (axis 1) to `l`.
+pub(crate) fn shrink_id_mask_seq(
+    input_ids: &Tensor,
+    attention_mask: &Tensor,
+    l: &svod_tensor::BoundVariable,
+) -> jit::Result<(Tensor, Tensor)> {
+    Ok((svod_tensor::jit::shrink_axis(input_ids, 1, l)?, svod_tensor::jit::shrink_axis(attention_mask, 1, l)?))
 }
 
 /// `head_jit!(Wrapper, Model, read_output_fn)`: implement [`HeadJit`] for a
