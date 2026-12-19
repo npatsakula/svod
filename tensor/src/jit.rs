@@ -6,6 +6,7 @@
 //! a `jit_wrapper!` invocation with only `svod-tensor` in its dependency list —
 //! the expansion refers to everything else through [`rt`].
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use snafu::Snafu;
@@ -18,6 +19,8 @@ use crate::{BoundVariable, Tensor};
 /// Every path the `jit_wrapper!` expansion mentions, re-exported from one
 /// place. An invoking crate needs `svod-tensor` and nothing else.
 pub mod rt {
+    pub use std::num::NonZeroUsize;
+
     pub use ndarray::ArrayViewD;
     pub use svod_device::{Buffer, BufferId, BufferSpec, HostWrite};
     pub use svod_dtype::ext::HasDType;
@@ -71,8 +74,14 @@ impl InputSpec {
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub))]
 pub enum JitError {
-    #[snafu(display("JIT not prepared: call prepare() first"))]
-    NotPrepared,
+    #[snafu(display(
+        "invalid JIT variable bounds{}: [{min}, {max}] (expected 1 <= min <= max <= i64::MAX)",
+        name.map_or_else(String::new, |n| format!(" for `{n}`"))
+    ))]
+    InvalidVarBounds { name: Option<&'static str>, min: i128, max: i128 },
+
+    #[snafu(display("JIT slot `{name}` index {index} out of range (len {len})"))]
+    SlotIndexOutOfRange { name: &'static str, index: usize, len: usize },
 
     #[snafu(display("input buffer not found: {name}"))]
     InputBufferNotFound { name: String },
@@ -154,10 +163,56 @@ pub enum JitError {
     InferredOutputDim,
 
     #[snafu(display("{source}"))]
-    Runtime { source: svod_runtime::Error },
+    Runtime { source: Box<svod_runtime::Error> },
 }
 
 pub type Result<T> = std::result::Result<T, JitError>;
+
+/// Validated inclusive bounds `[min, max]` for a JIT symbolic variable.
+/// Invariant: `1 <= min <= max <= i64::MAX`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VarBounds {
+    min: NonZeroUsize,
+    max: NonZeroUsize,
+}
+
+impl VarBounds {
+    pub fn try_new(min: usize, max: usize) -> Result<Self> {
+        let (min_i64, max_i64) = validate_var_bounds_inner(None, min as i128, max as i128)?;
+        Ok(Self {
+            min: NonZeroUsize::new(min_i64 as usize).expect("validated min >= 1"),
+            max: NonZeroUsize::new(max_i64 as usize).expect("validated max >= 1"),
+        })
+    }
+
+    pub fn try_fixed(value: NonZeroUsize) -> Result<Self> {
+        Self::try_new(value.get(), value.get())
+    }
+
+    pub fn min(&self) -> NonZeroUsize {
+        self.min
+    }
+
+    pub fn max(&self) -> NonZeroUsize {
+        self.max
+    }
+
+    pub fn as_i64_pair(&self) -> (i64, i64) {
+        (self.min.get() as i64, self.max.get() as i64)
+    }
+}
+
+fn validate_var_bounds_inner(name: Option<&'static str>, min: i128, max: i128) -> Result<(i64, i64)> {
+    if min < 1 || min > max || max > i64::MAX as i128 {
+        return Err(JitError::InvalidVarBounds { name, min, max });
+    }
+    Ok((min as i64, max as i64))
+}
+
+#[doc(hidden)]
+pub fn validate_var_bounds(name: &'static str, min: i128, max: i128) -> Result<(i64, i64)> {
+    validate_var_bounds_inner(Some(name), min, max)
+}
 
 /// What every `jit_wrapper!` plan offers what feeds it: its declared inputs
 /// by name, and the run. The macro implements it for every wrapper it

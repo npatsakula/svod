@@ -188,7 +188,11 @@ impl Parse for JitWrapper {
             } else if first == "outputs" && body.peek(Brace) {
                 let block;
                 braced!(block in body);
-                outputs.extend(parse_slots(&block)?);
+                let parsed = parse_slots(&block)?;
+                if parsed.is_empty() {
+                    return Err(Error::new(first.span(), "an `outputs { .. }` block must declare at least one output"));
+                }
+                outputs.extend(parsed);
             } else if first == "vars" && body.peek(Brace) {
                 let block;
                 braced!(block in body);
@@ -229,7 +233,7 @@ impl Parse for JitWrapper {
 /// Fixed method names the generated impl always contains; a declared output
 /// with one of these names would emit a duplicate definition.
 const GENERATED_METHODS: &[&str] = &[
-    "new",
+    "builder",
     "prepare",
     "prepare_with_config",
     "replicate",
@@ -284,7 +288,7 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
     let name = &jit.name;
     let (impl_generics, ty_generics, where_clause) = jit.generics.split_for_impl();
     let model_ty = &jit.model_ty;
-    let state_name = format_ident!("{}State", name);
+    let builder_name = format_ident!("{}Builder", name);
     let name_str = name.to_string();
 
     // ---- validation ------------------------------------------------------
@@ -367,62 +371,54 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
 
     // ---- construction ----------------------------------------------------
     let var_inits = jit.vars.iter().zip(&var_fields).map(|(var, field)| {
-        let (var_name, min, max) = (&var.name, &var.min, &var.max);
+        let (min, max) = (&var.min, &var.max);
         quote! {
-            let #field = #tensor::Variable::new(stringify!(#var_name), (#min) as i64, (#max) as i64);
+            let #field: (i128, i128) = ((#min) as i128, (#max) as i128);
         }
     });
 
-    // Per variable: override the upper bound, the lower bound, or pin both
-    // (making the variable a JIT-time constant). All three panic on an empty
-    // `[min, max]` so misuse fails at construction instead of at execute time.
-    // Changing a bound invalidates any prepared plan; prepare must run again.
+    // Per variable: override the upper bound, the lower bound, pin both, or
+    // supply a pre-validated `VarBounds`. Validation runs at `prepare` time
+    // and returns `JitError::InvalidVarBounds` instead of panicking.
     let with_var_bound_methods = jit.vars.iter().zip(&var_fields).flat_map(|(var, field)| {
         let var_name = &var.name;
-        let (max_setter, min_setter, fixed_setter) = (
+        let (max_setter, min_setter, fixed_setter, bounds_setter) = (
             format_ident!("with_{}_bound", var_name),
             format_ident!("with_{}_min_bound", var_name),
             format_ident!("with_{}_fixed", var_name),
+            format_ident!("with_{}_bounds", var_name),
         );
-        let doc = |what: &str| {
-            format!("{what} for `{var_name}`. Invalidates prepared state; call `prepare` again before executing.")
-        };
-        let (max_doc, min_doc, fixed_doc) = (
-            doc("Override the upper bound"),
-            doc("Override the lower bound"),
-            doc("Pin both bounds to one value, making the variable a JIT-time constant"),
-        );
-        let var_str = var_name.to_string();
+        let max_doc = format!("Override the upper bound for `{var_name}`.");
+        let min_doc = format!("Override the lower bound for `{var_name}`.");
+        let fixed_doc = format!("Pin both bounds for `{var_name}` to one value, making it a JIT-time constant.");
+        let bounds_doc = format!("Override both bounds for `{var_name}` using a validated `VarBounds`.");
         [
             quote! {
                 #[doc = #max_doc]
-                pub fn #max_setter(mut self, max: usize) -> Self {
-                    let (min, _) = self.#field.bounds();
-                    let max = max as i64;
-                    assert!(max >= min, "{}: with_{}_bound({max}) creates empty range (min={min})", #var_str, #var_str);
-                    self.#field = #tensor::Variable::new(stringify!(#var_name), min, max);
-                    self.state = None;
+                pub fn #max_setter(mut self, max: ::std::num::NonZeroUsize) -> Self {
+                    self.#field.1 = max.get() as i128;
                     self
                 }
             },
             quote! {
                 #[doc = #min_doc]
-                pub fn #min_setter(mut self, min: usize) -> Self {
-                    let (_, max) = self.#field.bounds();
-                    let min = min as i64;
-                    assert!(min <= max, "{}: with_{}_min_bound({min}) exceeds max={max}", #var_str, #var_str);
-                    self.#field = #tensor::Variable::new(stringify!(#var_name), min, max);
-                    self.state = None;
+                pub fn #min_setter(mut self, min: ::std::num::NonZeroUsize) -> Self {
+                    self.#field.0 = min.get() as i128;
                     self
                 }
             },
             quote! {
                 #[doc = #fixed_doc]
-                pub fn #fixed_setter(mut self, value: usize) -> Self {
-                    assert!(value > 0, "{}: with_{}_fixed(0) is not allowed", #var_str, #var_str);
-                    let v = value as i64;
-                    self.#field = #tensor::Variable::new(stringify!(#var_name), v, v);
-                    self.state = None;
+                pub fn #fixed_setter(mut self, value: ::std::num::NonZeroUsize) -> Self {
+                    let v = value.get() as i128;
+                    self.#field = (v, v);
+                    self
+                }
+            },
+            quote! {
+                #[doc = #bounds_doc]
+                pub fn #bounds_setter(mut self, bounds: #jit_path::VarBounds) -> Self {
+                    self.#field = (bounds.min().get() as i128, bounds.max().get() as i128);
                     self
                 }
             },
@@ -482,9 +478,12 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
 
     let ast_id_local = |leaf: &Leaf| format_ident!("{}_ast_id", leaf.ident);
     let buffer_id_extractions = plan_inputs.iter().map(|leaf| {
-        let (local, buf, ast) = (realized(leaf), buf_field(leaf), ast_id_local(leaf));
+        let (local, buf, ast, label) = (realized(leaf), buf_field(leaf), ast_id_local(leaf), &leaf.label);
         quote! {
-            let #buf = #local.buffer().ok_or(#jit_path::JitError::NotPrepared)?.id();
+            let #buf = #local
+                .buffer()
+                .ok_or_else(|| #jit_path::JitError::InputBufferNotFound { name: ::std::string::String::from(#label) })?
+                .id();
             let #ast = #local.uop().id;
         }
     });
@@ -511,7 +510,10 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
 
     let prepare_var_bindings = jit.vars.iter().zip(&var_fields).map(|(var, field)| {
         let var_name = &var.name;
-        quote! { let #var_name = self.#field.bind(self.#field.bounds().1)?; }
+        quote! {
+            let (__min, __max) = #jit_path::validate_var_bounds(stringify!(#var_name), self.#field.0, self.#field.1)?;
+            let #var_name = #tensor::Variable::new(stringify!(#var_name), __min, __max).bind(__max)?;
+        }
     });
 
     // `batch_var b` shrinks every batched input's dim 0 to `b` after
@@ -640,7 +642,9 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
             ];
             let __jit_outputs: [#tensor::Tensor; #n_plan_outputs] = [#(#out_leaf_idents,)* #(#state_outs,)*];
             let plan = #tensor::Tensor::prepare_batch_with(__jit_outputs.iter(), config)?;
-            if plan.num_outputs() != #n_plan_outputs {
+            if plan.num_outputs() != #n_plan_outputs
+                || !(0..#n_plan_outputs).all(|i| plan.output_buffer_at(i).is_some())
+            {
                 return Err(#jit_path::JitError::OutputCountMismatch {
                     declared: #n_plan_outputs,
                     actual: plan.num_outputs(),
@@ -653,6 +657,12 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
                 .map_err(|e| #jit_path::JitError::Build { source: Box::new(e) as _ })?;
             let __jit_out_shapes: Vec<#jit_path::OutputShape> = Vec::new();
             let plan = #tensor::Tensor::prepare_batch_with(std::iter::once(&output), config)?;
+            if plan.num_outputs() != 1 || plan.output_buffer().is_none() {
+                return Err(#jit_path::JitError::OutputCountMismatch {
+                    declared: 1,
+                    actual: plan.num_outputs(),
+                });
+            }
         }
     };
 
@@ -716,7 +726,7 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
         quote! {}
     } else {
         let declares = idx_fields.iter().map(|idx| {
-            quote! { plan.declare_input(#idx).map_err(|e| #jit_path::JitError::Runtime { source: e })?; }
+            quote! { plan.declare_input(#idx).map_err(|e| #jit_path::JitError::Runtime { source: ::std::boxed::Box::new(e) })?; }
         });
         quote! {
             let mut plan = plan;
@@ -724,14 +734,15 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
         }
     };
 
-    // ---- state-struct API ------------------------------------------------
-    let state_init = quote! {
-        #state_name {
+    // ---- prepared-plan API -----------------------------------------------
+    let prepared_init = quote! {
+        #name {
             plan,
             #(#idx_fields,)*
             #(#buf_fields,)*
             __jit_out_shapes,
             __jit_var_values: vec![#(#var_names.value(),)*],
+            _marker: ::std::marker::PhantomData,
         }
     };
 
@@ -740,7 +751,8 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
     let slot_index_arm = |slot: &Slot, leaf_ident: &dyn Fn(usize) -> Ident| -> TokenStream {
         match slot.count {
             Some(_) => {
-                let arms = (0..slot.leaves()).map(|i| {
+                let n = slot.leaves();
+                let arms = (0..n).map(|i| {
                     let field = leaf_ident(i);
                     quote! { #i => self.#field, }
                 });
@@ -748,7 +760,7 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
                 quote! {
                     let __jit_idx = match index {
                         #(#arms)*
-                        _ => return Err(#jit_path::JitError::InputBufferNotFound { name: ::std::string::String::from(#label) }),
+                        _ => return Err(#jit_path::JitError::SlotIndexOutOfRange { name: #label, index, len: #n }),
                     };
                 }
             }
@@ -761,33 +773,47 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
 
     let host_slots = || jit.inputs.iter().map(|s| (s, false)).chain(jit.state.iter().map(|s| (s, true)));
     let input_accessor_impls = host_slots().map(|(slot, is_state)| {
-        let (slot_name, label) = (&slot.name, slot.name.to_string());
+        let slot_name = &slot.name;
         let accessor = format_ident!("{}_mut", slot_name);
         let host_write = format_ident!("{}_host_write", slot_name);
-        let params = if slot.count.is_some() {
-            quote! { , index: usize }
-        } else {
-            quote! {}
-        };
         let resolve = slot_index_arm(slot, &|i| format_ident!("{}_idx", slot.leaf(i)));
-        // State buffers have no host mapping, so no host write guard.
-        let view = (!is_state).then(|| {
-            quote! {
-                fn #host_write<T: #rt::HasDType + Copy>(&mut self #params) -> #jit_path::Result<#rt::HostWrite<'_, T>> {
-                    #resolve
-                    let buffer = self.plan
-                        .buffer_at_mut(__jit_idx)
-                        .ok_or(#jit_path::JitError::InputBufferNotFound { name: ::std::string::String::from(#label) })?;
-                    #jit_path::host_write::<T>(buffer)
+        match slot.count {
+            Some(_) => {
+                let view = (!is_state).then(|| {
+                    quote! {
+                        pub fn #host_write<T: #rt::HasDType + Copy>(&mut self, index: usize) -> #jit_path::Result<#rt::HostWrite<'_, T>> {
+                            #resolve
+                            let buffer = self.plan.buffer_at_mut(__jit_idx).expect("verified at prepare");
+                            #jit_path::host_write::<T>(buffer)
+                        }
+                    }
+                });
+                quote! {
+                    pub fn #accessor(&mut self, index: usize) -> #jit_path::Result<&mut #rt::Buffer> {
+                        #resolve
+                        Ok(self.plan.buffer_at_mut(__jit_idx).expect("verified at prepare"))
+                    }
+                    #view
                 }
             }
-        });
-        quote! {
-            fn #accessor(&mut self #params) -> #jit_path::Result<&mut #rt::Buffer> {
-                #resolve
-                self.plan.buffer_at_mut(__jit_idx).ok_or(#jit_path::JitError::InputBufferNotFound { name: ::std::string::String::from(#label) })
+            None => {
+                let view = (!is_state).then(|| {
+                    quote! {
+                        pub fn #host_write<T: #rt::HasDType + Copy>(&mut self) -> #jit_path::Result<#rt::HostWrite<'_, T>> {
+                            #resolve
+                            let buffer = self.plan.buffer_at_mut(__jit_idx).expect("verified at prepare");
+                            #jit_path::host_write::<T>(buffer)
+                        }
+                    }
+                });
+                quote! {
+                    pub fn #accessor(&mut self) -> &mut #rt::Buffer {
+                        #resolve
+                        self.plan.buffer_at_mut(__jit_idx).expect("verified at prepare")
+                    }
+                    #view
+                }
             }
-            #view
         }
     });
 
@@ -803,7 +829,7 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
         };
         let resolve = slot_index_arm(slot, &|i| format_ident!("{}_idx", slot.leaf(i)));
         quote! {
-            fn #helper(
+            pub fn #helper(
                 &mut self,
                 #params
                 out_pos: usize,
@@ -814,7 +840,7 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
                 #resolve
                 self.plan
                     .copy_output_region_to_buffer(out_pos, __jit_idx, dst_off, src_off, len)
-                    .map_err(|e| #jit_path::JitError::Runtime { source: e })
+                    .map_err(|e| #jit_path::JitError::Runtime { source: ::std::boxed::Box::new(e) })
             }
         }
     });
@@ -832,39 +858,82 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
             let shape_fn = format_ident!("{}_shape", slot_name);
             let view_fn = format_ident!("{}_view", slot_name);
             let to_vec_fn = format_ident!("{}_to_vec", slot_name);
-            let (params, pos) = match slot.count {
-                Some(n) => (
-                    quote! { index: usize },
-                    quote! { { assert!(index < #n, "output index out of range"); #base + index } },
-                ),
-                None => (quote! {}, quote! { #base }),
-            };
-            let arg = if slot.count.is_some() {
-                quote! { index }
-            } else {
-                quote! {}
-            };
-            quote! {
-                fn #slot_name(&self, #params) -> #jit_path::Result<&#rt::Buffer> {
-                    self.plan.output_buffer_at(#pos).ok_or(#jit_path::JitError::NotPrepared)
-                }
+            let label = slot.name.to_string();
+            match slot.count {
+                Some(n) => {
+                    quote! {
+                        pub fn #slot_name(&self, index: usize) -> #jit_path::Result<&#rt::Buffer> {
+                            if index >= #n {
+                                return Err(#jit_path::JitError::SlotIndexOutOfRange {
+                                    name: #label,
+                                    index,
+                                    len: #n,
+                                });
+                            }
+                            Ok(self.plan.output_buffer_at(#base + index).expect("verified at prepare"))
+                        }
 
-                fn #shape_fn(&self, #params) -> #jit_path::Result<Vec<usize>> {
-                    let layout = self.__jit_out_shapes[#pos].layout(&self.__jit_var_values)?;
-                    Ok(layout.live().to_vec())
-                }
+                        pub fn #shape_fn(&self, index: usize) -> #jit_path::Result<Vec<usize>> {
+                            if index >= #n {
+                                return Err(#jit_path::JitError::SlotIndexOutOfRange {
+                                    name: #label,
+                                    index,
+                                    len: #n,
+                                });
+                            }
+                            let layout = self.__jit_out_shapes[#base + index].layout(&self.__jit_var_values)?;
+                            Ok(layout.live().to_vec())
+                        }
 
-                fn #view_fn<T: #rt::HasDType>(&self, #params) -> #jit_path::Result<#rt::ArrayViewD<'_, T>> {
-                    let layout = self.__jit_out_shapes[#pos].layout(&self.__jit_var_values)?;
-                    #jit_path::view_layout::<T>(self.#slot_name(#arg)?, &layout)
-                }
+                        pub fn #view_fn<T: #rt::HasDType>(&self, index: usize) -> #jit_path::Result<#rt::ArrayViewD<'_, T>> {
+                            if index >= #n {
+                                return Err(#jit_path::JitError::SlotIndexOutOfRange {
+                                    name: #label,
+                                    index,
+                                    len: #n,
+                                });
+                            }
+                            let layout = self.__jit_out_shapes[#base + index].layout(&self.__jit_var_values)?;
+                            #jit_path::view_layout::<T>(self.#slot_name(index)?, &layout)
+                        }
 
-                fn #to_vec_fn<T: #rt::HasDType + Default + Clone>(
-                    &self,
-                    #params
-                ) -> #jit_path::Result<Vec<T>> {
-                    let layout = self.__jit_out_shapes[#pos].layout(&self.__jit_var_values)?;
-                    #jit_path::to_vec_layout::<T>(self.#slot_name(#arg)?, &layout)
+                        pub fn #to_vec_fn<T: #rt::HasDType + Default + Clone>(
+                            &self,
+                            index: usize,
+                        ) -> #jit_path::Result<Vec<T>> {
+                            if index >= #n {
+                                return Err(#jit_path::JitError::SlotIndexOutOfRange {
+                                    name: #label,
+                                    index,
+                                    len: #n,
+                                });
+                            }
+                            let layout = self.__jit_out_shapes[#base + index].layout(&self.__jit_var_values)?;
+                            #jit_path::to_vec_layout::<T>(self.#slot_name(index)?, &layout)
+                        }
+                    }
+                }
+                None => {
+                    quote! {
+                        pub fn #slot_name(&self) -> &#rt::Buffer {
+                            self.plan.output_buffer_at(#base).expect("verified at prepare")
+                        }
+
+                        pub fn #shape_fn(&self) -> #jit_path::Result<Vec<usize>> {
+                            let layout = self.__jit_out_shapes[#base].layout(&self.__jit_var_values)?;
+                            Ok(layout.live().to_vec())
+                        }
+
+                        pub fn #view_fn<T: #rt::HasDType>(&self) -> #jit_path::Result<#rt::ArrayViewD<'_, T>> {
+                            let layout = self.__jit_out_shapes[#base].layout(&self.__jit_var_values)?;
+                            #jit_path::view_layout::<T>(self.#slot_name(), &layout)
+                        }
+
+                        pub fn #to_vec_fn<T: #rt::HasDType + Default + Clone>(&self) -> #jit_path::Result<Vec<T>> {
+                            let layout = self.__jit_out_shapes[#base].layout(&self.__jit_var_values)?;
+                            #jit_path::to_vec_layout::<T>(self.#slot_name(), &layout)
+                        }
+                    }
                 }
             }
         })
@@ -872,16 +941,14 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
 
     let reset_impl = (!state_leaves.is_empty()).then(|| {
         let zeros = state_leaves.iter().map(|leaf| {
-            let (idx, label) = (idx_field(leaf), &leaf.label);
+            let idx = idx_field(leaf);
             quote! {
-                let buffer = self.plan
-                    .buffer_at_mut(self.#idx)
-                    .ok_or(#jit_path::JitError::InputBufferNotFound { name: ::std::string::String::from(#label) })?;
+                let buffer = self.plan.buffer_at_mut(self.#idx).expect("verified at prepare");
                 #jit_path::zero_fill(buffer)?;
             }
         });
         quote! {
-            fn reset(&mut self) -> #jit_path::Result<()> {
+            pub fn reset(&mut self) -> #jit_path::Result<()> {
                 #(#zeros)*
                 Ok(())
             }
@@ -890,156 +957,15 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
 
     let execute_bound_impl = (n_vars > 0).then(|| {
         quote! {
-            fn execute_bound(&mut self, #(#var_names: i64,)*) -> #jit_path::Result<()> {
+            pub fn execute_bound(&mut self, #(#var_names: i64,)*) -> #jit_path::Result<()> {
                 self.execute_with_vars(&[#((stringify!(#var_names), #var_names),)*])
             }
         }
     });
 
-    // ---- wrapper forwarding ----------------------------------------------
-    // Every method above lives on the state struct and is forwarded verbatim
-    // through the wrapper's `Option<state>`.
-    let forward = |sig: TokenStream, call: TokenStream, mutable: bool| {
-        let borrow = if mutable {
-            quote! { self.state.as_mut().ok_or(#jit_path::JitError::NotPrepared)? }
-        } else {
-            quote! { self.state.as_ref().ok_or(#jit_path::JitError::NotPrepared)? }
-        };
-        quote! { pub #sig { #borrow.#call } }
-    };
-
-    let mut wrapper_api: Vec<TokenStream> = Vec::new();
-    for (slot, is_state) in host_slots() {
-        let slot_name = &slot.name;
-        let accessor = format_ident!("{}_mut", slot_name);
-        let host_write = format_ident!("{}_host_write", slot_name);
-        let (params, arg) =
-            if slot.count.is_some() { (quote! { , index: usize }, quote! { index }) } else { (quote! {}, quote! {}) };
-        wrapper_api.push(forward(
-            quote! { fn #accessor(&mut self #params) -> #jit_path::Result<&mut #rt::Buffer> },
-            quote! { #accessor(#arg) },
-            true,
-        ));
-        if !is_state {
-            wrapper_api.push(forward(
-                quote! {
-                    fn #host_write<T: #rt::HasDType + Copy>(&mut self #params) -> #jit_path::Result<#rt::HostWrite<'_, T>>
-                },
-                quote! { #host_write::<T>(#arg) },
-                true,
-            ));
-        }
-    }
-    for slot in &jit.inputs {
-        let helper = format_ident!("copy_output_to_{}", slot.name);
-        let (params, arg) =
-            if slot.count.is_some() { (quote! { index: usize, }, quote! { index, }) } else { (quote! {}, quote! {}) };
-        wrapper_api.push(forward(
-            quote! {
-                fn #helper(
-                    &mut self,
-                    #params
-                    out_pos: usize,
-                    dst_off: usize,
-                    src_off: usize,
-                    len: usize,
-                ) -> #jit_path::Result<()>
-            },
-            quote! { #helper(#arg out_pos, dst_off, src_off, len) },
-            true,
-        ));
-    }
-    for slot in &jit.outputs {
-        let slot_name = &slot.name;
-        let shape_fn = format_ident!("{}_shape", slot_name);
-        let view_fn = format_ident!("{}_view", slot_name);
-        let to_vec_fn = format_ident!("{}_to_vec", slot_name);
-        let (params, arg) =
-            if slot.count.is_some() { (quote! { index: usize }, quote! { index }) } else { (quote! {}, quote! {}) };
-        wrapper_api.push(forward(
-            quote! { fn #slot_name(&self, #params) -> #jit_path::Result<&#rt::Buffer> },
-            quote! { #slot_name(#arg) },
-            false,
-        ));
-        wrapper_api.push(forward(
-            quote! { fn #shape_fn(&self, #params) -> #jit_path::Result<Vec<usize>> },
-            quote! { #shape_fn(#arg) },
-            false,
-        ));
-        wrapper_api.push(forward(
-            quote! { fn #view_fn<T: #rt::HasDType>(&self, #params) -> #jit_path::Result<#rt::ArrayViewD<'_, T>> },
-            quote! { #view_fn::<T>(#arg) },
-            false,
-        ));
-        wrapper_api.push(forward(
-            quote! {
-                fn #to_vec_fn<T: #rt::HasDType + Default + Clone>(&self, #params) -> #jit_path::Result<Vec<T>>
-            },
-            quote! { #to_vec_fn::<T>(#arg) },
-            false,
-        ));
-    }
-    if reset_impl.is_some() {
-        wrapper_api.push(forward(quote! { fn reset(&mut self) -> #jit_path::Result<()> }, quote! { reset() }, true));
-    }
-    if execute_bound_impl.is_some() {
-        wrapper_api.push(forward(
-            quote! { fn execute_bound(&mut self, #(#var_names: i64,)*) -> #jit_path::Result<()> },
-            quote! { execute_bound(#(#var_names,)*) },
-            true,
-        ));
-    }
-    for (sig, call, mutable) in [
-        (quote! { fn output(&self) -> #jit_path::Result<&#rt::Buffer> }, quote! { output() }, false),
-        (quote! { fn buffers(&self) -> #jit_path::Result<&[#rt::Buffer]> }, quote! { buffers() }, false),
-        (
-            quote! { fn output_buffers(&self) -> #jit_path::Result<Vec<&#rt::Buffer>> },
-            quote! { output_buffers() },
-            false,
-        ),
-        (
-            quote! { fn input_buffer_ids(&self) -> #jit_path::Result<Vec<#rt::BufferId>> },
-            quote! { input_buffer_ids() },
-            false,
-        ),
-        (
-            quote! { fn prepared_kernels(&self) -> #jit_path::Result<Vec<&#rt::PreparedKernel>> },
-            quote! { prepared_kernels() },
-            false,
-        ),
-        (quote! { fn execute(&mut self) -> #jit_path::Result<()> }, quote! { execute() }, true),
-        (
-            quote! { fn execute_profiled(&mut self) -> #jit_path::Result<Vec<#rt::KernelProfile>> },
-            quote! { execute_profiled() },
-            true,
-        ),
-        (
-            quote! { fn execute_profiled_static(&mut self) -> #jit_path::Result<Vec<#rt::KernelProfile>> },
-            quote! { execute_profiled_static() },
-            true,
-        ),
-        (
-            quote! { fn execute_with_vars(&mut self, vars: &[(&str, i64)]) -> #jit_path::Result<()> },
-            quote! { execute_with_vars(vars) },
-            true,
-        ),
-        (
-            quote! {
-                fn execute_with_vars_profiled(
-                    &mut self,
-                    vars: &[(&str, i64)],
-                ) -> #jit_path::Result<Vec<#rt::KernelProfile>>
-            },
-            quote! { execute_with_vars_profiled(vars) },
-            true,
-        ),
-    ] {
-        wrapper_api.push(forward(sig, call, mutable));
-    }
-
-    // `replicate` on the state: the plan itself knows every declared input, so
-    // replication is a single argument-less call; only the replica's buffer
-    // ids need re-resolving at the preserved indices.
+    // `replicate`: the plan itself knows every declared input, so replication
+    // is a single argument-less call; only the replica's buffer ids need
+    // re-resolving at the preserved indices.
     let replicate_copy_indices = idx_fields.iter().map(|idx| quote! { #idx: self.#idx, });
     let replicate_rebinds = idx_fields.iter().zip(&buf_fields).map(|(idx, buf)| {
         quote! { #buf: plan.buffers()[self.#idx].id(), }
@@ -1060,7 +986,7 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
         impl #impl_generics #jit_path::JitPlan for #name #ty_generics #where_clause {
             fn input_mut(&mut self, name: &str) -> #jit_path::Result<&mut #rt::Buffer> {
                 match name {
-                    #(#input_names => #name::#input_accessors(self),)*
+                    #(#input_names => Ok(#name::#input_accessors(self)),)*
                     _ => Err(#jit_path::JitError::InputBufferNotFound { name: name.to_string() }),
                 }
             }
@@ -1085,119 +1011,18 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
         }
     };
 
+    let generics_decl = &jit.generics;
     let expanded = quote! {
-        pub struct #name #impl_generics #where_clause {
-            /// `Arc` so `replicate` can return `Self` without an `M: Clone`
-            /// bound; the model only feeds `&`-access graph building. Note
-            /// the wrapper is therefore `Send`/`Sync` iff `M: Send + Sync`.
-            model: std::sync::Arc<#model_ty>,
-            state: Option<#state_name>,
-            #(#var_fields: #tensor::Variable,)*
+        pub struct #builder_name #generics_decl #where_clause {
+            model: #model_ty,
+            #(#var_fields: (i128, i128),)*
         }
 
-        struct #state_name {
-            plan: #rt::ExecutionPlan,
-            #(#idx_fields: usize,)*
-            #(#buf_fields: #rt::BufferId,)*
-            /// Per declared output, the shape captured at prepare with its
-            /// symbolic dims resolved against `__jit_var_values`.
-            __jit_out_shapes: Vec<#jit_path::OutputShape>,
-            /// Last bound value per declared variable, positionally.
-            __jit_var_values: Vec<i64>,
-        }
-
-        impl #state_name {
-            #(#input_accessor_impls)*
-            #(#copy_helper_impls)*
-            #(#output_impls)*
-            #reset_impl
-            #execute_bound_impl
-
-            /// Track the bindings the live output shapes are resolved against.
-            fn record_var_values(&mut self, vars: &[(&str, i64)]) {
-                const NAMES: [&str; #n_vars] = [#(stringify!(#var_names),)*];
-                for &(name, value) in vars {
-                    if let Some(i) = NAMES.iter().position(|n| *n == name) {
-                        self.__jit_var_values[i] = value;
-                    }
-                }
-            }
-
-            fn output(&self) -> #jit_path::Result<&#rt::Buffer> {
-                self.plan.output_buffer().ok_or(#jit_path::JitError::NotPrepared)
-            }
-
-            fn buffers(&self) -> #jit_path::Result<&[#rt::Buffer]> {
-                Ok(self.plan.buffers())
-            }
-
-            fn output_buffers(&self) -> #jit_path::Result<Vec<&#rt::Buffer>> {
-                Ok(self.plan.output_buffers())
-            }
-
-            fn input_buffer_ids(&self) -> #jit_path::Result<Vec<#rt::BufferId>> {
-                Ok(vec![#(self.#buf_fields),*])
-            }
-
-            fn prepared_kernels(&self) -> #jit_path::Result<Vec<&#rt::PreparedKernel>> {
-                Ok(self.plan.prepared_kernels())
-            }
-
-            fn execute(&mut self) -> #jit_path::Result<()> {
-                self.plan.execute().map_err(|e| #jit_path::JitError::Runtime { source: e })
-            }
-
-            fn execute_profiled(&mut self) -> #jit_path::Result<Vec<#rt::KernelProfile>> {
-                self.plan.execute_profiled().map_err(|e| #jit_path::JitError::Runtime { source: e })
-            }
-
-            fn execute_profiled_static(&mut self) -> #jit_path::Result<Vec<#rt::KernelProfile>> {
-                self.plan.profile(&#rt::ProfileOptions::default())
-                    .map(|mut profile| profile.stages.pop().map_or_else(Vec::new, |stage| stage.kernels))
-                    .map_err(|e| #jit_path::JitError::Runtime { source: e })
-            }
-
-            // Values are recorded only once the plan accepted them: a binding
-            // the plan rejects (out of its declared bounds) must not move the
-            // shapes the outputs still report for the last successful run.
-            fn execute_with_vars(&mut self, vars: &[(&str, i64)]) -> #jit_path::Result<()> {
-                self.plan.execute_with_vars(vars).map_err(|e| #jit_path::JitError::Runtime { source: e })?;
-                self.record_var_values(vars);
-                Ok(())
-            }
-
-            fn execute_with_vars_profiled(
-                &mut self,
-                vars: &[(&str, i64)],
-            ) -> #jit_path::Result<Vec<#rt::KernelProfile>> {
-                let profiles = self
-                    .plan
-                    .execute_with_vars_profiled(vars)
-                    .map_err(|e| #jit_path::JitError::Runtime { source: e })?;
-                self.record_var_values(vars);
-                Ok(profiles)
-            }
-
-            fn replicate(&self) -> #jit_path::Result<Self> {
-                let plan = self.plan.replicate().map_err(|e| #jit_path::JitError::Runtime { source: e })?;
-                Ok(Self {
-                    #(#replicate_copy_indices)*
-                    #(#replicate_rebinds)*
-                    __jit_out_shapes: self.__jit_out_shapes.clone(),
-                    __jit_var_values: self.__jit_var_values.clone(),
-                    plan,
-                })
-            }
-        }
-
-        impl #impl_generics #name #ty_generics #where_clause {
-            pub const INPUTS: &'static [&'static str] = &[#(#input_names),*];
-
+        impl #impl_generics #builder_name #ty_generics #where_clause {
             pub fn new(model: #model_ty) -> Self {
                 #(#var_inits)*
                 Self {
-                    model: std::sync::Arc::new(model),
-                    state: None,
+                    model,
                     #(#var_fields,)*
                 }
             }
@@ -1206,17 +1031,17 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
 
             // A wrapper with many slots legitimately has a wide `prepare`.
             #[allow(clippy::too_many_arguments)]
-            pub fn prepare(&mut self, #(#prepare_params),*) -> #jit_path::Result<()> {
+            pub fn prepare(self, #(#prepare_params),*) -> #jit_path::Result<#name #ty_generics> {
                 let config = #tensor::PrepareConfig::from_env();
                 self.prepare_with_config(#(#prepare_args,)* &config)
             }
 
             #[allow(clippy::too_many_arguments)]
             pub fn prepare_with_config(
-                &mut self,
+                self,
                 #(#prepare_params,)*
                 config: &#tensor::PrepareConfig,
-            ) -> #jit_path::Result<()> {
+            ) -> #jit_path::Result<#name #ty_generics> {
                 #(#spec_destructure)*
                 #(#input_realizations)*
                 #(#buffer_id_extractions)*
@@ -1234,25 +1059,130 @@ pub(crate) fn generate(jit: JitWrapper) -> Result<TokenStream> {
 
                 #input_declarations
 
-                self.state = Some(#state_init);
+                Ok(#prepared_init)
+            }
+        }
+
+        pub struct #name #generics_decl #where_clause {
+            plan: #rt::ExecutionPlan,
+            #(#idx_fields: usize,)*
+            #(#buf_fields: #rt::BufferId,)*
+            /// Per declared output, the shape captured at prepare with its
+            /// symbolic dims resolved against `__jit_var_values`.
+            __jit_out_shapes: Vec<#jit_path::OutputShape>,
+            /// Last bound value per declared variable, positionally.
+            __jit_var_values: Vec<i64>,
+            _marker: ::std::marker::PhantomData<fn() -> #model_ty>,
+        }
+
+        impl #impl_generics #name #ty_generics #where_clause {
+            pub const INPUTS: &'static [&'static str] = &[#(#input_names),*];
+
+            pub fn builder(model: #model_ty) -> #builder_name #ty_generics {
+                #builder_name::new(model)
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            pub fn prepare(model: #model_ty, #(#prepare_params),*) -> #jit_path::Result<Self> {
+                Self::builder(model).prepare(#(#prepare_args),*)
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            pub fn prepare_with_config(
+                model: #model_ty,
+                #(#prepare_params,)*
+                config: &#tensor::PrepareConfig,
+            ) -> #jit_path::Result<Self> {
+                Self::builder(model).prepare_with_config(#(#prepare_args,)* config)
+            }
+
+            #(#input_accessor_impls)*
+            #(#copy_helper_impls)*
+            #(#output_impls)*
+            #reset_impl
+            #execute_bound_impl
+
+            /// Track the bindings the live output shapes are resolved against.
+            fn __jit_record_var_values(&mut self, vars: &[(&str, i64)]) {
+                const NAMES: [&str; #n_vars] = [#(stringify!(#var_names),)*];
+                for &(name, value) in vars {
+                    if let Some(i) = NAMES.iter().position(|n| *n == name) {
+                        self.__jit_var_values[i] = value;
+                    }
+                }
+            }
+
+            pub fn output(&self) -> &#rt::Buffer {
+                self.plan.output_buffer().expect("verified at prepare")
+            }
+
+            pub fn buffers(&self) -> &[#rt::Buffer] {
+                self.plan.buffers()
+            }
+
+            pub fn output_buffers(&self) -> Vec<&#rt::Buffer> {
+                self.plan.output_buffers()
+            }
+
+            pub fn input_buffer_ids(&self) -> Vec<#rt::BufferId> {
+                vec![#(self.#buf_fields),*]
+            }
+
+            pub fn prepared_kernels(&self) -> Vec<&#rt::PreparedKernel> {
+                self.plan.prepared_kernels()
+            }
+
+            pub fn execute(&mut self) -> #jit_path::Result<()> {
+                self.plan.execute().map_err(|e| #jit_path::JitError::Runtime { source: ::std::boxed::Box::new(e) })
+            }
+
+            pub fn execute_profiled(&mut self) -> #jit_path::Result<Vec<#rt::KernelProfile>> {
+                self.plan.execute_profiled().map_err(|e| #jit_path::JitError::Runtime { source: ::std::boxed::Box::new(e) })
+            }
+
+            pub fn execute_profiled_static(&mut self) -> #jit_path::Result<Vec<#rt::KernelProfile>> {
+                self.plan.profile(&#rt::ProfileOptions::default())
+                    .map(|mut profile| profile.stages.pop().map_or_else(Vec::new, |stage| stage.kernels))
+                    .map_err(|e| #jit_path::JitError::Runtime { source: ::std::boxed::Box::new(e) })
+            }
+
+            // Values are recorded only once the plan accepted them: a binding
+            // the plan rejects (out of its declared bounds) must not move the
+            // shapes the outputs still report for the last successful run.
+            pub fn execute_with_vars(&mut self, vars: &[(&str, i64)]) -> #jit_path::Result<()> {
+                self.plan.execute_with_vars(vars).map_err(|e| #jit_path::JitError::Runtime { source: ::std::boxed::Box::new(e) })?;
+                self.__jit_record_var_values(vars);
                 Ok(())
+            }
+
+            pub fn execute_with_vars_profiled(
+                &mut self,
+                vars: &[(&str, i64)],
+            ) -> #jit_path::Result<Vec<#rt::KernelProfile>> {
+                let profiles = self
+                    .plan
+                    .execute_with_vars_profiled(vars)
+                    .map_err(|e| #jit_path::JitError::Runtime { source: ::std::boxed::Box::new(e) })?;
+                self.__jit_record_var_values(vars);
+                Ok(profiles)
             }
 
             /// Deep-copy the prepared JIT for concurrent execution: forks
             /// every written storage (bare) and the declared input buffers
-            /// (with a snapshot of their current contents), shares the model,
-            /// weights and compiled kernels, and gives the replica its own
-            /// backend queue. Replicate only while the JIT is idle.
+            /// (with a snapshot of their current contents), shares the weights
+            /// and compiled kernels, and gives the replica its own backend
+            /// queue. Replicate only while the JIT is idle.
             pub fn replicate(&self) -> #jit_path::Result<Self> {
-                let state = self.state.as_ref().ok_or(#jit_path::JitError::NotPrepared)?;
+                let plan = self.plan.replicate().map_err(|e| #jit_path::JitError::Runtime { source: ::std::boxed::Box::new(e) })?;
                 Ok(Self {
-                    model: std::sync::Arc::clone(&self.model),
-                    state: Some(state.replicate()?),
-                    #(#var_fields: self.#var_fields.clone(),)*
+                    #(#replicate_copy_indices)*
+                    #(#replicate_rebinds)*
+                    __jit_out_shapes: self.__jit_out_shapes.clone(),
+                    __jit_var_values: self.__jit_var_values.clone(),
+                    plan,
+                    _marker: ::std::marker::PhantomData,
                 })
             }
-
-            #(#wrapper_api)*
         }
 
         #plan_impl
