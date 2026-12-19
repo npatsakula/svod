@@ -21,12 +21,19 @@ fi
 
 echo "Bumping $CURRENT_VERSION -> $NEW_VERSION"
 
+# Cross-platform in-place sed (GNU vs BSD/macOS).
+if sed --version >/dev/null 2>&1; then
+  SED_INPLACE=(-i)
+else
+  SED_INPLACE=(-i '')
+fi
+
 # 1. Update workspace version
-sed -i "s/^version = \"$CURRENT_VERSION\"/version = \"$NEW_VERSION\"/" "$WORKSPACE_ROOT/Cargo.toml"
+sed "${SED_INPLACE[@]}" "s/^version = \"$CURRENT_VERSION\"/version = \"$NEW_VERSION\"/" "$WORKSPACE_ROOT/Cargo.toml"
 
 # 2. Update all path dependency version pins
 find "$WORKSPACE_ROOT" -name Cargo.toml -not -path '*/target/*' -not -path '*/submodules/*' \
-  -exec sed -i "s/version = \"=$CURRENT_VERSION\"/version = \"=$NEW_VERSION\"/g" {} +
+  -exec sed "${SED_INPLACE[@]}" "s/version = \"=$CURRENT_VERSION\"/version = \"=$NEW_VERSION\"/g" {} +
 
 echo "Updated $(grep -rl "=$NEW_VERSION" "$WORKSPACE_ROOT"/*/Cargo.toml | wc -l) crate Cargo.toml files"
 echo "Done. Run 'cargo check' to verify."
