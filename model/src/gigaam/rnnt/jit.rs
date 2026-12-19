@@ -29,11 +29,18 @@ jit_wrapper! {
 
 jit_wrapper! {
     RnntEncProjJit(RnntHead) {
+        batch_var b: (1, 1),
+        vars {
+            t: (1, 1),
+        }
         enc: Tensor,
 
-        build(enc) {
+        build(enc, t) {
             // [B, T, E] -> [B, T, J] joint encoder projection, once per batch.
-            let out: crate::gigaam::Result<_> = model.joint.project_encoder(enc);
+            let out: crate::gigaam::Result<_> = (|| {
+                let enc = enc.narrow(1, 0usize, t.as_sint())?;
+                model.joint.project_encoder(&enc)
+            })();
             out
         }
     }

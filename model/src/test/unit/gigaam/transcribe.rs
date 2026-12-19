@@ -560,3 +560,23 @@ fn dynamic_language_switch_matches_fresh_transcribers() {
         assert_eq!(tracks(a), tracks(b));
     }
 }
+
+/// Ragged windows passed in unsorted order are batched by descending mel length
+/// and returned in the caller's original window order, matching single-window decodes.
+#[test]
+fn length_sorted_batching_preserves_original_window_order() {
+    let model = ctc_decoding_model();
+    let unsorted = [window(0, RATE / 4), window(1, RATE), window(2, RATE / 2), window(3, RATE * 3 / 4)];
+    let mut transcriber = transcriber(model, RATE, false);
+    let (batch, _) = transcriber.transcribe_windows(&as_slices(&unsorted), RunOptions::default()).expect("transcribe");
+    assert_eq!(batch.len(), unsorted.len());
+    for (idx, (decode, wave)) in batch.iter().zip(&unsorted).enumerate() {
+        let (mut alone, _) =
+            transcriber.transcribe_windows(&[wave.as_slice()], RunOptions::default()).expect("transcribe alone");
+        assert_eq!(
+            tracks(&alone.remove(0)),
+            tracks(decode),
+            "unsorted window {idx} differed when length-sorted into batches"
+        );
+    }
+}

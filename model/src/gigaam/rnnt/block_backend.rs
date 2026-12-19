@@ -30,11 +30,9 @@ pub struct RnntBlockBackend<const W: usize = DECODE_WINDOW> {
     /// Decode lanes: the width of a wave one block runs over.
     lanes: usize,
     /// Encoder batch: the lanes one projection covers.
+    #[cfg(test)]
     batch: usize,
     max_t: usize,
-    /// Only a test staging frames from the host reads it: the device path
-    /// copies whole buffers without knowing their width.
-    #[cfg(test)]
     enc_hidden: usize,
     joint_hidden: usize,
     blank_id: usize,
@@ -81,7 +79,7 @@ impl<const W: usize> RnntBlockBackend<W> {
         let enc_hidden = head.joint.enc_w.dim_const(1).boxed().context(BuildSnafu)?;
 
         let config = svod_tensor::PrepareConfig::device_local();
-        let mut proj = RnntEncProjJit::new(head.clone());
+        let mut proj = RnntEncProjJit::new(head.clone()).with_b_bound(batch).with_t_bound(max_t);
         proj.prepare_with_config(InputSpec::f32(&[batch, max_t, enc_hidden]).device_local(), &config)?;
 
         // Inputs first, then the `state { .. }` slots (always device-local).
@@ -101,9 +99,9 @@ impl<const W: usize> RnntBlockBackend<W> {
             jit,
             proj,
             lanes,
+            #[cfg(test)]
             batch,
             max_t,
-            #[cfg(test)]
             enc_hidden,
             joint_hidden,
             blank_id,
@@ -123,12 +121,19 @@ impl<const W: usize> RnntBlockBackend<W> {
 
     /// The encoder's frames `[batch, max_t, d_model]` on the device, into the
     /// decode lanes from `lane`: projected for the joint, as device copies.
-    pub fn bind_frames(&mut self, lane: usize, frames: &svod_device::Buffer) -> crate::jit::Result<()> {
-        self.proj.enc_mut()?.copy_from(frames)?;
-        self.proj.execute()?;
+    pub fn bind_frames(
+        &mut self,
+        lane: usize,
+        active_batch: usize,
+        live_t: usize,
+        frames: &svod_device::Buffer,
+    ) -> crate::jit::Result<()> {
+        let in_row = self.max_t * self.enc_hidden * std::mem::size_of::<f32>();
+        self.proj.enc_mut()?.copy_region_from(0, frames, 0, active_batch * in_row)?;
+        self.proj.execute_bound(active_batch as i64, live_t as i64)?;
         // Projected rows -> the block's lanes, device->device (drains the projection).
-        let row = self.max_t * self.joint_hidden * std::mem::size_of::<f32>();
-        Ok(self.jit.enc_mut()?.copy_region_from(lane * row, self.proj.output()?, 0, self.batch * row)?)
+        let out_row = self.max_t * self.joint_hidden * std::mem::size_of::<f32>();
+        Ok(self.jit.enc_mut()?.copy_region_from(lane * out_row, self.proj.output()?, 0, active_batch * out_row)?)
     }
 
     /// How many frames each lane of the next decode holds; 0 for a lane
@@ -152,9 +157,11 @@ impl<const W: usize> RnntBlockBackend<W> {
         for (lane, frames) in rows.iter().enumerate() {
             staged[lane * row..lane * row + frames.len()].copy_from_slice(frames);
         }
+        let active_batch = rows.len().max(1);
+        let live_t = rows.iter().map(|r| r.len() / self.enc_hidden).max().unwrap_or(1).max(1);
         self.proj.enc_mut()?.copyin(bytemuck::cast_slice(&staged))?;
-        self.proj.execute()?;
-        let projected = self.batch * self.max_t * self.joint_hidden * std::mem::size_of::<f32>();
+        self.proj.execute_bound(active_batch as i64, live_t as i64)?;
+        let projected = active_batch * self.max_t * self.joint_hidden * std::mem::size_of::<f32>();
         Ok(self.jit.enc_mut()?.copy_region_from(0, self.proj.output()?, 0, projected)?)
     }
 }

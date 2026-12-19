@@ -143,10 +143,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         jit.frames_host_write::<i32>().unwrap().copy_at(0, &[frames as i32]).unwrap();
     });
     let execute = timed(args.runs, || {
-        jit.execute().unwrap();
+        jit.execute_bound(1).unwrap();
         jit.output().unwrap().synchronize().unwrap();
     });
     row("gigaam 64 mel", prepare, stage, execute);
-    print_kernels("gigaam", &jit.execute_profiled()?);
+    print_kernels("gigaam", &jit.execute_with_vars_profiled(&[("b", 1)])?);
     Ok(())
 }

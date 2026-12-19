@@ -71,6 +71,11 @@ impl ZapformerConfig {
         self.stacks.iter().map(|stack| stack.layers).sum()
     }
 
+    /// Least common multiple of every stack's downsampling factor (at least 1).
+    pub fn lcm_downsample(&self) -> usize {
+        self.stacks.iter().fold(1, |acc, stack| lcm(acc, stack.downsample.max(1)))
+    }
+
     /// The elements of the largest attention's scores over `frames` encoder
     /// frames: `heads × frames²` at that stack's own rate.
     pub fn scores_len(&self, frames: usize) -> usize {
@@ -237,6 +242,18 @@ pub struct LanguageConfig {
 }
 
 impl GigaAmConfig {
+    /// Minimum mel-frame quantum: exact multiple of both the frontend's
+    /// subsampling factor and every stack's downsampling factor.
+    pub fn time_quantum(&self) -> usize {
+        self.subsampling_factor * self.encoder.lcm_downsample()
+    }
+
+    /// Number of [`time_quantum`](Self::time_quantum) chunks covering
+    /// `mel_frames` (always at least 1).
+    pub fn mel_frames_to_quanta(&self, mel_frames: usize) -> usize {
+        mel_frames.max(1).div_ceil(self.time_quantum())
+    }
+
     pub fn from_json(path: &Path) -> Result<Self> {
         let data = std::fs::read_to_string(path).context(ConfigIoSnafu)?;
         let root: Value = serde_json::from_str(&data).context(ConfigSnafu)?;
@@ -881,6 +898,19 @@ fn default_every_n() -> usize {
 }
 fn default_fusion_hidden() -> usize {
     2048
+}
+
+fn gcd(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn lcm(a: usize, b: usize) -> usize {
+    a.checked_div(gcd(a, b)).map_or(0, |q| q * b)
 }
 
 /// Encoder frames `mel_frames` mel frames become under the frontend's two

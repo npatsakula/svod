@@ -345,13 +345,20 @@ fn encoder_and_heads_match_pytorch_in_f16(golden: Golden) {
 
 /// The encoder JIT over one lane's mel at its exact shape, run over `mel`, its frames
 /// ready for a head: what the transcriber hands its decoders.
-fn encoded_lane(model: &GigaAm, mel: &[f32], mels: usize, frames: usize) -> GigaAmEncoderJit {
-    let mut jit = GigaAmEncoderJit::new(model.clone());
-    jit.prepare(InputSpec::f32(&[1, mels, frames]), InputSpec::i32(&[1])).expect("the encoder's plan");
-    jit.mel_host_write::<f32>().expect("the mel input").copy_from(mel).expect("the golden's mel");
+fn encoded_lane(model: &GigaAm, mel: &[f32], mels: usize, frames: usize) -> (GigaAmEncoderJit, usize) {
+    let quantum = model.time_quantum();
+    let t_q = frames.max(1).div_ceil(quantum);
+    let cap = t_q * quantum;
+    let mut padded = vec![0.0f32; mels * cap];
+    for c in 0..mels {
+        padded[c * cap..][..frames].copy_from_slice(&mel[c * frames..][..frames]);
+    }
+    let mut jit = GigaAmEncoderJit::new(model.clone()).with_b_bound(1).with_t_q_bound(t_q);
+    jit.prepare(InputSpec::f32(&[1, mels, cap]), InputSpec::i32(&[1])).expect("the encoder's plan");
+    jit.mel_host_write::<f32>().expect("the mel input").copy_from(&padded).expect("the golden's mel");
     jit.lengths_host_write::<i32>().expect("the lengths").copy_from(&[frames as i32]).expect("the golden's length");
-    jit.execute().expect("the encoder runs");
-    jit
+    jit.execute_bound(1, t_q as i64).expect("the encoder runs");
+    (jit, subsampled_len(3, cap))
 }
 
 /// One RNN-T head's decode of one lane: its tokens at their frames, as the
@@ -365,7 +372,7 @@ struct Decoded {
 
 /// Each RNN-T head's decode of the encoder's frames on the device.
 fn rnnt_decode(model: &GigaAm, mel: &[f32], mels: usize, frames: usize) -> Vec<Decoded> {
-    let jit = encoded_lane(model, mel, mels, frames);
+    let (jit, cap_t_sub) = encoded_lane(model, mel, mels, frames);
     let valid = [subsampled_len(3, frames)];
     HeadName::ALL
         .into_iter()
@@ -374,8 +381,10 @@ fn rnnt_decode(model: &GigaAm, mel: &[f32], mels: usize, frames: usize) -> Vec<D
             let weights = model.heads.rnnt(head).expect("an RNN-T head").clone();
             let symbols = transducer.max_symbols_per_step;
             let mut backend: RnntBlockBackend =
-                RnntBlockBackend::from_head(weights, symbols, 4, 1, valid[0]).expect("the head's backend");
-            backend.bind_frames(0, jit.frames().expect("the encoder's frames")).expect("the frames on the device");
+                RnntBlockBackend::from_head(weights, symbols, 4, 1, cap_t_sub).expect("the head's backend");
+            backend
+                .bind_frames(0, 1, cap_t_sub, jit.frames().expect("the encoder's frames"))
+                .expect("the frames on the device");
             backend.set_valid(&valid).expect("the lane's length");
             let decoder = RnntDecoder::new(
                 transducer.vocabulary().expect("resolved vocab").clone(),
@@ -391,11 +400,19 @@ fn rnnt_decode(model: &GigaAm, mel: &[f32], mels: usize, frames: usize) -> Vec<D
 /// Each CTC head's greedy decode of the fused encoder and heads JIT: its text and the
 /// frames of its tokens.
 fn ctc_decode(model: &GigaAm, mel: &[f32], mels: usize, frames: usize) -> Vec<(HeadName, String, Vec<usize>)> {
-    let mut jit = GigaAmCtcJit::new(model.clone());
-    jit.prepare(InputSpec::f32(&[1, mels, frames]), InputSpec::i32(&[1])).expect("the fused plan");
-    jit.mel_host_write::<f32>().expect("the mel input").copy_from(mel).expect("the golden's mel");
+    let quantum = model.time_quantum();
+    let t_q = frames.max(1).div_ceil(quantum);
+    let cap = t_q * quantum;
+    let mut padded = vec![0.0f32; mels * cap];
+    for c in 0..mels {
+        padded[c * cap..][..frames].copy_from_slice(&mel[c * frames..][..frames]);
+    }
+    let mut jit = GigaAmCtcJit::new(model.clone()).with_b_bound(1).with_t_q_bound(t_q);
+    jit.prepare(InputSpec::f32(&[1, mels, cap]), InputSpec::i32(&[1])).expect("the fused plan");
+    jit.mel_host_write::<f32>().expect("the mel input").copy_from(&padded).expect("the golden's mel");
     jit.lengths_host_write::<i32>().expect("the lengths").copy_from(&[frames as i32]).expect("the golden's length");
-    jit.execute().expect("the encoder and the heads run");
+    jit.execute_bound(1, t_q as i64).expect("the encoder and the heads run");
+    let cap_t_sub = subsampled_len(3, cap);
     let valid = subsampled_len(3, frames);
     [
         (HeadName::E2e, jit.e2e().expect("the e2e log-probabilities")),
@@ -404,9 +421,9 @@ fn ctc_decode(model: &GigaAm, mel: &[f32], mels: usize, frames: usize) -> Vec<(H
     .into_iter()
     .map(|(head, buffer)| {
         let mut decoder = model.config.heads.decoder(head).expect("a CTC model's head has a CTC decoder").clone();
-        let mut log_probs = vec![0f32; valid * decoder.total_vocab()];
+        let mut log_probs = vec![0f32; cap_t_sub * decoder.total_vocab()];
         buffer.copyout_prefix(bytemuck::cast_slice_mut(&mut log_probs)).expect("the log-probabilities");
-        let (text, token_frames) = decoder.decode_with_timestamps(&log_probs, valid, valid).expect("the decode");
+        let (text, token_frames) = decoder.decode_with_timestamps(&log_probs, cap_t_sub, valid).expect("the decode");
         (head, text, token_frames)
     })
     .collect()

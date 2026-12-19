@@ -17,7 +17,6 @@
 //! back.
 
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use bon::bon;
@@ -416,11 +415,14 @@ impl GigaAmTranscriber {
         let cfg = &model.config;
         let bounds = model.encoder_bounds();
         // Clamp the splitter's emission ceiling to encoder capacity, then round
-        // up to the next power of two so the JIT codegen sees a clean
-        // factorisation.
+        // up to the next power of two aligned to `time_quantum` so the JIT
+        // codegen sees a clean symbolic factorisation without runtime padding.
+        let quantum = cfg.time_quantum();
+        let max_mel_aligned = (cfg.max_mel_frames / quantum).max(1) * quantum;
         let chunk_samples_cap = max_chunk_samples.min(bounds.max_samples());
         let chunk_mel = (chunk_samples_cap / cfg.hop_length).saturating_add(2 * cfg.subsampling_factor);
-        let max_t_mel = chunk_mel.max(1).next_power_of_two().min(cfg.max_mel_frames).max(cfg.subsampling_factor);
+        let max_t_mel = (chunk_mel.max(quantum).next_power_of_two().div_ceil(quantum) * quantum).min(max_mel_aligned);
+        let max_t_q = max_t_mel / quantum;
 
         // SDPA scores `[B, H, T', T']` are live twice during attention (once
         // per stack at its own rate); budget `max_batch` so they stay under
@@ -450,7 +452,7 @@ impl GigaAmTranscriber {
         let lang_spec = language_vec.as_ref().map(|v| InputSpec::f32(&[1, v.len()]));
         // Framed rows long enough for exactly `max_t_mel` frames.
         let framed_len = (max_t_mel - 1) * cfg.hop_length + cfg.n_fft;
-        let mut mel_jit = MelJit::new(mel.clone());
+        let mut mel_jit = MelJit::new(mel.clone()).with_b_bound(max_batch);
         scoped("mel", || {
             mel_jit.prepare_with_config(
                 InputSpec::f32(&[max_batch, framed_len]).device_local(),
@@ -476,11 +478,11 @@ impl GigaAmTranscriber {
                     })
                 })?;
                 let jit = if let Some(lang_spec) = lang_spec {
-                    let mut jit = GigaAmLangCtcJit::new(model.clone());
+                    let mut jit = GigaAmLangCtcJit::new(model.clone()).with_b_bound(max_batch).with_t_q_bound(max_t_q);
                     scoped("ctc_head", || jit.prepare_with_config(mel_spec, lengths_spec, lang_spec, &prepare_config))?;
                     CtcJit::Lang(jit)
                 } else {
-                    let mut jit = GigaAmCtcJit::new(model.clone());
+                    let mut jit = GigaAmCtcJit::new(model.clone()).with_b_bound(max_batch).with_t_q_bound(max_t_q);
                     scoped("ctc_head", || jit.prepare_with_config(mel_spec, lengths_spec, &prepare_config))?;
                     CtcJit::Plain(jit)
                 };
@@ -504,11 +506,12 @@ impl GigaAmTranscriber {
                     ))
                 })?;
                 let jit = if let Some(lang_spec) = lang_spec {
-                    let mut jit = GigaAmLangEncoderJit::new(model.clone());
+                    let mut jit =
+                        GigaAmLangEncoderJit::new(model.clone()).with_b_bound(max_batch).with_t_q_bound(max_t_q);
                     scoped("encoder", || jit.prepare_with_config(mel_spec, lengths_spec, lang_spec, &prepare_config))?;
                     EncoderJit::Lang(jit)
                 } else {
-                    let mut jit = GigaAmEncoderJit::new(model.clone());
+                    let mut jit = GigaAmEncoderJit::new(model.clone()).with_b_bound(max_batch).with_t_q_bound(max_t_q);
                     scoped("encoder", || jit.prepare_with_config(mel_spec, lengths_spec, &prepare_config))?;
                     EncoderJit::Plain(jit)
                 };
@@ -605,25 +608,46 @@ impl HeadDecoder {
     /// the mel's clock; the plan run on the encoder's, its kernels captured when
     /// `profile`; and, for RNN-T, each head's projection of the frames into the
     /// wave's free lanes — device to device, the frames never read by the host.
+    #[allow(clippy::too_many_arguments)]
     fn encode(
         &mut self,
         mel: &Buffer,
         lens: &[usize],
+        n_mels: usize,
+        max_t_mel: usize,
+        t_q: usize,
+        live_t_sub: usize,
         language_vec: Option<&[f32]>,
         clock: &mut Clock,
         profile: bool,
     ) -> Result<(), TranscribeError> {
+        let live_b = lens.len();
+        let active_mel_bytes = live_b * n_mels * max_t_mel * std::mem::size_of::<f32>();
         match self {
             Self::Ctc { jit, .. } => {
                 let (kernels, wall_mel, wall_enc) = match jit {
                     CtcJit::Plain(jit) => {
-                        let (_, wall_mel) = timed(|| feed(jit, mel, lens, None))?;
-                        let (kernels, wall_enc) = timed(|| run(jit, profile))?;
+                        let (_, wall_mel) = timed(|| feed(jit, mel, active_mel_bytes, lens, None))?;
+                        let (kernels, wall_enc) = timed(|| {
+                            Ok(if profile {
+                                Some(jit.execute_with_vars_profiled(&[("b", live_b as i64), ("t_q", t_q as i64)])?)
+                            } else {
+                                jit.execute_bound(live_b as i64, t_q as i64)?;
+                                None
+                            })
+                        })?;
                         (kernels, wall_mel, wall_enc)
                     }
                     CtcJit::Lang(jit) => {
-                        let (_, wall_mel) = timed(|| feed(jit, mel, lens, language_vec))?;
-                        let (kernels, wall_enc) = timed(|| run(jit, profile))?;
+                        let (_, wall_mel) = timed(|| feed(jit, mel, active_mel_bytes, lens, language_vec))?;
+                        let (kernels, wall_enc) = timed(|| {
+                            Ok(if profile {
+                                Some(jit.execute_with_vars_profiled(&[("b", live_b as i64), ("t_q", t_q as i64)])?)
+                            } else {
+                                jit.execute_bound(live_b as i64, t_q as i64)?;
+                                None
+                            })
+                        })?;
                         (kernels, wall_mel, wall_enc)
                     }
                 };
@@ -634,13 +658,27 @@ impl HeadDecoder {
             Self::Rnnt { jit, backends, wave, .. } => {
                 let (kernels, wall_mel, wall_enc) = match jit {
                     EncoderJit::Plain(jit) => {
-                        let (_, wall_mel) = timed(|| feed(jit, mel, lens, None))?;
-                        let (kernels, wall_enc) = timed(|| run(jit, profile))?;
+                        let (_, wall_mel) = timed(|| feed(jit, mel, active_mel_bytes, lens, None))?;
+                        let (kernels, wall_enc) = timed(|| {
+                            Ok(if profile {
+                                Some(jit.execute_with_vars_profiled(&[("b", live_b as i64), ("t_q", t_q as i64)])?)
+                            } else {
+                                jit.execute_bound(live_b as i64, t_q as i64)?;
+                                None
+                            })
+                        })?;
                         (kernels, wall_mel, wall_enc)
                     }
                     EncoderJit::Lang(jit) => {
-                        let (_, wall_mel) = timed(|| feed(jit, mel, lens, language_vec))?;
-                        let (kernels, wall_enc) = timed(|| run(jit, profile))?;
+                        let (_, wall_mel) = timed(|| feed(jit, mel, active_mel_bytes, lens, language_vec))?;
+                        let (kernels, wall_enc) = timed(|| {
+                            Ok(if profile {
+                                Some(jit.execute_with_vars_profiled(&[("b", live_b as i64), ("t_q", t_q as i64)])?)
+                            } else {
+                                jit.execute_bound(live_b as i64, t_q as i64)?;
+                                None
+                            })
+                        })?;
                         (kernels, wall_mel, wall_enc)
                     }
                 };
@@ -653,7 +691,7 @@ impl HeadDecoder {
                         EncoderJit::Lang(jit) => jit.frames()?,
                     };
                     for backend in backends.iter_mut() {
-                        backend.bind_frames(wave.windows.len(), frames)?;
+                        backend.bind_frames(wave.windows.len(), live_b, live_t_sub, frames)?;
                     }
                     Ok(())
                 })?;
@@ -671,7 +709,7 @@ impl HeadDecoder {
         &mut self,
         run: &mut Run<'_>,
         max_t_sub: usize,
-        batch: Range<usize>,
+        batch: &[usize],
         last: bool,
     ) -> Result<(), TranscribeError> {
         match self {
@@ -687,7 +725,7 @@ impl HeadDecoder {
                     // and skips the inactive lanes of a partial last batch.
                     let mut raw = vec![0f32; batch.len() * item_stride];
                     log_probs.copyout_prefix(bytemuck::cast_slice_mut(&mut raw))?;
-                    for (row, window) in batch.clone().enumerate() {
+                    for (row, &window) in batch.iter().enumerate() {
                         let mel_len = run.lens[window];
                         let shift = run.frame_shift(mel_len, window);
                         let ((text, frames), wall) = timed(|| {
@@ -706,7 +744,7 @@ impl HeadDecoder {
                 }
             }
             Self::Rnnt { backends, decoders, wave, .. } => {
-                wave.push(batch);
+                wave.push(batch.iter().copied());
                 if wave.is_full() || last {
                     decode_wave(backends, decoders, wave.take(), run)?;
                 }
@@ -751,26 +789,17 @@ impl HeadDecoder {
 fn feed(
     plan: &mut impl JitPlan,
     mel: &Buffer,
+    active_mel_bytes: usize,
     lens: &[usize],
     language_vec: Option<&[f32]>,
 ) -> Result<(), TranscribeError> {
-    plan.input_mut("mel")?.copy_from(mel)?;
+    plan.input_mut("mel")?.copy_region_from(0, mel, 0, active_mel_bytes)?;
     pack_lengths_buffer(plan.input_host_write("lengths")?, lens);
     if let Some(vec) = language_vec {
         let mut lang = plan.input_host_write::<f32>("language")?;
         lang.as_mut_slice().copy_from_slice(vec);
     }
     Ok(())
-}
-
-/// The plan run; its kernels' profile when `profile`, `None` otherwise.
-fn run(plan: &mut impl JitPlan, profile: bool) -> Result<Option<Vec<KernelProfile>>, TranscribeError> {
-    Ok(if profile {
-        Some(plan.execute_profiled()?)
-    } else {
-        plan.execute()?;
-        None
-    })
 }
 
 /// The windows of a wave decoded under both RNN-T heads into `run`.
@@ -813,7 +842,7 @@ fn log_mel<'a>(
     }
     mel_jit.framed_mut()?.copyin_at(0, bytemuck::cast_slice(&framed[..windows.len() * framed_len]))?;
     pack_lengths_buffer(mel_jit.frames_host_write::<i32>()?, lens);
-    mel_jit.execute()?;
+    mel_jit.execute_bound(windows.len() as i64)?;
     Ok(mel_jit.output()?)
 }
 
@@ -856,30 +885,35 @@ impl Transcriber for GigaAmTranscriber {
             return CapacityExceededSnafu { mel_frames, max_t_mel }.fail();
         }
         let max_t_sub = subsampled_len(3, max_t_mel);
-        let mut starts = (0..windows.len()).step_by(max_batch).peekable();
-        while let Some(start) = starts.next() {
-            let batch = start..(start + max_batch).min(windows.len());
-            let last = starts.peek().is_none();
-            let captured = run.clock.captures(start);
+        let n_mels = self.model.config.n_mels;
+        let lcm_ds = self.model.config.encoder.lcm_downsample();
+        let mut order: Vec<usize> = (0..windows.len()).collect();
+        order.sort_by(|&a, &b| run.lens[b].cmp(&run.lens[a]).then_with(|| a.cmp(&b)));
+        let mut chunks = order.chunks(max_batch).enumerate().peekable();
+        while let Some((batch_idx, batch_windows)) = chunks.next() {
+            let last = chunks.peek().is_none();
+            let captured = run.clock.captures(batch_idx * max_batch);
+            let batch_audio: Vec<&[f32]> = batch_windows.iter().map(|&w| windows[w]).collect();
+            let batch_lens: Vec<usize> = batch_windows.iter().map(|&w| run.lens[w]).collect();
+            let batch_max_mel = batch_lens.iter().copied().max().unwrap_or(0);
+            let t_q = self.model.config.mel_frames_to_quanta(batch_max_mel);
+            let live_t_sub = t_q * lcm_ds;
             let (mel, wall) = timed(|| {
-                log_mel(
-                    &self.mel,
-                    &mut self.mel_jit,
-                    &mut self.framed,
-                    max_batch,
-                    &windows[batch.clone()],
-                    &run.lens[batch.clone()],
-                )
+                log_mel(&self.mel, &mut self.mel_jit, &mut self.framed, max_batch, &batch_audio, &batch_lens)
             })?;
             run.clock.add(Stage::Mel, wall);
             self.head_decoder.encode(
                 mel,
-                &run.lens[batch.clone()],
+                &batch_lens,
+                n_mels,
+                max_t_mel,
+                t_q,
+                live_t_sub,
                 self.language_vec.as_deref(),
                 &mut run.clock,
                 captured,
             )?;
-            self.head_decoder.decode(&mut run, max_t_sub, batch, last)?;
+            self.head_decoder.decode(&mut run, max_t_sub, batch_windows, last)?;
         }
         self.head_decoder.finish(&mut run)?;
         self.head_decoder.log_block_stats(run.lens.iter().map(|&len| subsampled_len(3, len)).sum());

@@ -270,6 +270,11 @@ impl GigaAm {
         self.with_language_tag(parsed)
     }
 
+    /// Minimum mel-frame quantum aligned with frontend subsampling and every stack's downsampling.
+    pub fn time_quantum(&self) -> usize {
+        self.config.time_quantum()
+    }
+
     /// Encoder-derived sizing bounds for chunking and JIT buffer setup.
     pub fn encoder_bounds(&self) -> EncoderBounds {
         let cfg = &self.config;

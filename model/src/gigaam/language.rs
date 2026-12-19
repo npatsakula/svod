@@ -8,6 +8,7 @@
 use std::fmt;
 
 use svod_dtype::DType;
+use svod_ir::SInt;
 use svod_tensor::Tensor;
 use svod_tensor::nn::{Linear, Module, StateDict, get_tensor, prefixed};
 
@@ -66,10 +67,9 @@ pub struct LateFusion {
 impl LateFusion {
     /// `encoded [B, width, T]` with the language vector `language [1, dim]` folded in.
     pub(crate) fn forward(&self, encoded: &Tensor, language: &Tensor) -> Result<Tensor> {
-        let (b, t, dim) = (encoded.dim_const(0)?, encoded.dim_const(2)?, language.dim_const(1)?);
+        let (b, t, dim) = (encoded.dim(0)?, encoded.dim(2)?, language.dim_const(1)?);
         let frames = encoded.try_transpose(1, 2)?;
-        let language =
-            language.try_reshape([1isize, 1isize, dim as isize])?.try_expand([b as isize, t as isize, dim as isize])?;
+        let language = language.try_reshape([1isize, 1isize, dim as isize])?.try_expand([b, t, SInt::Const(dim)])?;
         let joined = Tensor::cat(&[&frames, &language], -1)?;
         let hidden = affine(&joined, &self.in_proj.weight, bias(&self.in_proj))?.relu()?;
         let fused = affine(&hidden, &self.out_proj.weight, bias(&self.out_proj))?;

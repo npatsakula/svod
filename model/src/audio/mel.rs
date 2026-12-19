@@ -353,6 +353,7 @@ impl Signal<'_> {
 // `[B, n_mels, T]`, whose device output feeds an encoder JIT's mel input.
 jit_wrapper! {
     MelJit(MelSpectrogram) {
+        batch_var b: (1, 1),
         framed: Tensor,
         frames: Tensor,
 
