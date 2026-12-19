@@ -433,7 +433,14 @@ fn output(dims: &[usize], var: &Option<SInt>, dtype: DType) -> svod_tensor::erro
 /// `flatten_bufferize`).
 fn output_shaped(shape: &[SInt], dtype: DType) -> svod_tensor::error::Result<Tensor> {
     if shape.iter().skip(1).any(|d| !d.is_const()) {
-        let cap: Vec<SInt> = shape.iter().map(|d| SInt::Const(d.vmax().expect("bounded symbolic dim"))).collect();
+        let cap: Vec<SInt> = shape
+            .iter()
+            .map(|d| {
+                d.vmax().map(SInt::Const).ok_or_else(|| {
+                    svod_tensor::error::ErrorKind::SymbolicShapeUnsupported { operation: "output_shaped".into() }.into()
+                })
+            })
+            .collect::<svod_tensor::error::Result<_>>()?;
         let buf = kernel_buffer(&cap, dtype)?;
         let ranges: Vec<Option<(SInt, SInt)>> = shape.iter().map(|d| Some((SInt::Const(0), d.clone()))).collect();
         return buf.try_shrink(ranges);

@@ -586,10 +586,7 @@ fn build<'k, T: MmaIn, U: Elem>(
     assert!(
         !partial || (*batch == Batch::Static(1) && live_m.is_none() && !epilogue.gated && trips.is_multiple_of(split))
     );
-    let live_sc = live_m.as_ref().map(|ld| {
-        assert_eq!(ld.capacity(), m, "live_m bound {} must match capacity m {m}", ld.capacity());
-        ld.sc(k)
-    });
+    let live_sc = super::live_sc(k, live_m, m, "live_m");
     // A partial kernel stores the bare accumulator.
     let epi = if partial { Epilogue::DEFAULT } else { epilogue };
     let halves = if epi.gated { 2 } else { 1 };

@@ -329,6 +329,7 @@ fn attend(q: &Tensor, k: &Tensor, v: &Tensor, packed: Option<&Tensor>, opts: Att
 /// over each of `keys` key lengths and, split, the merge of its shares.
 pub fn programs(spec: &Admitted<AttnSpec>, keys: &[usize], dtype: &DType, planner: &Planner) -> crate::tune::Candidate {
     let cfg = spec.cfg();
+    let mut combine_t: Option<(usize, Option<crate::kernels::LiveDim>)> = None;
     let mut programs: Vec<_> = keys
         .iter()
         .map(|&tk| {
@@ -337,48 +338,59 @@ pub fn programs(spec: &Admitted<AttnSpec>, keys: &[usize], dtype: &DType, planne
                     return spec;
                 }
                 let share_var = match (&spec.live_t, &spec.live_tk) {
-                    (Some(qt), Some(kt)) => qt.var.name == kt.var.name,
+                    (Some(qt), Some(kt)) => qt.var == kt.var,
                     _ => false,
                 };
                 if share_var {
                     let qt = spec.live_t.as_ref().expect("shared live_t");
                     let kt = spec.live_tk.as_ref().expect("shared live_tk");
-                    let var_max = (tk / kt.scale).max(1);
-                    let var = Var { min: kt.var.min.min(var_max as i64), max: var_max as i64, ..kt.var.clone() };
-                    return AttnSpec {
-                        t: var_max * qt.scale.get(),
-                        tk: var_max * kt.scale.get(),
-                        live_t: Some(crate::kernels::LiveDim::scaled(var.clone(), qt.scale)),
-                        live_tk: Some(crate::kernels::LiveDim::scaled(var, kt.scale)),
-                        ..spec
-                    };
+                    let k_scale = kt.scale.get();
+                    if tk >= k_scale && tk.is_multiple_of(k_scale) {
+                        let var_max = tk / k_scale;
+                        let var = Var { min: kt.var.min.min(var_max as i64), max: var_max as i64, ..kt.var.clone() };
+                        return AttnSpec {
+                            t: var_max * qt.scale.get(),
+                            tk,
+                            live_t: Some(crate::kernels::LiveDim::scaled(var.clone(), qt.scale)),
+                            live_tk: Some(crate::kernels::LiveDim::scaled(var, kt.scale)),
+                            ..spec
+                        };
+                    }
+                    return AttnSpec { tk, live_tk: None, ..spec };
                 }
                 AttnSpec {
                     tk,
-                    live_tk: spec.live_tk.as_ref().map(|ld| {
+                    live_tk: spec.live_tk.as_ref().and_then(|ld| {
+                        if spec.live_t.as_ref().is_some_and(|qt| qt.var.name == ld.var.name) {
+                            return None;
+                        }
                         let scale = ld.scale.get();
                         if tk.is_multiple_of(scale) {
                             let max = (tk / scale) as i64;
-                            crate::kernels::LiveDim::scaled(
+                            Some(crate::kernels::LiveDim::scaled(
                                 Var { min: ld.var.min.min(max), max, ..ld.var.clone() },
                                 ld.scale,
-                            )
+                            ))
                         } else {
-                            crate::kernels::LiveDim::unit(Var {
+                            Some(crate::kernels::LiveDim::unit(Var {
                                 name: ld.var.name.clone(),
                                 min: ld.var.min.min(tk as i64),
                                 max: tk as i64,
-                            })
+                            }))
                         }
                     }),
                     ..spec
                 }
             });
+            if tk == spec.tk || combine_t.is_none() {
+                combine_t = Some((s.t, s.live_t.clone()));
+            }
             (typed!(dtype, fa, &s), cfg.lowering(&planner.device))
         })
         .collect();
     if cfg.splits > 1 {
-        let merge = merge(spec.batch.clone(), spec.t, spec.live_t.clone(), spec.heads, spec.d, cfg.splits);
+        let (t, live_t) = combine_t.unwrap_or_else(|| (spec.t, spec.live_t.clone()));
+        let merge = merge(spec.batch.clone(), t, live_t, spec.heads, spec.d, cfg.splits);
         programs.push((typed!(dtype, combine, &merge), Lowering::new(&planner.device)));
     }
     programs
@@ -462,20 +474,36 @@ pub fn tuned<'t>(
         });
         // A packed operand holds its own keys, none below `tk`.
         let below = !spec.packed && (cache.is_some() || lens);
-        programs(&spec, &timed_keys(tk, below, &cfg), &dtype, planner)
+        let mut keys = timed_keys(tk, below, &cfg);
+        if let (Some(qt), Some(kt)) = (&spec.live_t, &spec.live_tk)
+            && qt.var == kt.var
+        {
+            let scale = kt.scale.get();
+            let min_k = cfg.splits * cfg.bkv;
+            for k in &mut keys {
+                if *k < tk && !k.is_multiple_of(scale) {
+                    let down = (*k / scale) * scale;
+                    let up = down.saturating_add(scale);
+                    let snapped = if down >= min_k { down } else { up };
+                    if snapped >= min_k && snapped < tk {
+                        *k = snapped;
+                    }
+                }
+            }
+        }
+        programs(&spec, &keys, &dtype, planner)
     };
     let op = if spec.packed { PACKED } else { OP };
+    let base = (&measured, measured_mask, cache.map(|c| c.heads_total), rows, mapped, splits);
+    let run = |salt: &dyn std::fmt::Debug| {
+        let mut tuner = Tuner::new(store, &planner.device, dtype.clone(), &shape, salt, build)
+            .floored(|cfg| planner.floor_of(&problem, cfg));
+        tune(op, &mut tuner, &split, bias_rows.is_some(), expand)
+    };
     let cfg = if spec.live_t.is_some() || spec.live_tk.is_some() {
-        let salt =
-            (&measured, measured_mask, cache.map(|c| c.heads_total), rows, mapped, splits, &spec.live_t, &spec.live_tk);
-        let mut tuner = Tuner::new(store, &planner.device, dtype.clone(), &shape, salt, build)
-            .floored(|cfg| planner.floor_of(&problem, cfg));
-        tune(op, &mut tuner, &split, bias_rows.is_some(), expand)
+        run(&(base.0, base.1, base.2, base.3, base.4, base.5, &spec.live_t, &spec.live_tk))
     } else {
-        let salt = (&measured, measured_mask, cache.map(|c| c.heads_total), rows, mapped, splits);
-        let mut tuner = Tuner::new(store, &planner.device, dtype.clone(), &shape, salt, build)
-            .floored(|cfg| planner.floor_of(&problem, cfg));
-        tune(op, &mut tuner, &split, bias_rows.is_some(), expand)
+        run(&base)
     };
     tracing::debug!(target: super::PLAN, op, ?shape, pick = ?cfg, "attention tuned");
     spec.admit_ranked(planner, cfg)

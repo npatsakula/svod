@@ -53,10 +53,7 @@ pub fn norm<T: Elem>(spec: &NormSpec) -> Program {
 
 fn norm_body<'k, T: Elem>(k: &mut Kernel<'k>, spec: &NormSpec) {
     let NormSpec { norm, rows, d, ref batch, ref live_rows, eps, residual, bias, cfg: NormCfg { br } } = *spec;
-    let live = live_rows.as_ref().map(|ld| {
-        assert_eq!(ld.capacity(), rows, "live_rows bound {} must match capacity rows {rows}", ld.capacity());
-        ld.sc(k)
-    });
+    let live = super::live_sc(k, live_rows, rows, "live_rows");
     let elems = batch.capacity() * rows * d;
     let x = k.input::<T>("x", elems);
     let r = residual.then(|| k.input::<T>("residual", elems));

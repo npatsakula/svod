@@ -101,23 +101,16 @@ fn op(kind: Norm) -> &'static str {
 pub fn tuned(store: &TuneStore, planner: &Planner, dtype: DType, ranked: &[NormCfg], spec: NormSpec) -> NormSpec {
     let shape = [spec.batch.capacity(), spec.rows, spec.d];
     let build = |cfg| vec![(typed!(dtype, kernel, &NormSpec { cfg, ..spec.clone() }), Lowering::new(&planner.device))];
+    let run = |salt: &dyn std::fmt::Debug| {
+        Tuner::new(store, &planner.device, dtype.clone(), &shape, salt, build).tuned(
+            op(spec.norm),
+            ranked,
+            <[_]>::to_vec,
+        )
+    };
     let cfg = match &spec.live_rows {
-        Some(live_rows) => {
-            let salt = (&spec.batch, spec.norm, spec.residual, spec.bias, live_rows);
-            Tuner::new(store, &planner.device, dtype.clone(), &shape, salt, build).tuned(
-                op(spec.norm),
-                ranked,
-                <[_]>::to_vec,
-            )
-        }
-        None => {
-            let salt = (&spec.batch, spec.norm, spec.residual, spec.bias);
-            Tuner::new(store, &planner.device, dtype.clone(), &shape, salt, build).tuned(
-                op(spec.norm),
-                ranked,
-                <[_]>::to_vec,
-            )
-        }
+        Some(live_rows) => run(&(&spec.batch, spec.norm, spec.residual, spec.bias, live_rows)),
+        None => run(&(&spec.batch, spec.norm, spec.residual, spec.bias)),
     };
     NormSpec { cfg, ..spec }
 }

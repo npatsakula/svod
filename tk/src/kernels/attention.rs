@@ -476,14 +476,8 @@ fn attention_body<'k, T: Half>(k: &mut Kernel<'k>, spec: &Admitted<AttnSpec>) {
     let FaCfg { bq, bkv, splits, .. } = cfg;
     let stages = cfg.stages();
     let cap = batch.capacity();
-    let q_live = live_t.as_ref().map(|ld| {
-        assert_eq!(ld.capacity(), t, "live_t bound {} must match capacity t {t}", ld.capacity());
-        ld.sc(k)
-    });
-    let k_live = live_tk.as_ref().map(|ld| {
-        assert_eq!(ld.capacity(), tk, "live_tk bound {} must match capacity tk {tk}", ld.capacity());
-        ld.sc(k)
-    });
+    let q_live = super::live_sc(k, live_t, t, "live_t");
+    let k_live = super::live_sc(k, live_tk, tk, "live_tk");
     let (kv_rows, heads_total) = cache.map_or((cap, kv_heads), |c| (c.rows, c.heads_total));
     let appended = cache.map_or(0, |c| c.appended);
     assert!(appended <= bkv, "{appended} appended rows overflow a key block of {bkv}");
@@ -1027,10 +1021,7 @@ pub fn combine<T: Elem>(spec: &CombineSpec) -> Program {
 
 fn combine_body<'k, T: Elem>(k: &mut Kernel<'k>, spec: &CombineSpec) {
     let CombineSpec { ref batch, t, ref live_t, heads, d, splits, cfg: NormCfg { br } } = *spec;
-    let live_rows = live_t.as_ref().map(|ld| {
-        assert_eq!(ld.capacity(), t, "live_t bound {} must match capacity t {t}", ld.capacity());
-        ld.sc(k) * heads
-    });
+    let live_rows = super::live_sc(k, live_t, t, "live_t").map(|s| s * heads);
     let (cap, rows) = (batch.capacity(), t * heads);
     let o_part = k.input::<F32>("o_part", splits * cap * rows * d);
     let m_part = k.input::<F32>("m_part", splits * cap * rows);

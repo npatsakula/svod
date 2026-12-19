@@ -17,6 +17,7 @@ mod isa;
 mod layout;
 mod layouts;
 mod lines;
+mod live_props;
 mod nearest;
 mod occupancy;
 mod offline;

@@ -114,15 +114,12 @@ pub fn heads(qkv: &Tensor, opts: Qkv) -> Result<(Tensor, Tensor, Tensor)> {
 pub fn tuned(store: &TuneStore, planner: &Planner, dtype: DType, ranked: &[NormCfg], spec: HeadsSpec) -> HeadsSpec {
     let shape = [spec.batch.capacity(), spec.t, spec.heads, spec.kv_heads, spec.d];
     let build = |cfg| vec![(typed!(dtype, kernel, &HeadsSpec { cfg, ..spec.clone() }), Lowering::new(&planner.device))];
+    let run = |salt: &dyn std::fmt::Debug| {
+        Tuner::new(store, &planner.device, dtype.clone(), &shape, salt, build).tuned(OP, ranked, <[_]>::to_vec)
+    };
     let cfg = match &spec.live_t {
-        Some(live_t) => {
-            let salt = (&spec.batch, spec.q_norm, spec.k_norm, spec.rope, live_t);
-            Tuner::new(store, &planner.device, dtype.clone(), &shape, salt, build).tuned(OP, ranked, <[_]>::to_vec)
-        }
-        None => {
-            let salt = (&spec.batch, spec.q_norm, spec.k_norm, spec.rope);
-            Tuner::new(store, &planner.device, dtype.clone(), &shape, salt, build).tuned(OP, ranked, <[_]>::to_vec)
-        }
+        Some(live_t) => run(&(&spec.batch, spec.q_norm, spec.k_norm, spec.rope, live_t)),
+        None => run(&(&spec.batch, spec.q_norm, spec.k_norm, spec.rope)),
     };
     HeadsSpec { cfg, ..spec }
 }

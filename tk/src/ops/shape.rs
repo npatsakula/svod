@@ -1,5 +1,6 @@
 //! Which path an op takes, as pure functions of the operands' dims at
-//! capacity, the bound batch variable's presence, the dtypes and the target.
+//! capacity, per-axis bound variables ([`Extent::vars`]) and scaled
+//! [`LiveDim`]s, the dtypes and the target.
 
 use std::sync::Arc;
 
@@ -31,7 +32,7 @@ pub enum Fallback {
     Target,
     /// f32 (precision policy) or another type without a kernel on the target.
     Dtype,
-    /// A symbolic dim other than a bound leading one.
+    /// A symbolic dim the kernel does not support (unbounded, compound, or on an axis it requires concrete).
     Symbolic,
     /// A shape the kernel does not cover (head dim, row width, reduction dim).
     Shape,
@@ -91,7 +92,7 @@ pub fn extent(shape: &[SInt]) -> Option<Extent> {
             }
             SInt::Symbolic(_) => {
                 let ld = bound_live_dim(d)?;
-                dims.push(d.vmax()?);
+                dims.push(ld.try_capacity()?);
                 vars.push(!ld.var.pinned());
             }
             SInt::Infer => return None,
@@ -181,12 +182,13 @@ pub fn bound_live_dim(dim: &SInt) -> Option<LiveDim> {
         }
         _ => return None,
     };
-    if var.max < 0 {
+    if var.min < 0 || var.max < 0 || var.min > var.max {
         return None;
     }
     let scale = std::num::NonZeroUsize::new(scale)?;
-    let cap = (var.max as usize).checked_mul(scale.get())?;
-    (dim.vmax() == Some(cap)).then_some(LiveDim { var, scale })
+    let ld = LiveDim { var, scale };
+    let cap = ld.try_capacity()?;
+    (dim.vmax() == Some(cap)).then_some(ld)
 }
 
 /// The unpinned scaled runtime dimension bound to `dim`, if any.
@@ -200,7 +202,9 @@ pub fn live_var(dim: &SInt) -> Option<Var> {
 }
 
 /// The variable bound to `dim`, as a kernel binds it at launch: `None` for
-/// a constant or another expression.
+/// a constant or another expression. Unwraps a single `Bind` (unlike
+/// [`bound_live_dim`], which also unwraps lossless `Cast` and positive constant
+/// `Mul`).
 pub fn bound_var(dim: &SInt) -> Option<Var> {
     let SInt::Symbolic(dim) = dim else { return None };
     let var = match dim.op() {
@@ -264,18 +268,20 @@ pub(crate) fn row_partition(x: &Extent) -> Result<RowPartition, Fallback> {
     let lead = &x.dims[..n - 1];
     let lead_vars = &x.vars[..n - 1];
     if !lead_vars.iter().any(|&v| v) {
-        return Ok((1, lead.iter().product(), last, None));
+        let rows = lead.iter().try_fold(1usize, |a, &b| a.checked_mul(b)).ok_or(Fallback::Shape)?;
+        return Ok((1, rows, last, None));
     }
     if lead_vars[0] && !lead_vars[1..].iter().any(|&v| v) {
-        return Ok((lead[0], lead[1..].iter().product(), last, None));
+        let rows = lead[1..].iter().try_fold(1usize, |a, &b| a.checked_mul(b)).ok_or(Fallback::Shape)?;
+        return Ok((lead[0], rows, last, None));
     }
     let mut non_lead = (1..lead.len()).filter(|&i| lead_vars[i]);
     let seq_axis = non_lead.next().ok_or(Fallback::Symbolic)?;
     if non_lead.next().is_some() || (seq_axis > 1 && lead_vars[0]) {
         return Err(Fallback::Symbolic);
     }
-    let batches: usize = lead[..seq_axis].iter().product();
-    let inner: usize = lead[seq_axis + 1..].iter().product();
+    let batches = lead[..seq_axis].iter().try_fold(1usize, |a, &b| a.checked_mul(b)).ok_or(Fallback::Shape)?;
+    let inner = lead[seq_axis + 1..].iter().try_fold(1usize, |a, &b| a.checked_mul(b)).ok_or(Fallback::Shape)?;
     let rows = lead[seq_axis].checked_mul(inner).ok_or(Fallback::Shape)?;
     Ok((batches, rows, last, Some((seq_axis, inner))))
 }

@@ -154,16 +154,17 @@ pub fn linear(x: &Tensor, w: &Tensor, opts: Linear) -> Result<Tensor> {
     let epilogue = Epilogue { rope, ..epilogue };
     // A tail split runs a single static batch and static row count; a live row
     // bound also refuses TMA bulk fills/stores (`NotBulk::VariableBound`). When
-    // `live_m` is present, append top distinct short-sequence candidates behind
-    // the leading full-capacity ones so `SVOD_TK_TUNE=0` walks full-capacity
-    // order while tuning can still weigh balanced tiles within `SHORTLIST`.
-    let cfgs = if ext.leading_var() || live_m.is_some() {
+    // `live_m` is present, insert the top distinct short-sequence candidates
+    // right after the first `config::FIRST` distinct full-capacity tile
+    // representatives so `SVOD_TK_TUNE=0` stays on full-capacity order while
+    // tuning can weigh balanced tiles within `SHORTLIST`.
+    let (cfgs, paired_short) = if ext.leading_var() || live_m.is_some() {
         let sanitize = |c: &GemmCfg| {
             (live_m.is_none() || (!matches!(c.schedule, Schedule::Bulk { .. }) && c.store != Store::Bulk))
                 .then_some(GemmCfg { tail: None, ..*c })
         };
         let full_cfgs: Vec<GemmCfg> = cfgs.iter().filter_map(sanitize).collect();
-        let short_cfgs: Vec<GemmCfg> = if live_m.is_some() {
+        if live_m.is_some() {
             let full_spec = GemmSpec {
                 m,
                 n,
@@ -175,22 +176,33 @@ pub fn linear(x: &Tensor, w: &Tensor, opts: Linear) -> Result<Tensor> {
             };
             if let Some(short_spec) = short_live_spec(&full_spec) {
                 let full_problem = full_spec.problem();
+                let short_problem = short_spec.problem();
                 let short_b = short_spec.batch.capacity();
-                planner
+                let short_cfgs: Vec<GemmCfg> = planner
                     .gemm_ranked(short_b, short_spec.m, n, k, &short_spec.epilogue)
                     .iter()
                     .filter_map(sanitize)
                     .filter(|c| full_problem.admit(&planner, c).is_ok())
-                    .collect()
+                    .collect();
+                let merged = merge_live_cfgs(&full_cfgs, &short_cfgs);
+                let both: Vec<GemmCfg> = merged
+                    .iter()
+                    .copied()
+                    .filter(|c| full_problem.admit(&planner, c).is_ok() && short_problem.admit(&planner, c).is_ok())
+                    .collect();
+                if both.is_empty() {
+                    (merged, Some((None, None)))
+                } else {
+                    (merged, Some((Some(short_spec), Some(both))))
+                }
             } else {
-                Vec::new()
+                (merge_live_cfgs(&full_cfgs, &[]), Some((None, None)))
             }
         } else {
-            Vec::new()
-        };
-        merge_live_cfgs(&full_cfgs, &short_cfgs)
+            (merge_live_cfgs(&full_cfgs, &[]), None)
+        }
     } else {
-        cfgs
+        (cfgs, None)
     };
     if let Some(r) = opts.rope.filter(|_| rope.is_none() || cfgs.is_empty()) {
         // `rope` is `None` when its tables were refused (`tables` above), `cfgs` empty when no tile carries the turn.
@@ -211,8 +223,34 @@ pub fn linear(x: &Tensor, w: &Tensor, opts: Linear) -> Result<Tensor> {
     let ((x, xw), residual) = (bound(x), opts.residual.map(bound));
     let (residual, rw) = (residual.as_ref().map(|(r, _)| r), residual.as_ref().and_then(|(_, w)| *w));
     let windows = Windows { a: xw, residual: rw, c: cw };
-    let spec =
-        tuned(TuneStore::global(), &planner, x.dtype(), &cfgs, GemmSpec { m, n, k, batch, live_m, epilogue, windows });
+    let spec_full = GemmSpec { m, n, k, batch, live_m, epilogue, windows };
+    let spec = match paired_short {
+        Some((short, both)) => {
+            let short = short.map(|s| GemmSpec { windows, ..s });
+            let ranked = both.unwrap_or(cfgs);
+            match &spec_full.live_m {
+                Some(live_m) => tune_with(
+                    TuneStore::global(),
+                    &planner,
+                    x.dtype(),
+                    &ranked,
+                    (OP, ("live_m_q4", &spec_full.batch, spec_full.epilogue, live_m)),
+                    spec_full.clone(),
+                    short,
+                ),
+                None => tune_with(
+                    TuneStore::global(),
+                    &planner,
+                    x.dtype(),
+                    &ranked,
+                    (OP, (&spec_full.batch, spec_full.epilogue)),
+                    spec_full.clone(),
+                    short,
+                ),
+            }
+        }
+        None => tuned(TuneStore::global(), &planner, x.dtype(), &cfgs, spec_full),
+    };
     super::ran(OP, "gemm", spec.cfg());
     let y = match opts.into {
         Some((into, _)) => into.clone(),
@@ -448,7 +486,10 @@ pub fn probed<'t>(
     ranked: &[GemmCfg],
     spec: GemmSpec,
 ) -> Admitted<'t, GemmSpec> {
-    tune(store, planner, dtype, ranked, ("gemm", DEVICE_TEST), spec)
+    match spec.live_m.clone() {
+        Some(live_m) => tune(store, planner, dtype, ranked, ("gemm", (DEVICE_TEST, live_m)), spec),
+        None => tune(store, planner, dtype, ranked, ("gemm", DEVICE_TEST), spec),
+    }
 }
 
 fn tune<'t>(
@@ -459,9 +500,21 @@ fn tune<'t>(
     (op, salt): (&'static str, impl Debug),
     spec: GemmSpec,
 ) -> Admitted<'t, GemmSpec> {
+    let (short, ranked) = live_ranked(planner, &spec, ranked);
+    tune_with(store, planner, dtype, &ranked, (op, salt), spec, short)
+}
+
+fn tune_with<'t>(
+    store: &TuneStore,
+    planner: &'t Planner,
+    dtype: DType,
+    ranked: &[GemmCfg],
+    (op, salt): (&'static str, impl Debug),
+    spec: GemmSpec,
+    short: Option<GemmSpec>,
+) -> Admitted<'t, GemmSpec> {
     let shape = [spec.batch.capacity(), spec.m, spec.n, spec.k];
     let problem = spec.problem();
-    let (short, ranked) = live_ranked(planner, &spec, ranked);
     let short_problem = short.as_ref().map(GemmSpec::problem);
     let build = |cfg: GemmCfg| {
         let mut out = programs(&spec.clone().admit_ranked(planner, cfg), &dtype, planner);
@@ -478,7 +531,7 @@ fn tune<'t>(
                 None => floor,
             }
         })
-        .tuned(op, &ranked, <[_]>::to_vec);
+        .tuned(op, ranked, <[_]>::to_vec);
     spec.admit_ranked(planner, cfg)
 }
 

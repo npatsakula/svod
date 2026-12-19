@@ -254,14 +254,28 @@ impl LiveDim {
         Some(Self { var: self.var, scale })
     }
 
+    pub fn try_capacity(&self) -> Option<usize> {
+        if self.var.min < 0 {
+            return None;
+        }
+        usize::try_from(self.var.max).ok()?.checked_mul(self.scale.get())
+    }
+
     pub fn capacity(&self) -> usize {
-        (self.var.max as usize) * self.scale.get()
+        self.try_capacity().expect("LiveDim capacity fits in usize")
     }
 
     pub fn sc<'k>(&self, k: &mut Kernel<'k>) -> Sc<'k> {
         let v = k.var(self.var.name.clone(), self.var.min, self.var.max);
         if self.scale.get() == 1 { v } else { v * self.scale.get() }
     }
+}
+
+pub(crate) fn live_sc<'k>(k: &mut Kernel<'k>, ld: &Option<LiveDim>, cap: usize, name: &str) -> Option<Sc<'k>> {
+    ld.as_ref().map(|ld| {
+        assert_eq!(ld.capacity(), cap, "{name} bound {} must match capacity {cap}", ld.capacity());
+        ld.sc(k)
+    })
 }
 
 /// The launch's batch axis, grid z.

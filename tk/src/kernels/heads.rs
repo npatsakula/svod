@@ -43,10 +43,7 @@ pub fn heads<T: Elem>(spec: &HeadsSpec) -> Program {
 fn heads_body<'k, T: Elem>(k: &mut Kernel<'k>, spec: &HeadsSpec) {
     let HeadsSpec { ref batch, t, ref live_t, heads, kv_heads, d, q_norm, k_norm, eps, rope, cfg: NormCfg { br } } =
         *spec;
-    let live = live_t.as_ref().map(|ld| {
-        assert_eq!(ld.capacity(), t, "live_t bound {} must match capacity t {t}", ld.capacity());
-        ld.sc(k)
-    });
+    let live = super::live_sc(k, live_t, t, "live_t");
     let (slots, half) = (heads + 2 * kv_heads, d / 2);
     let cap = batch.capacity();
     let qkv = k.input::<T>("qkv", cap * t * slots * d);
