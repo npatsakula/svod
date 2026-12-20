@@ -3,6 +3,7 @@ codegen/src/test/
 device/src/test/
 dtype/src/test/
 ir/src/test/
+jit/src/test/
 model/src/test/
 model/scripts/
 onnx/src/test/

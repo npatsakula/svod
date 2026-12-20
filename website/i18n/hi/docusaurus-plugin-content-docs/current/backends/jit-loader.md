@@ -6,7 +6,7 @@ sidebar_label: ELF JIT लोडर
 
 दोनों [CPU](./cpu.md) code paths memory में एक relocatable ELF object पर ख़त्म होते हैं —
 process में libLLVM से, या stdin/stdout पर एक `clang -c` subprocess से। loader
-(`runtime/src/jit_loader.rs`) disk को छुए बिना उन bytes को एक callable function में बदलता
+(`jit/src/jit_loader.rs`) disk को छुए बिना उन bytes को एक callable function में बदलता
 है: यह sections parse करता है, उन्हें एक anonymous mapping में copy करता है, relocations
 लागू करता है, pages को executable में बदलता है और entry pointer लौटाता है। कोई temporary
 file नहीं, कोई `dlopen` नहीं, कोई linker नहीं।
@@ -25,7 +25,8 @@ entry point `jit_load(object, name) -> (fn_ptr, mapping)` है; entry symbol `
 है। mapping तब तक जीवित रहती है जब तक उसका स्वामी `JitKernel` / `LlvmKernel` रहता है।
 
 :::tip[Fallback mode]
-`svod-runtime` का `dlopen-fallback` cargo feature C path के लिए loader को bypass करता है:
+`svod-jit` का `dlopen-fallback` cargo feature (`svod-runtime` द्वारा फ़ॉरवर्ड किया गया) C path के लिए
+loader को bypass करता है:
 `clang -shared` एक temporary directory में `.so` लिखता है, जिसे `libloading` खोलता है। यह
 धीमा है (disk I/O, dynamic linker) पर portable है, और CI इसे `test-dlopen-fallback` check
 के रूप में चलाता है। LLVM path हमेशा in-memory loader उपयोग करता है।
@@ -118,7 +119,7 @@ jump करना बिना अतिरिक्त कदमों के �
 
 ## कर्नेल call करना
 
-entry pointer **libffi** के माध्यम से एक `KernelCif` (`runtime/src/dispatch.rs`) के साथ call
+entry pointer **libffi** के माध्यम से एक `KernelCif` (`jit/src/dispatch.rs`) के साथ call
 होता है, जो कर्नेल के ABI descriptors से बना है: प्रति storage parameter एक pointer, प्रति
 scalar एक `i32`, `void` return। executor की `i64` values call पर `i32` में truncate होती हैं।
 प्रति कर्नेल एक CIF ही वह चीज़ है जो हर कर्नेल को प्रति signature transmute के बिना अपनी arity
@@ -126,7 +127,7 @@ scalar एक `i32`, `void` return। executor की `i64` values call पर `
 
 ## Tests
 
-`runtime/src/test/unit/jit_loader.rs` किसी भी host पर clang से छोटे C कर्नेल compile करता है
+`jit/src/test/unit/jit_loader.rs` किसी भी host पर clang से छोटे C कर्नेल compile करता है
 (एक no-op, buffers और vars, `__builtin_sqrtf`)। veneer tests — 2 GiB के पार routing, एक साझा
 veneer, out-of-range non-branch relocation पर error — केवल x86_64 के लिए हैं, और far-call
 execution test को अतिरिक्त रूप से Linux चाहिए। बाकी relocators के लिए उस hardware पर suite

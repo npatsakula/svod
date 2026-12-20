@@ -155,7 +155,7 @@ Other useful accessors: `uop.node_count()`, `uop.toposort()`, `uop.shape()? -> O
 | `schedule/src/spec.rs` | type verification (`SVOD_SPEC`) |
 | `codegen/src/program_pipeline.rs` | `program_from_sink`, `do_linearize` (`SVOD_DUMP_LINEAR`), `do_render`, `do_compile` |
 | `codegen/src/llvm/text/mod.rs`, `codegen/src/c/mod.rs` | renderers (`render()`), `generated_code` trace |
-| `runtime/src/llvm.rs`, `runtime/src/{amd,cuda}/compile.rs` | `SVOD_DUMP_LLVM_IR`, `SVOD_DUMP_POST_O2_IR`, `SVOD_DUMP_AMD_IR`, `SVOD_DUMP_AMD_ASM`, `SVOD_DUMP_NVPTX_IR` |
+| `jit/src/llvm.rs`, `runtime/src/{amd,cuda}/compile.rs` | `SVOD_DUMP_LLVM_IR`, `SVOD_DUMP_POST_O2_IR`, `SVOD_DUMP_AMD_IR`, `SVOD_DUMP_AMD_ASM`, `SVOD_DUMP_NVPTX_IR` |
 | `ir/src/uop/tree.rs`, `ir/src/uop/canonical.rs` | tree rendering, canonical JSON dump |
 | `schedule/src/testing.rs`, `tensor/src/config.rs` | `setup_test_tracing`, `codegen_tests!` |
 | `scripts/extract-ir.sh` | JSON trace → readable per-stage file |

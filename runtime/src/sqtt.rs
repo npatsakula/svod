@@ -40,7 +40,7 @@ pub use verdict::{Approx, Ceiling, Demand, Evidence, Finding, FindingKind, Findi
 #[snafu(visibility(pub))]
 pub enum Error {
     #[snafu(display("{tool} not found beside clang or on PATH: {source}"))]
-    Tool { tool: &'static str, source: Box<crate::Error> },
+    Tool { tool: &'static str, source: Box<svod_jit::Error> },
     #[snafu(display("{tool}: {source}"))]
     Spawn { tool: &'static str, source: std::io::Error },
     #[snafu(display("{tool} failed: {stderr}"))]

@@ -8,21 +8,21 @@ use std::process::Command;
 use sha2::{Digest, Sha256};
 use svod_codegen::llvm::nvptx::{PROBE_KERNEL, clang_flags, intrinsic_probe};
 use svod_dtype::CudaArch;
+use svod_jit::error::JitResultExt;
 use tracing::debug;
 
 use crate::clang::{
     ClangToolchain, dump_ir, path_clang_has_target, probe_key, resolve_executable, run_piped, run_probe,
 };
-use crate::error::JitResultExt;
 use crate::object_cache::ObjectCache;
 
 /// Compile NVPTX LLVM IR text into PTX text for `arch`.
 ///
 /// # Errors
 ///
-/// - [`crate::Error::JitCompilation`] when `clang` is missing, the NVPTX
+/// - [`svod_jit::Error::JitCompilation`] when `clang` is missing, the NVPTX
 ///   target is not enabled in the host LLVM, or compilation fails.
-pub fn compile_ir_to_ptx(ir: &str, arch: CudaArch) -> crate::Result<Vec<u8>> {
+pub fn compile_ir_to_ptx(ir: &str, arch: CudaArch) -> svod_jit::Result<Vec<u8>> {
     let toolchain = ClangToolchain::discover(None)?;
     dump_ir("SVOD_DUMP_NVPTX_IR", &arch.to_string(), ir);
     compile_ir_to_ptx_with(&toolchain, ir, arch)
@@ -32,9 +32,13 @@ pub fn compile_ir_to_ptx(ir: &str, arch: CudaArch) -> crate::Result<Vec<u8>> {
 const NVPTX_TARGET_REQUIRED: &str = "NVIDIA GPU support requires clang built with the NVPTX target. \
      Reinstall clang from your distro or build with -DLLVM_TARGETS_TO_BUILD='X86;AArch64;NVPTX'.";
 
-pub(crate) fn compile_ir_to_ptx_with(toolchain: &ClangToolchain, ir: &str, arch: CudaArch) -> crate::Result<Vec<u8>> {
+pub(crate) fn compile_ir_to_ptx_with(
+    toolchain: &ClangToolchain,
+    ir: &str,
+    arch: CudaArch,
+) -> svod_jit::Result<Vec<u8>> {
     if !toolchain.has_target("nvptx64") {
-        return Err(crate::Error::JitCompilation { reason: NVPTX_TARGET_REQUIRED.to_string() });
+        return Err(svod_jit::Error::JitCompilation { reason: NVPTX_TARGET_REQUIRED.to_string() });
     }
     debug!(arch = %arch, ir.length = ir.len(), "compiling nvptx IR via clang");
     toolchain.compile_ir(&clang_flags(arch), ir, &format!("nvptx (march={})", svod_codegen::llvm::nvptx::march(arch)))
@@ -49,10 +53,10 @@ pub(crate) fn cuda_toolchain(
     cache: Option<&ObjectCache>,
     arch: CudaArch,
     ptxas: Option<&Ptxas>,
-) -> crate::Result<ClangToolchain> {
+) -> svod_jit::Result<ClangToolchain> {
     let toolchain = ClangToolchain::discover(cache)?;
     if !toolchain.has_target("nvptx64") {
-        return Err(crate::Error::JitCompilation { reason: NVPTX_TARGET_REQUIRED.to_string() });
+        return Err(svod_jit::Error::JitCompilation { reason: NVPTX_TARGET_REQUIRED.to_string() });
     }
     check_nvvm_intrinsics(&toolchain, cache, arch, ptxas)?;
     Ok(toolchain)
@@ -68,7 +72,7 @@ fn check_nvvm_intrinsics(
     cache: Option<&ObjectCache>,
     arch: CudaArch,
     ptxas: Option<&Ptxas>,
-) -> crate::Result<()> {
+) -> svod_jit::Result<()> {
     let ir = intrinsic_probe(arch);
     let flags = clang_flags(arch);
     let compile = || {
@@ -94,8 +98,8 @@ fn check_nvvm_intrinsics(
 
 /// The refusal of a clang that failed the probe for `arch`: the clang's own
 /// banner, the arch, and what the probe said.
-fn nvvm_probe_failure(version: &str, arch: CudaArch, error: crate::Error) -> crate::Error {
-    crate::Error::JitCompilation {
+fn nvvm_probe_failure(version: &str, arch: CudaArch, error: svod_jit::Error) -> svod_jit::Error {
+    svod_jit::Error::JitCompilation {
         reason: format!(
             "{} cannot compile the NVVM intrinsics svod emits for {arch}; their forms are verified \
              against LLVM 22 and 23. Update svod, or point PATH at such a clang.\n{error}",
@@ -110,8 +114,8 @@ fn nvvm_probe_failure(version: &str, arch: CudaArch, error: crate::Error) -> cra
 /// intrinsic the NVPTX backend did not recognize (a misspelt `llvm.nvvm.*`
 /// name is silently emitted as an external call) and would only surface as a
 /// `cuModuleLoadDataEx` failure.
-pub(crate) fn validate_ptx(bytes: &[u8], arch: CudaArch, kernel_name: &str) -> crate::Result<()> {
-    let reject = |reason: String| Err(crate::Error::JitCompilation { reason });
+pub(crate) fn validate_ptx(bytes: &[u8], arch: CudaArch, kernel_name: &str) -> svod_jit::Result<()> {
+    let reject = |reason: String| Err(svod_jit::Error::JitCompilation { reason });
     let Ok(ptx) = std::str::from_utf8(bytes) else { return reject("cached PTX is not UTF-8 text".into()) };
     let directive =
         |name: &str| ptx.lines().find_map(|line| line.trim_start().strip_prefix(name)).map(|rest| rest.trim());
@@ -163,11 +167,11 @@ pub fn has_ptxas() -> bool {
 ///
 /// # Errors
 ///
-/// - [`crate::Error::JitCompilation`] when no `ptxas` is usable or it rejects
+/// - [`svod_jit::Error::JitCompilation`] when no `ptxas` is usable or it rejects
 ///   the text for `arch` (its stderr names the instruction).
-pub fn assemble_ptx(ptx: &str, arch: CudaArch) -> crate::Result<Vec<u8>> {
-    let ptxas =
-        Ptxas::discover(None).ok_or_else(|| crate::Error::JitCompilation { reason: "no usable ptxas".to_string() })?;
+pub fn assemble_ptx(ptx: &str, arch: CudaArch) -> svod_jit::Result<Vec<u8>> {
+    let ptxas = Ptxas::discover(None)
+        .ok_or_else(|| svod_jit::Error::JitCompilation { reason: "no usable ptxas".to_string() })?;
     ptxas.assemble(ptx.as_bytes(), arch)
 }
 
@@ -208,7 +212,7 @@ impl Ptxas {
     /// names the assembler exactly; the persisted probe is keyed on the
     /// executable's path, size and mtime so a replaced binary is re-probed
     /// without hashing its tens of megabytes at every process start.
-    fn identify(cache: Option<&ObjectCache>, executable: PathBuf) -> crate::Result<Self> {
+    fn identify(cache: Option<&ObjectCache>, executable: PathBuf) -> svod_jit::Result<Self> {
         let probe = || run_probe(&executable, &["--version"]);
         let version = match cache {
             Some(cache) => {
@@ -219,7 +223,7 @@ impl Ptxas {
             }
             None => probe()?,
         };
-        let version = String::from_utf8(version).map_err(|error| crate::Error::JitCompilation {
+        let version = String::from_utf8(version).map_err(|error| svod_jit::Error::JitCompilation {
             reason: format!("ptxas --version was not UTF-8: {error}"),
         })?;
         let identity = format!("ptxas:path={};version={}", executable.display(), version.trim());
@@ -236,7 +240,7 @@ impl Ptxas {
     }
 
     /// Assemble PTX text into a cubin for `arch`.
-    pub(crate) fn assemble(&self, ptx: &[u8], arch: CudaArch) -> crate::Result<Vec<u8>> {
+    pub(crate) fn assemble(&self, ptx: &[u8], arch: CudaArch) -> svod_jit::Result<Vec<u8>> {
         let mut command = Command::new(&self.executable);
         command.args(ptxas_flags(arch));
         run_piped(command, ptx, &format!("ptxas (arch={arch})"))

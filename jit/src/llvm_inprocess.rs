@@ -122,7 +122,8 @@ impl LlvmApi {
 }
 
 /// A loaded libLLVM together with the host target it compiles for.
-pub(crate) struct LlvmLibrary {
+#[doc(hidden)]
+pub struct LlvmLibrary {
     api: LlvmApi,
     // Declared after `api` so its function pointers are never outlived; it
     // never drops anyway because the instance is process-global.
@@ -147,7 +148,8 @@ static LIBRARY: OnceLock<std::result::Result<LlvmLibrary, String>> = OnceLock::n
 ///
 /// The discovery outcome is memoised; `SVOD_LLVM_INPROCESS=0` is honoured on
 /// every call so the clang fallback can be forced without a library present.
-pub(crate) fn library() -> Result<&'static LlvmLibrary> {
+#[doc(hidden)]
+pub fn library() -> Result<&'static LlvmLibrary> {
     if disabled_by_env() {
         return Err(Error::LlvmError { reason: "in-process compilation disabled by SVOD_LLVM_INPROCESS=0".into() });
     }
@@ -188,7 +190,7 @@ impl LlvmLibrary {
             let loaded = unsafe { Library::new(&path) }.context(LibraryLoadSnafu { path: &path });
             match loaded.and_then(|library| Self::bind(library, path)) {
                 Ok(library) => {
-                    debug!(path = %library.path.display(), version = %library.version_string(), "loaded libLLVM");
+                    debug!(target: "svod_runtime::llvm_inprocess", path = %library.path.display(), version = %library.version_string(), "loaded libLLVM");
                     return Ok(library);
                 }
                 Err(error) => failures.push(error),

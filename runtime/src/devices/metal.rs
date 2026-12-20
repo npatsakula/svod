@@ -163,7 +163,7 @@ struct MetalCompiler {
 }
 
 impl MetalCompiler {
-    fn produce(&self, source: &str) -> crate::Result<Vec<u8>> {
+    fn produce(&self, source: &str) -> svod_jit::Result<Vec<u8>> {
         if codegen_service_available() {
             compile_msl(source, &self.params)
         } else {
@@ -194,10 +194,12 @@ impl Compiler for MetalCompiler {
     }
 }
 
-fn runtime_as_device(error: crate::Error) -> svod_device::Error {
+fn runtime_as_device(error: svod_jit::Error) -> svod_device::Error {
     svod_device::Error::Runtime { message: error.to_string() }
 }
 
-fn device_as_runtime(error: svod_device::Error) -> crate::Error {
-    crate::Error::JitCompilation { reason: error.to_string() }
+/// The compile or validation failed on the device side; the object-cache
+/// pipeline reports it as a JIT failure.
+fn device_as_runtime(error: svod_device::Error) -> svod_jit::Error {
+    svod_jit::Error::JitCompilation { reason: error.to_string() }
 }

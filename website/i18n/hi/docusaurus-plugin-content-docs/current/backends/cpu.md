@@ -38,7 +38,7 @@ entry:
 
 ### In-process libLLVM
 
-`runtime/src/llvm_inprocess.rs` `libloading` के साथ एक shared libLLVM से LLVM-C API bind
+`jit/src/llvm_inprocess.rs` `libloading` के साथ एक shared libLLVM से LLVM-C API bind
 करता है। library प्रति process एक बार, इस क्रम में खोजी जाती है:
 
 1. `SVOD_LLVM_LIB=<path>` — तब वही file एकमात्र candidate है;
@@ -111,7 +111,8 @@ clang -c -x c -O2 <cpu flag> -fPIC -ffreestanding -fno-math-errno -fno-stack-pro
 दूसरे CPU पर reuse नहीं होता।
 
 :::tip[dlopen fallback]
-`svod-runtime` का `dlopen-fallback` cargo feature **केवल C path** के लिए ELF loader को
+`svod-jit` का `dlopen-fallback` cargo feature (`svod-runtime` द्वारा फ़ॉरवर्ड किया
+गया) **केवल C path** के लिए ELF loader को
 बदलता है: `clang -shared ... -lm` एक temporary directory में `kernel.so` लिखता है, जिसे
 `libloading` खोलता है। यह धीमा है और उन platforms के लिए है जहाँ in-memory loader काम नहीं
 करता; object cache इसे `elf-shared-dlopen-v1` के रूप में record करता है, और CI इसे
@@ -164,7 +165,7 @@ compile करता है और CPU कर्नेल चलाता है
 `LlvmKernel` है: mapped object, entry pointer, var names और एक `KernelCif`। ABI ABI slot
 क्रम में `void kernel(ptr..., i32...)` है: storage parameters `Type::pointer()` हैं, scalars
 `Type::i32()`, और executor जो `i64` values रखता है वे `i32` में truncate होती हैं। call ख़ुद
-**libffi** से होकर जाता है (`cif.call(CodePtr(fn_ptr), &args)`, `runtime/src/dispatch.rs`),
+**libffi** से होकर जाता है (`cif.call(CodePtr(fn_ptr), &args)`, `jit/src/dispatch.rs`),
 इसीलिए कर्नेल signature प्रति arity transmute के बिना प्रति कर्नेल बदल सकता है।
 
 CPU के पास कोई graph factory, कोई plan context और कोई timestamps नहीं हैं: हर कर्नेल एक
@@ -174,7 +175,7 @@ synchronous call है, `wait` ignore होता है, और profiler क�
 
 ## Object cache
 
-compiled objects disk पर cache होते हैं (`runtime/src/object_cache.rs`)
+compiled objects disk पर cache होते हैं (`jit/src/object_cache.rs`)
 `SVOD_OBJECT_CACHE_DIR` के अंतर्गत, अन्यथा `$XDG_CACHE_HOME/svod/objects`, अन्यथा
 `~/.cache/svod/objects`; `SVOD_OBJECT_CACHE=0` इसे disable करता है और
 `SVOD_OBJECT_CACHE_MAX_BYTES` budget set करता है (default 1 GiB, mtime के अनुसार

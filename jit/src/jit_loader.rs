@@ -66,8 +66,11 @@ impl JitKernel {
         Ok(())
     }
 
-    #[cfg(not(feature = "dlopen-fallback"))]
-    pub(crate) fn cif(&self) -> &KernelCif {
+    /// The kernel's call interface, for the runtime CPU dispatcher.
+    /// Available in every configuration so feature unification cannot remove
+    /// the dispatch entry point.
+    #[doc(hidden)]
+    pub fn cif(&self) -> &KernelCif {
         &self.cif
     }
 

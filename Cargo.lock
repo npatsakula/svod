@@ -3745,6 +3745,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "svod-jit"
+version = "0.5.0"
+dependencies = [
+ "libc",
+ "libffi",
+ "libloading 0.9.0",
+ "memmap2",
+ "object",
+ "papaya",
+ "sha2 0.11.0",
+ "smallvec",
+ "snafu",
+ "svod-codegen",
+ "svod-device",
+ "svod-dtype",
+ "svod-ir",
+ "tempfile",
+ "test-case",
+ "tracing",
+]
+
+[[package]]
 name = "svod-macros"
 version = "0.5.0"
 dependencies = [
@@ -3818,12 +3840,7 @@ name = "svod-runtime"
 version = "0.5.0"
 dependencies = [
  "gimli",
- "libc",
- "libffi",
- "libloading 0.9.0",
- "memmap2",
  "object",
- "papaya",
  "parking_lot 0.12.5",
  "proptest",
  "rayon",
@@ -3837,6 +3854,7 @@ dependencies = [
  "svod-device",
  "svod-dtype",
  "svod-ir",
+ "svod-jit",
  "svod-schedule",
  "tempfile",
  "test-case",

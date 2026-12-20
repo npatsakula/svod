@@ -2,7 +2,8 @@
 
 mod cpu;
 mod cuda;
+mod error;
 mod leveling;
+mod llvm_inprocess;
 mod metal;
-mod object_cache;
 mod profiler;

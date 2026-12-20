@@ -3,8 +3,10 @@
 The execution layer of the Svod ML compiler. It builds a `Device` per
 `DeviceSpec` (renderer, compiler, program loader, allocator), compiles rendered
 kernels, loads them, and runs prepared kernels and copies in dependency order
-through `ExecutionPlan`. It also owns the on-disk object cache, BEAM
-benchmarking and the kernel profiler. Most users reach it through `svod-tensor`.
+through `ExecutionPlan`. JIT compilation, object loading and the on-disk
+object cache live in `svod-jit`; the runtime owns the GPU compile drivers,
+BEAM benchmarking and the kernel profiler. Most users reach it through
+`svod-tensor`.
 
 ## Example
 
@@ -43,8 +45,22 @@ without it the default is `METAL:0` on macOS and `CPU` elsewhere.
 | `SVOD_DUMP_AMD_IR` / `SVOD_DUMP_NVPTX_IR` | directory that receives each kernel's LLVM IR as `<arch>_<kernel>_<ir digest>.ll`, cached or compiled |
 | `SVOD_DUMP_AMD_ASM` | directory that receives each AMD kernel's AMDGCN assembly under the same stem, `.s` |
 
-The `dlopen-fallback` feature loads C-path kernels as shared libraries through
-`dlopen` instead of the in-memory ELF loader.
+The `dlopen-fallback` feature (forwarded to `svod-jit`) loads C-path kernels
+as shared libraries through `dlopen` instead of the in-memory ELF loader.
+
+## JIT boundary
+
+JIT compilation, object loading and the object cache are implemented in
+`svod-jit` and re-exported from here (`svod_runtime::{clang, llvm, jit_loader,
+object_cache, kernel_cache}`). Everything on that path — toolchain discovery,
+compilation, object-cache validation and loading — returns
+`svod_jit::Result`; the loaders parse untrusted object bytes before a kernel
+exists, so a failure never surfaces as a half-loaded kernel. Runtime code
+propagates such a failure once, through `?`, into the single
+`svod_runtime::Error::Compiler { source: svod_jit::Error }` variant (no
+message of its own); the device factories convert it at the `Compiler` trait
+boundary into `svod_device::Error::Runtime`. Execution errors stay in the
+other `svod_runtime::Error` variants.
 
 Documentation:
 

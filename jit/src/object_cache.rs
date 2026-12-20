@@ -162,7 +162,8 @@ impl ObjectCache {
     /// Persist deterministic compiler probes separately from evictable object
     /// entries. This lets a warm process reconstruct a versioned object key
     /// without invoking the compiler just to run `--version` or `-###`.
-    pub(crate) fn get_or_create_probe<C>(&self, namespace: &str, input: &[u8], create: C) -> Result<Vec<u8>>
+    #[doc(hidden)]
+    pub fn get_or_create_probe<C>(&self, namespace: &str, input: &[u8], create: C) -> Result<Vec<u8>>
     where
         C: FnOnce() -> Result<Vec<u8>>,
     {

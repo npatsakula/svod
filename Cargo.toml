@@ -6,6 +6,7 @@ members = [
   "device",
   "dtype",
   "ir",
+  "jit",
   "macros", "model",
   "onnx",
   "runtime",

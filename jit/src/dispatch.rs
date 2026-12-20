@@ -18,7 +18,8 @@ use smallvec::SmallVec;
 /// Once prepared, a CIF is immutable — `Cif::call(&self)` only reads the
 /// descriptor and `ffi_call` does not mutate it for non-closure calls.
 /// All our CIFs describe stateless kernel signatures (pointers + i32 → void).
-pub(crate) struct KernelCif {
+#[doc(hidden)]
+pub struct KernelCif {
     cif: Cif,
     arg_count: usize,
     /// Per argument: a pointer (storage) or an `i32` scalar.
@@ -29,6 +30,7 @@ unsafe impl Send for KernelCif {}
 unsafe impl Sync for KernelCif {}
 
 impl KernelCif {
+    /// Build the CIF a kernel with `abi` is called through.
     pub fn from_abi(abi: &[svod_device::device::AbiParamDescriptor]) -> svod_device::Result<Self> {
         svod_device::device::reject_tensor_maps(abi, "CPU")?;
         let types =

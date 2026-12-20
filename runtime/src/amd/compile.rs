@@ -2,10 +2,10 @@
 //! to an AMDGPU code object (ELF) that the KFD runtime can dispatch.
 
 use svod_dtype::AmdArch;
+use svod_jit::error::JitResultExt;
 use tracing::debug;
 
 use crate::clang::{ClangToolchain, dump, dump_ir, dump_name, path_clang_has_target};
-use crate::error::JitResultExt;
 
 /// Compile AMD LLVM IR text into a fully-linked AMDGPU code object.
 ///
@@ -16,9 +16,9 @@ use crate::error::JitResultExt;
 ///
 /// # Errors
 ///
-/// - [`crate::Error::JitCompilation`] when `clang` is missing, the AMDGPU
+/// - [`svod_jit::Error::JitCompilation`] when `clang` is missing, the AMDGPU
 ///   target is not enabled in the host LLVM, or compilation fails.
-pub fn compile_ir_to_amd_object(ir: &str, arch: AmdArch) -> crate::Result<Vec<u8>> {
+pub fn compile_ir_to_amd_object(ir: &str, arch: AmdArch) -> svod_jit::Result<Vec<u8>> {
     let toolchain = amd_toolchain(None)?;
     dump_amd(&toolchain, ir, arch);
     compile_ir_to_amd_object_with(&toolchain, ir, arch)
@@ -31,11 +31,11 @@ pub fn compile_ir_to_amd_object(ir: &str, arch: AmdArch) -> crate::Result<Vec<u8
 /// # Errors
 ///
 /// As [`compile_ir_to_amd_object`].
-pub fn compile_ir_to_amd_asm(ir: &str, arch: AmdArch) -> crate::Result<Vec<u8>> {
+pub fn compile_ir_to_amd_asm(ir: &str, arch: AmdArch) -> svod_jit::Result<Vec<u8>> {
     compile_ir_to_amd_asm_with(&amd_toolchain(None)?, ir, arch)
 }
 
-fn compile_ir_to_amd_asm_with(toolchain: &ClangToolchain, ir: &str, arch: AmdArch) -> crate::Result<Vec<u8>> {
+fn compile_ir_to_amd_asm_with(toolchain: &ClangToolchain, ir: &str, arch: AmdArch) -> svod_jit::Result<Vec<u8>> {
     let flags =
         amd_object_flags(ir, arch, toolchain.llvm_major()).into_iter().map(|f| if f == "-c" { "-S".into() } else { f });
     toolchain.compile_ir(&flags.collect::<Vec<_>>(), ir, &format!("amdgcn assembly (mcpu={})", arch.mcpu()))
@@ -63,7 +63,7 @@ pub(crate) const MIN_AMD_CLANG_MAJOR: u32 = 22;
 
 /// The clang on `PATH`, refused for AMDGPU code when older than
 /// [`MIN_AMD_CLANG_MAJOR`].
-pub(crate) fn amd_toolchain(cache: Option<&crate::object_cache::ObjectCache>) -> crate::Result<ClangToolchain> {
+pub(crate) fn amd_toolchain(cache: Option<&crate::object_cache::ObjectCache>) -> svod_jit::Result<ClangToolchain> {
     let toolchain = ClangToolchain::discover(cache)?;
     check_amd_clang(toolchain.version())?;
     Ok(toolchain)
@@ -71,9 +71,9 @@ pub(crate) fn amd_toolchain(cache: Option<&crate::object_cache::ObjectCache>) ->
 
 /// Refuse a clang older than [`MIN_AMD_CLANG_MAJOR`], given its `--version`
 /// output; one whose version it cannot read passes.
-pub(crate) fn check_amd_clang(version: &str) -> crate::Result<()> {
+pub(crate) fn check_amd_clang(version: &str) -> svod_jit::Result<()> {
     match crate::clang::clang_major_version(version) {
-        Some(major) if major < MIN_AMD_CLANG_MAJOR => Err(crate::Error::JitCompilation {
+        Some(major) if major < MIN_AMD_CLANG_MAJOR => Err(svod_jit::Error::JitCompilation {
             reason: format!(
                 "{} is too old for AMD GPUs: clang 20 compiles some AMDGPU kernels that spill to wrong \
                  values, and svod's AMD code is verified with clang {MIN_AMD_CLANG_MAJOR} or newer",
@@ -155,7 +155,7 @@ pub(crate) fn amd_object_key(
 /// # Errors
 ///
 /// As [`compile_ir_to_amd_object`].
-pub fn compile_ir_to_amd_object_as(ir: &str, arch: AmdArch, llvm_major: u32) -> crate::Result<Vec<u8>> {
+pub fn compile_ir_to_amd_object_as(ir: &str, arch: AmdArch, llvm_major: u32) -> svod_jit::Result<Vec<u8>> {
     compile_ir_to_amd_object_flagged(&amd_toolchain(None)?, ir, arch, Some(llvm_major))
 }
 
@@ -163,7 +163,7 @@ pub(crate) fn compile_ir_to_amd_object_with(
     toolchain: &ClangToolchain,
     ir: &str,
     arch: AmdArch,
-) -> crate::Result<Vec<u8>> {
+) -> svod_jit::Result<Vec<u8>> {
     compile_ir_to_amd_object_flagged(toolchain, ir, arch, toolchain.llvm_major())
 }
 
@@ -172,9 +172,9 @@ fn compile_ir_to_amd_object_flagged(
     ir: &str,
     arch: AmdArch,
     llvm_major: Option<u32>,
-) -> crate::Result<Vec<u8>> {
+) -> svod_jit::Result<Vec<u8>> {
     if !toolchain.has_target("amdgcn") {
-        return Err(crate::Error::JitCompilation {
+        return Err(svod_jit::Error::JitCompilation {
             reason: "AMD GPU support requires clang built with the AMDGPU target. \
                      Reinstall clang from your distro or build with \
                      -DLLVM_TARGETS_TO_BUILD='X86;AArch64;AMDGPU'."
@@ -187,7 +187,7 @@ fn compile_ir_to_amd_object_flagged(
 
 /// Validate both the generic ELF contract and the architecture encoded in
 /// AMDGPU `e_flags` before cached bytes reach `AmdProgram`.
-pub(crate) fn validate_amd_object(bytes: &[u8], arch: AmdArch, kernel_name: &str) -> crate::Result<()> {
+pub(crate) fn validate_amd_object(bytes: &[u8], arch: AmdArch, kernel_name: &str) -> svod_jit::Result<()> {
     use object::elf::{ELFCLASS64, ELFDATA2LSB, EM_AMDGPU};
     use object::read::elf::FileHeader;
     use object::read::{Object, ObjectSymbol};
@@ -200,17 +200,17 @@ pub(crate) fn validate_amd_object(bytes: &[u8], arch: AmdArch, kernel_name: &str
         || header.e_machine.get(endian) != EM_AMDGPU
         || header.e_flags.get(endian).0 & 0xff != amd_elf_machine(arch)
     {
-        return Err(crate::Error::JitCompilation {
+        return Err(svod_jit::Error::JitCompilation {
             reason: format!("cached AMD object is not compatible with {}", arch.mcpu()),
         });
     }
     let file = object::File::parse(bytes).jit("parse cached AMD object")?;
     if file.format() != BinaryFormat::Elf || !matches!(file.kind(), ObjectKind::Relocatable | ObjectKind::Dynamic) {
-        return Err(crate::Error::JitCompilation { reason: "cached AMD object has invalid ELF format".into() });
+        return Err(svod_jit::Error::JitCompilation { reason: "cached AMD object has invalid ELF format".into() });
     }
     let descriptor = format!("{kernel_name}.kd");
     if !file.symbols().any(|symbol| symbol.is_definition() && symbol.name() == Ok(&descriptor)) {
-        return Err(crate::Error::JitCompilation {
+        return Err(svod_jit::Error::JitCompilation {
             reason: format!("cached AMD object has no kernel descriptor {descriptor:?}"),
         });
     }
@@ -245,13 +245,13 @@ pub fn has_amdgpu_target() -> bool {
 ///
 /// # Errors
 ///
-/// - [`crate::Error::JitCompilation`] when `clang` is missing or too old (as
+/// - [`svod_jit::Error::JitCompilation`] when `clang` is missing or too old (as
 ///   [`compile_ir_to_amd_object`]) or the assembler rejects the text for
 ///   `arch`.
-pub fn assemble_gcn(asm: &str, arch: AmdArch) -> crate::Result<Vec<u8>> {
+pub fn assemble_gcn(asm: &str, arch: AmdArch) -> svod_jit::Result<Vec<u8>> {
     let toolchain = amd_toolchain(None)?;
     if !toolchain.has_target("amdgcn") {
-        return Err(crate::Error::JitCompilation {
+        return Err(svod_jit::Error::JitCompilation {
             reason: "AMD GPU support requires clang built with the AMDGPU target.".to_string(),
         });
     }

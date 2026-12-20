@@ -335,7 +335,7 @@ exit:
 
 1. **编译**，使用 `-O2`——libLLVM 可用时通过 `libloading` 在进程内绑定（`SVOD_LLVM_INPROCESS=0` 可退出，`SVOD_LLVM_LIB` 指定库），否则通过 stdin/stdout 调用 `clang -x ir -c -O2 … -o -`。
 2. **复用**：源码与编译器身份匹配时，从磁盘缓存中取出目标文件。
-3. **加载**：用 ELF 加载器加载——各段映射到匿名 mmap，应用重定位，页面翻转为可执行（`runtime/src/jit_loader.rs`；参见 [JIT 编译器](../backends/jit-loader.md)）。
+3. **加载**：用 ELF 加载器加载——各段映射到匿名 mmap，应用重定位，页面翻转为可执行（`jit/src/jit_loader.rs`；参见 [JIT 编译器](../backends/jit-loader.md)）。
 
 ```rust
 let object = cache.get_or_compile(key, validate_relocatable_object, |ir| producer.compile(ir))?;
