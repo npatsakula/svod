@@ -177,7 +177,7 @@ impl Compiler for CudaCompiler {
         let key = ObjectCacheKey::new(&source, self.identity.clone());
         let validate = |bytes: &[u8]| match &self.ptxas {
             Some(_) => svod_device::cuda::validate_cubin(bytes, &spec.name)
-                .map_err(|error| crate::Error::JitCompilation { reason: error.to_string() }),
+                .map_err(|error| svod_jit::Error::JitCompilation { reason: error.to_string() }),
             None => validate_ptx(bytes, self.arch, &spec.name),
         };
         let produce = || {
@@ -188,7 +188,7 @@ impl Compiler for CudaCompiler {
             validate_ptx(&ptx, self.arch, &spec.name)?;
             let text = std::str::from_utf8(&ptx).expect("validated PTX is UTF-8");
             svod_device::cuda::check_ptx_entry_abi(text, &spec.name, &spec.abi)
-                .map_err(|error| crate::Error::JitCompilation { reason: error.to_string() })?;
+                .map_err(|error| svod_jit::Error::JitCompilation { reason: error.to_string() })?;
             ptxas.assemble(&ptx, self.arch)
         };
         let bytes = if let Some(cache) = &self.cache {
@@ -208,6 +208,6 @@ impl Compiler for CudaCompiler {
     }
 }
 
-fn runtime_as_device(error: crate::Error) -> svod_device::Error {
+fn runtime_as_device(error: svod_jit::Error) -> svod_device::Error {
     svod_device::Error::Runtime { message: error.to_string() }
 }

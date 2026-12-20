@@ -10,6 +10,10 @@
 //! The `executor` module remains available for explicit parallel scheduling
 //! scenarios.
 //!
+//! JIT compilation, object loading and the object cache live in `svod-jit`
+//! and are re-exported from here; they report `svod_jit::Result`, which `?`
+//! converts into this crate's single JIT subsystem variant.
+//!
 //! CPU work is submitted through `svod_device::hcq`; the compatibility queue
 //! type is intentionally absent:
 //! ```compile_fail
@@ -23,23 +27,18 @@
 
 pub mod amd;
 pub mod benchmark;
-pub mod clang;
 pub mod cuda;
 pub mod custom_function;
 pub mod device_registry;
 pub mod devices;
-pub(crate) mod dispatch;
 pub mod error;
 pub mod execution_plan;
 pub mod executor;
-pub mod jit_loader;
-pub mod kernel_cache;
 pub mod leveling;
-pub mod llvm;
-mod llvm_inprocess;
-pub mod object_cache;
 pub mod profiler;
 pub mod sqtt;
+
+pub use svod_jit::{clang, jit_loader, kernel_cache, llvm, object_cache};
 
 #[cfg(test)]
 pub mod test;
@@ -62,9 +61,7 @@ pub use execution_plan::{
 pub use executor::{
     DeviceContext, ExecutionGraph, ExecutionNode, KernelBufferAccess, SyncStrategy, UnifiedExecutor, global_executor,
 };
-pub use kernel_cache::*;
 pub use leveling::{compute_topological_levels, compute_topological_order};
-pub use llvm::*;
 pub use profiler::{
     KernelAggregate, KernelExport, KernelProfile, KernelShareExport, KernelStaticInfo, OriginAggregate, OriginExport,
     OriginNodeExport, OriginView, PmcSelection, ProfileExport, ProfileOptions, Raw, RunProfile, Sink, SqttOptions,
@@ -72,3 +69,4 @@ pub use profiler::{
     render_histogram, render_origins,
 };
 pub use svod_device::{AmdCounter, CounterSet, CudaCounter, KernelResources, PmcCounter};
+pub use svod_jit::{kernel_cache::*, llvm::*};

@@ -335,7 +335,7 @@ CPU पर IR text एक relocatable object बनता है और in-proce
 
 1. **Compile** `-O2` पर — `libloading` से in-process bind की गई libLLVM के ज़रिए, जब वह उपलब्ध हो (`SVOD_LLVM_INPROCESS=0` से opt out, `SVOD_LLVM_LIB` किसी library की ओर इशारा करता है), वरना stdin/stdout पर `clang -x ir -c -O2 … -o -`।
 2. **Reuse** — जब source और compiler identity मेल खाते हों तो on-disk कैश से object।
-3. **Load** — ELF loader से: sections एक anonymous mmap में, relocations लागू, pages executable किए जाते हैं (`runtime/src/jit_loader.rs`; [JIT Compiler](../backends/jit-loader.md) देखें)।
+3. **Load** — ELF loader से: sections एक anonymous mmap में, relocations लागू, pages executable किए जाते हैं (`jit/src/jit_loader.rs`; [JIT Compiler](../backends/jit-loader.md) देखें)।
 
 ```rust
 let object = cache.get_or_compile(key, validate_relocatable_object, |ir| producer.compile(ir))?;

@@ -20,9 +20,10 @@ use svod_device::registry::DeviceRegistry;
 use svod_dtype::DeviceSpec;
 use svod_ir::UOp;
 
+use svod_jit::dispatch::KernelCif;
+
 use crate::LlvmKernel;
 use crate::clang::{ClangKernel, ClangToolchain, c_object_flags, compile_c_object, validate_c_object};
-use crate::dispatch::KernelCif;
 use crate::object_cache::{CompilerIdentity, OBJECT_CACHE_SCHEMA, ObjectCache, ObjectCacheKey};
 
 /// CPU backend selection.
@@ -459,11 +460,7 @@ pub fn create_cpu_codegen(backend: CpuBackend) -> Result<(Arc<dyn Renderer>, Arc
                     usize::BITS,
                     if cfg!(target_endian = "little") { "little" } else { "big" }
                 ),
-                object_format: if cfg!(feature = "dlopen-fallback") {
-                    "elf-shared-dlopen-v1".into()
-                } else {
-                    "elf-relocatable-svod-jit-loader-v1".into()
-                },
+                object_format: svod_jit::clang::C_OBJECT_FORMAT.into(),
             };
             let cache_key = identity.cache_key();
             Ok((
@@ -484,6 +481,6 @@ pub fn create_cpu_codegen(backend: CpuBackend) -> Result<(Arc<dyn Renderer>, Arc
     }
 }
 
-fn runtime_as_device(error: crate::Error) -> svod_device::Error {
+fn runtime_as_device(error: svod_jit::Error) -> svod_device::Error {
     svod_device::Error::Runtime { message: error.to_string() }
 }

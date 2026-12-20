@@ -35,7 +35,7 @@ fn llvm_jit_emits_reusable_object_bytes() {
     assert!(!compiled.bytes.is_empty());
     crate::clang::validate_relocatable_object(&compiled.bytes, "source_only").unwrap();
     assert_eq!(device.base_device_key(), "CPU");
-    let producer = if crate::llvm_inprocess::library().is_ok() { "cpu-llvm-inprocess:" } else { "cpu-llvm-clang:" };
+    let producer = if svod_jit::llvm_inprocess::library().is_ok() { "cpu-llvm-inprocess:" } else { "cpu-llvm-clang:" };
     assert!(device.compiler.cache_key().starts_with(producer), "{}", device.compiler.cache_key());
 
     let invalid =
@@ -166,7 +166,10 @@ fn cpu_dispatch_binds_arguments_by_abi_slot() {
     let buffers = [(&mut low as *mut i32).cast::<u8>(), (&mut high as *mut i32).cast::<u8>()];
     let err = unsafe { kernel.execute_with_vals(&buffers[..1], &[17, -9]) }
         .expect_err("runtime ABI arity mismatch must be typed");
-    assert!(matches!(err, crate::Error::Device { source: svod_device::Error::ProgramAbiMismatch { .. } }), "{err:?}");
+    assert!(
+        matches!(err, svod_jit::Error::Device { source: svod_device::Error::ProgramAbiMismatch { .. } }),
+        "{err:?}"
+    );
     unsafe { kernel.execute_with_vals(&buffers, &[17, -9]).expect("execute interleaved ABI fixture") };
     assert_eq!((low, high), (17, -9));
 

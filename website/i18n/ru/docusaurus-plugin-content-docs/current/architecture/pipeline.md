@@ -335,7 +335,7 @@ exit:
 
 1. **Компиляция** с `-O2` — через libLLVM, привязанную в процессе с помощью `libloading`, если она доступна (`SVOD_LLVM_INPROCESS=0` отключает это, `SVOD_LLVM_LIB` указывает на библиотеку), иначе `clang -x ir -c -O2 … -o -` через stdin/stdout.
 2. **Переиспользование** объекта из дискового кэша, если исходник и идентичность компилятора совпадают.
-3. **Загрузка** ELF-загрузчиком: секции в анонимный mmap, применение релокаций, страницы переключаются в исполняемые (`runtime/src/jit_loader.rs`; см. [JIT-компилятор](../backends/jit-loader.md)).
+3. **Загрузка** ELF-загрузчиком: секции в анонимный mmap, применение релокаций, страницы переключаются в исполняемые (`jit/src/jit_loader.rs`; см. [JIT-компилятор](../backends/jit-loader.md)).
 
 ```rust
 let object = cache.get_or_compile(key, validate_relocatable_object, |ir| producer.compile(ir))?;

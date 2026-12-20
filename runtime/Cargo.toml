@@ -15,18 +15,13 @@ svod-device = { path = "../device", version = "=0.5.0" }
 svod-ir = { path = "../ir", version = "=0.5.0" }
 svod-codegen = { path = "../codegen", version = "=0.5.0" }
 svod-schedule = { path = "../schedule", version = "=0.5.0" }
+svod-jit = { path = "../jit", version = "=0.5.0" }
 snafu = "0.9"
 parking_lot = "0.12"
-libc = "0.2"
-papaya = "0.2.3"
 rayon = "1.11"
 tracing = "0.1"
-libloading = "0.9"
-tempfile = { version = "3", optional = true }
 object = { version = "0.40", default-features = false, features = ["elf", "read"] }
 sha2 = "0.11"
-memmap2 = "0.9"
-libffi = "5.1.0"
 smallvec = { workspace = true }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.151", features = ["float_roundtrip"] }
@@ -40,4 +35,5 @@ proptest = "1.9"
 
 [features]
 default = []
-dlopen-fallback = ["dep:tempfile"]
+# Forwarded to svod-jit, which owns the C path's shared-object producer.
+dlopen-fallback = ["svod-jit/dlopen-fallback"]

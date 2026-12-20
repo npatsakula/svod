@@ -40,7 +40,7 @@ entry:
 
 ### In-process libLLVM
 
-`runtime/src/llvm_inprocess.rs` binds the LLVM-C API from a shared libLLVM with
+`jit/src/llvm_inprocess.rs` binds the LLVM-C API from a shared libLLVM with
 `libloading`. The library is found once per process, in this order:
 
 1. `SVOD_LLVM_LIB=<path>` — then that file is the only candidate;
@@ -117,7 +117,8 @@ additionally records the resolved `-target-cpu` and features from `clang -###`
 compiled on one machine is not reused on another CPU.
 
 :::tip[dlopen fallback]
-The `dlopen-fallback` cargo feature of `svod-runtime` replaces the ELF loader
+The `dlopen-fallback` cargo feature of `svod-jit` (forwarded by `svod-runtime`)
+replaces the ELF loader
 for the **C path only**: `clang -shared ... -lm` writes `kernel.so` into a
 temporary directory, which `libloading` opens. It is slower and exists for
 platforms where the in-memory loader does not work; the object cache records
@@ -174,7 +175,7 @@ A loaded kernel is a `JitKernel` (C path, re-exported as `ClangKernel`) or
 `KernelCif`. The ABI is `void kernel(ptr..., i32...)` in ABI slot order:
 storage parameters are `Type::pointer()`, scalars `Type::i32()`, and the `i64`
 values the executor carries are truncated to `i32`. The call itself goes through
-**libffi** (`cif.call(CodePtr(fn_ptr), &args)`, `runtime/src/dispatch.rs`),
+**libffi** (`cif.call(CodePtr(fn_ptr), &args)`, `jit/src/dispatch.rs`),
 which is why the kernel signature can vary per kernel without a transmute per
 arity.
 
@@ -186,7 +187,7 @@ wall-clock.
 
 ## Object cache
 
-Compiled objects are cached on disk (`runtime/src/object_cache.rs`) under
+Compiled objects are cached on disk (`jit/src/object_cache.rs`) under
 `SVOD_OBJECT_CACHE_DIR`, else `$XDG_CACHE_HOME/svod/objects`, else
 `~/.cache/svod/objects`; `SVOD_OBJECT_CACHE=0` disables it and
 `SVOD_OBJECT_CACHE_MAX_BYTES` sets the budget (default 1 GiB, oldest-first

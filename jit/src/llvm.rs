@@ -37,7 +37,7 @@ impl LlvmKernel {
         let name = name.into();
         let buffer_count = abi.iter().filter(|arg| arg.is_storage()).count();
         svod_device::device::validate_abi_descriptors(abi, buffer_count, &var_names)?;
-        debug!(kernel.name = %name, ir.length = ir.len(), "Compiling LLVM IR");
+        debug!(target: "svod_runtime::llvm", { kernel.name = %name, ir.length = ir.len() }, "Compiling LLVM IR");
         if let Ok(dir) = std::env::var("SVOD_DUMP_LLVM_IR") {
             let path = std::path::Path::new(&dir).join(format!("{name}.ll"));
             let _ = std::fs::create_dir_all(&dir);
@@ -68,7 +68,7 @@ impl LlvmKernel {
         crate::clang::validate_relocatable_object(object, &entry_point)?;
         let (fn_ptr, mmap) = crate::jit_loader::jit_load(object, &entry_point)?;
         let cif = KernelCif::from_abi(abi)?;
-        debug!(kernel.name = %name, "LLVM kernel object loaded");
+        debug!(target: "svod_runtime::llvm", { kernel.name = %name }, "LLVM kernel object loaded");
         Ok(Self { _mmap: mmap, fn_ptr, entry_point, name, var_names, cif })
     }
 
@@ -97,9 +97,8 @@ impl LlvmKernel {
     /// matches `var_names`.
     pub unsafe fn execute_with_vals(&self, buffers: &[*mut u8], vals: &[i64]) -> Result<()> {
         debug!(
-            kernel.entry_point = %self.entry_point,
-            kernel.num_buffers = buffers.len(),
-            kernel.num_vals = vals.len(),
+            target: "svod_runtime::llvm",
+            { kernel.entry_point = %self.entry_point, kernel.num_buffers = buffers.len(), kernel.num_vals = vals.len() },
             "Executing LLVM kernel"
         );
 
@@ -108,7 +107,9 @@ impl LlvmKernel {
         Ok(())
     }
 
-    pub(crate) fn cif(&self) -> &KernelCif {
+    /// The kernel's call interface, for a runtime that dispatches it itself.
+    #[doc(hidden)]
+    pub fn cif(&self) -> &KernelCif {
         &self.cif
     }
 }
@@ -121,13 +122,15 @@ fn compile_ir_to_object(ir: &str) -> Result<Vec<u8>> {
 
 /// Where LLVM-backend objects come from. Both emit `<arch>-none-unknown-elf`
 /// relocatable objects for the JIT ELF loader.
-pub(crate) enum LlvmObjectProducer {
+#[doc(hidden)]
+pub enum LlvmObjectProducer {
     InProcess(&'static crate::llvm_inprocess::LlvmLibrary),
     Clang { toolchain: crate::clang::ClangToolchain, flags: Vec<String> },
 }
 
+#[doc(hidden)]
 impl LlvmObjectProducer {
-    pub(crate) fn compile(&self, ir: &str) -> Result<Vec<u8>> {
+    pub fn compile(&self, ir: &str) -> Result<Vec<u8>> {
         match self {
             Self::InProcess(library) => library.compile_ir_to_object(ir),
             Self::Clang { toolchain, flags } => compile_ir_to_object_with(toolchain, ir, flags),
@@ -138,7 +141,8 @@ impl LlvmObjectProducer {
 /// Pick the object producer and its persisted identity: libLLVM in process
 /// when it loads (and `SVOD_LLVM_INPROCESS` is not `0`), else the clang
 /// subprocess. The identities differ so cached objects never cross producers.
-pub(crate) fn llvm_object_producer(
+#[doc(hidden)]
+pub fn llvm_object_producer(
     cache: Option<&crate::object_cache::ObjectCache>,
 ) -> Result<(LlvmObjectProducer, crate::object_cache::CompilerIdentity)> {
     use crate::llvm_inprocess::LlvmLibrary;
@@ -157,11 +161,11 @@ pub(crate) fn llvm_object_producer(
             toolchain,
             flags,
             abi: abi.clone(),
-            object_format: "elf-relocatable-svod-jit-loader-v1".into(),
+            object_format: crate::clang::RELOCATABLE_OBJECT_FORMAT.into(),
         };
     match crate::llvm_inprocess::library() {
         Ok(library) => {
-            debug!(version = %library.version_string(), "LLVM backend compiles in process through libLLVM");
+            debug!(target: "svod_runtime::llvm", version = %library.version_string(), "LLVM backend compiles in process through libLLVM");
             let identity = identity(
                 "cpu-llvm-inprocess",
                 library.target_identity(),
@@ -171,11 +175,11 @@ pub(crate) fn llvm_object_producer(
             Ok((LlvmObjectProducer::InProcess(library), identity))
         }
         Err(error) if crate::llvm_inprocess::disabled_by_env() => {
-            debug!(%error, "LLVM backend compiles through the clang subprocess");
+            debug!(target: "svod_runtime::llvm", %error, "LLVM backend compiles through the clang subprocess");
             clang_producer(cache, identity)
         }
         Err(error) => {
-            tracing::warn!(%error, "LLVM backend falls back to the clang subprocess");
+            tracing::warn!(target: "svod_runtime::llvm", %error, "LLVM backend falls back to the clang subprocess");
             clang_producer(cache, identity)
         }
     }

@@ -38,7 +38,7 @@ entry:
 
 ### 进程内 libLLVM
 
-`runtime/src/llvm_inprocess.rs` 通过 `libloading` 从共享 libLLVM 绑定 LLVM-C API。
+`jit/src/llvm_inprocess.rs` 通过 `libloading` 从共享 libLLVM 绑定 LLVM-C API。
 该库每个进程查找一次，顺序如下：
 
 1. `SVOD_LLVM_LIB=<path>`——此时该文件是唯一候选；
@@ -108,7 +108,7 @@ clang -c -x c -O2 <cpu flag> -fPIC -ffreestanding -fno-math-errno -fno-stack-pro
 `/proc/cpuinfo` 做指纹），因此在一台机器上编译的目标文件不会在另一种 CPU 上被复用。
 
 :::tip[dlopen 回退]
-`svod-runtime` 的 `dlopen-fallback` cargo feature **仅对 C 路径**替换 ELF 加载器：
+`svod-jit` 的 `dlopen-fallback` cargo feature（由 `svod-runtime` 转发） **仅对 C 路径**替换 ELF 加载器：
 `clang -shared ... -lm` 把 `kernel.so` 写入临时目录，再由 `libloading` 打开。它更慢，
 是为内存内加载器无法工作的平台准备的；目标缓存将其记录为 `elf-shared-dlopen-v1`，
 CI 以 `test-dlopen-fallback` 检查运行它。LLVM 路径始终使用内存内加载器。
@@ -157,7 +157,7 @@ LLVM 路径从其支持的操作中移除了 `Erf`（它会被分解），C 路�
 `LlvmKernel`：映射后的目标文件、入口指针、变量名以及一个 `KernelCif`。ABI 为按
 ABI 槽位顺序排列的 `void kernel(ptr..., i32...)`：存储参数为 `Type::pointer()`，
 标量为 `Type::i32()`，执行器携带的 `i64` 值被截断为 `i32`。调用本身经由
-**libffi**（`cif.call(CodePtr(fn_ptr), &args)`，`runtime/src/dispatch.rs`），
+**libffi**（`cif.call(CodePtr(fn_ptr), &args)`，`jit/src/dispatch.rs`），
 这就是内核签名可以逐内核变化、而无需为每种参数个数做一次 transmute 的原因。
 
 CPU 没有 graph 工厂、没有计划上下文，也没有时间戳：每个内核都是一次同步调用，
@@ -167,7 +167,7 @@ CPU 没有 graph 工厂、没有计划上下文，也没有时间戳：每个内
 
 ## 目标缓存
 
-编译出的目标文件缓存在磁盘上（`runtime/src/object_cache.rs`），位于
+编译出的目标文件缓存在磁盘上（`jit/src/object_cache.rs`），位于
 `SVOD_OBJECT_CACHE_DIR`，否则 `$XDG_CACHE_HOME/svod/objects`，否则
 `~/.cache/svod/objects`；`SVOD_OBJECT_CACHE=0` 禁用它，
 `SVOD_OBJECT_CACHE_MAX_BYTES` 设置预算（默认 1 GiB，按 mtime 最旧优先淘汰）。

@@ -154,7 +154,7 @@ fn cuda_codegen_refuses_a_clang_without_nvptx() {
 #[test_case::test_case("Apple clang version 17.0.0 (clang-1700.0.13.3)\nTarget: arm64-apple-darwin26.0"; "apple")]
 #[test_case::test_case("a vendor compiler, build 7"; "one line")]
 fn nvvm_probe_failure_names_the_clang(version: &str) {
-    let cause = crate::Error::JitCompilation {
+    let cause = svod_jit::Error::JitCompilation {
         reason: "clang nvptx (NVVM intrinsic probe) compilation failed:\nIntrinsic has incorrect argument type!"
             .to_string(),
     };

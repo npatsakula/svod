@@ -335,7 +335,7 @@ On the CPU, the IR text becomes a relocatable object and is loaded in-process; t
 
 1. **Compile** at `-O2` — through libLLVM bound in-process with `libloading` when it is available (`SVOD_LLVM_INPROCESS=0` opts out, `SVOD_LLVM_LIB` points at a library), otherwise `clang -x ir -c -O2 … -o -` on stdin/stdout.
 2. **Reuse** the object from the on-disk cache when the source and compiler identity match.
-3. **Load** it with the ELF loader: sections into an anonymous mmap, relocations applied, pages flipped executable (`runtime/src/jit_loader.rs`; see [JIT Compiler](../backends/jit-loader.md)).
+3. **Load** it with the ELF loader: sections into an anonymous mmap, relocations applied, pages flipped executable (`jit/src/jit_loader.rs`; see [JIT Compiler](../backends/jit-loader.md)).
 
 ```rust
 let object = cache.get_or_compile(key, validate_relocatable_object, |ir| producer.compile(ir))?;

@@ -123,13 +123,15 @@
             }
           );
 
-          # UC2: the JIT ELF loader path must keep working when the crate is
+          # UC2: the JIT ELF loader path must keep working when the crates are
           # built with `dlopen-fallback`; the default check never exercises it.
+          # The loader and its tests live in svod-jit; svod-runtime forwards the
+          # feature to it.
           test-dlopen-fallback = crane'.cargoNextest (
             commonArgs
             // {
               inherit cargoArtifacts;
-              cargoNextestExtraArgs = "-p svod-runtime --features dlopen-fallback";
+              cargoNextestExtraArgs = "-p svod-jit -p svod-runtime --features svod-jit/dlopen-fallback,svod-runtime/dlopen-fallback";
             }
           );
 

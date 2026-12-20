@@ -6,7 +6,7 @@ sidebar_label: ELF JIT 加载器
 
 [CPU](./cpu.md) 的两条代码路径最终都得到内存中的一个可重定位 ELF 目标文件——要么
 来自进程内的 libLLVM，要么来自经 stdin/stdout 交互的 `clang -c` 子进程。加载器
-（`runtime/src/jit_loader.rs`）在不触碰磁盘的情况下把这些字节变成可调用的函数：
+（`jit/src/jit_loader.rs`）在不触碰磁盘的情况下把这些字节变成可调用的函数：
 它解析各节，把它们复制进一个匿名映射，应用重定位，把页面切换为可执行，并返回入口
 指针。没有临时文件，没有 `dlopen`，没有链接器。
 
@@ -24,7 +24,7 @@ flowchart TD
 `_name`。映射的生命周期与拥有它的 `JitKernel` / `LlvmKernel` 相同。
 
 :::tip[回退模式]
-`svod-runtime` 的 `dlopen-fallback` cargo feature 为 C 路径绕过加载器：
+`svod-jit` 的 `dlopen-fallback` cargo feature（由 `svod-runtime` 转发）为 C 路径绕过加载器：
 `clang -shared` 把一个 `.so` 写入临时目录，再由 `libloading` 打开。它更慢（磁盘
 I/O、动态链接器）但可移植，CI 以 `test-dlopen-fallback` 检查运行它。LLVM 路径
 始终使用内存内加载器。
@@ -116,13 +116,13 @@ Svod 支持的目标。
 ## 调用内核
 
 入口指针经由 **libffi** 调用，使用一个根据内核 ABI 描述符构建的 `KernelCif`
-（`runtime/src/dispatch.rs`）：每个存储参数一个指针、每个标量一个 `i32`、返回
+（`jit/src/dispatch.rs`）：每个存储参数一个指针、每个标量一个 `i32`、返回
 `void`。执行器的 `i64` 值在调用时被截断为 `i32`。每个内核一个 CIF，正是这一点让
 每个内核可以有自己的参数个数，而无需为每种签名做一次 transmute。
 
 ## 测试
 
-`runtime/src/test/unit/jit_loader.rs` 在任何宿主上通过 clang 编译小型 C 内核
+`jit/src/test/unit/jit_loader.rs` 在任何宿主上通过 clang 编译小型 C 内核
 （空操作、缓冲区与变量、`__builtin_sqrtf`）。veneer 测试——跨越 2 GiB 的路由、共享
 veneer、超出范围的非分支重定位所报的错误——仅限 x86_64，而远调用执行测试还额外
 要求 Linux。其他重定位器除了在对应硬件上运行测试套件外，没有专门的测试。

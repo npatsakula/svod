@@ -42,7 +42,7 @@ entry:
 
 ### libLLVM в процессе
 
-`runtime/src/llvm_inprocess.rs` привязывает LLVM-C API из разделяемой libLLVM
+`jit/src/llvm_inprocess.rs` привязывает LLVM-C API из разделяемой libLLVM
 через `libloading`. Библиотека ищется один раз за процесс в таком порядке:
 
 1. `SVOD_LLVM_LIB=<path>` — тогда этот файл единственный кандидат;
@@ -119,7 +119,8 @@ clang -c -x c -O2 <cpu flag> -fPIC -ffreestanding -fno-math-errno -fno-stack-pro
 скомпилированный на одной машине, не переиспользуется на другом CPU.
 
 :::tip[Запасной путь через dlopen]
-Cargo-фича `dlopen-fallback` крейта `svod-runtime` заменяет ELF-загрузчик
+Cargo-фича `dlopen-fallback` крейта `svod-jit` (пробрасывается `svod-runtime`)
+заменяет ELF-загрузчик
 **только для пути C**: `clang -shared ... -lm` пишет `kernel.so` во временный
 каталог, который открывает `libloading`. Это медленнее и существует для
 платформ, где загрузчик в памяти не работает; кэш объектов записывает его как
@@ -177,7 +178,7 @@ Cargo-фича `dlopen-fallback` крейта `svod-runtime` заменяет EL
 имена переменных и `KernelCif`. ABI — `void kernel(ptr..., i32...)` в порядке
 слотов ABI: параметры хранилища — `Type::pointer()`, скаляры — `Type::i32()`, а
 значения `i64`, которые несёт исполнитель, усекаются до `i32`. Сам вызов идёт
-через **libffi** (`cif.call(CodePtr(fn_ptr), &args)`, `runtime/src/dispatch.rs`),
+через **libffi** (`cif.call(CodePtr(fn_ptr), &args)`, `jit/src/dispatch.rs`),
 и поэтому сигнатура может меняться от ядра к ядру без transmute на каждую
 арность.
 
@@ -189,7 +190,7 @@ Cargo-фича `dlopen-fallback` крейта `svod-runtime` заменяет EL
 
 ## Кэш объектов
 
-Скомпилированные объекты кэшируются на диске (`runtime/src/object_cache.rs`)
+Скомпилированные объекты кэшируются на диске (`jit/src/object_cache.rs`)
 в `SVOD_OBJECT_CACHE_DIR`, иначе в `$XDG_CACHE_HOME/svod/objects`, иначе в
 `~/.cache/svod/objects`; `SVOD_OBJECT_CACHE=0` отключает его, а
 `SVOD_OBJECT_CACHE_MAX_BYTES` задаёт бюджет (по умолчанию 1 GiB, вытеснение

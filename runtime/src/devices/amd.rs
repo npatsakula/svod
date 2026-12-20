@@ -292,7 +292,7 @@ impl Compiler for AmdCompiler {
     }
 }
 
-fn runtime_as_device(error: crate::Error) -> svod_device::Error {
+fn runtime_as_device(error: svod_jit::Error) -> svod_device::Error {
     svod_device::Error::Runtime { message: error.to_string() }
 }
 

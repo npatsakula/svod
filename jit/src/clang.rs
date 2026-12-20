@@ -23,7 +23,8 @@ use crate::{Error, Result};
 /// digest makes replacement unambiguous; `--version` remains in the identity
 /// for diagnostics and toolchain-version auditability.
 #[derive(Debug, Clone)]
-pub(crate) struct ClangToolchain {
+#[doc(hidden)]
+pub struct ClangToolchain {
     executable: PathBuf,
     executable_digest: [u8; 32],
     version: String,
@@ -31,8 +32,9 @@ pub(crate) struct ClangToolchain {
     llvm_major: Option<u32>,
 }
 
+#[doc(hidden)]
 impl ClangToolchain {
-    pub(crate) fn discover(cache: Option<&ObjectCache>) -> Result<Self> {
+    pub fn discover(cache: Option<&ObjectCache>) -> Result<Self> {
         let executable = resolve_executable("clang")?;
         let executable_bytes = std::fs::read(&executable).jit("read clang executable")?;
         let executable_digest: [u8; 32] = Sha256::digest(&executable_bytes).into();
@@ -51,28 +53,28 @@ impl ClangToolchain {
     }
 
     /// The LLVM major version this clang reports, when its banner names one.
-    pub(crate) fn llvm_major(&self) -> Option<u32> {
+    pub fn llvm_major(&self) -> Option<u32> {
         self.llvm_major
     }
 
     /// The SHA-256 of the executable, which keys the probes persisted of it.
-    pub(crate) fn digest(&self) -> &[u8; 32] {
+    pub fn digest(&self) -> &[u8; 32] {
         &self.executable_digest
     }
 
-    pub(crate) fn identity(&self) -> &str {
+    pub fn identity(&self) -> &str {
         &self.identity
     }
 
     /// `clang --version`'s output, trimmed.
-    pub(crate) fn version(&self) -> &str {
+    pub fn version(&self) -> &str {
         &self.version
     }
 
     /// Resolve `flags` into the concrete target description clang will use —
     /// `-###` reports the selected `-target-cpu` and feature list — so it can
     /// be persisted as `CompilerIdentity::target_architecture`.
-    pub(crate) fn target_identity(&self, cache: Option<&ObjectCache>, flags: &[String]) -> Result<String> {
+    pub fn target_identity(&self, cache: Option<&ObjectCache>, flags: &[String]) -> Result<String> {
         let probe_input = probe_key(&self.executable_digest, flags, host_cpu_fingerprint());
         let create = || {
             let mut command = Command::new(&self.executable);
@@ -96,7 +98,7 @@ impl ClangToolchain {
     }
 
     /// The LLVM tool `name` (`llvm-objdump`) installed beside this clang, else the one on `PATH`.
-    pub(crate) fn sibling(&self, name: &str) -> Result<PathBuf> {
+    pub fn sibling(&self, name: &str) -> Result<PathBuf> {
         let beside = self.executable.parent().map(|dir| dir.join(name)).filter(|tool| tool.is_file());
         beside.map_or_else(|| resolve_executable(name), Ok)
     }
@@ -108,14 +110,14 @@ impl ClangToolchain {
     /// Does this clang advertise `target` (an LLVM target name such as
     /// `amdgcn` or `nvptx64`)? Memoized per executable: an installation does
     /// not change during a run, and the probe forks a subprocess.
-    pub(crate) fn has_target(&self, target: &'static str) -> bool {
+    pub fn has_target(&self, target: &'static str) -> bool {
         cached_target(&self.executable, target)
     }
 
     /// Feed LLVM IR text to clang on stdin and return its stdout. `args` must
     /// already select `-x ir`, the target and the output form; `what` names
     /// the target in diagnostics.
-    pub(crate) fn compile_ir(&self, args: &[String], ir: &str, what: &str) -> Result<Vec<u8>> {
+    pub fn compile_ir(&self, args: &[String], ir: &str, what: &str) -> Result<Vec<u8>> {
         let mut command = self.command();
         command.args(args);
         run_piped(command, ir.as_bytes(), &format!("clang {what} compilation"))
@@ -145,7 +147,8 @@ pub fn with_compile_deadline<R>(deadline: Instant, f: impl FnOnce() -> R) -> R {
 /// status carries the stderr, and empty output is a failure too (`what`
 /// names the tool in both). Under a [`with_compile_deadline`] the process
 /// is killed at the deadline.
-pub(crate) fn run_piped(mut command: Command, input: &[u8], what: &str) -> Result<Vec<u8>> {
+#[doc(hidden)]
+pub fn run_piped(mut command: Command, input: &[u8], what: &str) -> Result<Vec<u8>> {
     let child = spawn_compiler(&mut command, "spawn the compiler")?;
     let output = wait_compiler(child, input, what)?;
     if !output.status.success() {
@@ -257,17 +260,20 @@ fn cached_target(executable: &Path, target: &'static str) -> bool {
 }
 
 /// Does the `clang` on `PATH` advertise `target`?
-pub(crate) fn path_clang_has_target(target: &'static str) -> bool {
+#[doc(hidden)]
+pub fn path_clang_has_target(target: &'static str) -> bool {
     cached_target(Path::new("clang"), target)
 }
 
 /// When `env_var` names a directory, write `ir` there as [`dump_name`]`(tag, ir, "ll")`.
-pub(crate) fn dump_ir(env_var: &str, tag: &str, ir: &str) {
+#[doc(hidden)]
+pub fn dump_ir(env_var: &str, tag: &str, ir: &str) {
     dump(env_var, &dump_name(tag, ir, "ll"), ir.as_bytes());
 }
 
 /// When `env_var` names a directory, write `bytes` there as `name`.
-pub(crate) fn dump(env_var: &str, name: &str, bytes: &[u8]) {
+#[doc(hidden)]
+pub fn dump(env_var: &str, name: &str, bytes: &[u8]) {
     let Ok(dir) = std::env::var(env_var) else { return };
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::write(Path::new(&dir).join(name), bytes);
@@ -280,7 +286,8 @@ pub(crate) fn dump(env_var: &str, name: &str, bytes: &[u8]) {
 /// digest, the first four bytes of the IR's SHA-256 in hex, keeps apart two
 /// programs of one name (the configs of a tile kernel) and gives an IR and
 /// its assembly one stem.
-pub(crate) fn dump_name(tag: &str, ir: &str, ext: &str) -> String {
+#[doc(hidden)]
+pub fn dump_name(tag: &str, ir: &str, ext: &str) -> String {
     let module = ir
         .lines()
         .find_map(|l| l.strip_prefix("; ModuleID = '").and_then(|s| s.strip_suffix("'")))
@@ -303,7 +310,8 @@ pub(crate) fn dump_name(tag: &str, ir: &str, ext: &str) -> String {
 /// (`runtime/support/compiler_cpu.py:8-15`) that is baked into the cache key
 /// (`compiler_llvm.py:46`). We keep `native` and discriminate on the host
 /// instead.
-pub(crate) fn probe_key(executable_digest: &[u8; 32], flags: &[String], host: Option<&[u8; 32]>) -> Option<Vec<u8>> {
+#[doc(hidden)]
+pub fn probe_key(executable_digest: &[u8; 32], flags: &[String], host: Option<&[u8; 32]>) -> Option<Vec<u8>> {
     let mut input = Vec::with_capacity(executable_digest.len() + flags.len() * 16);
     input.extend_from_slice(executable_digest);
     for flag in flags {
@@ -353,7 +361,25 @@ fn host_cpu_fingerprint() -> Option<&'static [u8; 32]> {
         .as_ref()
 }
 
-pub(crate) fn c_object_flags() -> Vec<String> {
+/// `CompilerIdentity::object_format` of the relocatable ELF objects the
+/// in-memory loader takes, which both LLVM producers and `clang -c` emit.
+#[doc(hidden)]
+pub const RELOCATABLE_OBJECT_FORMAT: &str = "elf-relocatable-svod-jit-loader-v1";
+
+/// `CompilerIdentity::object_format` of what the C path emits. Selected here,
+/// beside the `c_object_flags` and `validate_c_object` the same cfg selects,
+/// so unified features across crates cannot make the emitted object and the
+/// cached identity disagree.
+#[cfg(feature = "dlopen-fallback")]
+#[doc(hidden)]
+pub const C_OBJECT_FORMAT: &str = "elf-shared-dlopen-v1";
+
+#[cfg(not(feature = "dlopen-fallback"))]
+#[doc(hidden)]
+pub const C_OBJECT_FORMAT: &str = RELOCATABLE_OBJECT_FORMAT;
+
+#[doc(hidden)]
+pub fn c_object_flags() -> Vec<String> {
     #[cfg(feature = "dlopen-fallback")]
     {
         let march = match std::env::consts::ARCH {
@@ -376,7 +402,8 @@ pub(crate) fn c_object_flags() -> Vec<String> {
     }
 }
 
-pub(crate) fn compile_c_object(toolchain: &ClangToolchain, src: &str, flags: &[String]) -> Result<Vec<u8>> {
+#[doc(hidden)]
+pub fn compile_c_object(toolchain: &ClangToolchain, src: &str, flags: &[String]) -> Result<Vec<u8>> {
     #[cfg(not(feature = "dlopen-fallback"))]
     {
         let child = spawn_compiler(toolchain.command().args(flags), "spawn clang (is clang installed?)")?;
@@ -426,7 +453,8 @@ pub(crate) fn compile_c_object(toolchain: &ClangToolchain, src: &str, flags: &[S
     }
 }
 
-pub(crate) fn validate_c_object(bytes: &[u8], symbol: &str) -> Result<()> {
+#[doc(hidden)]
+pub fn validate_c_object(bytes: &[u8], symbol: &str) -> Result<()> {
     #[cfg(not(feature = "dlopen-fallback"))]
     let expected_kind = ObjectKind::Relocatable;
     #[cfg(feature = "dlopen-fallback")]
@@ -434,7 +462,8 @@ pub(crate) fn validate_c_object(bytes: &[u8], symbol: &str) -> Result<()> {
     validate_host_object(bytes, symbol, expected_kind)
 }
 
-pub(crate) fn validate_relocatable_object(bytes: &[u8], symbol: &str) -> Result<()> {
+#[doc(hidden)]
+pub fn validate_relocatable_object(bytes: &[u8], symbol: &str) -> Result<()> {
     validate_host_object(bytes, symbol, ObjectKind::Relocatable)
 }
 
@@ -472,7 +501,8 @@ fn host_endianness() -> Endianness {
     if cfg!(target_endian = "little") { Endianness::Little } else { Endianness::Big }
 }
 
-pub(crate) fn resolve_executable(name: &str) -> Result<PathBuf> {
+#[doc(hidden)]
+pub fn resolve_executable(name: &str) -> Result<PathBuf> {
     let path = std::env::var_os("PATH").ok_or_else(|| Error::JitCompilation { reason: "PATH is not set".into() })?;
     for directory in std::env::split_paths(&path) {
         let candidate = directory.join(name);
@@ -485,12 +515,14 @@ pub(crate) fn resolve_executable(name: &str) -> Result<PathBuf> {
 
 /// The LLVM major version `clang --version` names (`clang version 22.1.8`,
 /// `Ubuntu clang version 22.1.0 (…)`); `None` when it names none.
-pub(crate) fn clang_major_version(version: &str) -> Option<u32> {
+#[doc(hidden)]
+pub fn clang_major_version(version: &str) -> Option<u32> {
     let (_, rest) = version.split_once("clang version ")?;
     rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
 }
 
-pub(crate) fn run_probe(executable: &Path, args: &[&str]) -> Result<Vec<u8>> {
+#[doc(hidden)]
+pub fn run_probe(executable: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let output = Command::new(executable).args(args).output().jit("run compiler identity probe")?;
     if !output.status.success() {
         return Err(Error::JitCompilation {
@@ -573,7 +605,7 @@ mod dlopen_impl {
             };
 
             let cif = KernelCif::from_abi(abi)?;
-            tracing::debug!(kernel.name = %name, "Clang kernel compiled and loaded (dlopen)");
+            tracing::debug!(target: "svod_runtime::clang", { kernel.name = %name }, "Clang kernel compiled and loaded (dlopen)");
 
             Ok(Self { _lib: lib, fn_ptr, name: name.to_string(), var_names, cif, _tmp_dir: tmp_dir })
         }
@@ -589,7 +621,8 @@ mod dlopen_impl {
             Ok(())
         }
 
-        pub(crate) fn cif(&self) -> &KernelCif {
+        #[doc(hidden)]
+        pub fn cif(&self) -> &KernelCif {
             &self.cif
         }
 

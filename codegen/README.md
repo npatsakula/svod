@@ -3,11 +3,12 @@
 Backend code generation for the Svod ML compiler. It takes an optimized kernel
 AST through the staged `PROGRAM` pipeline (`program_pipeline::program_from_sink`,
 then `get_program` up to the LINEAR, SOURCE or BINARY stage) and renders the
-linearized instruction list into source text for each backend. The compilers and
-loaders the BINARY stage uses live in `svod-runtime`.
+linearized instruction list into source text for each backend. `svod-jit`
+provides the CPU JIT and shared compiler/cache utilities; `svod-runtime` owns
+the GPU compile drivers used at the BINARY stage.
 
-| Renderer | Target | Downstream compile (in `svod-runtime`) |
-|----------|--------|----------------------------------------|
+| Renderer | Target | Downstream compile |
+|----------|--------|--------------------|
 | `llvm::LlvmTextRenderer::new()` | CPU, LLVM IR (default) | in-process libLLVM, else `clang -x ir` |
 | `c::CRenderer::new()` | CPU, C (`SVOD_CPU_BACKEND=clang`) | `clang -c` |
 | `llvm::LlvmTextRenderer::amd(arch)` | AMD, amdgcn LLVM IR | `clang --target=amdgcn-amd-amdhsa` → code object |
