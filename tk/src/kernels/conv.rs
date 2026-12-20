@@ -108,8 +108,7 @@ impl ConvSpec {
             n: self.geom.cout,
             k: self.geom.k(),
             batch,
-            live_m: None,
-            flat: None,
+            live: None,
             epilogue: self.epilogue,
             windows: self.windows,
         }

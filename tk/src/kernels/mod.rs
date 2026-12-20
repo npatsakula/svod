@@ -56,7 +56,7 @@ use crate::ops::config::{Family, Planner, Rejected};
 /// ```compile_fail,E0308
 /// # use svod_tk::build::BF16;
 /// # use svod_tk::kernels::{Batch, gemm::{Epilogue, GemmSpec, gemm}};
-/// let spec = GemmSpec { m: 40, n: 40, k: 72, batch: Batch::Static(1), live_m: None, flat: None, epilogue: Epilogue::DEFAULT, windows: Default::default() };
+/// let spec = GemmSpec { m: 40, n: 40, k: 72, batch: Batch::Static(1), live: None, epilogue: Epilogue::DEFAULT, windows: Default::default() };
 /// gemm::<BF16>(&spec);
 /// ```
 ///
@@ -401,6 +401,57 @@ impl FlatRows {
     /// batch lie one row stride apart and a plain view takes them.
     pub fn unbroken(&self) -> bool {
         matches!(self.per_batch, PerBatch::Static(_))
+    }
+}
+
+/// The rows a GEMM's launch binds at run time under buffers at capacity:
+/// a batch's live rows (the batch, when bound, walking grid z), or the rows
+/// of every batch flattened ([`FlatRows`]). A GEMM without any is static.
+#[derive(Clone, PartialEq, Eq)]
+pub enum LiveRows {
+    /// `scale · var` live rows of the `m` a batch holds at capacity, every
+    /// batch alike.
+    PerBatch(LiveDim),
+    /// The rows of every batch flattened across them.
+    Flat(FlatRows),
+}
+
+/// The tune store keys by this text: the rows' own.
+impl fmt::Debug for LiveRows {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LiveRows::PerBatch(ld) => ld.fmt(f),
+            LiveRows::Flat(flat) => flat.fmt(f),
+        }
+    }
+}
+
+impl LiveRows {
+    /// The live rows at a launch, in the units `m` counts: a batch's, or
+    /// every batch's flattened.
+    pub fn sc<'k>(&self, k: &mut Kernel<'k>) -> Sc<'k> {
+        match self {
+            LiveRows::PerBatch(ld) => ld.sc(k),
+            LiveRows::Flat(flat) => flat.live(k),
+        }
+    }
+
+    /// The live rows' capacity, in the units `m` counts: `m` itself.
+    pub fn capacity(&self) -> usize {
+        match self {
+            LiveRows::PerBatch(ld) => ld.capacity(),
+            LiveRows::Flat(flat) => {
+                flat.batch.capacity().checked_mul(flat.cap_per_batch).expect("rows at capacity fit usize")
+            }
+        }
+    }
+
+    /// The flattened partition, if the rows are one.
+    pub fn flat(&self) -> Option<&FlatRows> {
+        match self {
+            LiveRows::PerBatch(_) => None,
+            LiveRows::Flat(flat) => Some(flat),
+        }
     }
 }
 

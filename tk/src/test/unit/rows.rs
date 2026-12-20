@@ -14,7 +14,7 @@ use crate::interp::{round_to, run};
 use crate::ir::*;
 use crate::kernels::gemm::{Epilogue, GemmCfg, GemmSpec, Scale, gemm};
 use crate::kernels::rows::{Norm, NormCfg, NormSpec, norm};
-use crate::kernels::{Act, Batch};
+use crate::kernels::{Act, Batch, LiveRows};
 use crate::lower::Lowering;
 use crate::ops::config::gemm_cfg;
 use crate::sweep::assumed;
@@ -278,10 +278,11 @@ fn a_lane_norms_one_row_whatever_the_block() {
     assert_eq!([shuffles(8), shuffles(16)], [four, four]);
 }
 
-/// GEMM and norm kernels with a live non-leading row variable (`live_m` /
-/// `live_rows`), both under a static multi-batch and a `Batch::Var`, match the
-/// static per-batch reference and never write past `live_m` / `live_rows` or
-/// `live_b`, and lower cleanly across CUDA and AMD targets.
+/// GEMM and norm kernels with a live non-leading row variable (the GEMM's
+/// `LiveRows::PerBatch`, the norm's `live_rows`), both under a static
+/// multi-batch and a `Batch::Var`, match the static per-batch reference and
+/// never write past those or `live_b`, and lower cleanly across CUDA and AMD
+/// targets.
 #[test]
 fn live_sequence_rows_match_reference_in_gemm_and_norm() {
     use crate::ir::Var;
@@ -304,8 +305,7 @@ fn live_sequence_rows_match_reference_in_gemm_and_norm() {
                 n,
                 k,
                 batch: batch.clone(),
-                live_m: Some(l_var.clone().into()),
-                flat: None,
+                live: Some(LiveRows::PerBatch(l_var.clone().into())),
                 epilogue,
                 windows: Default::default(),
             },
@@ -337,8 +337,7 @@ fn live_sequence_rows_match_reference_in_gemm_and_norm() {
                 n,
                 k,
                 batch: Batch::Static(1),
-                live_m: None,
-                flat: None,
+                live: None,
                 epilogue: ref_epilogue,
                 windows: Default::default(),
             },
@@ -356,7 +355,7 @@ fn live_sequence_rows_match_reference_in_gemm_and_norm() {
             .pop()
             .unwrap();
             let got_slice = &got[bb * m_cap * n..bb * m_cap * n + m_live * n];
-            assert_rel_close("gemm live_m", got_slice, &want, 1e-2);
+            assert_rel_close("gemm per-batch rows", got_slice, &want, 1e-2);
             assert!(got[bb * m_cap * n + m_live * n..(bb + 1) * m_cap * n].iter().all(|&x| x == 0.0));
         }
         assert!(got[live_b * m_cap * n..].iter().all(|&x| x == 0.0));
@@ -433,8 +432,7 @@ fn per_batch_rope_live_rows_match_reference_in_gemm() {
                     n,
                     k,
                     batch: batch.clone(),
-                    live_m: Some(l_var.clone().into()),
-                    flat: None,
+                    live: Some(LiveRows::PerBatch(l_var.clone().into())),
                     epilogue,
                     windows: Default::default(),
                 },
@@ -473,8 +471,7 @@ fn per_batch_rope_live_rows_match_reference_in_gemm() {
                     n,
                     k,
                     batch: Batch::Static(1),
-                    live_m: None,
-                    flat: None,
+                    live: None,
                     epilogue: ref_epilogue,
                     windows: Default::default(),
                 },
@@ -492,7 +489,7 @@ fn per_batch_rope_live_rows_match_reference_in_gemm() {
                 ref_ins.push(vec![0.0; m_live * n]);
                 let want = run(&ref_prog, ref_ins, &[]).unwrap().pop().unwrap();
                 let got_slice = &got[bb * m_cap * n..bb * m_cap * n + m_live * n];
-                assert_rel_close("gemm per_batch rope live_m", got_slice, &want, 1e-2);
+                assert_rel_close("gemm per_batch rope, per-batch rows", got_slice, &want, 1e-2);
                 assert!(got[bb * m_cap * n + m_live * n..(bb + 1) * m_cap * n].iter().all(|&x| x == 0.0));
             }
             assert!(got[live_b * m_cap * n..].iter().all(|&x| x == 0.0));
@@ -612,8 +609,7 @@ fn flattened_rows_match_reference_in_gemm() {
                     n,
                     k,
                     batch: Batch::Static(1),
-                    live_m: None,
-                    flat: Some(flat.clone()),
+                    live: Some(LiveRows::Flat(flat.clone())),
                     epilogue,
                     windows: Default::default(),
                 },
@@ -663,8 +659,7 @@ fn flattened_rows_match_reference_in_gemm() {
                     n,
                     k,
                     batch: Batch::Static(1),
-                    live_m: None,
-                    flat: None,
+                    live: None,
                     epilogue: ref_epilogue,
                     windows: Default::default(),
                 },
@@ -726,8 +721,7 @@ fn flattened_rows_of_no_live_rows_store_nothing() {
                 n,
                 k,
                 batch: Batch::Static(1),
-                live_m: None,
-                flat: Some(flat),
+                live: Some(LiveRows::Flat(flat)),
                 epilogue: Epilogue::DEFAULT,
                 windows: Default::default(),
             },

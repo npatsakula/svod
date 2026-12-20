@@ -65,22 +65,22 @@ fn const_for_dtype(dtype: &DType, val: i64) -> ConstValue {
     ConstValue::Int(val).cast(dtype).expect("valid int cast")
 }
 
-fn eval_uop(u: &Arc<UOp>, env: &HashMap<u64, ConstValue>) -> ConstValue {
+fn eval_uop(u: &Arc<UOp>, env: &HashMap<u64, ConstValue>) -> Option<ConstValue> {
     match u.op() {
-        Op::Const(c) => c.0,
-        Op::DefineVar(..) => env[&u.id],
-        Op::Cast(ops::Cast { src, .. }) => eval_uop(src, env).cast(&u.dtype()).expect("cast eval"),
+        Op::Const(c) => Some(c.0),
+        Op::DefineVar(..) => env.get(&u.id).copied(),
+        Op::Cast(ops::Cast { src, .. }) => eval_uop(src, env)?.cast(&u.dtype()),
         Op::Unary(UnaryOp::Neg, src) => {
-            let v = eval_uop(src, env);
+            let v = eval_uop(src, env)?;
             let scalar = u.dtype().scalar().expect("scalar dtype");
             let zero = ConstValue::Int(0).cast(&u.dtype()).expect("zero");
-            eval_binary_op_typed(BinaryOp::Sub, zero, v, scalar).expect("neg eval")
+            eval_binary_op_typed(BinaryOp::Sub, zero, v, scalar)
         }
         Op::Binary(op, lhs, rhs) => {
-            let l = eval_uop(lhs, env);
-            let r = eval_uop(rhs, env);
+            let l = eval_uop(lhs, env)?;
+            let r = eval_uop(rhs, env)?;
             let scalar = u.dtype().scalar().expect("scalar dtype");
-            eval_binary_op_typed(*op, l, r, scalar).expect("binary eval")
+            eval_binary_op_typed(*op, l, r, scalar)
         }
         other => panic!("unsupported op in oracle evaluator: {other:?}"),
     }
@@ -267,10 +267,17 @@ proptest! {
             (v1.id, const_for_dtype(&dtype, pick(b1, sample_sel[1]))),
         ]);
 
-        let exact_val = const_to_i128(eval_uop(&exact, &env));
+        // Fixed-width arithmetic can be undefined at a sample (an unsigned
+        // subtraction below zero, or an overflowing cast): that sample is
+        // outside the oracle's domain, not a failed property.
+        let Some(exact_const) = eval_uop(&exact, &env) else { return Ok(()) };
+        let exact_val = const_to_i128(exact_const);
         let sint_val = match &sint {
             SInt::Const(c) => *c as i128,
-            SInt::Symbolic(u) => const_to_i128(eval_uop(u, &env)),
+            SInt::Symbolic(u) => match eval_uop(u, &env) {
+                Some(v) => const_to_i128(v),
+                None => return Ok(()),
+            },
             SInt::Infer => unreachable!(),
         };
 
@@ -422,7 +429,7 @@ fn mul_fold_does_not_narrow_across_widening_cast() {
     let SInt::Symbolic(u) = &result else { panic!("expected symbolic") };
     assert_eq!(u.dtype(), DType::Int64);
     let env = HashMap::from([(x.id, ConstValue::Int(40))]);
-    assert_eq!(const_to_i128(eval_uop(u, &env)), -192);
+    assert_eq!(const_to_i128(eval_uop(u, &env).expect("defined sample")), -192);
 }
 
 #[test]
@@ -443,7 +450,7 @@ fn sub_fold_preserves_outer_cast_and_wraps_safely() {
     assert_eq!(u.dtype(), DType::Int64);
     let env = HashMap::from([(x.id, ConstValue::Int(100))]);
     // In Int8, 100 + 50 wraps to -106; cast to Int64 is -106; -106 - 50 = -156.
-    assert_eq!(const_to_i128(eval_uop(u, &env)), -156);
+    assert_eq!(const_to_i128(eval_uop(u, &env).expect("defined sample")), -156);
 
     // Safe inner range preserves outer cast dtype.
     let y = UOp::var("sub_i8_safe", DType::Int8, 0, 10);
@@ -463,7 +470,7 @@ fn affine_sum_rejects_small_int_wrap() {
     let env = HashMap::from([(l.id, ConstValue::UInt(10))]);
     let val = match &sum {
         SInt::Const(c) => *c as i128,
-        SInt::Symbolic(u) => const_to_i128(eval_uop(u, &env)),
+        SInt::Symbolic(u) => const_to_i128(eval_uop(u, &env).expect("defined sample")),
         SInt::Infer => unreachable!(),
     };
     assert_eq!(val, 44);

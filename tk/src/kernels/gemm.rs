@@ -6,7 +6,7 @@ use std::fmt;
 use std::num::NonZeroUsize;
 
 use super::{
-    Act, Admits, Admitted, Batch, FlatRows, LiveDim, PerBatch, Spec, Window, Windows, affine, batch_offset, bound,
+    Act, Admits, Admitted, Batch, FlatRows, LiveRows, PerBatch, Spec, Window, Windows, affine, batch_offset, bound,
     konst, launched, live_bound, load_f32,
 };
 use crate::atoms::{Core, Device};
@@ -421,23 +421,22 @@ impl GemmCfg {
     }
 }
 
-/// `m` rows at capacity: of one batch under `batch` (whose live count
-/// `live_m` may be bound at launch while buffers stay at capacity `m`
-/// stride, the batch walking grid z), or, under a flat partition
-/// ([`FlatRows`]), of every batch at once (`batch · cap_per_batch`, a
-/// single static batch with `live_m` `None`, every tile's rows taken from
-/// the batches' padded `[batch, cap_per_batch]` layout). A kernel runs it
-/// under a config admitted for it ([`GemmSpec::admitted`]), which refuses
-/// a flattened spec or config that does not hold together
-/// ([`ShapeRejected::Flat`]).
+/// `m` rows at capacity, `batch` batches of them: a static GEMM's (`live`
+/// `None`, every batch launched over grid z), or whose live rows a launch
+/// binds ([`LiveRows`]) while the buffers stay at capacity stride: a batch's
+/// ([`LiveRows::PerBatch`], the batch on grid z), or every batch's flattened
+/// ([`LiveRows::Flat`]: a single static batch of `m = batches · cap_per_batch`
+/// rows, each tile's rows taken from the batches' padded `[batch,
+/// cap_per_batch]` layout). A kernel runs it under a config admitted for it
+/// ([`GemmSpec::admitted`]), which refuses live rows that do not hold
+/// together ([`ShapeRejected::Live`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct GemmSpec {
     pub m: usize,
     pub n: usize,
     pub k: usize,
     pub batch: Batch,
-    pub live_m: Option<LiveDim>,
-    pub flat: Option<FlatRows>,
+    pub live: Option<LiveRows>,
     pub epilogue: Epilogue,
     pub windows: Windows,
 }
@@ -453,22 +452,28 @@ impl Admits for GemmSpec {
         GemmProblem::new(self.batch.capacity().max(1), self.m, self.n, self.k, &self.epilogue)
     }
 
-    /// The planner's claim, and first that a flattened spec is one the kernel
-    /// runs: a single static batch of every batch's rows at capacity under
-    /// no `live_m`, a per-batch count within the capacity, over no bulk fill
-    /// or store and no tail split.
+    /// The planner's claim, and first that the live rows are a kernel's:
+    /// `m` their capacity; a flattened partition besides a single static
+    /// batch of whole batches (a per-batch count within the capacity) over
+    /// no bulk fill or store and no tail split.
     fn admit(self, planner: &Planner, cfg: GemmCfg) -> Result<Admitted<'_, Self>, Rejected> {
-        if let Some(flat) = &self.flat {
-            let per_batch = match &flat.per_batch {
-                PerBatch::Static(n) => *n == flat.cap_per_batch,
-                PerBatch::Dim(ld) => ld.capacity() <= flat.cap_per_batch,
+        if let Some(live) = &self.live {
+            let held = match live {
+                LiveRows::PerBatch(ld) => ld.capacity() == self.m,
+                LiveRows::Flat(flat) => {
+                    let per_batch = match &flat.per_batch {
+                        PerBatch::Static(n) => *n == flat.cap_per_batch,
+                        PerBatch::Dim(ld) => ld.capacity() <= flat.cap_per_batch,
+                    };
+                    let whole = flat.batch.capacity().checked_mul(flat.cap_per_batch) == Some(self.m);
+                    let plain = !matches!(cfg.schedule, Schedule::Bulk { .. })
+                        && cfg.store != Store::Bulk
+                        && cfg.tail.is_none();
+                    per_batch && whole && plain && self.batch == Batch::Static(1)
+                }
             };
-            let whole = flat.batch.capacity().checked_mul(flat.cap_per_batch) == Some(self.m);
-            let plain =
-                !matches!(cfg.schedule, Schedule::Bulk { .. }) && cfg.store != Store::Bulk && cfg.tail.is_none();
-            let one = self.batch == Batch::Static(1) && self.live_m.is_none();
-            if !(per_batch && whole && plain && one) {
-                return Err(ShapeRejected::Flat.into());
+            if !held {
+                return Err(ShapeRejected::Live.into());
             }
         }
         planner.claim_of(&self.problem(), &cfg).map(|_| Admitted::mint(self, cfg))
@@ -486,11 +491,11 @@ impl GemmSpec {
 /// `bias` if any, `residual [batch·m, n]` if any, the `cos` and `sin`
 /// tables of a [`Rope`], `c [batch·m, n]`. Rows past `m` and weight rows
 /// past `n` are clamped reads whose results are never stored; `k` must be a
-/// multiple of `bk`. A flat partition ([`GemmSpec::flat`]) takes `a`, the
-/// residual and `c` by its rows: plain views where a batch's whole capacity
-/// is live, gathered from the batches' padded rows otherwise, past the live
-/// rows reading zero and never stored either way. Over 8-bit integers the
-/// i32 accumulator is widened to
+/// multiple of `bk`. Live rows ([`GemmSpec::live`]) cut the rows a launch
+/// reads and stores at their count; a flattened partition's are plain views
+/// where a batch's whole capacity is live, gathered from the batches' padded
+/// rows otherwise, past the live rows reading zero and never stored either
+/// way. Over 8-bit integers the i32 accumulator is widened to
 /// f32 for the epilogue, which stores f32 (`out_f32`): exact while the sums
 /// stay below 2^24.
 pub fn gemm<T: MmaIn>(spec: &Admitted<GemmSpec>) -> Program {
@@ -500,27 +505,22 @@ pub fn gemm<T: MmaIn>(spec: &Admitted<GemmSpec>) -> Program {
 /// [`gemm`] over `tiles`, split `split` ways along K as [`mainloop_gemm`]
 /// splits it.
 fn gemm_over<T: MmaIn>(spec: &Admitted<GemmSpec>, tiles: Tiles, split: usize) -> Program {
-    let GemmSpec { m, k: kk, ref live_m, ref flat, windows, .. } = **spec;
+    let GemmSpec { m, k: kk, ref live, windows, .. } = **spec;
     let [bm, _, bk] = spec.cfg().tile;
     let w = windows.a(kk);
-    let (live_m, flat) = (live_m.clone(), flat.clone());
+    let live = live.clone();
     mainloop_gemm::<T>("gemm", spec, w.elems(m), tiles, split, move |k, a, bb, row0| {
-        let Some(f) = &flat else {
-            let live_sc = live_m.as_ref().map(|ld| ld.sc(k));
+        // A flattened partition's rows are gathered only where a batch's live
+        // rows fall short of its capacity; otherwise (a static GEMM's, a
+        // per-batch count's) the rows lie one row stride apart and a plain
+        // view under the launch's row count takes them.
+        let Some(f) = live.as_ref().and_then(LiveRows::flat).filter(|f| !f.unbroken()) else {
+            let live_sc = live.as_ref().map(|live| live.sc(k));
             let at = w.from(batch_offset(bb, w.elems(m)));
             let a_view = k.view(a, at, [w.ld, 1], Shape::new(bm, bk), [live_bound(&live_sc, m, bm), None]);
             let a_view = k.at(a_view, row0, 0);
             return Box::new(move |k, _step, koff| k.at(a_view, 0, koff));
         };
-        if f.unbroken() {
-            // Every batch's whole capacity live: its rows lie one row stride
-            // apart, a plain view under the launch's row count takes them.
-            let live_sc = Some(f.live(k));
-            let at = w.from(batch_offset(bb, w.elems(m)));
-            let a_view = k.view(a, at, [w.ld, 1], Shape::new(bm, bk), [live_bound(&live_sc, m, bm), None]);
-            let a_view = k.at(a_view, row0, 0);
-            return Box::new(move |k, _step, koff| k.at(a_view, 0, koff));
-        }
         // Every tile's rows are gathered: a batch's padding and the rows past
         // the launch's read zero.
         let flat = FlatMap::new(k, f, row0);
@@ -625,27 +625,19 @@ fn build<'k, T: MmaIn, U: Elem>(
     split: usize,
     a_source: impl FnOnce(&mut Kernel<'k>, ParamRef<'k, T, In>, &Option<Sc<'k>>, Sc<'k>) -> ASource<'k, T>,
 ) {
-    let GemmSpec { m, n, k: kk, ref batch, ref live_m, ref flat, epilogue, windows } = **spec;
+    let GemmSpec { m, n, k: kk, ref batch, ref live, epilogue, windows } = **spec;
     let cfg = spec.cfg();
     let [bm, bn, bk] = cfg.tile;
     let trips = kk / bk;
     let partial = split > 1;
     assert!(
-        !partial
-            || (*batch == Batch::Static(1)
-                && live_m.is_none()
-                && flat.is_none()
-                && !epilogue.gated
-                && trips.is_multiple_of(split))
+        !partial || (*batch == Batch::Static(1) && live.is_none() && !epilogue.gated && trips.is_multiple_of(split))
     );
     assert!(
-        flat.is_none() || (*batch == Batch::Static(1) && live_m.is_none()),
-        "a flattened GEMM is one static batch without live_m: {batch:?}, {live_m:?}"
+        live.as_ref().and_then(LiveRows::flat).is_none_or(|_| *batch == Batch::Static(1)),
+        "a flattened GEMM is one static batch: {batch:?}, {live:?}"
     );
-    let live_sc = match flat {
-        Some(f) => Some(f.live(k)),
-        None => super::live_sc(k, live_m, m, "live_m"),
-    };
+    let live_sc = live.as_ref().map(|live| live.sc(k));
     // A partial kernel stores the bare accumulator.
     let epi = if partial { Epilogue::DEFAULT } else { epilogue };
     let halves = if epi.gated { 2 } else { 1 };
@@ -658,8 +650,8 @@ fn build<'k, T: MmaIn, U: Elem>(
     let rope = epi.rope.map(|rope| {
         let plain = Epilogue { bias: epi.bias, rope: epi.rope, ..Epilogue::DEFAULT };
         assert!(epi == plain && rope.heads * rope.head_dim <= n, "{epi:?} turns no more than a bias");
-        // A flat spec's batch count sits in its partition, its `batch` the single one.
-        let batches = flat.as_ref().map_or(cap, |f| f.batch.capacity());
+        // A flattened partition's batch count is its own, the spec's `batch` the single one.
+        let batches = live.as_ref().and_then(LiveRows::flat).map_or(cap, |f| f.batch.capacity());
         let table = if rope.per_batch { batches } else { 1 } * rope.seq * rope.head_dim / 2;
         let (cos, sin) = (k.input::<T>("cos", table), k.input::<T>("sin", table));
         (rope, cos, sin, rope.norm.map(|_| k.input::<T>("norm", rope.heads * rope.head_dim)))
@@ -702,7 +694,7 @@ fn build<'k, T: MmaIn, U: Elem>(
     );
     let staged = (cfg.store != Store::Direct).then_some((ring, cfg.store == Store::Bulk));
     let accs = accs.into_iter().map(|acc| T::widened(k, acc)).collect();
-    let flat = flat.as_ref().map(|f| FlatMap::new(k, f, row0.clone()));
+    let flat = live.as_ref().and_then(LiveRows::flat).map(|f| FlatMap::new(k, f, row0.clone()));
     let tile = Tile2 { m, n, bm, bn, row0, col0, bounds: [live_bound(&live_sc, m, bm), bound(n, bn)], flat };
     let dest = match slots {
         Some(count) => {

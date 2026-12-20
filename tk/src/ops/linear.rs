@@ -17,7 +17,7 @@ use super::{
 };
 use crate::ir::Schedule;
 use crate::kernels::gemm::{Epilogue, GemmCfg, GemmSpec, Rope, Scale, Store, TailSpec, gemm, gemm_tail};
-use crate::kernels::{Admits, Admitted, Batch, FlatRows, PerBatch, Windows};
+use crate::kernels::{Admits, Admitted, Batch, FlatRows, LiveRows, PerBatch, Windows};
 use crate::launch;
 use crate::lower::Lowering;
 use crate::tune::{Candidate, TuneStore};
@@ -135,10 +135,11 @@ pub fn linear(x: &Tensor, w: &Tensor, opts: Linear) -> Result<Tensor> {
     let Some(cfgs) = super::kernel(OP, plan) else { return graph(x, w, opts).context(GraphSnafu { op: OP }) };
     let (ext, planner) = (ext.expect("planned"), planner.expect("planned"));
     // The lead dims are the rows of one GEMM: of every batch at capacity,
-    // a bound batch's or sequence's live rows taken from among them
-    // (`flat`); a static shape is one batch of every row.
+    // a bound batch's or sequence's live rows taken from among them (a
+    // flattened partition); a static shape is one batch of every row.
     let (m, k, flat_axis) = shape::flat_partition(&ext).expect("planned");
-    let flat = flat_axis.map(|axis| flat_rows(&xs, axis));
+    let live = flat_axis.map(|axis| LiveRows::Flat(flat_rows(&xs, axis)));
+    let flat = live.as_ref().and_then(LiveRows::flat);
     let n = n.as_const().expect("planned");
     // A turn runs alone after the bias: beside an activation, a residual or
     // a scale the whole linear runs on the graph, which rotates before them.
@@ -164,12 +165,12 @@ pub fn linear(x: &Tensor, w: &Tensor, opts: Linear) -> Result<Tensor> {
     let epilogue = Epilogue { rope, ..epilogue };
     // A tail split runs a static row count; a live row count also refuses
     // TMA bulk fills/stores (`NotBulk::VariableBound`), as a flattened
-    // partition does at admission ([`ShapeRejected::Flat`]). Insert the top
+    // partition does at admission ([`ShapeRejected::Live`]). Insert the top
     // distinct short-sequence candidates right after the first
     // `config::FIRST` distinct full-capacity tile representatives so
     // `SVOD_TK_TUNE=0` stays on full-capacity order while tuning can weigh
-    // balanced tiles within `SHORTLIST`.
-    let (cfgs, paired_short) = match &flat {
+    // balanced tiles within `SHORTLIST` ([`live_ranked`] pairs them below).
+    let (cfgs, paired) = match flat {
         Some(flat) => {
             let sanitize = |c: &GemmCfg| {
                 (!matches!(c.schedule, Schedule::Bulk { .. }) && c.store != Store::Bulk)
@@ -181,28 +182,22 @@ pub fn linear(x: &Tensor, w: &Tensor, opts: Linear) -> Result<Tensor> {
                 n,
                 k,
                 batch: Batch::Static(1),
-                live_m: None,
-                flat: Some(flat.clone()),
+                live: Some(LiveRows::Flat(flat.clone())),
                 epilogue,
                 windows: Windows::default(),
             };
-            if let Some(short_spec) = short_live_spec(&full_spec) {
-                let (full_problem, short_problem) = (full_spec.problem(), short_spec.problem());
-                let short_cfgs: Vec<GemmCfg> = planner
-                    .gemm_ranked(1, short_spec.m, n, k, &short_spec.epilogue)
+            let short_cfgs: Vec<GemmCfg> = match short_live_spec(&full_spec) {
+                Some(short) => planner
+                    .gemm_ranked(1, short.m, n, k, &short.epilogue)
                     .iter()
                     .filter_map(sanitize)
-                    .filter(|c| full_problem.admit(&planner, c).is_ok())
-                    .collect();
-                let merged = merge_live_cfgs(&full_cfgs, &short_cfgs);
-                let both = admitted_by_both(&planner, &full_problem, &short_problem, &merged);
-                let pair = (!both.is_empty()).then_some((Some(short_spec), Some(both)));
-                (merged, Some(pair.unwrap_or((None, None))))
-            } else {
-                (merge_live_cfgs(&full_cfgs, &[]), Some((None, None)))
-            }
+                    .filter(|c| full_spec.problem().admit(&planner, c).is_ok())
+                    .collect(),
+                None => vec![],
+            };
+            (merge_live_cfgs(&full_cfgs, &short_cfgs), true)
         }
-        None => (cfgs, None),
+        None => (cfgs, false),
     };
     if let Some(r) = opts.rope.filter(|_| rope.is_none() || cfgs.is_empty()) {
         // `rope` is `None` when its tables were refused (`tables` above), `cfgs` empty when no tile carries the turn.
@@ -222,23 +217,11 @@ pub fn linear(x: &Tensor, w: &Tensor, opts: Linear) -> Result<Tensor> {
     let ((x, xw), residual) = (bound(x), opts.residual.map(bound));
     let (residual, rw) = (residual.as_ref().map(|(r, _)| r), residual.as_ref().and_then(|(_, w)| *w));
     let windows = Windows { a: xw, residual: rw, c: cw };
-    let spec_full = GemmSpec { m, n, k, batch: Batch::Static(1), live_m: None, flat, epilogue, windows };
-    let spec = match paired_short {
-        Some((short, both)) => {
-            let short = short.map(|s| GemmSpec { windows, ..s });
-            let ranked = both.unwrap_or(cfgs);
-            let flat = spec_full.flat.as_ref().expect("a paired linear is flattened");
-            tune_with(
-                TuneStore::global(),
-                &planner,
-                x.dtype(),
-                &ranked,
-                (OP, ("flat_v1", &spec_full.batch, spec_full.epilogue, flat)),
-                spec_full.clone(),
-                short,
-            )
-        }
-        None => tuned(TuneStore::global(), &planner, x.dtype(), &cfgs, spec_full),
+    let spec_full = GemmSpec { m, n, k, batch: Batch::Static(1), live, epilogue, windows };
+    let spec = if paired {
+        tune(TuneStore::global(), &planner, x.dtype(), &cfgs, (OP, salt(&spec_full)), spec_full.clone())
+    } else {
+        tuned(TuneStore::global(), &planner, x.dtype(), &cfgs, spec_full)
     };
     super::ran(OP, "gemm", spec.cfg());
     let y = match opts.into {
@@ -379,7 +362,7 @@ pub fn programs(spec: &Admitted<GemmSpec>, dtype: &DType, planner: &Planner) -> 
 /// The tail split `spec`'s config runs, as the planner plans it for the shape.
 fn tail<'t>(spec: &Admitted<'t, GemmSpec>, planner: &Planner) -> Option<TailSpec<'t>> {
     let cfg = spec.cfg();
-    cfg.tail.filter(|_| spec.batch == Batch::Static(1) && spec.live_m.is_none() && spec.flat.is_none())?;
+    cfg.tail.filter(|_| spec.batch == Batch::Static(1) && spec.live.is_none())?;
     let plan = spec.problem().tail_plan(planner, &cfg).expect("an admitted tail split runs its problem");
     Some(TailSpec { gemm: spec.clone(), plan })
 }
@@ -431,17 +414,17 @@ pub(crate) fn merge_live_cfgs(full: &[GemmCfg], short: &[GemmCfg]) -> Vec<GemmCf
     distinct_configs(&out)
 }
 
-/// The configs of `ranked` both problems admit: what a `live_m` or
-/// flattened GEMM tunes beside its paired shorter-sequence spec, which must
-/// lower under the one config.
+/// The configs of `ranked` both problems admit: what a GEMM with live rows
+/// tunes beside its paired shorter-sequence spec, which must lower under the
+/// one config.
 fn admitted_by_both(planner: &Planner, full: &GemmProblem, short: &GemmProblem, ranked: &[GemmCfg]) -> Vec<GemmCfg> {
     ranked.iter().copied().filter(|c| full.admit(planner, c).is_ok() && short.admit(planner, c).is_ok()).collect()
 }
 
-/// For a `live_m` or flattened GEMM with a paired shorter-sequence spec,
-/// restricts `ranked` to configs admitted by both the full problem and the
-/// short problem (falling back to no pairing only if that intersection is
-/// empty).
+/// For a GEMM with live rows and a paired shorter-sequence spec
+/// ([`short_live_spec`]), restricts `ranked` to configs admitted by both the
+/// full problem and the short problem (falling back to no pairing only if
+/// that intersection is empty).
 pub(crate) fn live_ranked(planner: &Planner, spec: &GemmSpec, ranked: &[GemmCfg]) -> (Option<GemmSpec>, Vec<GemmCfg>) {
     let Some(short) = short_live_spec(spec) else {
         return (None, ranked.to_vec());
@@ -450,19 +433,16 @@ pub(crate) fn live_ranked(planner: &Planner, spec: &GemmSpec, ranked: &[GemmCfg]
     if both.is_empty() { (None, ranked.to_vec()) } else { (Some(short), both) }
 }
 
-/// A representative shorter-sequence static spec paired with a `live_m` or
-/// flattened GEMM during tuning, mirroring `attention::timed_keys`: tiles
-/// that tie at full capacity are separated by their efficiency on short live
-/// sequences. A flattened spec's `m` is every batch's rows, so a quarter of
-/// it stands for the shorter live `b·l` (never clamped to 128); a `live_m`
-/// one's is a batch's, clamped as before.
+/// A representative shorter-sequence static spec paired with a GEMM of live
+/// rows during tuning, mirroring `attention::timed_keys`: tiles that tie at
+/// full capacity are separated by their efficiency on short live sequences.
+/// A flattened partition's `m` is every batch's rows, so a quarter of it
+/// stands for the shorter live `b·l` (never clamped to 128); a per-batch
+/// count's is a batch's, clamped as before.
 pub(crate) fn short_live_spec(spec: &GemmSpec) -> Option<GemmSpec> {
-    if spec.live_m.is_none() && spec.flat.is_none() {
-        return None;
-    }
-    let short_m = match spec.flat {
-        Some(_) => (spec.m / 4).max(64).min(spec.m),
-        None => (spec.m / 4).clamp(64, 128).min(spec.m),
+    let short_m = match spec.live.as_ref()? {
+        LiveRows::Flat(_) => (spec.m / 4).max(64).min(spec.m),
+        LiveRows::PerBatch(_) => (spec.m / 4).clamp(64, 128).min(spec.m),
     };
     if short_m >= spec.m {
         return None;
@@ -473,20 +453,24 @@ pub(crate) fn short_live_spec(spec: &GemmSpec) -> Option<GemmSpec> {
     };
     let short_epilogue =
         Epilogue { rope: spec.epilogue.rope.map(|r| Rope { seq: r.seq.min(short_m), ..r }), ..spec.epilogue };
-    Some(GemmSpec {
-        m: short_m,
-        batch: short_batch,
-        live_m: None,
-        flat: None,
-        epilogue: short_epilogue,
-        ..spec.clone()
-    })
+    Some(GemmSpec { m: short_m, batch: short_batch, live: None, epilogue: short_epilogue, ..spec.clone() })
+}
+
+/// The tune key's salt of a spec's live rows, beside its batch and
+/// epilogue: a static GEMM's none, a per-batch count's under `live_m_q4`
+/// with it, a flattened partition's under `flat_v1` with it, so no two of
+/// them share a key.
+pub(crate) fn salt<'a>(spec: &'a GemmSpec) -> Box<dyn Debug + 'a> {
+    match &spec.live {
+        None => Box::new((&spec.batch, &spec.epilogue)),
+        Some(LiveRows::PerBatch(ld)) => Box::new(("live_m_q4", &spec.batch, &spec.epilogue, ld)),
+        Some(LiveRows::Flat(flat)) => Box::new(("flat_v1", &spec.batch, &spec.epilogue, flat)),
+    }
 }
 
 /// `spec` under the config [`linear`] launches for its shape and epilogue:
 /// the tuner's pick among `ranked` (the planner's ranking for `spec`),
-/// through `store`, admitted. A flattened spec salts its key with its
-/// partition, so it never shares a static shape's or a `live_m` one's.
+/// through `store`, admitted, its key salted by its live rows ([`salt`]).
 pub fn tuned<'t>(
     store: &TuneStore,
     planner: &'t Planner,
@@ -494,19 +478,12 @@ pub fn tuned<'t>(
     ranked: &[GemmCfg],
     spec: GemmSpec,
 ) -> Admitted<'t, GemmSpec> {
-    match (&spec.live_m, &spec.flat) {
-        (Some(live_m), _) => {
-            tune(store, planner, dtype, ranked, (OP, ("live_m_q4", &spec.batch, spec.epilogue, live_m)), spec.clone())
-        }
-        (None, Some(flat)) => {
-            tune(store, planner, dtype, ranked, (OP, ("flat_v1", &spec.batch, spec.epilogue, flat)), spec.clone())
-        }
-        (None, None) => tune(store, planner, dtype, ranked, (OP, (&spec.batch, spec.epilogue)), spec.clone()),
-    }
+    tune(store, planner, dtype, ranked, (OP, salt(&spec)), spec.clone())
 }
 
 /// [`tuned`] as the device tests and GEMM probes tune: under the kernel's
-/// name and [`DEVICE_TEST`].
+/// name and [`DEVICE_TEST`], a per-batch count's or a flattened partition's
+/// key carrying it as before.
 pub fn probed<'t>(
     store: &TuneStore,
     planner: &'t Planner,
@@ -514,11 +491,13 @@ pub fn probed<'t>(
     ranked: &[GemmCfg],
     spec: GemmSpec,
 ) -> Admitted<'t, GemmSpec> {
-    let (live_m, flat) = (spec.live_m.clone(), spec.flat.clone());
-    match (&live_m, &flat) {
-        (Some(live_m), _) => tune(store, planner, dtype, ranked, ("gemm", (DEVICE_TEST, live_m)), spec),
-        (None, Some(flat)) => tune(store, planner, dtype, ranked, ("gemm", (DEVICE_TEST, "flat_v1", flat)), spec),
-        (None, None) => tune(store, planner, dtype, ranked, ("gemm", DEVICE_TEST), spec),
+    let live = spec.live.clone();
+    match &live {
+        None => tune(store, planner, dtype, ranked, ("gemm", DEVICE_TEST), spec),
+        Some(LiveRows::PerBatch(ld)) => tune(store, planner, dtype, ranked, ("gemm", (DEVICE_TEST, ld)), spec),
+        Some(LiveRows::Flat(flat)) => {
+            tune(store, planner, dtype, ranked, ("gemm", (DEVICE_TEST, "flat_v1", flat)), spec)
+        }
     }
 }
 
