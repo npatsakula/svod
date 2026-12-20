@@ -309,7 +309,7 @@ pub(crate) struct FlatAxis {
 
 /// `x [lead..., last]` as the rows of one GEMM whose tiles pack rows across
 /// the batches: `(rows_total, last, flat)`, `rows_total` the lead dims at
-/// capacity and `flat` the varying axes, `None` when no lead dim is bound.
+/// capacity and the third the varying axes, `None` when no lead dim is bound.
 /// Every batch's rows sit in `[batch, cap_per_batch]` order, so a batch's
 /// padding (its rows past its live ones) lies before the next batch's.
 ///

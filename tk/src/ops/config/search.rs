@@ -96,11 +96,12 @@ pub enum ShapeRejected {
     /// Its tail split's f32 partials take more bytes than a call may
     /// allocate beside its operands: an eighth of device memory.
     Partials { need: usize, most: usize },
-    /// A flattened GEMM's ([`FlatRows`](crate::kernels::FlatRows)) spec or
-    /// config does not hold together: rows `m` other than every batch's at
-    /// capacity, a per-batch count past it, `live_m` or a batch beside it,
-    /// a bulk fill or store, or a tail split.
-    Flat,
+    /// A GEMM's live rows ([`LiveRows`](crate::kernels::LiveRows)) do not
+    /// hold together: rows `m` other than their capacity; a flattened
+    /// partition ([`FlatRows`](crate::kernels::FlatRows)) with a per-batch
+    /// count off its capacity, a batch beside it, a bulk fill or store, or a
+    /// tail split.
+    Live,
 }
 
 /// A ranking: its configs with their costs ([`Planner::price`] ns of SM

@@ -14,6 +14,7 @@ use super::{costs, first_eight, gemm_spec, planner, self_join};
 use crate::atoms::{Core, Costs, Device, Fill, Target, sm86};
 use crate::build::BF16 as BF16T;
 use crate::ir::Schedule;
+use crate::kernels::LiveRows;
 use crate::kernels::attention::{FaCfg, Forms, WARP_ROWS, narrowest_warp_rows};
 use crate::kernels::conv::ConvCfg;
 use crate::kernels::gemm::{Epilogue, GemmCfg, GemmSpec, Scale, Store, gemm};
@@ -2373,9 +2374,9 @@ fn a_config_is_admitted_for_its_own_spec_alone() {
     assert!(ranked.iter().any(overflows), "every lead holds a gated weight: {ranked:?}");
 }
 
-/// `short_live_spec` returns `None` without `live_m` (or a flattened
-/// partition) or when `m <= 64`, and scales `short_m = (m / 4).clamp(64,
-/// 128).min(m)` for larger capacities under both static and variable batches.
+/// `short_live_spec` returns `None` without live rows or when `m <= 64`, and
+/// scales a per-batch count's `short_m = (m / 4).clamp(64, 128).min(m)` for
+/// larger capacities under both static and variable batches.
 #[test_case(128, 64; "m 128 -> 64")]
 #[test_case(256, 64; "m 256 -> 64")]
 #[test_case(512, 128; "m 512 -> 128")]
@@ -2386,29 +2387,31 @@ fn short_live_spec_calibrates_m_and_batch(m: usize, want_m: usize) {
     use crate::ops::linear::short_live_spec;
 
     let live = Var { name: "t".into(), min: 1, max: m as i64 };
-    let static_spec =
-        GemmSpec { batch: Batch::Static(2), live_m: Some(live.clone().into()), ..gemm_spec(m, 1024, 1024) };
+    let static_spec = GemmSpec {
+        batch: Batch::Static(2),
+        live: Some(LiveRows::PerBatch(live.clone().into())),
+        ..gemm_spec(m, 1024, 1024)
+    };
     let short = short_live_spec(&static_spec).expect("short spec for m > 64");
     assert_eq!(short.m, want_m);
     assert_eq!(short.batch, Batch::Static(2));
-    assert!(short.live_m.is_none());
+    assert!(short.live.is_none());
 
     let var_b = Var { name: "b".into(), min: 1, max: 8 };
     let rope = Rope { heads: 8, head_dim: 64, seq: m, per_batch: false, norm: None };
     let var_spec = GemmSpec {
         batch: Batch::Var(var_b),
-        live_m: Some(live.into()),
-        flat: None,
+        live: Some(LiveRows::PerBatch(live.into())),
         epilogue: Epilogue { rope: Some(rope), ..Epilogue::DEFAULT },
         ..gemm_spec(m, 1024, 1024)
     };
     let short_var = short_live_spec(&var_spec).expect("short var spec for m > 64");
     assert_eq!(short_var.m, want_m);
     assert_eq!(short_var.batch, Batch::Static(4));
-    assert!(short_var.live_m.is_none());
+    assert!(short_var.live.is_none());
     assert_eq!(short_var.epilogue.rope.unwrap().seq, want_m);
 
-    let no_live = GemmSpec { live_m: None, ..static_spec };
+    let no_live = GemmSpec { live: None, ..static_spec };
     assert!(short_live_spec(&no_live).is_none());
 }
 
@@ -2419,7 +2422,7 @@ fn short_live_spec_is_none_for_small_m(m: usize) {
     use crate::ops::linear::short_live_spec;
 
     let live = Var { name: "t".into(), min: 1, max: m as i64 };
-    let spec = GemmSpec { live_m: Some(live.into()), ..gemm_spec(m, 1024, 1024) };
+    let spec = GemmSpec { live: Some(LiveRows::PerBatch(live.into())), ..gemm_spec(m, 1024, 1024) };
     assert!(short_live_spec(&spec).is_none());
 }
 
@@ -2437,8 +2440,7 @@ fn live_ranked_intersects_full_and_short_admission() {
     let live = Var { name: "t".into(), min: 1, max: 512 };
     let rope = Rope { heads: 8, head_dim: 64, seq: 512, per_batch: false, norm: None };
     let spec = GemmSpec {
-        live_m: Some(live.into()),
-        flat: None,
+        live: Some(LiveRows::PerBatch(live.into())),
         epilogue: Epilogue { rope: Some(rope), ..Epilogue::DEFAULT },
         ..gemm_spec(512, 1024, 1024)
     };
@@ -2495,7 +2497,7 @@ fn merge_live_cfgs_preserves_full_order_for_first_clean() {
 }
 
 /// Static `linear` tuning salt and `Rope::Debug` stay unchanged when no
-/// `live_m` is present.
+/// live rows are present.
 #[test]
 fn static_gemm_salt_and_rope_debug_are_unchanged() {
     use crate::kernels::Batch;
@@ -2503,7 +2505,7 @@ fn static_gemm_salt_and_rope_debug_are_unchanged() {
 
     let rope = Rope { heads: 8, head_dim: 64, seq: 512, per_batch: false, norm: None };
     let spec = GemmSpec { epilogue: Epilogue { rope: Some(rope), ..Epilogue::DEFAULT }, ..gemm_spec(512, 1024, 1024) };
-    assert!(spec.live_m.is_none());
+    assert!(spec.live.is_none());
     assert_eq!(spec.batch, Batch::Static(1));
     assert_eq!(
         format!("{:?}", (spec.batch.clone(), spec.epilogue)),
@@ -2655,7 +2657,7 @@ fn flat_partition_flattens_the_batches_into_the_rows() {
 fn a_flattened_gemm_pairs_a_quarter_of_its_rows_and_keys_its_partition() {
     use crate::ir::Var;
     use crate::kernels::gemm::Rope;
-    use crate::kernels::{Batch, FlatRows, PerBatch};
+    use crate::kernels::{Batch, FlatRows, LiveRows, PerBatch};
     use crate::ops::linear::short_live_spec;
 
     let l = Var { name: "l".into(), min: 1, max: 96 };
@@ -2663,14 +2665,13 @@ fn a_flattened_gemm_pairs_a_quarter_of_its_rows_and_keys_its_partition() {
     let rope = Rope { heads: 8, head_dim: 64, seq: 96, per_batch: true, norm: None };
     let spec = GemmSpec {
         batch: Batch::Static(1),
-        live_m: None,
-        flat: Some(flat.clone()),
+        live: Some(LiveRows::Flat(flat.clone())),
         epilogue: Epilogue { rope: Some(rope), ..Epilogue::DEFAULT },
         ..gemm_spec(4 * 96, 1024, 1024)
     };
     let short = short_live_spec(&spec).expect("a flattened spec pairs");
     assert_eq!((short.m, short.batch.clone()), (96, Batch::Static(1)));
-    assert!(short.live_m.is_none() && short.flat.is_none());
+    assert!(short.live.is_none());
     assert_eq!(short.epilogue.rope.unwrap().seq, 96);
 
     // A scaled bound batch is one static batch in the spec, so the short
@@ -2681,49 +2682,58 @@ fn a_flattened_gemm_pairs_a_quarter_of_its_rows_and_keys_its_partition() {
         batch: PerBatch::Dim(crate::kernels::LiveDim::scaled(b, std::num::NonZeroUsize::new(2).unwrap())),
         ..flat.clone()
     };
-    let var = GemmSpec { flat: Some(scaled), m: 8 * 96, ..spec.clone() };
+    let var = GemmSpec { live: Some(LiveRows::Flat(scaled)), m: 8 * 96, ..spec.clone() };
     assert_eq!(short_live_spec(&var).unwrap().batch, Batch::Static(1));
     let small = GemmSpec {
-        flat: Some(FlatRows { batch: PerBatch::Static(2), per_batch: PerBatch::Static(100), cap_per_batch: 100 }),
+        live: Some(LiveRows::Flat(FlatRows {
+            batch: PerBatch::Static(2),
+            per_batch: PerBatch::Static(100),
+            cap_per_batch: 100,
+        })),
         m: 200,
         ..spec.clone()
     };
     assert_eq!(short_live_spec(&small).unwrap().m, 64);
     let tiny = GemmSpec {
-        flat: Some(FlatRows { batch: PerBatch::Static(4), per_batch: PerBatch::Static(16), cap_per_batch: 16 }),
+        live: Some(LiveRows::Flat(FlatRows {
+            batch: PerBatch::Static(4),
+            per_batch: PerBatch::Static(16),
+            cap_per_batch: 16,
+        })),
         m: 64,
         ..spec.clone()
     };
     assert!(short_live_spec(&tiny).is_none());
-    assert!(short_live_spec(&GemmSpec { flat: None, ..spec }).is_none());
+    assert!(short_live_spec(&GemmSpec { live: None, ..spec }).is_none());
 
     let text = format!("{flat:?}");
     assert!(text.contains("batch: 4") && text.contains("l") && text.contains("96"), "{text}");
     let keyed =
-        format!("{:?}", ("flat_v1", &Batch::Static(1), Epilogue { rope: Some(rope), ..Epilogue::DEFAULT }, &spec.flat));
+        format!("{:?}", ("flat_v1", &Batch::Static(1), Epilogue { rope: Some(rope), ..Epilogue::DEFAULT }, &spec.live));
     assert_ne!(keyed, format!("{:?}", (&Batch::Static(1), Epilogue { rope: Some(rope), ..Epilogue::DEFAULT })));
 }
 
-/// Admission refuses a flattened spec that does not hold together, before
-/// the planner's claim: rows other than every batch's at capacity (or past
-/// `usize`), a static per-batch count off the capacity or a bound one over
-/// it, `live_m` or a batch beside it, and a bulk fill, a bulk store or a
-/// tail split; the consistent spec with the same config is admitted.
+/// Admission refuses live rows that do not hold together, before the
+/// planner's claim: a per-batch count's capacity off `m`; a flattened
+/// partition's rows other than every batch's at capacity (or past `usize`),
+/// a static per-batch count off the capacity or a bound one over it, a batch
+/// beside it, and a bulk fill, a bulk store or a tail split; the consistent
+/// specs with the same config are admitted.
 #[test]
 fn a_flattened_gemm_is_admitted_only_whole() {
     use crate::ir::Var;
     use crate::kernels::gemm::{Store, TailSplit};
-    use crate::kernels::{Batch, FlatRows, LiveDim, PerBatch};
+    use crate::kernels::{Batch, FlatRows, LiveDim, LiveRows, PerBatch};
     use crate::ops::config::{Rejected, ShapeRejected};
 
     let l = Var { name: "l".into(), min: 1, max: 96 };
     let flat = FlatRows { batch: PerBatch::Static(4), per_batch: PerBatch::Dim(l.clone().into()), cap_per_batch: 96 };
-    let spec = GemmSpec { flat: Some(flat.clone()), ..gemm_spec(4 * 96, 1024, 1024) };
+    let spec = GemmSpec { live: Some(LiveRows::Flat(flat.clone())), ..gemm_spec(4 * 96, 1024, 1024) };
     let p = planner(sm86());
     let ranked = p.gemm_ranked(1, 4 * 96, 1024, 1024, &Epilogue::DEFAULT);
     let cfg = ranked[0];
     assert!(spec.clone().admitted(&p, cfg).is_ok(), "the consistent spec");
-    let with = |flat: FlatRows, m: usize| GemmSpec { flat: Some(flat), m, ..spec.clone() };
+    let with = |flat: FlatRows, m: usize| GemmSpec { live: Some(LiveRows::Flat(flat)), m, ..spec.clone() };
     let over = FlatRows { per_batch: PerBatch::Dim(Var { name: "l".into(), min: 1, max: 128 }.into()), ..flat.clone() };
     let refused = [
         ("rows off the capacity", with(flat.clone(), 4 * 96 + 1)),
@@ -2736,16 +2746,25 @@ fn a_flattened_gemm_is_admitted_only_whole() {
     ];
     for (what, spec) in refused {
         let got = spec.admitted(&p, cfg).map(|_| ()).unwrap_err();
-        assert_eq!(got, Rejected::Shape(ShapeRejected::Flat), "{what}");
+        assert_eq!(got, Rejected::Shape(ShapeRejected::Live), "{what}");
     }
     let beside = [
-        ("live_m", GemmSpec { live_m: Some(LiveDim::unit(l)), ..spec.clone() }),
         ("a batch", GemmSpec { batch: Batch::Static(2), ..spec.clone() }),
+        (
+            "a per-batch count off m",
+            GemmSpec { live: Some(LiveRows::PerBatch(LiveDim::unit(l.clone()))), ..spec.clone() },
+        ),
     ];
     for (what, spec) in beside {
         let got = spec.admitted(&p, cfg).map(|_| ()).unwrap_err();
-        assert_eq!(got, Rejected::Shape(ShapeRejected::Flat), "{what}");
+        assert_eq!(got, Rejected::Shape(ShapeRejected::Live), "{what}");
     }
+    // A per-batch count of `m` rows is admitted as before.
+    let per_batch = GemmSpec {
+        live: Some(LiveRows::PerBatch(LiveDim::unit(Var { name: "l".into(), min: 1, max: 4 * 96 }))),
+        ..spec.clone()
+    };
+    assert!(per_batch.admitted(&p, cfg).is_ok());
     let cfgs = [
         ("a bulk fill", (crate::ir::Schedule::bulk(cfg.stages(), cfg.unroll()), cfg.store, cfg.tail)),
         ("a bulk store", (cfg.schedule, Store::Bulk, cfg.tail)),
@@ -2755,10 +2774,43 @@ fn a_flattened_gemm_is_admitted_only_whole() {
         let (schedule, store, tail) = parts;
         let cfg = GemmCfg { schedule, store, tail, ..cfg };
         let got = spec.clone().admitted(&p, cfg).map(|_| ()).unwrap_err();
-        assert_eq!(got, Rejected::Shape(ShapeRejected::Flat), "{what}");
+        assert_eq!(got, Rejected::Shape(ShapeRejected::Live), "{what}");
     }
     // A plain view's static per-batch count stays admitted.
     assert!(with(FlatRows { per_batch: PerBatch::Static(96), ..flat }, 4 * 96).admitted(&p, cfg).is_ok());
+}
+
+/// The tune key's salt ([`salt`]): a static GEMM's its batch and epilogue
+/// alone, a per-batch count's tagged `live_m_q4` with the count, a flattened
+/// partition's `flat_v1` with the partition, as the keys read before the
+/// live rows were one field.
+#[test]
+fn a_gemms_tune_salt_names_its_live_rows() {
+    use crate::ir::Var;
+    use crate::kernels::{FlatRows, LiveDim, LiveRows, PerBatch};
+    use crate::ops::linear::salt;
+
+    let l = Var { name: "l".into(), min: 1, max: 96 };
+    let epi = Epilogue { bias: true, ..Epilogue::DEFAULT };
+    let text = |live: Option<LiveRows>| {
+        let spec = GemmSpec { live, epilogue: epi, ..gemm_spec(96, 64, 64) };
+        format!("{:?}", ("linear", salt(&spec)))
+    };
+    let plain = GemmSpec { epilogue: epi, ..gemm_spec(96, 64, 64) };
+    assert_eq!(text(None), format!("{:?}", ("linear", (&plain.batch, &plain.epilogue))));
+    let per_batch = text(Some(LiveRows::PerBatch(LiveDim::unit(l))));
+    assert_eq!(
+        per_batch,
+        format!(
+            "{:?}",
+            ("linear", ("live_m_q4", &plain.batch, &epi, &LiveDim::unit(Var { name: "l".into(), min: 1, max: 96 })))
+        )
+    );
+    let flat = FlatRows { batch: PerBatch::Static(4), per_batch: PerBatch::Static(96), cap_per_batch: 96 };
+    assert_eq!(
+        text(Some(LiveRows::Flat(flat.clone()))),
+        format!("{:?}", ("linear", ("flat_v1", &plain.batch, &epi, &flat)))
+    );
 }
 
 /// The op layer parses the leading axis as it parses a sequence axis
@@ -2796,7 +2848,7 @@ fn gemm_norm_attn_lower_with_scaled_live_dims() {
     use crate::kernels::attention::{AttnMask, AttnSpec, attention};
     use crate::kernels::gemm::{Store, gemm};
     use crate::kernels::rows::{Norm, NormCfg, NormSpec, norm};
-    use crate::kernels::{Batch, LiveDim};
+    use crate::kernels::{Batch, LiveDim, LiveRows};
     use crate::lower::{Lowering, standalone};
 
     let planner = planner(sm86());
@@ -2806,7 +2858,8 @@ fn gemm_norm_attn_lower_with_scaled_live_dims() {
     let live4 = LiveDim::scaled(t_q, NonZeroUsize::new(4).unwrap());
 
     // GEMM with scale = 2 (m = 64)
-    let g_spec = GemmSpec { batch: Batch::Static(2), live_m: Some(live2.clone()), ..gemm_spec(64, 128, 128) };
+    let g_spec =
+        GemmSpec { batch: Batch::Static(2), live: Some(LiveRows::PerBatch(live2.clone())), ..gemm_spec(64, 128, 128) };
     let g_cfg = planner
         .gemm_ranked(2, 64, 128, 128, &g_spec.epilogue)
         .iter()

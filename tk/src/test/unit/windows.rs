@@ -57,8 +57,7 @@ fn window(offset: usize, ld: usize) -> Option<Window> {
 fn a_windowed_gemm_stores_the_contiguous_one(windows: Windows, batches: usize) {
     let (m, n, k) = (40, 48, 64);
     let cfg = gemm_cfg([32, 32, 32], 2, [2, 2], true);
-    let spec =
-        |windows| GemmSpec { m, n, k, batch: Batch::Static(batches), live_m: None, flat: None, epilogue: EPI, windows };
+    let spec = |windows| GemmSpec { m, n, k, batch: Batch::Static(batches), live: None, epilogue: EPI, windows };
     let (a, b, bias, r) = (values(batches * m * k, 1), values(n * k, 2), values(n, 3), values(batches * m * n, 4));
     let plain = gemm::<F16>(&assumed(spec(Windows::NATURAL), cfg));
     let want = run(&plain, vec![a.clone(), b.clone(), bias.clone(), r.clone(), vec![0.0; batches * m * n]], &[]);
