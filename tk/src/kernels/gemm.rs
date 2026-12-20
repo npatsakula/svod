@@ -6,14 +6,14 @@ use std::fmt;
 use std::num::NonZeroUsize;
 
 use super::{
-    Act, Admits, Admitted, Batch, LiveDim, Spec, Window, Windows, affine, batch_offset, bound, konst, launched,
-    live_bound, load_f32,
+    Act, Admits, Admitted, Batch, FlatRows, LiveDim, PerBatch, Spec, Window, Windows, affine, batch_offset, bound,
+    konst, launched, live_bound, load_f32,
 };
 use crate::atoms::{Core, Device};
 use crate::build::*;
 use crate::ir::*;
 use crate::lower::Lowering;
-use crate::ops::config::{GemmProblem, Planner, Rejected};
+use crate::ops::config::{GemmProblem, Planner, Rejected, ShapeRejected};
 
 /// What runs on the accumulator before the single rounding at the store.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -421,10 +421,15 @@ impl GemmCfg {
     }
 }
 
-/// `m` rows per batch (capacity); `live_m`, when `Some`, binds the live row
-/// count per batch at launch while buffers stay at capacity `m` stride. The
-/// batch, when there is one, walks grid z. A kernel runs it under a config
-/// admitted for it ([`GemmSpec::admitted`]).
+/// `m` rows at capacity: of one batch under `batch` (whose live count
+/// `live_m` may be bound at launch while buffers stay at capacity `m`
+/// stride, the batch walking grid z), or, under a flat partition
+/// ([`FlatRows`]), of every batch at once (`batch · cap_per_batch`, a
+/// single static batch with `live_m` `None`, every tile's rows taken from
+/// the batches' padded `[batch, cap_per_batch]` layout). A kernel runs it
+/// under a config admitted for it ([`GemmSpec::admitted`]), which refuses
+/// a flattened spec or config that does not hold together
+/// ([`ShapeRejected::Flat`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct GemmSpec {
     pub m: usize,
@@ -432,6 +437,7 @@ pub struct GemmSpec {
     pub k: usize,
     pub batch: Batch,
     pub live_m: Option<LiveDim>,
+    pub flat: Option<FlatRows>,
     pub epilogue: Epilogue,
     pub windows: Windows,
 }
@@ -446,6 +452,27 @@ impl Admits for GemmSpec {
     fn problem(&self) -> GemmProblem {
         GemmProblem::new(self.batch.capacity().max(1), self.m, self.n, self.k, &self.epilogue)
     }
+
+    /// The planner's claim, and first that a flattened spec is one the kernel
+    /// runs: a single static batch of every batch's rows at capacity under
+    /// no `live_m`, a per-batch count within the capacity, over no bulk fill
+    /// or store and no tail split.
+    fn admit(self, planner: &Planner, cfg: GemmCfg) -> Result<Admitted<'_, Self>, Rejected> {
+        if let Some(flat) = &self.flat {
+            let per_batch = match &flat.per_batch {
+                PerBatch::Static(n) => *n == flat.cap_per_batch,
+                PerBatch::Dim(ld) => ld.capacity() <= flat.cap_per_batch,
+            };
+            let whole = flat.batch.capacity().checked_mul(flat.cap_per_batch) == Some(self.m);
+            let plain =
+                !matches!(cfg.schedule, Schedule::Bulk { .. }) && cfg.store != Store::Bulk && cfg.tail.is_none();
+            let one = self.batch == Batch::Static(1) && self.live_m.is_none();
+            if !(per_batch && whole && plain && one) {
+                return Err(ShapeRejected::Flat.into());
+            }
+        }
+        planner.claim_of(&self.problem(), &cfg).map(|_| Admitted::mint(self, cfg))
+    }
 }
 
 impl GemmSpec {
@@ -459,7 +486,11 @@ impl GemmSpec {
 /// `bias` if any, `residual [batch·m, n]` if any, the `cos` and `sin`
 /// tables of a [`Rope`], `c [batch·m, n]`. Rows past `m` and weight rows
 /// past `n` are clamped reads whose results are never stored; `k` must be a
-/// multiple of `bk`. Over 8-bit integers the i32 accumulator is widened to
+/// multiple of `bk`. A flat partition ([`GemmSpec::flat`]) takes `a`, the
+/// residual and `c` by its rows: plain views where a batch's whole capacity
+/// is live, gathered from the batches' padded rows otherwise, past the live
+/// rows reading zero and never stored either way. Over 8-bit integers the
+/// i32 accumulator is widened to
 /// f32 for the epilogue, which stores f32 (`out_f32`): exact while the sums
 /// stay below 2^24.
 pub fn gemm<T: MmaIn>(spec: &Admitted<GemmSpec>) -> Program {
@@ -469,15 +500,31 @@ pub fn gemm<T: MmaIn>(spec: &Admitted<GemmSpec>) -> Program {
 /// [`gemm`] over `tiles`, split `split` ways along K as [`mainloop_gemm`]
 /// splits it.
 fn gemm_over<T: MmaIn>(spec: &Admitted<GemmSpec>, tiles: Tiles, split: usize) -> Program {
-    let GemmSpec { m, k: kk, ref live_m, windows, .. } = **spec;
+    let GemmSpec { m, k: kk, ref live_m, ref flat, windows, .. } = **spec;
     let [bm, _, bk] = spec.cfg().tile;
     let w = windows.a(kk);
-    let live_m = live_m.clone();
+    let (live_m, flat) = (live_m.clone(), flat.clone());
     mainloop_gemm::<T>("gemm", spec, w.elems(m), tiles, split, move |k, a, bb, row0| {
-        let live_sc = live_m.as_ref().map(|ld| ld.sc(k));
-        let at = w.from(batch_offset(bb, w.elems(m)));
-        let a_view = k.view(a, at, [w.ld, 1], Shape::new(bm, bk), [live_bound(&live_sc, m, bm), None]);
-        let a_view = k.at(a_view, row0, 0);
+        let Some(f) = &flat else {
+            let live_sc = live_m.as_ref().map(|ld| ld.sc(k));
+            let at = w.from(batch_offset(bb, w.elems(m)));
+            let a_view = k.view(a, at, [w.ld, 1], Shape::new(bm, bk), [live_bound(&live_sc, m, bm), None]);
+            let a_view = k.at(a_view, row0, 0);
+            return Box::new(move |k, _step, koff| k.at(a_view, 0, koff));
+        };
+        if f.unbroken() {
+            // Every batch's whole capacity live: its rows lie one row stride
+            // apart, a plain view under the launch's row count takes them.
+            let live_sc = Some(f.live(k));
+            let at = w.from(batch_offset(bb, w.elems(m)));
+            let a_view = k.view(a, at, [w.ld, 1], Shape::new(bm, bk), [live_bound(&live_sc, m, bm), None]);
+            let a_view = k.at(a_view, row0, 0);
+            return Box::new(move |k, _step, koff| k.at(a_view, 0, koff));
+        }
+        // Every tile's rows are gathered: a batch's padding and the rows past
+        // the launch's read zero.
+        let flat = FlatMap::new(k, f, row0);
+        let a_view = k.gather(a, w.from(Sc::from(0)), flat.offset(w.ld), Some(flat.valid), Shape::new(bm, bk), None);
         Box::new(move |k, _step, koff| k.at(a_view, 0, koff))
     })
 }
@@ -578,15 +625,27 @@ fn build<'k, T: MmaIn, U: Elem>(
     split: usize,
     a_source: impl FnOnce(&mut Kernel<'k>, ParamRef<'k, T, In>, &Option<Sc<'k>>, Sc<'k>) -> ASource<'k, T>,
 ) {
-    let GemmSpec { m, n, k: kk, ref batch, ref live_m, epilogue, windows } = **spec;
+    let GemmSpec { m, n, k: kk, ref batch, ref live_m, ref flat, epilogue, windows } = **spec;
     let cfg = spec.cfg();
     let [bm, bn, bk] = cfg.tile;
     let trips = kk / bk;
     let partial = split > 1;
     assert!(
-        !partial || (*batch == Batch::Static(1) && live_m.is_none() && !epilogue.gated && trips.is_multiple_of(split))
+        !partial
+            || (*batch == Batch::Static(1)
+                && live_m.is_none()
+                && flat.is_none()
+                && !epilogue.gated
+                && trips.is_multiple_of(split))
     );
-    let live_sc = super::live_sc(k, live_m, m, "live_m");
+    assert!(
+        flat.is_none() || (*batch == Batch::Static(1) && live_m.is_none()),
+        "a flattened GEMM is one static batch without live_m: {batch:?}, {live_m:?}"
+    );
+    let live_sc = match flat {
+        Some(f) => Some(f.live(k)),
+        None => super::live_sc(k, live_m, m, "live_m"),
+    };
     // A partial kernel stores the bare accumulator.
     let epi = if partial { Epilogue::DEFAULT } else { epilogue };
     let halves = if epi.gated { 2 } else { 1 };
@@ -599,7 +658,9 @@ fn build<'k, T: MmaIn, U: Elem>(
     let rope = epi.rope.map(|rope| {
         let plain = Epilogue { bias: epi.bias, rope: epi.rope, ..Epilogue::DEFAULT };
         assert!(epi == plain && rope.heads * rope.head_dim <= n, "{epi:?} turns no more than a bias");
-        let table = if rope.per_batch { cap } else { 1 } * rope.seq * rope.head_dim / 2;
+        // A flat spec's batch count sits in its partition, its `batch` the single one.
+        let batches = flat.as_ref().map_or(cap, |f| f.batch.capacity());
+        let table = if rope.per_batch { batches } else { 1 } * rope.seq * rope.head_dim / 2;
         let (cos, sin) = (k.input::<T>("cos", table), k.input::<T>("sin", table));
         (rope, cos, sin, rope.norm.map(|_| k.input::<T>("norm", rope.heads * rope.head_dim)))
     });
@@ -641,7 +702,8 @@ fn build<'k, T: MmaIn, U: Elem>(
     );
     let staged = (cfg.store != Store::Direct).then_some((ring, cfg.store == Store::Bulk));
     let accs = accs.into_iter().map(|acc| T::widened(k, acc)).collect();
-    let tile = Tile2 { m, n, bm, bn, row0, col0, bounds: [live_bound(&live_sc, m, bm), bound(n, bn)] };
+    let flat = flat.as_ref().map(|f| FlatMap::new(k, f, row0.clone()));
+    let tile = Tile2 { m, n, bm, bn, row0, col0, bounds: [live_bound(&live_sc, m, bm), bound(n, bn)], flat };
     let dest = match slots {
         Some(count) => {
             let slot = bb.clone().expect("the split index") * count + k.block(0);
@@ -654,7 +716,9 @@ fn build<'k, T: MmaIn, U: Elem>(
 
 /// Where a block's `[bm, bn]` output tile sits in an `[m, n]` output, and
 /// the bounds its rows and columns are cut at (none where no tile of its
-/// grid crosses the edge).
+/// grid crosses the edge). Under a flat partition (`flat`) its rows are the
+/// batches': gathered from their padded layout where the per-batch count is
+/// bound (the row bound then the map's), a plain window otherwise.
 struct Tile2<'k> {
     m: usize,
     n: usize,
@@ -663,6 +727,7 @@ struct Tile2<'k> {
     row0: Sc<'k>,
     col0: Sc<'k>,
     bounds: [Option<Sc<'k>>; 2],
+    flat: Option<FlatMap<'k>>,
 }
 
 impl<'k> Tile2<'k> {
@@ -671,6 +736,51 @@ impl<'k> Tile2<'k> {
     fn within(&self) -> [Option<Sc<'k>>; 2] {
         let [rows, cols] = self.bounds.clone();
         [rows.map(|b| b - self.row0.clone()), cols.map(|b| b - self.col0.clone())]
+    }
+}
+
+/// A flattened tile's rows ([`FlatRows`]) for row `row0 + Row`: the batch it
+/// lies in and its row within it, and whether it is one of the launch's live
+/// rows. Under a bound per-batch count (`row` set) the rows are gathered
+/// from the padded `[batch, cap_per_batch, ld]` layout, `row` the place
+/// among every batch's; a static count leaves them unbroken, a plain view's.
+/// Every expression is over [`Scalar::Row`].
+#[derive(Clone)]
+struct FlatMap<'k> {
+    batch: Sc<'k>,
+    within: Sc<'k>,
+    row: Option<Sc<'k>>,
+    valid: Sc<'k>,
+}
+
+impl<'k> FlatMap<'k> {
+    /// The rows `row0 + Row` of a launch of `f`.
+    fn new(k: &mut Kernel<'k>, f: &FlatRows, row0: Sc<'k>) -> Self {
+        let flat = row0 + k.row();
+        let valid = flat.clone().lt(f.live(k));
+        let (batch, within, row) = match &f.per_batch {
+            // A static count is a batch's whole capacity: its rows lie unbroken.
+            PerBatch::Static(n) => (flat.clone() / *n, flat % *n, None),
+            PerBatch::Dim(ld) => {
+                // A launch of no live rows divides by nothing: every row is invalid.
+                let per = ld.sc(k).max(1);
+                let batch = flat.clone() / per.clone();
+                let within = flat % per;
+                let row = batch.clone() * f.cap_per_batch + within.clone();
+                (batch, within, Some(row))
+            }
+        };
+        Self { batch, within, row, valid }
+    }
+
+    /// Whether the tile's rows are gathered.
+    fn gathered(&self) -> bool {
+        self.row.is_some()
+    }
+
+    /// A gathered row's element offset in a buffer whose rows sit `ld` elements apart.
+    fn offset(&self, ld: usize) -> Sc<'k> {
+        self.row.clone().expect("gathered rows") * ld
     }
 }
 
@@ -743,8 +853,14 @@ fn finish<'k, T: Elem, U: Elem>(
     };
     let Some((c, w)) = window.filter(|_| bulk) else { return natural(k) };
     let whole = |k: &mut Kernel<'k>| {
-        let c_view =
-            tile(k, c, w, bb, &Tile2 { bounds: [None, None], row0: t.row0.clone(), col0: t.col0.clone(), ..*t });
+        // A bulk store takes a plain tile: never a flattened one's gathered rows.
+        let c_view = tile(
+            k,
+            c,
+            w,
+            bb,
+            &Tile2 { bounds: [None, None], flat: None, row0: t.row0.clone(), col0: t.col0.clone(), ..*t },
+        );
         k.flush(c_view, scratch);
     };
     // A tile within the output on both axes; one across an edge is cut there.
@@ -758,7 +874,11 @@ fn finish<'k, T: Elem, U: Elem>(
     }
 }
 
-/// The block's `[bm, bn]` tile of an `[m, n]` parameter laid out in `w`.
+/// The block's `[bm, bn]` tile of an `[m, n]` parameter laid out in `w`: a
+/// window of the batch's rows (a flattened partition's too where its rows
+/// lie unbroken, the launch's row count the bound), or under a gathered one
+/// (`t.flat`) the gather of its rows from the batches' padded ones, its
+/// stores past the live rows dropped as its loads there read zero.
 fn tile<'k, U: Elem, A: Access>(
     k: &mut Kernel<'k>,
     p: ParamRef<'k, U, A>,
@@ -766,16 +886,33 @@ fn tile<'k, U: Elem, A: Access>(
     bb: &Option<Sc<'k>>,
     t: &Tile2<'k>,
 ) -> Gmem<'k, U, A> {
-    let Tile2 { m, bm, bn, ref row0, ref col0, ref bounds, .. } = *t;
-    let v = k.view(p, w.from(batch_offset(bb, w.elems(m))), [w.ld, 1], Shape::new(bm, bn), bounds.clone());
-    k.at(v, row0.clone(), col0.clone())
+    let Tile2 { m, bm, bn, ref row0, ref col0, ref bounds, ref flat, .. } = *t;
+    match flat.as_ref().filter(|flat| flat.gathered()) {
+        Some(flat) => {
+            let v = k.gather(
+                p,
+                w.from(Sc::from(0)),
+                flat.offset(w.ld),
+                Some(flat.valid.clone()),
+                Shape::new(bm, bn),
+                bounds[1].clone(),
+            );
+            k.at(v, 0, col0.clone())
+        }
+        None => {
+            let v = k.view(p, w.from(batch_offset(bb, w.elems(m))), [w.ld, 1], Shape::new(bm, bn), bounds.clone());
+            k.at(v, row0.clone(), col0.clone())
+        }
+    }
 }
 
 /// [`Epilogue::rope`] on the output tile `x`, in a tile holding rotated
 /// columns: `x·cos + x'·sin`, `x'` the element half a head along
 /// ([`Kernel::flip`]) and `sin` negated over a head's first half.
 /// A tile across the last rotated head keeps `x` past it. A normed head
-/// ([`Rope::norm`]) is normalized first.
+/// ([`Rope::norm`]) is normalized first. Under a flat partition the rows
+/// are the batches' live rows ([`FlatMap`]): each reads its own batch's
+/// table row, a padded one none.
 fn turn<'k, T: Elem>(
     k: &mut Kernel<'k>,
     kept: Regs<'k, F32>,
@@ -783,7 +920,7 @@ fn turn<'k, T: Elem>(
     bb: &Option<Sc<'k>>,
     t: &Tile2<'k>,
 ) -> Regs<'k, F32> {
-    let Tile2 { bm, bn, ref row0, ref col0, .. } = *t;
+    let Tile2 { bm, bn, ref row0, ref col0, ref flat, .. } = *t;
     let (half, turned) = (rope.head_dim / 2, rope.heads * rope.head_dim);
     let [y] = k.select_if(
         col0.clone().lt(turned),
@@ -792,11 +929,21 @@ fn turn<'k, T: Elem>(
                 Some((eps, w)) => normed(k, kept, rope.head_dim, f64::from(eps.get()), (w, turned), t),
                 None => kept,
             };
-            // Every head of row `r` reads the table row of its position.
             let base = if rope.per_batch { batch_offset(bb, rope.seq * half) } else { Sc::from(0) };
             let table = |k: &mut Kernel<'k>, p: ParamRef<'k, T, In>| {
-                let at = (row0.clone() + k.row()) % rope.seq * half;
-                let v = k.gather(p, base.clone(), at, None, Shape::new(bm, bn), None);
+                // Every head of row `r` reads the table row of its position.
+                let (base, at, valid) = match flat {
+                    Some(flat) => {
+                        let at = if rope.per_batch {
+                            (flat.batch.clone() * rope.seq + flat.within.clone() % rope.seq) * half
+                        } else {
+                            (flat.within.clone() % rope.seq) * half
+                        };
+                        (Sc::from(0), at, Some(flat.valid.clone()))
+                    }
+                    None => (base.clone(), (row0.clone() + k.row()) % rope.seq * half, None),
+                };
+                let v = k.gather(p, base, at, valid, Shape::new(bm, bn), None);
                 let v = k.periodic(v, half);
                 load_f32(k, v)
             };
@@ -930,7 +1077,7 @@ fn merge_body<'k, T: Elem, U: Elem>(k: &mut Kernel<'k>, spec: &SplitMergeSpec) {
                 let part = k.view(partial, z * (m * n), [n, 1], shape, bounds.clone());
                 k.at(part, row0.clone(), col0.clone())
             });
-            (sum, Tile2 { m, n, bm, bn, row0, col0, bounds })
+            (sum, Tile2 { m, n, bm, bn, row0, col0, bounds, flat: None })
         }
         Some(Parts { order, tile: [tm, tn], run }) => {
             assert!(
@@ -950,7 +1097,7 @@ fn merge_body<'k, T: Elem, U: Elem>(k: &mut Kernel<'k>, spec: &SplitMergeSpec) {
             let slot = local * (tm * tn) + sr * (bm * tn) + sc * bn;
             // A merge tile past the edge lies in a GEMM tile across it: cut
             // where those are, in the slots as in the output.
-            let tile = Tile2 { m, n, bm, bn, row0, col0, bounds: [bound(m, tm), bound(n, tn)] };
+            let tile = Tile2 { m, n, bm, bn, row0, col0, bounds: [bound(m, tm), bound(n, tn)], flat: None };
             let within = tile.within();
             let sum = summed(k, split, shape, |k, z| {
                 k.view(partial, slot.clone() + z * (run.count() * tm * tn), [tn, 1], shape, within.clone())

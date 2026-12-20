@@ -201,7 +201,8 @@ fn gemm_label(c: &GemmCfg) -> String {
 
 /// A bf16 GEMM at `cfg`, admitted: the programs the op launches.
 fn gemm_candidate(planner: &Planner, [m, n, k]: [usize; 3], epilogue: Epilogue, cfg: GemmCfg) -> Result<Candidate> {
-    let spec = GemmSpec { m, n, k, batch: Batch::Static(1), live_m: None, epilogue, windows: Default::default() };
+    let spec =
+        GemmSpec { m, n, k, batch: Batch::Static(1), live_m: None, flat: None, epilogue, windows: Default::default() };
     let spec = spec.admitted(planner, cfg).map_err(|why| format!("{cfg:?}: {why:?}"))?;
     Ok(candidates::gemm(&spec, &DType::BFloat16, planner))
 }
@@ -209,7 +210,8 @@ fn gemm_candidate(planner: &Planner, [m, n, k]: [usize; 3], epilogue: Epilogue, 
 /// The tuner's GEMM pick for `shape`, as the device tests and GEMM probes
 /// tune ([`tuned::gemm_probe`]).
 fn gemm_pick(planner: &Planner, [m, n, k]: [usize; 3], epilogue: Epilogue, ranked: &[GemmCfg]) -> GemmCfg {
-    let spec = GemmSpec { m, n, k, batch: Batch::Static(1), live_m: None, epilogue, windows: Default::default() };
+    let spec =
+        GemmSpec { m, n, k, batch: Batch::Static(1), live_m: None, flat: None, epilogue, windows: Default::default() };
     tuned::gemm_probe(TuneStore::global(), planner, DType::BFloat16, ranked, spec).cfg()
 }
 

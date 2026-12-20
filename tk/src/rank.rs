@@ -1365,6 +1365,7 @@ pub fn claims(target: &crate::atoms::Target) -> (Vec<Diffed>, Vec<Diffed>) {
                     k: cfg.tile[2] * 8,
                     batch: Batch::Static(1),
                     live_m: None,
+                    flat: None,
                     epilogue,
                     windows: Default::default(),
                 },

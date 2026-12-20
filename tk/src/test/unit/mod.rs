@@ -501,6 +501,7 @@ pub(super) fn gemm_spec(m: usize, n: usize, k: usize) -> GemmSpec {
         k,
         batch: Batch::Static(1),
         live_m: None,
+        flat: None,
         epilogue: Epilogue::DEFAULT,
         windows: Default::default(),
     }

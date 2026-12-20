@@ -99,8 +99,11 @@ Dim 0 of an operand may be symbolic when it is bound to a runtime variable. That
 either the JIT's `batch_var` or a `DefineVar`/bounded `Param` with min and max. The kernel then
 launches over the live count in grid z, and its buffers hold the maximum. Outputs are allocated
 at capacity with the symbolic dim kept in their shape (`Tensor::empty_dynamic_spec`). The next kernel
-therefore binds the realized buffer itself, and no copy is made to shrink it. Any other symbolic
-dim is `Fallback::Symbolic`.
+therefore binds the realized buffer itself, and no copy is made to shrink it. `linear` flattens the
+batches (and a bound sequence axis, `[b, l, ..., K]`) into the rows of one GEMM instead: its tiles
+pack rows across the batches, gathered from each batch's rows at capacity, so the weights are read
+once and the rows past the live `b·l` read zero and are never stored. Any other symbolic dim is
+`Fallback::Symbolic`.
 
 ## Errors
 

@@ -127,6 +127,68 @@ proptest! {
     }
 
     #[test]
+    fn flat_partition_invariants(
+        axes in prop::collection::vec((0usize..=64, any::<bool>()), 0..=6)
+    ) {
+        let dims: Vec<usize> = axes.iter().map(|&(d, _)| d).collect();
+        let vars: Vec<bool> = axes.iter().map(|&(_, v)| v).collect();
+        let ext = Extent { dims: dims.clone(), vars: vars.clone() };
+        let lead_prod: usize = dims[..dims.len().saturating_sub(1)].iter().product();
+        match shape::flat_partition(&ext) {
+            Ok((rows, last, flat)) => {
+                prop_assert!(!dims.is_empty());
+                prop_assert_eq!((rows, last), (lead_prod, dims[dims.len() - 1]));
+                let lead_vars = &vars[..dims.len() - 1];
+                let lead = &dims[..dims.len() - 1];
+                match flat {
+                    None => prop_assert!(lead_vars.iter().all(|&v| !v)),
+                    Some(f) => {
+                        prop_assert!(lead_vars.iter().any(|&v| v));
+                        prop_assert_eq!(f.batch_capacity.checked_mul(f.cap_per_batch), Some(rows));
+                        match f.seq_axis {
+                            None => {
+                                prop_assert!(f.batch_var);
+                                prop_assert!(lead_vars[1..].iter().all(|&v| !v));
+                                prop_assert_eq!(f.batch_capacity, lead[0]);
+                                prop_assert_eq!(f.cap_per_batch, lead[1..].iter().product::<usize>());
+                                prop_assert_eq!(f.inner, 1);
+                            }
+                            Some(ax) => {
+                                prop_assert!(lead_vars[ax]);
+                                prop_assert!(lead_vars[ax + 1..].iter().all(|&v| !v));
+                                prop_assert_eq!(f.inner, lead[ax + 1..].iter().product::<usize>());
+                                prop_assert_eq!(f.cap_per_batch, lead[ax] * f.inner);
+                                if ax == 0 {
+                                    // A rank-2 `[l, last]`: dim 0 the sequence under one static batch.
+                                    prop_assert_eq!(lead.len(), 1);
+                                    prop_assert!(!f.batch_var);
+                                    prop_assert_eq!(f.batch_capacity, 1);
+                                } else {
+                                    prop_assert_eq!(f.batch_var, lead_vars[0]);
+                                    prop_assert!(ax == 1 || !lead_vars[0]);
+                                    prop_assert_eq!(f.batch_capacity, lead[..ax].iter().product::<usize>());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Err(Fallback::Shape) => prop_assert!(dims.is_empty()),
+            Err(Fallback::Symbolic) => {
+                prop_assert!(!dims.is_empty());
+                let lead_vars = &vars[..dims.len() - 1];
+                let non_lead: Vec<usize> = (1..lead_vars.len()).filter(|&i| lead_vars[i]).collect();
+                prop_assert!(
+                    vars[dims.len() - 1]
+                        || non_lead.len() > 1
+                        || non_lead.first().is_some_and(|&ax| ax > 1 && lead_vars[0])
+                );
+            }
+            Err(other) => prop_assert!(false, "unexpected fallback: {other:?}"),
+        }
+    }
+
+    #[test]
     fn bound_live_dim_and_live_dim_round_trip(
         min in -4i64..=4,
         max in -4i64..=1024,

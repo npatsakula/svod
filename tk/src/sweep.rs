@@ -107,6 +107,7 @@ pub fn past_i32(target: &Target) -> Vec<Launch> {
                 k,
                 batch: Batch::Static(batches),
                 live_m: None,
+                flat: None,
                 epilogue: Epilogue::DEFAULT,
                 windows: Default::default(),
             },
@@ -208,7 +209,19 @@ pub(crate) fn families(target: &Target) -> Vec<Launch> {
     // for a large GEMM, so the biggest register tiles are lowered too.
     let gemm_spec = |m, n, k, epilogue: Epilogue| {
         let cfg = planner.gemm_ranked(1, 4096, 4096, k, &epilogue)[0];
-        assumed(GemmSpec { m, n, k, batch: Batch::Static(1), live_m: None, epilogue, windows: Default::default() }, cfg)
+        assumed(
+            GemmSpec {
+                m,
+                n,
+                k,
+                batch: Batch::Static(1),
+                live_m: None,
+                flat: None,
+                epilogue,
+                windows: Default::default(),
+            },
+            cfg,
+        )
     };
     if target.atomic_add {
         let scatter = ScatterSpec { rows: 40, pairs: 300, d: 3 };
@@ -245,6 +258,7 @@ pub(crate) fn families(target: &Target) -> Vec<Launch> {
             k: 256,
             batch: Batch::Static(1),
             live_m: None,
+            flat: None,
             epilogue,
             windows: Default::default(),
         },
@@ -280,6 +294,7 @@ pub(crate) fn families(target: &Target) -> Vec<Launch> {
                     k: 256,
                     batch: Batch::Static(1),
                     live_m: None,
+                    flat: None,
                     epilogue: out_f32,
                     windows: Default::default(),
                 },
@@ -303,6 +318,7 @@ pub(crate) fn families(target: &Target) -> Vec<Launch> {
                 k: 128,
                 batch: Batch::Static(1),
                 live_m: None,
+                flat: None,
                 epilogue,
                 windows: Default::default(),
             },
@@ -323,6 +339,7 @@ pub(crate) fn families(target: &Target) -> Vec<Launch> {
                 k: 128,
                 batch: Batch::Static(1),
                 live_m: None,
+                flat: None,
                 epilogue,
                 windows: Default::default(),
             },
@@ -764,6 +781,7 @@ pub(crate) fn group_families(target: &Target) -> Vec<Launch> {
                     k,
                     batch: Batch::Static(1),
                     live_m: None,
+                    flat: None,
                     epilogue: Epilogue::DEFAULT,
                     windows: Default::default(),
                 },
@@ -987,6 +1005,7 @@ pub fn digested(target: &Target) -> Vec<Launch> {
                         k: cfg.tile[2] * 2,
                         batch: Batch::Static(1),
                         live_m: None,
+                        flat: None,
                         epilogue,
                         windows: Default::default(),
                     },
