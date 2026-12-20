@@ -57,8 +57,7 @@ impl Emit<'_> {
             UnsupportedSnafu { what: format!("a {}×{} fill by {threads} threads", d.shape.rows, cols) }
         );
         snafu::ensure!(self.along(&d).0 == Axis::Col, UnsupportedSnafu { what: "a chunk fill of a column-major tile" });
-        let Some(Place::Global { stride, bounds, rows, .. }) = &s.place else { unreachable!() };
-        let gathered = rows.is_some();
+        let Some(Place::Global { stride, bounds, .. }) = &s.place else { unreachable!() };
         snafu::ensure!(
             matches!(self.prog.scalar(stride[1]), Scalar::Const(1)),
             UnsupportedSnafu { what: "a fill from a column-strided view" }
@@ -69,8 +68,8 @@ impl Emit<'_> {
             let c = add(&tid, &c32(t * threads));
             let (row, cc) = (c.try_cdiv(&c32(cpr)).expect("row"), c.try_cmod(&c32(cpr)).expect("chunk"));
             let (row, col) = (self.hoist(row), self.hoist(mul(&cc, &c32(chunk))));
-            // Rows past a bound re-read the last valid one (the first, under an
-            // empty bound); the consumer masks.
+            // Rows past a bound address the last valid one (the first, under
+            // an empty bound) and land as zeros (below); the consumer masks.
             let src_row = match bounds[0] {
                 Some(b) => {
                     let bound = self.sc(b);
@@ -84,11 +83,13 @@ impl Emit<'_> {
                 }
                 None => row.clone(),
             };
-            let (src_off, gate) = self.address(&s, &Coord::plain(src_row, col.clone()));
-            // A plain view's fill clamps its rows (above) and, under a column
-            // bound, lands a chunk starting past it as zeros, as a gathered
-            // row outside its map does, from element 0 of the operand.
-            let gate = gate.filter(|_| gathered || bounds[1].is_some());
+            let (src_off, _) = self.address(&s, &Coord::plain(src_row, col.clone()));
+            // A plain view's fill lands a row past its bound, and a chunk
+            // starting past a column bound, as zeros from element 0 of the
+            // operand, as a gathered row outside its map does; the row gate
+            // is taken at the unclamped row, the address's own being always
+            // true at the clamped one.
+            let gate = self.inside(&s, &Coord::plain(row.clone(), col.clone()));
             let src_off = match &gate {
                 Some(g) => {
                     let zero = src_off.const_like(0);

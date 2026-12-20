@@ -244,7 +244,8 @@ fn gate<'a>(planner: Option<&'a Planner>, dtypes: &[DType]) -> Result<&'a Planne
 }
 
 /// Partition `[lead..., last]` into `(batches, rows, last, live_row_axis)` for
-/// row-wise ops (`linear`, `norm`).
+/// the per-batch row-wise op (`norm`); `linear` flattens the batches into
+/// the rows instead ([`flat_partition`]).
 ///
 /// - The last (reduced) axis must be concrete.
 /// - No unpinned vars: `(1, prod(lead), last, None)`.
@@ -286,6 +287,81 @@ pub(crate) fn row_partition(x: &Extent) -> Result<RowPartition, Fallback> {
     Ok((batches, rows, last, Some((seq_axis, inner))))
 }
 
+/// The varying axes of a [`flat_partition`]: which of `x`'s lead dims the
+/// launch binds, and the rows a batch takes at capacity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FlatAxis {
+    /// Dim 0 is bound to an unpinned runtime variable.
+    pub batch_var: bool,
+    /// Dim 0 (with the static dims before a sequence axis) at capacity.
+    pub batch_capacity: usize,
+    /// The symbolic sequence axis among the lead dims, `None` when only dim 0
+    /// varies. A rank-2 `[l, last]` makes dim 0 its sequence axis, under a
+    /// single static batch.
+    pub seq_axis: Option<usize>,
+    /// The static rows a sequence row spans: `prod(lead[seq_axis + 1..])`,
+    /// 1 without a sequence axis.
+    pub inner: usize,
+    /// A batch's rows at capacity: `lead[seq_axis] · inner`, or
+    /// `prod(lead[1..])` without a sequence axis.
+    pub cap_per_batch: usize,
+}
+
+/// `x [lead..., last]` as the rows of one GEMM whose tiles pack rows across
+/// the batches: `(rows_total, last, flat)`, `rows_total` the lead dims at
+/// capacity and `flat` the varying axes, `None` when no lead dim is bound.
+/// Every batch's rows sit in `[batch, cap_per_batch]` order, so a batch's
+/// padding (its rows past its live ones) lies before the next batch's.
+///
+/// - The last (reduced) axis must be concrete, as must every axis but dim 0
+///   and one sequence axis; the sequence axis stands directly after dim 0
+///   under a bound batch, as in [`row_partition`].
+/// - `[l, last]`: dim 0 the sequence axis, a single static batch.
+/// - `[b, L..., last]`: dim 0 the batch, `cap_per_batch` the static `L...`.
+/// - `[B, l, ..., last]` / `[b, l, ..., last]`: the sequence axis's rows
+///   under `B` static batches (`B` the dims before it) or `b` bound ones.
+pub(crate) type FlatPartition = (usize, usize, Option<FlatAxis>);
+
+pub(crate) fn flat_partition(x: &Extent) -> Result<FlatPartition, Fallback> {
+    let n = x.dims.len();
+    if n == 0 {
+        return Err(Fallback::Shape);
+    }
+    if x.has_var_at(n - 1) {
+        return Err(Fallback::Symbolic);
+    }
+    let last = x.dims[n - 1];
+    let lead = &x.dims[..n - 1];
+    let lead_vars = &x.vars[..n - 1];
+    let prod = |dims: &[usize]| dims.iter().try_fold(1usize, |a, &b| a.checked_mul(b)).ok_or(Fallback::Shape);
+    let mut non_lead = (1..lead.len()).filter(|&i| lead_vars[i]);
+    let seq_axis = non_lead.next();
+    if seq_axis.is_some_and(|ax| ax > 1 && lead_vars[0]) || non_lead.next().is_some() {
+        return Err(Fallback::Symbolic);
+    }
+    let batch_var = lead_vars.first().copied().unwrap_or(false);
+    let flat = match (seq_axis, batch_var) {
+        (None, false) => return Ok((prod(lead)?, last, None)),
+        (Some(ax), batch_var) => {
+            let inner = prod(&lead[ax + 1..])?;
+            let cap_per_batch = lead[ax].checked_mul(inner).ok_or(Fallback::Shape)?;
+            FlatAxis { batch_var, batch_capacity: prod(&lead[..ax])?, seq_axis: Some(ax), inner, cap_per_batch }
+        }
+        (None, true) if lead.len() == 1 => {
+            FlatAxis { batch_var: false, batch_capacity: 1, seq_axis: Some(0), inner: 1, cap_per_batch: lead[0] }
+        }
+        (None, true) => FlatAxis {
+            batch_var: true,
+            batch_capacity: lead[0],
+            seq_axis: None,
+            inner: 1,
+            cap_per_batch: prod(&lead[1..])?,
+        },
+    };
+    let rows_total = flat.batch_capacity.checked_mul(flat.cap_per_batch).ok_or(Fallback::Shape)?;
+    Ok((rows_total, last, Some(flat)))
+}
+
 fn plan<C>(f: impl FnOnce() -> Result<Arc<[C]>, Fallback>) -> Plan<C> {
     f().map_or_else(Plan::Graph, Plan::Kernel)
 }
@@ -295,7 +371,8 @@ fn candidates<C>(list: Arc<[C]>, none: Fallback) -> Result<Arc<[C]>, Fallback> {
 }
 
 /// `x [lead..., k] · w [n·halves, k]ᵀ` under `epilogue` (its halves the
-/// weight's); `dtypes` are those of every operand.
+/// weight's); `dtypes` are those of every operand. The lead dims are the
+/// rows of a single batch ([`flat_partition`]), bound ones at capacity.
 pub fn linear(
     planner: Option<&Planner>,
     dtypes: &[DType],
@@ -305,12 +382,12 @@ pub fn linear(
 ) -> Plan<GemmCfg> {
     plan(|| {
         let (planner, x) = (gate(planner, dtypes)?, x.ok_or(Fallback::Symbolic)?);
-        let (batches, rows, k, _) = row_partition(x)?;
+        let (rows, k, _) = flat_partition(x)?;
         // Columns are stored in vector runs: a run never straddles `n`.
-        if !n.is_multiple_of(8) || rows * batches == 0 {
+        if !n.is_multiple_of(8) || rows == 0 {
             return Err(Fallback::Shape);
         }
-        candidates(planner.gemm_ranked(batches, rows, n, k, epilogue), Fallback::Config)
+        candidates(planner.gemm_ranked(1, rows, n, k, epilogue), Fallback::Config)
     })
 }
 

@@ -56,7 +56,7 @@ use crate::ops::config::{Family, Planner, Rejected};
 /// ```compile_fail,E0308
 /// # use svod_tk::build::BF16;
 /// # use svod_tk::kernels::{Batch, gemm::{Epilogue, GemmSpec, gemm}};
-/// let spec = GemmSpec { m: 40, n: 40, k: 72, batch: Batch::Static(1), live_m: None, epilogue: Epilogue::DEFAULT, windows: Default::default() };
+/// let spec = GemmSpec { m: 40, n: 40, k: 72, batch: Batch::Static(1), live_m: None, flat: None, epilogue: Epilogue::DEFAULT, windows: Default::default() };
 /// gemm::<BF16>(&spec);
 /// ```
 ///
@@ -323,6 +323,85 @@ impl Batch {
 /// `batch · stride`, the element offset of the current batch.
 fn batch_offset<'k>(batch: &Option<Sc<'k>>, stride: usize) -> Sc<'k> {
     batch.clone().map_or(Sc::from(0), |b| b * stride)
+}
+
+/// A count of a [`FlatRows`] partition: its batches, or the live rows a
+/// batch holds: `n` static, or a scaled runtime variable's under a capacity.
+#[derive(Clone, PartialEq, Eq)]
+pub enum PerBatch {
+    /// `n`, the whole capacity.
+    Static(usize),
+    /// A scaled runtime variable's count, under the capacity.
+    Dim(LiveDim),
+}
+
+/// The tune store keys by this text: a static count its number, a bound one
+/// its variable.
+impl fmt::Debug for PerBatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PerBatch::Static(n) => n.fmt(f),
+            PerBatch::Dim(ld) => ld.fmt(f),
+        }
+    }
+}
+
+impl PerBatch {
+    /// The count at capacity.
+    pub fn capacity(&self) -> usize {
+        match self {
+            PerBatch::Static(n) => *n,
+            PerBatch::Dim(ld) => ld.capacity(),
+        }
+    }
+
+    /// The count at a launch.
+    pub fn sc<'k>(&self, k: &mut Kernel<'k>) -> Sc<'k> {
+        match self {
+            PerBatch::Static(n) => Sc::from(*n),
+            PerBatch::Dim(ld) => ld.sc(k),
+        }
+    }
+}
+
+/// A GEMM whose rows are its operands' lead dims flattened across the
+/// batches: every batch holds `cap_per_batch` rows at capacity, `per_batch`
+/// of them live at a launch, `batch` batches (static, or a scaled runtime
+/// variable with buffers at its capacity). The launch's rows are the live
+/// rows of every batch from the first (`batch · per_batch` of them); a
+/// batch's padding lies between its live rows and the next batch's, read
+/// zero and never stored. Tiles pack rows across batches, so the launch
+/// walks grid x and y alone. A static `per_batch` is a batch's whole
+/// capacity: the rows lie unbroken, and the operands are plain views.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FlatRows {
+    pub batch: PerBatch,
+    pub per_batch: PerBatch,
+    pub cap_per_batch: usize,
+}
+
+/// The tune store keys by this text.
+impl fmt::Debug for FlatRows {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FlatRows")
+            .field("batch", &self.batch)
+            .field("per_batch", &self.per_batch)
+            .field("cap_per_batch", &self.cap_per_batch)
+            .finish()
+    }
+}
+
+impl FlatRows {
+    /// The launch's live rows, every batch's.
+    pub fn live<'k>(&self, k: &mut Kernel<'k>) -> Sc<'k> {
+        self.batch.sc(k) * self.per_batch.sc(k)
+    }
+
+    /// Whether a batch's live rows fill its capacity, so the rows of every
+    /// batch lie one row stride apart and a plain view takes them.
+    pub fn unbroken(&self) -> bool {
+        matches!(self.per_batch, PerBatch::Static(_))
+    }
 }
 
 /// A row/column bound only where the tile grid overhangs `len`.

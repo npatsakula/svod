@@ -535,6 +535,7 @@ fn gemm_tail_probe() {
                 k,
                 batch: Batch::Static(1),
                 live_m: None,
+                flat: None,
                 epilogue: Epilogue::DEFAULT,
                 windows: Default::default(),
             },

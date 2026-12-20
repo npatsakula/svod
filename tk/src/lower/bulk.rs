@@ -26,7 +26,7 @@ pub enum NotBulk {
     /// A row bound read from a parameter or the launch: the tensor map's
     /// extent cannot follow it. One fixed at recording leaves the copy
     /// bulk, and the rows past it are the parameter's next rows, not the
-    /// last valid one a chunk re-reads: the kernel drops them, a zero
+    /// zeros a thread's chunk lands past it: the kernel drops them, a zero
     /// weight being no drop where a row may be non-finite.
     #[snafu(display("its row bound is read at run time"))]
     VariableBound,

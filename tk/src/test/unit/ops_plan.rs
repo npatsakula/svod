@@ -1947,19 +1947,21 @@ fn sequence_length_variables_plan_kernels() {
     let bf16_2 = [BF16, BF16];
     let bf16_3 = [BF16, BF16, BF16];
 
-    // [B, L, D] with both B and L symbolic, and with static B > 1 + symbolic L.
+    // [B, L, D] with both B and L symbolic, and with static B > 1 + symbolic L:
+    // the batches flatten into the rows, one GEMM of B·L rows under either.
     for x in [ext_vars(&[4, 64, 768], &[true, true, false]), ext_vars(&[4, 64, 768], &[false, true, false])] {
         assert!(matches!(shape::linear(Some(&p), &bf16_2, Some(&x), 2304, &Epilogue::DEFAULT), Plan::Kernel(_)));
         assert!(matches!(shape::norm(Some(&p), &bf16_2, Some(&x)), Plan::Kernel(_)));
         assert!(matches!(shape::heads(Some(&p), &[BF16], Some(&x), 64), Plan::Kernel(_)));
     }
-    // Static B=4 + symbolic L must plan 4 batches of 64 rows (not 1 batch of 256).
+    // Static B=4 + symbolic L plans the same 256-row GEMM as B and L both
+    // symbolic: one batch of the flattened rows, as static B=4, L=64 does.
     let static_b_sym_l = ext_vars(&[4, 64, 768], &[false, true, false]);
     let same_grid = ext_vars(&[4, 64, 768], &[true, true, false]);
-    assert_eq!(
-        shape::linear(Some(&p), &bf16_2, Some(&static_b_sym_l), 768, &Epilogue::DEFAULT),
-        shape::linear(Some(&p), &bf16_2, Some(&same_grid), 768, &Epilogue::DEFAULT),
-    );
+    let flat = shape::linear(Some(&p), &bf16_2, Some(&static_b_sym_l), 768, &Epilogue::DEFAULT);
+    assert_eq!(flat, shape::linear(Some(&p), &bf16_2, Some(&same_grid), 768, &Epilogue::DEFAULT));
+    assert_eq!(flat, Plan::Kernel(p.gemm_ranked(1, 256, 768, 768, &Epilogue::DEFAULT)));
+    assert_eq!(flat, shape::linear(Some(&p), &bf16_2, Some(&ext(&[4, 64, 768])), 768, &Epilogue::DEFAULT));
 
     // Attention admits symbolic B, T, Tk, rejects symbolic H or D.
     let q = ext_vars(&[4, 64, 12, 64], &[true, true, false, false]);
@@ -2371,9 +2373,9 @@ fn a_config_is_admitted_for_its_own_spec_alone() {
     assert!(ranked.iter().any(overflows), "every lead holds a gated weight: {ranked:?}");
 }
 
-/// `short_live_spec` returns `None` without `live_m` or when `m <= 64`, and
-/// scales `short_m = (m / 4).clamp(64, 128).min(m)` for larger capacities under
-/// both static and variable batches.
+/// `short_live_spec` returns `None` without `live_m` (or a flattened
+/// partition) or when `m <= 64`, and scales `short_m = (m / 4).clamp(64,
+/// 128).min(m)` for larger capacities under both static and variable batches.
 #[test_case(128, 64; "m 128 -> 64")]
 #[test_case(256, 64; "m 256 -> 64")]
 #[test_case(512, 128; "m 512 -> 128")]
@@ -2396,6 +2398,7 @@ fn short_live_spec_calibrates_m_and_batch(m: usize, want_m: usize) {
     let var_spec = GemmSpec {
         batch: Batch::Var(var_b),
         live_m: Some(live.into()),
+        flat: None,
         epilogue: Epilogue { rope: Some(rope), ..Epilogue::DEFAULT },
         ..gemm_spec(m, 1024, 1024)
     };
@@ -2435,6 +2438,7 @@ fn live_ranked_intersects_full_and_short_admission() {
     let rope = Rope { heads: 8, head_dim: 64, seq: 512, per_batch: false, norm: None };
     let spec = GemmSpec {
         live_m: Some(live.into()),
+        flat: None,
         epilogue: Epilogue { rope: Some(rope), ..Epilogue::DEFAULT },
         ..gemm_spec(512, 1024, 1024)
     };
@@ -2560,6 +2564,227 @@ fn row_partition_supports_4d_scaled_seq_and_rejects_invalid_layouts() {
 
     let ext_two_non_lead = shape::Extent { dims: vec![2, 200, 64, 16], vars: vec![false, true, true, false] };
     assert_eq!(shape::row_partition(&ext_two_non_lead), Err(Fallback::Symbolic));
+}
+
+/// The flattened partition of `linear`: no bound lead dim is one batch of
+/// every row; a bound dim 0 the batches, a bound sequence axis (dim 0 of a
+/// rank-2 operand, or one axis after it) the rows within them, both at
+/// capacity in `rows_total` and a batch's rows in `cap_per_batch`. More is
+/// refused as the per-batch partition refuses it.
+#[test]
+fn flat_partition_flattens_the_batches_into_the_rows() {
+    use crate::ops::shape::FlatAxis;
+
+    let axis = |batch_var: bool, batch_capacity: usize, seq_axis: Option<usize>, inner: usize, cap_per_batch: usize| {
+        FlatAxis { batch_var, batch_capacity, seq_axis, inner, cap_per_batch }
+    };
+    // Static: no partition, the lead dims the rows.
+    assert_eq!(shape::flat_partition(&ext(&[4, 64, 768])), Ok((256, 768, None)));
+    assert_eq!(shape::flat_partition(&ext(&[768])), Ok((1, 768, None)));
+    assert_eq!(shape::flat_partition(&ext(&[2, 4, 8, 16])), Ok((64, 16, None)));
+    // Rank-2 `[l, K]`: dim 0 the sequence axis under a single static batch.
+    assert_eq!(
+        shape::flat_partition(&ext_vars(&[64, 768], &[true, false])),
+        Ok((64, 768, Some(axis(false, 1, Some(0), 1, 64))))
+    );
+    // `[b, L, K]`: the batches of a static L rows each.
+    assert_eq!(
+        shape::flat_partition(&ext_vars(&[4, 64, 768], &[true, false, false])),
+        Ok((256, 768, Some(axis(true, 4, None, 1, 64))))
+    );
+    assert_eq!(
+        shape::flat_partition(&ext_vars(&[4, 4, 16, 768], &[true, false, false, false])),
+        Ok((256, 768, Some(axis(true, 4, None, 1, 64))))
+    );
+    // `[b, l, K]` and `[B, l, K]`: a sequence axis's rows under bound or static batches.
+    assert_eq!(
+        shape::flat_partition(&ext_vars(&[4, 64, 768], &[true, true, false])),
+        Ok((256, 768, Some(axis(true, 4, Some(1), 1, 64))))
+    );
+    assert_eq!(
+        shape::flat_partition(&ext_vars(&[4, 64, 768], &[false, true, false])),
+        Ok((256, 768, Some(axis(false, 4, Some(1), 1, 64))))
+    );
+    // 4-D `[b, t, F, C]`: a sequence row spans F rows.
+    let (rows, c, flat) = shape::flat_partition(&ext_vars(&[4, 800, 31, 16], &[true, true, false, false])).unwrap();
+    assert_eq!((rows, c), (4 * 800 * 31, 16));
+    assert_eq!(flat, Some(axis(true, 4, Some(1), 31, 800 * 31)));
+    let (rows, _, flat) = shape::flat_partition(&ext_vars(&[2, 800, 31, 16], &[false, true, false, false])).unwrap();
+    assert_eq!(rows, 2 * 800 * 31);
+    assert_eq!(flat, Some(axis(false, 2, Some(1), 31, 800 * 31)));
+    // A sequence axis past a static second dim folds that dim into the batches.
+    let (rows, _, flat) = shape::flat_partition(&ext_vars(&[2, 4, 200, 16], &[false, false, true, false])).unwrap();
+    assert_eq!(rows, 2 * 4 * 200);
+    assert_eq!(flat, Some(axis(false, 8, Some(2), 1, 200)));
+
+    // Refused as the per-batch partition is: a symbolic last axis, a bound
+    // batch with a gap before its sequence axis, two bound sequence axes,
+    // no dims, and a capacity past usize.
+    assert_eq!(shape::flat_partition(&ext_vars(&[4, 64, 768], &[true, false, true])), Err(Fallback::Symbolic));
+    assert_eq!(
+        shape::flat_partition(&ext_vars(&[4, 2, 200, 16], &[true, false, true, false])),
+        Err(Fallback::Symbolic)
+    );
+    assert_eq!(
+        shape::flat_partition(&ext_vars(&[2, 200, 64, 16], &[false, true, true, false])),
+        Err(Fallback::Symbolic)
+    );
+    assert_eq!(shape::flat_partition(&ext(&[])), Err(Fallback::Shape));
+    let huge = shape::Extent { dims: vec![usize::MAX, usize::MAX, 16], vars: vec![false, false, false] };
+    assert_eq!(shape::flat_partition(&huge), Err(Fallback::Shape));
+    let huge = shape::Extent { dims: vec![1, usize::MAX, usize::MAX, 16], vars: vec![true, false, false, false] };
+    assert_eq!(shape::flat_partition(&huge), Err(Fallback::Shape));
+
+    // A row count of zero keeps the graph, as a batch count of zero did.
+    assert_eq!(
+        shape::linear(
+            Some(&planner(sm86())),
+            &[BF16, BF16],
+            Some(&ext_vars(&[4, 0, 768], &[true, false, false])),
+            64,
+            &Epilogue::DEFAULT
+        ),
+        Plan::Graph(Fallback::Shape)
+    );
+}
+
+/// A flattened GEMM's paired short spec is a quarter of its rows (every
+/// batch's), never clamped to 128, a single static batch with neither live
+/// dimension; its tune key names the partition, apart from a static shape's.
+#[test]
+fn a_flattened_gemm_pairs_a_quarter_of_its_rows_and_keys_its_partition() {
+    use crate::ir::Var;
+    use crate::kernels::gemm::Rope;
+    use crate::kernels::{Batch, FlatRows, PerBatch};
+    use crate::ops::linear::short_live_spec;
+
+    let l = Var { name: "l".into(), min: 1, max: 96 };
+    let flat = FlatRows { batch: PerBatch::Static(4), per_batch: PerBatch::Dim(l.into()), cap_per_batch: 96 };
+    let rope = Rope { heads: 8, head_dim: 64, seq: 96, per_batch: true, norm: None };
+    let spec = GemmSpec {
+        batch: Batch::Static(1),
+        live_m: None,
+        flat: Some(flat.clone()),
+        epilogue: Epilogue { rope: Some(rope), ..Epilogue::DEFAULT },
+        ..gemm_spec(4 * 96, 1024, 1024)
+    };
+    let short = short_live_spec(&spec).expect("a flattened spec pairs");
+    assert_eq!((short.m, short.batch.clone()), (96, Batch::Static(1)));
+    assert!(short.live_m.is_none() && short.flat.is_none());
+    assert_eq!(short.epilogue.rope.unwrap().seq, 96);
+
+    // A scaled bound batch is one static batch in the spec, so the short
+    // spec's batch is a single one too; a quarter below 64 floors at 64, and
+    // a capacity of 64 or less pairs nothing.
+    let b = Var { name: "b".into(), min: 1, max: 4 };
+    let scaled = FlatRows {
+        batch: PerBatch::Dim(crate::kernels::LiveDim::scaled(b, std::num::NonZeroUsize::new(2).unwrap())),
+        ..flat.clone()
+    };
+    let var = GemmSpec { flat: Some(scaled), m: 8 * 96, ..spec.clone() };
+    assert_eq!(short_live_spec(&var).unwrap().batch, Batch::Static(1));
+    let small = GemmSpec {
+        flat: Some(FlatRows { batch: PerBatch::Static(2), per_batch: PerBatch::Static(100), cap_per_batch: 100 }),
+        m: 200,
+        ..spec.clone()
+    };
+    assert_eq!(short_live_spec(&small).unwrap().m, 64);
+    let tiny = GemmSpec {
+        flat: Some(FlatRows { batch: PerBatch::Static(4), per_batch: PerBatch::Static(16), cap_per_batch: 16 }),
+        m: 64,
+        ..spec.clone()
+    };
+    assert!(short_live_spec(&tiny).is_none());
+    assert!(short_live_spec(&GemmSpec { flat: None, ..spec }).is_none());
+
+    let text = format!("{flat:?}");
+    assert!(text.contains("batch: 4") && text.contains("l") && text.contains("96"), "{text}");
+    let keyed =
+        format!("{:?}", ("flat_v1", &Batch::Static(1), Epilogue { rope: Some(rope), ..Epilogue::DEFAULT }, &spec.flat));
+    assert_ne!(keyed, format!("{:?}", (&Batch::Static(1), Epilogue { rope: Some(rope), ..Epilogue::DEFAULT })));
+}
+
+/// Admission refuses a flattened spec that does not hold together, before
+/// the planner's claim: rows other than every batch's at capacity (or past
+/// `usize`), a static per-batch count off the capacity or a bound one over
+/// it, `live_m` or a batch beside it, and a bulk fill, a bulk store or a
+/// tail split; the consistent spec with the same config is admitted.
+#[test]
+fn a_flattened_gemm_is_admitted_only_whole() {
+    use crate::ir::Var;
+    use crate::kernels::gemm::{Store, TailSplit};
+    use crate::kernels::{Batch, FlatRows, LiveDim, PerBatch};
+    use crate::ops::config::{Rejected, ShapeRejected};
+
+    let l = Var { name: "l".into(), min: 1, max: 96 };
+    let flat = FlatRows { batch: PerBatch::Static(4), per_batch: PerBatch::Dim(l.clone().into()), cap_per_batch: 96 };
+    let spec = GemmSpec { flat: Some(flat.clone()), ..gemm_spec(4 * 96, 1024, 1024) };
+    let p = planner(sm86());
+    let ranked = p.gemm_ranked(1, 4 * 96, 1024, 1024, &Epilogue::DEFAULT);
+    let cfg = ranked[0];
+    assert!(spec.clone().admitted(&p, cfg).is_ok(), "the consistent spec");
+    let with = |flat: FlatRows, m: usize| GemmSpec { flat: Some(flat), m, ..spec.clone() };
+    let over = FlatRows { per_batch: PerBatch::Dim(Var { name: "l".into(), min: 1, max: 128 }.into()), ..flat.clone() };
+    let refused = [
+        ("rows off the capacity", with(flat.clone(), 4 * 96 + 1)),
+        ("a static count off the capacity", with(FlatRows { per_batch: PerBatch::Static(64), ..flat.clone() }, 4 * 96)),
+        ("a bound count over the capacity", with(over, 4 * 96)),
+        (
+            "a capacity past usize",
+            with(FlatRows { batch: PerBatch::Static(2), cap_per_batch: usize::MAX, ..flat.clone() }, usize::MAX),
+        ),
+    ];
+    for (what, spec) in refused {
+        let got = spec.admitted(&p, cfg).map(|_| ()).unwrap_err();
+        assert_eq!(got, Rejected::Shape(ShapeRejected::Flat), "{what}");
+    }
+    let beside = [
+        ("live_m", GemmSpec { live_m: Some(LiveDim::unit(l)), ..spec.clone() }),
+        ("a batch", GemmSpec { batch: Batch::Static(2), ..spec.clone() }),
+    ];
+    for (what, spec) in beside {
+        let got = spec.admitted(&p, cfg).map(|_| ()).unwrap_err();
+        assert_eq!(got, Rejected::Shape(ShapeRejected::Flat), "{what}");
+    }
+    let cfgs = [
+        ("a bulk fill", (crate::ir::Schedule::bulk(cfg.stages(), cfg.unroll()), cfg.store, cfg.tail)),
+        ("a bulk store", (cfg.schedule, Store::Bulk, cfg.tail)),
+        ("a tail split", (cfg.schedule, cfg.store, TailSplit::new(2))),
+    ];
+    for (what, parts) in cfgs {
+        let (schedule, store, tail) = parts;
+        let cfg = GemmCfg { schedule, store, tail, ..cfg };
+        let got = spec.clone().admitted(&p, cfg).map(|_| ()).unwrap_err();
+        assert_eq!(got, Rejected::Shape(ShapeRejected::Flat), "{what}");
+    }
+    // A plain view's static per-batch count stays admitted.
+    assert!(with(FlatRows { per_batch: PerBatch::Static(96), ..flat }, 4 * 96).admitted(&p, cfg).is_ok());
+}
+
+/// The op layer parses the leading axis as it parses a sequence axis
+/// ([`shape::live_dim`], the extent's own rule): a scaled bound batch
+/// (`2·b`) is the batches' count at twice the variable's capacity.
+#[test]
+fn a_scaled_bound_batch_is_the_batches_of_a_flattened_linear() {
+    use std::num::NonZeroUsize;
+
+    use crate::ir::Var;
+    use crate::kernels::{LiveDim, PerBatch};
+    use crate::ops::linear::flat_rows;
+    use crate::ops::shape::{FlatAxis, extent};
+
+    let b = Variable::new("b", 1, 4);
+    let dim = 2usize * &b.as_sint();
+    let ext = extent(&[dim.clone(), SInt::Const(64), SInt::Const(768)]).expect("a scaled bound batch");
+    assert_eq!(ext.dims[0], 8);
+    let axis = FlatAxis { batch_var: true, batch_capacity: 8, seq_axis: None, inner: 1, cap_per_batch: 64 };
+    let flat = flat_rows(&[dim.clone(), SInt::Const(64), SInt::Const(768)], axis);
+    assert_eq!(
+        flat.batch,
+        PerBatch::Dim(LiveDim::scaled(Var { name: "b".into(), min: 1, max: 4 }, NonZeroUsize::new(2).unwrap()))
+    );
+    assert_eq!((flat.batch.capacity(), flat.cap_per_batch), (8, 64));
+    assert!(flat.unbroken(), "static rows a batch: a plain view's");
 }
 
 #[test]

@@ -219,11 +219,11 @@ pub enum Place {
     },
     /// `param[offset + r·stride.0 + c·stride.1]`, in elements; `bounds` are
     /// the valid row/col counts of the window (`None` = fully in bounds).
-    /// Stores past them are dropped and register loads past them read zero,
-    /// but a fill into shared memory re-reads the last valid row past the
-    /// row bound (what it stages there is only ever consumed into rows the
-    /// store drops) and zeroes its 16-byte chunks that start past the column
-    /// bound, so the rows' stride must cover the chunk the bound falls in.
+    /// Stores past them are dropped and register loads past them read zero.
+    /// A fill into shared memory lands as zeros a row past the row bound and
+    /// a 16-byte chunk starting past the column bound: the row is addressed
+    /// at the last valid one, so the read stays inside the parameter, which
+    /// is why the rows' stride must cover the chunk the bound falls in.
     ///
     /// With `rows`, row `r` starts at `offset + rows.offset[Row := r]`
     /// instead (`stride.0` is unused) and a row outside `rows.valid` reads

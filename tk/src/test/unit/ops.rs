@@ -1,7 +1,7 @@
 //! Every op against its own graph fallback on the device, on awkward
 //! shapes; gated as every device test is ([`super::device_target`]).
 
-use svod_dtype::{DType, default_device::default_device};
+use svod_dtype::{DType, ScalarDType, default_device::default_device};
 use svod_ir::{Op, SInt, ops};
 use svod_tensor::{BoundVariable, Tensor, Variable};
 use test_case::test_case;
@@ -342,7 +342,7 @@ fn turned_linear_matches_the_graph(
 }
 
 /// The turn under a batch bound below its capacity: every batch's rows at
-/// the table's positions.
+/// the table's positions, the same flattened plan rebound to one batch.
 #[test]
 fn turned_linear_under_a_batch_variable() {
     untuned(|| {
@@ -361,7 +361,182 @@ fn turned_linear_under_a_batch_variable() {
         assert_eq!(kernel_args(&y, "gemm"), 5, "the kernel turns");
         let want = linear_reference(&first(&x, live), &w, opts);
         assert_batched("batched turned linear", &y, &var, None, &want, 2e-2);
+        let want = values(&linear_reference(&first(&x, 1), &w, opts));
+        assert_values_close("rebound turned linear", &rebound(&y, 1, t * n), &want, 2e-2);
     });
+}
+
+/// A `[b, l, K]` linear under batch and sequence variables bound below
+/// capacity, with a bias, a gated weight, a scale and a residual: the rows
+/// of every batch flattened into one GEMM match the concrete graph on the
+/// live `[b, l]` slice, across rebinds down to one row of one batch.
+#[test]
+fn linear_under_batch_and_sequence_variables() {
+    untuned(|| {
+        let (b_cap, l_cap, n, k) = (4usize, 64usize, 64usize, 128usize);
+        let b_var = Variable::new("b", 1, b_cap as i64).bind(3).unwrap();
+        let l_var = Variable::new("l", 1, l_cap as i64).bind(20).unwrap();
+        let x = rand(&[b_cap, l_cap, k], 80, 1.0, DType::BFloat16);
+        let r = rand(&[b_cap, l_cap, n], 81, 1.0, DType::BFloat16);
+        let w = rand(&[2 * n, k], 82, 0.5, DType::BFloat16);
+        let bias = rand(&[2 * n], 83, 1.0, DType::BFloat16);
+        let symbolic = |t: &Tensor| {
+            t.try_shrink([Some((SInt::Const(0), b_var.as_sint())), Some((SInt::Const(0), l_var.as_sint())), None])
+                .unwrap()
+        };
+        let (xb, rb) = (symbolic(&x), symbolic(&r));
+        let opts = Linear {
+            bias: Some(&bias),
+            act: Act::Silu,
+            gated: true,
+            residual: Some(&rb),
+            scale: Some(0.5),
+            rope: None,
+            into: None,
+        };
+        let y = tk::linear(&xb, &w, opts).unwrap();
+        assert_kernel(&y, "gemm");
+        let live = |t: &Tensor, b: usize, l: usize| {
+            let mut ranges: Vec<Option<(isize, isize)>> = vec![None; 3];
+            ranges[0] = Some((0, b as isize));
+            ranges[1] = Some((0, l as isize));
+            t.try_shrink(ranges).unwrap().contiguous()
+        };
+        for (b, l) in [(3usize, 20usize), (1, 9), (2, 37), (1, 1)] {
+            let got = rebound_flat(&y, &[&b_var, &l_var], (b, l));
+            let want = linear_reference(&live(&x, b, l), &w, Linear { residual: Some(&live(&r, b, l)), ..opts });
+            assert_values_close(&format!("flattened linear b={b} l={l}"), &got, &values(&want), 2e-2);
+        }
+    });
+}
+
+/// A fused projection under batch and sequence variables, its tables by
+/// token for every batch (`[b, l, 1, d/2]`, per-batch in the kernel): each
+/// batch's rows read their own table rows, across rebinds.
+#[test]
+fn turned_linear_under_batch_and_sequence_variables() {
+    untuned(|| {
+        let (b_cap, l_cap, [h, h_kv, d], k) = (4usize, 64usize, [4, 2, 64], 128usize);
+        let n = (h + 2 * h_kv) * d;
+        let b_var = Variable::new("b", 1, b_cap as i64).bind(3).unwrap();
+        let l_var = Variable::new("l", 1, l_cap as i64).bind(20).unwrap();
+        // Batch `b`'s token `t` sits at table position `b·L + t`.
+        let shaped = |t: Tensor| t.try_reshape([b_cap, l_cap, 1, d / 2]).unwrap();
+        let (cos, sin) = rope_tables(1, b_cap * l_cap, d, DType::BFloat16);
+        let (cos, sin) = (shaped(cos), shaped(sin));
+        let x = rand(&[b_cap, l_cap, k], 84, 1.0, DType::BFloat16);
+        let w = rand(&[n, k], 85, 0.3, DType::BFloat16);
+        let symbolic = |t: &Tensor| {
+            let mut ranges: Vec<Option<(SInt, SInt)>> = vec![None; t.shape().unwrap().len()];
+            ranges[0] = Some((SInt::Const(0), b_var.as_sint()));
+            ranges[1] = Some((SInt::Const(0), l_var.as_sint()));
+            t.try_shrink(ranges).unwrap()
+        };
+        let (xb, cos, sin) = (symbolic(&x), symbolic(&cos), symbolic(&sin));
+        let rope = Rotary { cos: &cos, sin: &sin, heads: h + h_kv, head_dim: d, norm: None };
+        let y = tk::linear(&xb, &w, Linear { rope: Some(rope), ..Default::default() }).unwrap();
+        assert_eq!(kernel_args(&y, "gemm"), 5, "the kernel turns");
+        let live = |t: &Tensor, b: usize, l: usize| {
+            let mut ranges: Vec<Option<(isize, isize)>> = vec![None; t.shape().unwrap().len()];
+            ranges[0] = Some((0, b as isize));
+            ranges[1] = Some((0, l as isize));
+            t.try_shrink(ranges).unwrap().contiguous()
+        };
+        for (b, l) in [(3usize, 20usize), (1, 9), (4, 64), (1, 1)] {
+            let got = rebound_flat(&y, &[&b_var, &l_var], (b, l));
+            let (cos, sin) = (live(&cos, b, l), live(&sin, b, l));
+            let rope = Rotary { cos: &cos, sin: &sin, heads: h + h_kv, head_dim: d, norm: None };
+            let want = linear_reference(&live(&x, b, l), &w, Linear { rope: Some(rope), ..Default::default() });
+            assert_values_close(&format!("flattened turned linear b={b} l={l}"), &got, &values(&want), 2e-2);
+        }
+    });
+}
+
+/// A flattened linear stores its live rows alone: into a poisoned wider
+/// buffer, every batch's rows past the live length and the batches past the
+/// live count keep their poison, in the stored channels as beside them.
+#[test]
+fn flattened_linear_leaves_its_padding_unwritten() {
+    untuned(|| {
+        let (b_cap, l_cap, n, k) = (4usize, 64usize, 64usize, 128usize);
+        let b_var = Variable::new("b", 1, b_cap as i64).bind(3).unwrap();
+        let l_var = Variable::new("l", 1, l_cap as i64).bind(20).unwrap();
+        let into = rand(&[b_cap, l_cap, 2 * n], 90, 1.0, DType::BFloat16);
+        let poison = values(&into);
+        let x = poisoned_rows([b_cap, l_cap, k], [3, 20], 91);
+        let w = rand(&[n, k], 92, 0.5, DType::BFloat16);
+        let symbolic = |t: &Tensor| {
+            let mut ranges: Vec<Option<(SInt, SInt)>> = vec![None; 3];
+            ranges[0] = Some((SInt::Const(0), b_var.as_sint()));
+            ranges[1] = Some((SInt::Const(0), l_var.as_sint()));
+            t.try_shrink(ranges).unwrap()
+        };
+        let y =
+            tk::linear(&symbolic(&x), &w, Linear { into: Some((&symbolic(&into), n)), ..Default::default() }).unwrap();
+        assert_kernel(&y, "gemm");
+        y.realize().unwrap();
+        // The `into` storage after the store, read whole: the op's returned
+        // tensor is materialized apart, at the live shape.
+        let mut bytes = vec![0u8; b_cap * l_cap * 2 * n * 2];
+        into.buffer().unwrap().copyout(&mut bytes).unwrap();
+        let got = super::decode(ScalarDType::BFloat16, &bytes);
+        let x_live = x.try_shrink([Some((0, 3)), Some((0, 20)), None]).unwrap().contiguous();
+        let want = values(&linear_reference(&x_live, &w, Linear::default()));
+        let width = 2 * n;
+        for bb in 0..b_cap {
+            for t in 0..l_cap {
+                let at = (bb * l_cap + t) * width;
+                if bb < 3 && t < 20 {
+                    let row = &got[at + n..at + width];
+                    let want = &want[(bb * 20 + t) * n..][..n];
+                    assert_values_close(&format!("into [{bb}, {t}]"), row, want, 2e-2);
+                    let kept = got[at..at + n].iter().zip(&poison[at..at + n]).all(|(g, p)| g == p);
+                    assert!(kept, "the channels beside the store [{bb}, {t}] were written");
+                } else {
+                    let kept = got[at..at + width].iter().zip(&poison[at..at + width]).all(|(g, p)| g == p);
+                    assert!(
+                        kept,
+                        "a padding row [{bb}, {t}] was written: got {:?}, poison {:?}",
+                        &got[at..at + 8],
+                        &poison[at..at + 8]
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// A realized bf16 `[b, l, w]` tensor of `seed`'s draws in the live
+/// `[b_live, l_live]` rows, NaN in every other row.
+fn poisoned_rows([b_cap, l_cap, w]: [usize; 3], [b_live, l_live]: [usize; 2], seed: u64) -> Tensor {
+    let mut s = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let data: Vec<f32> = (0..b_cap * l_cap * w)
+        .map(|i| {
+            let (b, t) = (i / (l_cap * w), i / w % l_cap);
+            if b < b_live && t < l_live { super::lcg(&mut s) as f32 } else { f32::NAN }
+        })
+        .collect();
+    let t = Tensor::from_slice(&data).cast(DType::BFloat16).try_reshape([b_cap, l_cap, w]).unwrap();
+    t.contiguous().realize().unwrap();
+    t
+}
+
+/// `t` `[b, l, ...]` under two variables bound to `(b, l)`: its live rows,
+/// read at the capacity's strides.
+fn rebound_flat(t: &Tensor, vars: &[&BoundVariable; 2], (b, l): (usize, usize)) -> Vec<f64> {
+    let out = t.cast(DType::Float32);
+    let shape = svod_tensor::jit::OutputShape::capture(&out, vars).unwrap();
+    let mut plan = out.prepare().unwrap();
+    plan.execute_with_vars(&[(vars[0].variable().name(), b as i64), (vars[1].variable().name(), l as i64)]).unwrap();
+    let row: usize = t.shape().unwrap()[2..].iter().map(|d| d.vmax().unwrap()).product();
+    let layout = shape.layout(&[b as i64, l as i64]).unwrap();
+    let got: Vec<f64> = svod_tensor::jit::to_vec_layout::<f32>(plan.output_buffer_at(0).unwrap(), &layout)
+        .unwrap()
+        .into_iter()
+        .map(f64::from)
+        .collect();
+    assert_eq!(got.len(), b * l * row);
+    got
 }
 
 // ---- attention ----------------------------------------------------------------

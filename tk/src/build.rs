@@ -636,7 +636,7 @@ impl<'k> Kernel<'k> {
     /// A `shape` window at `offset` elements into `param`, rows `stride.0`
     /// apart and columns `stride.1` apart; `bounds` are its valid row/column
     /// counts: writes past them are dropped, register loads read zero, and a
-    /// fill into shared memory clamps (see [`Place::Global`]).
+    /// fill into shared memory lands as zeros (see [`Place::Global`]).
     pub fn view<T: Elem, A: Access>(
         &mut self,
         param: ParamRef<'k, T, A>,

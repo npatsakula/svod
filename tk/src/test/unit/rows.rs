@@ -305,6 +305,7 @@ fn live_sequence_rows_match_reference_in_gemm_and_norm() {
                 k,
                 batch: batch.clone(),
                 live_m: Some(l_var.clone().into()),
+                flat: None,
                 epilogue,
                 windows: Default::default(),
             },
@@ -337,6 +338,7 @@ fn live_sequence_rows_match_reference_in_gemm_and_norm() {
                 k,
                 batch: Batch::Static(1),
                 live_m: None,
+                flat: None,
                 epilogue: ref_epilogue,
                 windows: Default::default(),
             },
@@ -432,6 +434,7 @@ fn per_batch_rope_live_rows_match_reference_in_gemm() {
                     k,
                     batch: batch.clone(),
                     live_m: Some(l_var.clone().into()),
+                    flat: None,
                     epilogue,
                     windows: Default::default(),
                 },
@@ -471,6 +474,7 @@ fn per_batch_rope_live_rows_match_reference_in_gemm() {
                     k,
                     batch: Batch::Static(1),
                     live_m: None,
+                    flat: None,
                     epilogue: ref_epilogue,
                     windows: Default::default(),
                 },
@@ -493,5 +497,257 @@ fn per_batch_rope_live_rows_match_reference_in_gemm() {
             }
             assert!(got[live_b * m_cap * n..].iter().all(|&x| x == 0.0));
         }
+    }
+}
+
+/// A GEMM whose rows are flattened across the batches ([`FlatRows`]): under a
+/// bound batch of static rows, a bound sequence length (scaled by the static
+/// rows a sequence row spans) under static or bound batches, and a rank-2
+/// operand's bound rows, with a bias, an activation and a residual, and with
+/// a per-batch or a shared turn, every batch's live rows match the static
+/// reference, no padding row and no batch past the live count is written, and
+/// the programs lower on every target.
+#[test]
+fn flattened_rows_match_reference_in_gemm() {
+    use crate::kernels::gemm::Rope;
+    use crate::kernels::{Act, FlatRows, LiveDim, PerBatch};
+
+    let (b_cap, b_live, l_cap, l_live, inner, n, k, head_dim) =
+        (3usize, 2usize, 64usize, 20usize, 2usize, 128usize, 64usize, 64usize);
+    let half = head_dim / 2;
+    let cap = l_cap * inner;
+    let b_var = Var { name: "b".into(), min: 1, max: b_cap as i64 };
+    let l_var = Var { name: "l".into(), min: 1, max: l_cap as i64 };
+    let scaled = LiveDim::scaled(l_var.clone(), std::num::NonZeroUsize::new(inner).unwrap());
+    let cfg = gemm_cfg([32, 64, 32], 2, [2, 1], false);
+    assert!(cfg.turns(head_dim));
+    let twice = LiveDim::scaled(b_var.clone(), std::num::NonZeroUsize::new(2).unwrap());
+    // Every case: its partition, the variables it binds, the batches live.
+    let cases = [
+        (
+            "a bound batch of static rows",
+            FlatRows {
+                batch: PerBatch::Dim(b_var.clone().into()),
+                per_batch: PerBatch::Static(cap),
+                cap_per_batch: cap,
+            },
+            vec![("b", b_live as i64)],
+            b_live,
+        ),
+        (
+            "a static batch under a bound length",
+            FlatRows { batch: PerBatch::Static(b_cap), per_batch: PerBatch::Dim(scaled.clone()), cap_per_batch: cap },
+            vec![("l", l_live as i64)],
+            b_cap,
+        ),
+        (
+            "a bound batch under a bound length",
+            FlatRows {
+                batch: PerBatch::Dim(b_var.clone().into()),
+                per_batch: PerBatch::Dim(scaled),
+                cap_per_batch: cap,
+            },
+            vec![("b", b_live as i64), ("l", l_live as i64)],
+            b_live,
+        ),
+        (
+            "a bound batch and length, a row a token",
+            FlatRows {
+                batch: PerBatch::Dim(b_var.clone().into()),
+                per_batch: PerBatch::Dim(LiveDim::unit(l_var.clone())),
+                cap_per_batch: l_cap,
+            },
+            vec![("b", b_live as i64), ("l", l_live as i64)],
+            b_live,
+        ),
+        (
+            "a rank-2 operand's bound rows",
+            FlatRows {
+                batch: PerBatch::Static(1),
+                per_batch: PerBatch::Dim(LiveDim::unit(l_var.clone())),
+                cap_per_batch: l_cap,
+            },
+            vec![("l", l_live as i64)],
+            1,
+        ),
+        (
+            "a scaled bound batch, two a variable",
+            FlatRows {
+                batch: PerBatch::Dim(twice),
+                per_batch: PerBatch::Dim(LiveDim::unit(l_var.clone())),
+                cap_per_batch: l_cap,
+            },
+            vec![("b", 1), ("l", l_live as i64)],
+            2,
+        ),
+    ];
+    for (what, flat, vars, live_b) in cases {
+        // The live rows a batch holds: every one, or `l_live` of a sequence row's span.
+        let rows = match &flat.per_batch {
+            PerBatch::Static(_) => flat.cap_per_batch,
+            PerBatch::Dim(ld) => l_live * ld.scale.get(),
+        };
+        let (cap, m) = (flat.cap_per_batch, flat.batch.capacity() * flat.cap_per_batch);
+        let epilogues = [
+            ("bias, silu and residual", Epilogue { bias: true, act: Act::Silu, residual: true, ..Epilogue::DEFAULT }),
+            (
+                "a per-batch turn",
+                Epilogue {
+                    rope: Some(Rope { heads: 1, head_dim, seq: cap, per_batch: true, norm: None }),
+                    ..Epilogue::DEFAULT
+                },
+            ),
+            (
+                "a shared turn",
+                Epilogue {
+                    rope: Some(Rope { heads: 1, head_dim, seq: cap, per_batch: false, norm: None }),
+                    ..Epilogue::DEFAULT
+                },
+            ),
+        ];
+        for (how, epilogue) in epilogues {
+            let spec = assumed(
+                GemmSpec {
+                    m,
+                    n,
+                    k,
+                    batch: Batch::Static(1),
+                    live_m: None,
+                    flat: Some(flat.clone()),
+                    epilogue,
+                    windows: Default::default(),
+                },
+                cfg,
+            );
+            let prog = gemm::<BF16>(&spec);
+            for target in [
+                sm86(),
+                crate::sweep::hopper(),
+                crate::sweep::amd(svod_dtype::AmdArch::Gfx942, 304),
+                crate::sweep::amd(svod_dtype::AmdArch::Gfx1201, 64),
+            ] {
+                if cfg.fits(&target) {
+                    let _ = super::targets::render(prog.clone(), &cfg.lowering(&declared(target)));
+                }
+            }
+            let mut seed = 71u64;
+            let a = bf16s(m * k, &mut seed, |x| x);
+            let b = bf16s(n * k, &mut seed, |x| 0.5 * x);
+            let bias = bf16s(n, &mut seed, |x| x);
+            let residual = bf16s(m * n, &mut seed, |x| x);
+            let turned = epilogue.rope.is_some_and(|r| r.per_batch);
+            let table_rows = if turned { m } else { cap };
+            let cos = bf16s(table_rows * half, &mut seed, |x| x.cos());
+            let sin = bf16s(table_rows * half, &mut seed, |x| x.sin());
+            let mut ins = vec![a.clone(), b.clone()];
+            if epilogue.bias {
+                ins.push(bias.clone());
+            }
+            if epilogue.residual {
+                ins.push(residual.clone());
+            }
+            if epilogue.rope.is_some() {
+                ins.extend([cos.clone(), sin.clone()]);
+            }
+            ins.push(vec![0.0; m * n]);
+            let got = run(&prog, ins, &vars).unwrap().pop().unwrap();
+
+            // The batch's live rows alone, the turn's tables at a position a row.
+            let ref_epilogue = Epilogue {
+                rope: epilogue.rope.map(|r| Rope { seq: rows.min(r.seq), per_batch: false, ..r }),
+                ..epilogue
+            };
+            let ref_spec = assumed(
+                GemmSpec {
+                    m: rows,
+                    n,
+                    k,
+                    batch: Batch::Static(1),
+                    live_m: None,
+                    flat: None,
+                    epilogue: ref_epilogue,
+                    windows: Default::default(),
+                },
+                cfg,
+            );
+            let ref_prog = gemm::<BF16>(&ref_spec);
+            for bb in 0..live_b {
+                let rows_of = |v: &[f64], w: usize| v[bb * cap * w..bb * cap * w + rows * w].to_vec();
+                let mut ref_ins = vec![rows_of(&a, k), b.clone()];
+                if epilogue.bias {
+                    ref_ins.push(bias.clone());
+                }
+                if epilogue.residual {
+                    ref_ins.push(rows_of(&residual, n));
+                }
+                if epilogue.rope.is_some() {
+                    let table = |v: &[f64]| if turned { rows_of(v, half) } else { v[..rows * half].to_vec() };
+                    ref_ins.extend([table(&cos), table(&sin)]);
+                }
+                ref_ins.push(vec![0.0; rows * n]);
+                let want = run(&ref_prog, ref_ins, &[]).unwrap().pop().unwrap();
+                let got_rows = &got[bb * cap * n..bb * cap * n + rows * n];
+                assert_rel_close(&format!("{what}, {how}, batch {bb}"), got_rows, &want, 1e-2);
+                let padding = &got[bb * cap * n + rows * n..(bb + 1) * cap * n];
+                assert!(padding.iter().all(|&x| x == 0.0), "{what}, {how}: batch {bb}'s padding rows are stored");
+            }
+            let rest = &got[live_b * cap * n..];
+            assert!(rest.iter().all(|&x| x == 0.0), "{what}, {how}: the batches past the live count are stored");
+        }
+    }
+}
+
+/// A flattened launch of no live rows: a batch bound to zero, or a length
+/// bound to zero (which leaves the rows nothing to divide by), stores
+/// nothing, every row of the output left as it was, and lowers on every
+/// target.
+#[test]
+fn flattened_rows_of_no_live_rows_store_nothing() {
+    use crate::kernels::{FlatRows, PerBatch};
+
+    let (b_cap, l_cap, n, k) = (3usize, 64usize, 64usize, 64usize);
+    let b_var = Var { name: "b".into(), min: 0, max: b_cap as i64 };
+    let l_var = Var { name: "l".into(), min: 0, max: l_cap as i64 };
+    let cfg = gemm_cfg([32, 64, 32], 2, [2, 1], false);
+    let cases = [
+        (
+            FlatRows { batch: PerBatch::Dim(b_var.into()), per_batch: PerBatch::Static(l_cap), cap_per_batch: l_cap },
+            vec![("b", 0)],
+        ),
+        (
+            FlatRows { batch: PerBatch::Static(b_cap), per_batch: PerBatch::Dim(l_var.into()), cap_per_batch: l_cap },
+            vec![("l", 0)],
+        ),
+    ];
+    for (flat, vars) in cases {
+        let spec = assumed(
+            GemmSpec {
+                m: b_cap * l_cap,
+                n,
+                k,
+                batch: Batch::Static(1),
+                live_m: None,
+                flat: Some(flat),
+                epilogue: Epilogue::DEFAULT,
+                windows: Default::default(),
+            },
+            cfg,
+        );
+        let prog = gemm::<BF16>(&spec);
+        for target in [
+            sm86(),
+            crate::sweep::hopper(),
+            crate::sweep::amd(svod_dtype::AmdArch::Gfx942, 304),
+            crate::sweep::amd(svod_dtype::AmdArch::Gfx1201, 64),
+        ] {
+            if cfg.fits(&target) {
+                let _ = super::targets::render(prog.clone(), &cfg.lowering(&declared(target)));
+            }
+        }
+        let mut seed = 97u64;
+        let a = bf16s(b_cap * l_cap * k, &mut seed, |x| x);
+        let b = bf16s(n * k, &mut seed, |x| 0.5 * x);
+        let got = run(&prog, vec![a, b, vec![0.0; b_cap * l_cap * n]], &vars).unwrap().pop().unwrap();
+        assert!(got.iter().all(|&x| x == 0.0), "a row of no live rows was stored");
     }
 }
