@@ -32,9 +32,10 @@ pub use embedder::Qwen3Embedding;
 pub use error::{Error, Result};
 pub use feed_forward::Qwen3MLP;
 pub use jit::{Qwen3EmbeddingJit, Qwen3EmbeddingJitBuilder, Qwen3RerankerJit, Qwen3RerankerJitBuilder};
-pub use model::{Packing, Qwen3Model};
 #[cfg(test)]
-pub(crate) use model::{SEQUENCE_TILE, last_token};
+pub(crate) use model::SEQUENCE_TILE;
+pub(crate) use model::last_token;
+pub use model::{Packing, Qwen3Model};
 pub use reranker::Qwen3Reranker;
 
 use std::path::PathBuf;

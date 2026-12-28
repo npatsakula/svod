@@ -11,7 +11,7 @@
 use svod_ir::SInt;
 use svod_tensor::Tensor;
 use svod_tensor::nn::{Layer, Module, RmsNorm, StateDict, get_tensor, prefixed};
-use svod_tk::ops::{self, Attn, Rotary};
+use svod_tk::ops::{self, Attn, Cache, KeyMask, Rotary};
 
 use crate::init::fan_in_uniform;
 
@@ -87,8 +87,75 @@ impl Qwen3Attention {
         rope: &(Tensor, Tensor),
         seg_start: Option<&Tensor>,
     ) -> Result<Tensor> {
-        let attn = self.mix(x, rope, seg_start)?;
+        let (attn, _, _) = self.mix(x, rope, seg_start)?;
         Ok(ops::linear(&attn, &self.o_proj_weight, ops::Linear { residual, ..Default::default() })?)
+    }
+
+    /// [`Self::forward_packed`] also returning the keys and values attention
+    /// read, `(B, L, Hkv, Dh)` each, normed and rotated: what a decode step's
+    /// caches hold.
+    pub(crate) fn forward_packed_with_kv(
+        &self,
+        x: &Tensor,
+        residual: Option<&Tensor>,
+        rope: &(Tensor, Tensor),
+        seg_start: Option<&Tensor>,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
+        let (attn, k, v) = self.mix(x, rope, seg_start)?;
+        let out = ops::linear(&attn, &self.o_proj_weight, ops::Linear { residual, ..Default::default() })?;
+        Ok((out, k, v))
+    }
+
+    /// One token `(B, 1, D)` over this layer's cached heads and itself: the
+    /// decode step of [`super::Qwen3Model::forward_step`]. `k_cache` and
+    /// `v_cache` `(B, cap, layers·Hkv, Dh)` hold every layer's keys and values,
+    /// this layer's from head `head_start`; `key_lens (B)` counts the cached
+    /// positions each row sees and is its position too, by which `rope
+    /// (B, 1, 1, Dh/2)` turns it. The row's projected keys and values are scored
+    /// after the cache, not yet written to it. → `(B, 1, D)` and the row's
+    /// `(B, 1, Hkv, Dh)` keys and values.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_step(
+        &self,
+        x: &Tensor,
+        residual: &Tensor,
+        rope: &(Tensor, Tensor),
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        key_lens: &Tensor,
+        head_start: usize,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
+        let b = x.dim(0)?;
+        let (q, k, v) = if self.carries(x, rope) {
+            let rope = Rotary {
+                cos: &rope.0,
+                sin: &rope.1,
+                heads: self.num_heads + self.num_kv_heads,
+                head_dim: self.head_dim,
+                norm: Some((&self.head_norm, self.q_norm.eps)),
+            };
+            let qkv = ops::linear(x, &self.qkv_weight, ops::Linear { rope: Some(rope), ..Default::default() })?;
+            let parts = qkv.split(&self.qkv_rows(), -1)?;
+            let heads = |p: &Tensor, h: usize| {
+                p.try_reshape([b.clone(), SInt::Const(1), SInt::Const(h), SInt::Const(self.head_dim)])
+            };
+            (
+                heads(&parts[0], self.num_heads)?,
+                heads(&parts[1], self.num_kv_heads)?,
+                heads(&parts[2], self.num_kv_heads)?,
+            )
+        } else {
+            let qkv = ops::linear(x, &self.qkv_weight, ops::Linear::default())?;
+            self.prologue(&qkv, rope)?
+        };
+        let cache =
+            Cache { head_start, kv_heads: self.num_kv_heads, row_map: None, appended: Some((&k, &v)), app_lens: None };
+        let opts = Attn { keys: KeyMask::Lens(key_lens), cache: Some(cache), ..Attn::default() };
+        let attn = ops::attention(&q, k_cache, v_cache, opts)?;
+        let attn = attn.try_reshape([b, SInt::Const(1), SInt::Const(self.num_heads * self.head_dim)])?;
+        let out =
+            ops::linear(&attn, &self.o_proj_weight, ops::Linear { residual: Some(residual), ..Default::default() })?;
+        Ok((out, k, v))
     }
 
     /// [`Self::forward_packed`] for the tokens at `at` `(B, S)` alone,
@@ -101,33 +168,47 @@ impl Qwen3Attention {
         seg_start: Option<&Tensor>,
         at: &Tensor,
     ) -> Result<Tensor> {
-        let attn = gather_tokens(&self.mix(x, rope, seg_start)?, at)?;
+        let attn = gather_tokens(&self.mix(x, rope, seg_start)?.0, at)?;
         let residual = gather_tokens(residual, at)?;
         Ok(ops::linear(&attn, &self.o_proj_weight, ops::Linear { residual: Some(&residual), ..Default::default() })?)
     }
 
-    /// The heads' mixed values before `o_proj`, `(B, L, H·Dh)`: the GEMM norms
+    /// The heads' mixed values before `o_proj`, `(B, L, H·Dh)`, and the
+    /// `(B, L, Hkv, Dh)` keys and values the attention read. The GEMM norms
     /// and rotates as it stores where the norm weights, the rope tables and
     /// the stream share a dtype and one `eps` (a tile that cannot carry the
     /// norm rotates on the graph inside `ops::linear`); the graph does both
     /// after the GEMM otherwise.
-    fn mix(&self, x: &Tensor, rope: &(Tensor, Tensor), seg_start: Option<&Tensor>) -> Result<Tensor> {
+    fn mix(&self, x: &Tensor, rope: &(Tensor, Tensor), seg_start: Option<&Tensor>) -> Result<(Tensor, Tensor, Tensor)> {
         let (b, l) = (x.dim(0)?, x.dim(1)?);
         let opts = Attn { causal: true, seg_start, ..Attn::default() };
-        let (q_norm, k_norm) = (&self.q_norm, &self.k_norm);
-        let carried = q_norm.eps == k_norm.eps
-            && [&q_norm.weight, &k_norm.weight, &rope.0, &rope.1].iter().all(|t| t.dtype() == x.dtype());
-        let attn = if carried {
-            let (heads, norm) = (self.num_heads + self.num_kv_heads, Some((&self.head_norm, q_norm.eps)));
-            let rope = Rotary { cos: &rope.0, sin: &rope.1, heads, head_dim: self.head_dim, norm };
-            let qkv = ops::linear(x, &self.qkv_weight, ops::Linear { rope: Some(rope), ..Default::default() })?;
-            ops::attention_packed(&qkv, self.num_heads, self.num_kv_heads, opts)?
+        let (attn, k, v) = if self.carries(x, rope) {
+            let (heads, norm) = (self.num_heads + self.num_kv_heads, Some((&self.head_norm, self.q_norm.eps)));
+            let rotary = Rotary { cos: &rope.0, sin: &rope.1, heads, head_dim: self.head_dim, norm };
+            let qkv = ops::linear(x, &self.qkv_weight, ops::Linear { rope: Some(rotary), ..Default::default() })?;
+            let attn = ops::attention_packed(&qkv, self.num_heads, self.num_kv_heads, opts)?;
+            // The epilogue normed and rotated `q` and `k` in place: the
+            // slices are what the packed kernel read.
+            let parts = qkv.split(&self.qkv_rows(), -1)?;
+            let heads = |p: &Tensor, h: usize| {
+                p.try_reshape([b.clone(), l.clone(), SInt::Const(h), SInt::Const(self.head_dim)])
+            };
+            (attn, heads(&parts[1], self.num_kv_heads)?, heads(&parts[2], self.num_kv_heads)?)
         } else {
             let qkv = ops::linear(x, &self.qkv_weight, ops::Linear::default())?;
             let (q, k, v) = self.prologue(&qkv, rope)?;
-            ops::attention(&q, &k, &v, opts)?
+            (ops::attention(&q, &k, &v, opts)?, k, v)
         };
-        Ok(attn.try_reshape([b, l, SInt::Const(self.num_heads * self.head_dim)])?)
+        let attn = attn.try_reshape([b, l, SInt::Const(self.num_heads * self.head_dim)])?;
+        Ok((attn, k, v))
+    }
+
+    /// Whether the projection GEMM carries the `q`/`k` norms and the turn:
+    /// one `eps`, and norm weights, rope tables and stream of one dtype.
+    fn carries(&self, x: &Tensor, rope: &(Tensor, Tensor)) -> bool {
+        let (q_norm, k_norm) = (&self.q_norm, &self.k_norm);
+        q_norm.eps == k_norm.eps
+            && [&q_norm.weight, &k_norm.weight, &rope.0, &rope.1].iter().all(|t| t.dtype() == x.dtype())
     }
 
     /// The plain GEMM output `[B, L, (H + 2·Hkv)·Dh]` → the three sequence-major

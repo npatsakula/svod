@@ -58,10 +58,38 @@ impl Qwen3DecoderLayer {
         rope: &(Tensor, Tensor),
         seg_start: Option<&Tensor>,
     ) -> Result<Tensor> {
+        Ok(self.forward_packed_with_kv(x, rope, seg_start)?.0)
+    }
+
+    /// [`Self::forward_packed`] also returning the layer's `(B, L, Hkv, Dh)`
+    /// keys and values, for the caches of a decode step.
+    pub(crate) fn forward_packed_with_kv(
+        &self,
+        x: &Tensor,
+        rope: &(Tensor, Tensor),
+        seg_start: Option<&Tensor>,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
         let x_norm = rms_norm(&self.input_layernorm, x)?;
-        let h = self.attention.forward_packed(&x_norm, Some(x), rope, seg_start)?;
+        let (h, k, v) = self.attention.forward_packed_with_kv(&x_norm, Some(x), rope, seg_start)?;
         let h_norm = rms_norm(&self.post_attention_layernorm, &h)?;
-        self.mlp.forward_into(&h_norm, Some(&h))
+        Ok((self.mlp.forward_into(&h_norm, Some(&h))?, k, v))
+    }
+
+    /// One token `x (B, 1, D)` over the caches, the layer of
+    /// [`super::Qwen3Model::forward_step`]; see [`Qwen3Attention::forward_step`].
+    pub(crate) fn forward_step(
+        &self,
+        x: &Tensor,
+        rope: &(Tensor, Tensor),
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        key_lens: &Tensor,
+        head_start: usize,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
+        let x_norm = rms_norm(&self.input_layernorm, x)?;
+        let (h, k, v) = self.attention.forward_step(&x_norm, x, rope, k_cache, v_cache, key_lens, head_start)?;
+        let h_norm = rms_norm(&self.post_attention_layernorm, &h)?;
+        Ok((self.mlp.forward_into(&h_norm, Some(&h))?, k, v))
     }
 
     /// [`Self::forward_packed`] for the tokens at `at` `(B, S)` alone,

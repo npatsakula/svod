@@ -1,7 +1,7 @@
 //! Pretrained models on top of `svod-tensor`: speech recognition (Whisper, GigaAM),
 //! voice activity (FireRedVAD, Silero), speech enhancement (GTCRN), speaker analysis
-//! (Nemotron-3-Diarization, DiariZen, WeSpeaker), text embeddings and reranking (BGE-M3, Qwen3, ModernBERT)
-//! and vision (YOLO26, ResNet).
+//! (Nemotron-3-Diarization, DiariZen, WeSpeaker), text embeddings and reranking (BGE-M3, Qwen3, ModernBERT),
+//! speech synthesis (Qwen3-TTS) and vision (YOLO26, ResNet).
 //!
 //! Weights load from the Hugging Face Hub, and each model runs through JIT plans that
 //! compile once and replay. See <https://svod.vpermilp.online/docs/models>.
@@ -20,6 +20,7 @@ pub mod jit;
 pub mod modernbert;
 pub mod nemotron_diar;
 pub mod qwen3;
+pub mod qwen3_tts;
 pub mod resnet;
 pub mod sentencepiece;
 pub mod silero_vad;

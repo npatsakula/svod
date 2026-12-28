@@ -12,6 +12,7 @@ mod mel;
 mod modernbert;
 mod nemotron_diar;
 mod qwen3;
+mod qwen3_tts;
 mod resnet;
 mod silero_vad;
 mod simd;

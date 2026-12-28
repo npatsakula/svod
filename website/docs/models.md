@@ -73,6 +73,7 @@ cargo run -p svod-model --release --example vad_bench      -- audio.wav         
 cargo run -p svod-model --release --example gtcrn_enhance  -- --in noisy.wav --out clean.wav --hub
 cargo run -p svod-model --release --example nemotron_diarize -- audio.wav [--stream low|very-low|ultra-low]
 cargo run -p svod-model --release --example qwen3_embed    -- --texts texts.txt --batches 1,8,32 --max-len 512
+cargo run -p svod-model --release --example qwen3_tts      -- "今天天气不错。" --speaker Serena --out tts   # 24 kHz: tts.0.{f32,wav,codes.json}
 cargo run -p svod-model --release --example resnet_classify -- --hub --image dog.bin --side 224
 cargo run -p svod-model --release --example yolo_detect    -- --hub --scale small --image photo.bin --side 640
 ```
@@ -236,6 +237,39 @@ for chunk in waveform.chunks(CHUNK) {               // pad the last one to CHUNK
     jit.output().copyout(bytemuck::cast_slice_mut(&mut out))?;
 }
 ```
+
+---
+
+## Speech synthesis
+
+Qwen3-TTS 12 Hz 1.7B (CustomVoice) turns text into 24 kHz speech in a named
+speaker's voice, with an optional instruction and language. The talker
+generates codec frames autoregressively — one Qwen3 step over a K/V cache per
+frame, each with the 5-layer code predictor's 15 steps filling the frame's
+other codebooks — and the speech tokenizer's decoder turns the frames into
+samples. Prompts prefill one row at a time into their own cache rows; the
+frames step as a batch:
+
+```rust
+use svod_model::qwen3_tts::{Qwen3Tts, Request};
+
+let model = Qwen3Tts::from_hub("main", Qwen3Tts::default_dtype())?;
+let requests = [Request::new("今天天气不错。", "Serena"), Request::new("晚安，好梦。", "Ryan").instruct("用温柔的语气说")];
+// Prepared graphs stay reusable: size the caches to the longest prompt and
+// the frame budget once, then generate as often as you like.
+let utterances: Vec<_> = requests.iter().map(|r| model.utterance(r)).collect::<Result<_, _>>()?;
+let capacity = model.generation.required_capacity(&utterances)?;
+let mut generator = model.generator(requests.len(), capacity)?;
+let frames = generator.generate(&utterances, 0)?;              // sampling seed
+let mut decoder = model.decoder()?;                            // one prepared chunk graph for every decode
+let wavs: Vec<Vec<f32>> = frames.frames.iter().map(|f| decoder.decode(f)).collect::<Result<_, _>>()?;
+```
+
+For greedy generation set both `generation.do_sample` and `generation.subtalker_dosample`
+to `false` before preparing the generator. `synthesize` prepares a generator per
+call and uses the eager `Qwen3Tts::decode`. Pass unpadded rows of 16 codes per
+frame. The causal decoder mirrors the reference's 300-frame chunks with 25
+frames of left context.
 
 ---
 

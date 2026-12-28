@@ -40,6 +40,7 @@ plans.
 | WeSpeaker ResNet34 | Speaker embedding | `wespeaker` | [wenet-e2e/wespeaker](https://github.com/wenet-e2e/wespeaker) | [`pyannote/wespeaker-voxceleb-resnet34-LM`](https://huggingface.co/pyannote/wespeaker-voxceleb-resnet34-LM) |
 | YOLO v26 (detect / cls / seg / obb / pose / depth / semseg) | Vision | `yolo` | [Ultralytics YOLO26](https://docs.ultralytics.com/models/yolo26) | [`ultralytics/yolo26n`](https://huggingface.co/ultralytics/yolo26n) |
 | Whisper (tiny / base / small / medium / large-v3 / turbo) | Speech recognition | `whisper` | [OpenAI Whisper](https://github.com/openai/whisper) | [`openai/whisper-tiny`](https://huggingface.co/openai/whisper-tiny) |
+| Qwen3-TTS 12 Hz 1.7B (CustomVoice) | Text-to-speech | `qwen3_tts` | [QwenLM/Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) | [`Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice`](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice) |
 
 ## Examples
 
@@ -63,4 +64,5 @@ cargo run -p svod-model --release --example modernbert_classify_infer -- "This m
 cargo run -p svod-model --release --example modernbert_token_infer -- "Barack Obama was born in Hawaii" # token classification / NER
 cargo run -p svod-model --release --example modernbert_token_chunks_infer -- < long_doc.txt # long-doc NER via the chunk seam (group_spans_document)
 cargo run -p svod-model --release --example xlm_roberta_rerank_infer -- "what is panda?" "hi" "The giant panda is a bear species endemic to China." # reranking (MaxP over pair windows)
+cargo run -p svod-model --release --example qwen3_tts -- "今天天气不错。" --speaker Serena --out tts   # 24 kHz speech: tts.0.{f32,wav,codes.json}
 ```

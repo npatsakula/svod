@@ -22,7 +22,7 @@ use snafu::ensure;
 use svod_dtype::{DType, ScalarDType};
 use svod_ir::SInt;
 use svod_tensor::Tensor;
-use svod_tensor::nn::{Embedding, Layer, Module, RmsNorm};
+use svod_tensor::nn::{Embedding, Layer, Module, RmsNorm, prefixed};
 
 use crate::state::{self, StateDict};
 
@@ -83,6 +83,13 @@ pub(crate) fn gather_tokens(hidden: &Tensor, index: &Tensor) -> Result<Tensor> {
     Ok(hidden.gather(1, &index)?)
 }
 
+/// Every layer's `(B, T, Hkv, Dh)` keys or values side by side over the head
+/// axis: the `(B, T, layers·Hkv, Dh)` a step's cache holds, layer `i`'s heads
+/// from `i·Hkv`.
+fn pack_kv(parts: &[Tensor]) -> Result<Tensor> {
+    Ok(Tensor::cat(&parts.iter().collect::<Vec<_>>(), 2)?)
+}
+
 /// The hidden state of each row's last real token: `[B, L, D]` gathered at
 /// `lengths - 1` → `[B, D]`.
 ///
@@ -125,14 +132,41 @@ pub struct Packing<'a> {
 impl Qwen3Model {
     /// Fails on a `head_dim` below 2 or odd, and when the rope tables cannot be realized on the default device.
     pub fn empty(config: Qwen3Config) -> Result<Self> {
+        let vocab_size = config.vocab_size;
+        Self::with_embeddings(config, vocab_size)
+    }
+
+    /// The stack without a token table: a model fed embeddings of its own
+    /// (`forward_embeds`, `forward_step`) reads `embed_tokens` never, so the
+    /// table is one row. [`Self::load_stack_state_dict`] loads such a model.
+    pub(crate) fn empty_stack(config: Qwen3Config) -> Result<Self> {
+        Self::with_embeddings(config, 1)
+    }
+
+    fn with_embeddings(config: Qwen3Config, vocab_size: usize) -> Result<Self> {
         let dtype = config.dtype.clone();
-        let embeddings = crate::init::embedding(config.vocab_size, config.hidden_size, dtype.clone());
+        let embeddings = crate::init::embedding(vocab_size, config.hidden_size, dtype.clone());
         let layers = (0..config.num_hidden_layers).map(|_| Qwen3DecoderLayer::empty(&config)).collect();
         let norm = RmsNorm::with_dims(config.hidden_size, config.rms_norm_eps, dtype);
         let rope = rope_cache(&config, rope_positions(&config))?;
         let inv_freq = Tensor::rope_inv_freq(config.rope_theta, config.head_dim)?;
         inv_freq.realize()?;
         Ok(Self { config, embeddings, layers, norm, rope, inv_freq })
+    }
+
+    /// [`Module::write_state`] for the layers and the final norm alone: the
+    /// state a [`Self::empty_stack`] model owns.
+    pub(crate) fn write_stack_state(&self, prefix: &str, out: &mut StateDict) {
+        self.layers.write_state(&prefixed(prefix, "layers"), out);
+        self.norm.write_state(&prefixed(prefix, "norm"), out);
+    }
+
+    /// [`Module::load_state_dict`] for the layers and the final norm alone,
+    /// from a checkpoint whose keys are `layers.N.*` and `norm.weight` under
+    /// `prefix`.
+    pub(crate) fn load_stack_state_dict(&mut self, sd: &StateDict, prefix: &str) -> Result<()> {
+        self.layers.load_state_dict(sd, &prefixed(prefix, "layers"))?;
+        Ok(self.norm.load_state_dict(sd, &prefixed(prefix, "norm"))?)
     }
 
     /// The `(cos, sin)` prefix of the realized cache covering `positions`
@@ -155,6 +189,27 @@ impl Qwen3Model {
         Ok((angles.cos()?.cast(dtype.clone()), angles.sin()?.cast(dtype)))
     }
 
+    /// `(cos, sin)` rotating a sequence of `seq` tokens by positions
+    /// `0..seq`: the cache's rows, narrowed to a concrete length or to a
+    /// symbolic one's live extent within its bound.
+    fn rope_for_seq(&self, seq: SInt) -> Result<(Tensor, Tensor)> {
+        let max_position_embeddings = self.config.max_position_embeddings;
+        let Some(seq_len) = seq.as_const() else {
+            let cap = seq.vmax().ok_or_else(|| {
+                svod_tensor::error::Error::from(svod_tensor::error::ErrorKind::SymbolicShapeUnsupported {
+                    operation: "Qwen3Model over a symbolic sequence axis".to_string(),
+                })
+            })?;
+            ensure!(cap <= max_position_embeddings, ContextLengthSnafu { seq_len: cap, max_position_embeddings });
+            let (cos_cap, sin_cap) = self.rope_prefix(cap)?;
+            let cos = cos_cap.try_shrink([None, Some((SInt::Const(0), seq.clone())), None, None])?;
+            let sin = sin_cap.try_shrink([None, Some((SInt::Const(0), seq)), None, None])?;
+            return Ok((cos, sin));
+        };
+        ensure!(seq_len <= max_position_embeddings, ContextLengthSnafu { seq_len, max_position_embeddings });
+        self.rope_prefix(seq_len)
+    }
+
     /// Sequence length the stack runs at: on a device with tk kernels,
     /// 16-bit activations pad up to [`SEQUENCE_TILE`]; padded rows are
     /// causal-invisible and sliced off again.
@@ -171,20 +226,14 @@ impl Qwen3Model {
     /// any `L` within the config's context.
     pub fn forward(&self, input_ids: &Tensor) -> Result<Tensor> {
         let seq_sint = input_ids.dim(1)?;
-        let max_position_embeddings = self.config.max_position_embeddings;
         let Some(seq_len) = seq_sint.as_const() else {
-            let cap = seq_sint.vmax().ok_or_else(|| {
-                svod_tensor::error::Error::from(svod_tensor::error::ErrorKind::SymbolicShapeUnsupported {
-                    operation: "Qwen3Model::forward over a symbolic sequence axis".to_string(),
-                })
-            })?;
-            ensure!(cap <= max_position_embeddings, ContextLengthSnafu { seq_len: cap, max_position_embeddings });
-            let (cos_cap, sin_cap) = self.rope_prefix(cap)?;
-            let cos = cos_cap.try_shrink([None, Some((SInt::Const(0), seq_sint.clone())), None, None])?;
-            let sin = sin_cap.try_shrink([None, Some((SInt::Const(0), seq_sint)), None, None])?;
+            let (cos, sin) = self.rope_for_seq(seq_sint)?;
             return self.stack(input_ids, &(cos, sin), None, None);
         };
-        ensure!(seq_len <= max_position_embeddings, ContextLengthSnafu { seq_len, max_position_embeddings });
+        ensure!(
+            seq_len <= self.config.max_position_embeddings,
+            ContextLengthSnafu { seq_len, max_position_embeddings: self.config.max_position_embeddings }
+        );
         let padded = self.padded_len(seq_len);
         // Any id is a valid pad under the causal mask; zero is the cheapest.
         let ids = if padded > seq_len {
@@ -195,6 +244,53 @@ impl Qwen3Model {
         let rope = self.rope_prefix(padded)?;
         let h = self.stack(&ids, &rope, None, None)?;
         Ok(if padded > seq_len { h.narrow(1, 0, seq_len)? } else { h })
+    }
+
+    /// `hidden (B, L, D)`, tokens the caller embedded, → its last-hidden-state
+    /// `(B, L, D)` and the stack's keys and values `(B, L, layers·Hkv, Dh)`
+    /// each with layer `i`'s heads from `i·Hkv`: the caches of the steps that
+    /// follow, as [`Self::forward_step`] reads them. [`Self::forward`] without
+    /// the token table and without the tile padding of 16-bit rows: a caller
+    /// that caches what the stack saw keeps its rows whole.
+    pub(crate) fn forward_embeds_with_kv(&self, hidden: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
+        let rope = self.rope_for_seq(hidden.dim(1)?)?;
+        self.stack_with_kv(hidden, &rope)
+    }
+
+    /// One token's `hidden (B, 1, D)` after the `key_lens (B)` cached
+    /// positions of `k_cache` and `v_cache (B, cap, layers·Hkv, Dh)` — its
+    /// position too — → `(B, 1, D)`, and the token's `(B, 1, layers·Hkv, Dh)`
+    /// keys and values for the caller to append at `key_lens`.
+    pub(crate) fn forward_step(
+        &self,
+        hidden: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        key_lens: &Tensor,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
+        let rope = self.rope_at(&key_lens.try_reshape([key_lens.dim(0)?, SInt::Const(1)])?)?;
+        let kv_heads = self.config.num_key_value_heads;
+        let mut h = hidden.clone();
+        let (mut ks, mut vs) = (Vec::new(), Vec::new());
+        for (layer, head_start) in self.layers.iter().zip((0..).step_by(kv_heads)) {
+            let (next, k, v) = layer.forward_step(&h, &rope, k_cache, v_cache, key_lens, head_start)?;
+            h = next;
+            ks.push(k);
+            vs.push(v);
+        }
+        Ok((rms_norm(&self.norm, &h)?, pack_kv(&ks)?, pack_kv(&vs)?))
+    }
+
+    fn stack_with_kv(&self, hidden: &Tensor, rope: &(Tensor, Tensor)) -> Result<(Tensor, Tensor, Tensor)> {
+        let mut h = hidden.clone();
+        let (mut ks, mut vs) = (Vec::new(), Vec::new());
+        for layer in &self.layers {
+            let (next, k, v) = layer.forward_packed_with_kv(&h, rope, None)?;
+            h = next;
+            ks.push(k);
+            vs.push(v);
+        }
+        Ok((rms_norm(&self.norm, &h)?, pack_kv(&ks)?, pack_kv(&vs)?))
     }
 
     /// Packed `input_ids` `(B, L)` → last-hidden-state `(B, L, D)`: every
@@ -222,7 +318,19 @@ impl Qwen3Model {
         seg_start: Option<&Tensor>,
         at: Option<&Tensor>,
     ) -> Result<Tensor> {
-        let mut h = self.embeddings.forward(ids)?;
+        let h = self.embeddings.forward(ids)?;
+        self.stack_embeds(h, rope, seg_start, at)
+    }
+
+    /// [`Self::stack`] over `hidden`: tokens embedded by the caller.
+    fn stack_embeds(
+        &self,
+        hidden: Tensor,
+        rope: &(Tensor, Tensor),
+        seg_start: Option<&Tensor>,
+        at: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        let mut h = hidden;
         let (last, rest) = match (at, self.layers.split_last()) {
             (Some(at), Some((last, rest))) => (Some((last, at)), rest),
             _ => (None, &self.layers[..]),

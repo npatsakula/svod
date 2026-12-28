@@ -35,6 +35,7 @@ rand = "0.10"
 rustc-hash = "2"
 tiktoken-rs = "0.12"
 fearless_simd = "1"
+unicode-normalization = "0.1.25"
 
 [dev-dependencies]
 hound = "3.5.1"
