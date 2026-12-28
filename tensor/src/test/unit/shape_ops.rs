@@ -866,3 +866,33 @@ fn test_chunk_values_2d_along_dim1() {
         assert_eq!(c.as_vec::<f32>().unwrap(), expected[i], "chunk {i} values");
     }
 }
+
+/// A concatenation along an axis whose inputs have symbolic extents: the
+/// output extent is their sum, and every input lands at its running offset
+/// whatever the live lengths are.
+#[test]
+fn cat_sums_symbolic_extents_along_the_axis() {
+    let l = crate::Variable::new("l", 1, 4).bind(3).expect("bind l");
+    let m = crate::Variable::new("m", 1, 4).bind(2).expect("bind m");
+    let rows = |value: f32, n: usize| Tensor::from_slice(vec![value; 4 * n]).try_reshape([n as isize, 4]).unwrap();
+    let a = crate::jit::shrink_axis(&rows(1.0, 4), 0, &l).unwrap();
+    let b = crate::jit::shrink_axis(&rows(2.0, 4), 0, &m).unwrap();
+    let c = rows(3.0, 2);
+
+    let cat = Tensor::cat(&[&a, &c, &b], 0).unwrap();
+    let shape = cat.shape().unwrap();
+    assert_eq!(shape.len(), 2);
+    assert_eq!(shape[1], SInt::Const(4));
+    assert!(shape[0].as_const().is_none(), "the extent is symbolic: {shape:?}");
+
+    // Read through the live layout: a symbolic shape refuses `as_vec`.
+    let shape = crate::jit::OutputShape::capture(&cat, &[&l, &m]).unwrap();
+    assert_eq!(shape.resolve(&[3, 2]).unwrap(), vec![7, 4]);
+    cat.realize().unwrap();
+    let layout = shape.layout(&[3, 2]).unwrap();
+    let got: Vec<f32> = crate::jit::to_vec_layout::<f32>(&cat.buffer().unwrap(), &layout).unwrap();
+    let expected: Vec<f32> =
+        vec![1.0f32; 3 * 4].into_iter().chain(vec![3.0f32; 2 * 4]).chain(vec![2.0f32; 2 * 4]).collect();
+    assert_eq!(got.len(), expected.len(), "7 rows of 4");
+    assert_eq!(got, expected);
+}

@@ -631,27 +631,28 @@ impl Tensor {
 
     /// Concatenate by padding each input to the output extent and summing.
     ///
-    /// Shapes are assumed validated by the caller.
+    /// Shapes are assumed validated by the caller. The output extent is the
+    /// sum of the inputs' along `dim`, and input `i` lands at the running
+    /// offset: symbolic extents make both symbolic, which the pads carry as
+    /// they are — a concrete extent read off a symbolic one would size the
+    /// output without it.
     fn cat_padded(tensors: &[&Tensor], dim: usize, ndim: usize) -> Result<Tensor> {
-        // Compute cumulative sizes along concat dimension
-        let dim_sizes: Vec<usize> = tensors.iter().map(|t| t.shape().unwrap()[dim].as_const().unwrap_or(0)).collect();
-        let total_dim: usize = dim_sizes.iter().sum();
+        let extents: Vec<SInt> = tensors.iter().map(|t| Ok(t.shape()?[dim].clone())).collect::<Result<Vec<_>>>()?;
+        let total: SInt = extents.iter().cloned().reduce(|acc, size| acc + size).unwrap_or(SInt::Const(0));
 
-        // Pad each tensor to final size and add
-        let mut cumsum = 0usize;
-        let padded: Vec<Tensor> = tensors
-            .iter()
-            .zip(dim_sizes.iter())
-            .map(|(t, &sz)| {
-                let begin_pad = cumsum;
-                let end_pad = total_dim - cumsum - sz;
-                cumsum += sz;
-
-                let mut padding = vec![(0isize, 0isize); ndim];
-                padding[dim] = (begin_pad as isize, end_pad as isize);
-                t.try_pad(&padding)
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut offset = SInt::Const(0);
+        let mut padded: Vec<Tensor> = Vec::with_capacity(tensors.len());
+        for (t, size) in tensors.iter().zip(&extents) {
+            let end = total.clone() - offset.clone() - size.clone();
+            padded.push(if offset == SInt::Const(0) && end == SInt::Const(0) {
+                (*t).clone()
+            } else {
+                let mut padding = vec![(SInt::Const(0), SInt::Const(0)); ndim];
+                padding[dim] = (offset.clone(), end);
+                t.uop().try_pad(&padding).map(Self::new).context(UOpSnafu)?
+            });
+            offset = offset + size.clone();
+        }
 
         // Sum all padded tensors
         padded[1..].iter().try_fold(padded[0].clone(), |acc, t| acc.try_add(t))
