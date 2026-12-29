@@ -647,166 +647,6 @@ fn match_direct_axis_reduce(node: &Arc<UOp>) -> Option<(Arc<UOp>, ReduceOp, Vec<
     Some((Arc::clone(inner), *reduce_op, red_axes))
 }
 
-/// Detect `RMSNorm` core: `Mul(x, Rsqrt(Add(Fdiv(ReduceSum(Square(x), axis), D), eps)))`
-/// (with optional casts / reshapes / expands), returning `(x, axis, eps)`.
-///
-/// Lowering RMSNorm via `u = x / max(|x|)` avoids Apple ANE fp16 flush-to-zero
-/// underflow on `x^2` and `eps = 1e-6` (`< 6.1e-5` min normal fp16) as well as
-/// fp16 overflow on `sum(x^2)` for large hidden dimensions.
-fn match_rms_norm(node: &Arc<UOp>) -> Option<(Arc<UOp>, i32, f32)> {
-    let Op::Binary(BinaryOp::Mul, lhs, rhs) = node.op() else {
-        return None;
-    };
-    fn parse_inv_rms(cand: &Arc<UOp>, x_id: u64) -> Option<(i32, f32)> {
-        let r = peel_cast_expand(cand);
-        let r = match r.op() {
-            Op::Reshape(ops::Reshape { src, .. }) => peel_cast(src),
-            _ => r,
-        };
-        let Op::Unary(UnaryOp::Rsqrt, add_node) = r.op() else {
-            return None;
-        };
-        let Op::Binary(BinaryOp::Add, a, b) = peel_cast(add_node).op() else {
-            return None;
-        };
-        let (mean_node, eps) = if let Some(v) = const_f32_value(a) {
-            (peel_cast(b), v)
-        } else {
-            let v = const_f32_value(b)?;
-            (peel_cast(a), v)
-        };
-        if eps < 0.0 {
-            return None;
-        }
-        // `mean` is either `Fdiv(sum, D)` or `Mul(sum, 1/D)`.
-        enum MeanScale {
-            Div(f32),
-            Mul(f32),
-        }
-        let (sum_side, scale) = match mean_node.op() {
-            Op::Binary(BinaryOp::Fdiv, num, den) => {
-                let d = const_f32_value(den)?;
-                if d < 1.0 {
-                    return None;
-                }
-                (num, MeanScale::Div(d))
-            }
-            Op::Binary(BinaryOp::Mul, l, r) => {
-                if let Some(v) = const_f32_value(r)
-                    && v > 0.0
-                    && v <= 1.0
-                {
-                    (l, MeanScale::Mul(v))
-                } else if let Some(v) = const_f32_value(l)
-                    && v > 0.0
-                    && v <= 1.0
-                {
-                    (r, MeanScale::Mul(v))
-                } else {
-                    return None;
-                }
-            }
-            _ => return None,
-        };
-        let sum_red = match peel_cast_expand(sum_side).op() {
-            Op::Reshape(ops::Reshape { src, .. }) => peel_cast(src),
-            _ => peel_cast_expand(sum_side),
-        };
-        let (sq_src, ReduceOp::Add, red_axes) = match_direct_axis_reduce(sum_red)? else {
-            return None;
-        };
-        if red_axes.len() != 1 {
-            return None;
-        }
-        let sq = peel_cast(&sq_src);
-        let sq_x = match sq.op() {
-            Op::Unary(UnaryOp::Square, inner) => peel_cast(inner),
-            Op::Binary(BinaryOp::Mul, a, b) if peel_cast(a).id == peel_cast(b).id => peel_cast(a),
-            _ => return None,
-        };
-        if sq_x.id != x_id {
-            return None;
-        }
-        let axis_idx = usize::try_from(red_axes[0]).ok()?;
-        let x_shape = static_shape(sq_x).ok()?;
-        let dim = *x_shape.get(axis_idx)? as f32;
-        match scale {
-            MeanScale::Div(d) if (d - dim).abs() < 1e-3 => {}
-            MeanScale::Mul(v) if (v - 1.0 / dim).abs() < 1e-5 => {}
-            _ => return None,
-        }
-        Some((red_axes[0], eps))
-    }
-
-    if let Some((axis, eps)) = parse_inv_rms(rhs, peel_cast(lhs).id) {
-        return Some((Arc::clone(lhs), axis, eps));
-    }
-    if let Some((axis, eps)) = parse_inv_rms(lhs, peel_cast(rhs).id) {
-        return Some((Arc::clone(rhs), axis, eps));
-    }
-    None
-}
-
-/// Detect `softmax(x, axis)` lowered as `exp(x - max(x)) / sum(exp(x - max(x)))`.
-fn match_softmax(node: &Arc<UOp>) -> Option<(Arc<UOp>, i32)> {
-    let Op::Binary(BinaryOp::Fdiv, num, den) = node.op() else {
-        return None;
-    };
-    let exp_node = peel_cast(num);
-    let Op::Unary(UnaryOp::Exp, shifted) = exp_node.op() else {
-        return None;
-    };
-    // Denominator must be `Expand(Reshape(Reduce(Add, exp_node, [axis])))`.
-    let den_red = match peel_cast_expand(den).op() {
-        Op::Reshape(ops::Reshape { src, .. }) => peel_cast(src),
-        _ => peel_cast_expand(den),
-    };
-    let (sum_src, ReduceOp::Add, sum_axes) = match_direct_axis_reduce(den_red)? else {
-        return None;
-    };
-    if sum_axes.len() != 1 || peel_cast(&sum_src).id != exp_node.id {
-        return None;
-    }
-    let axis = sum_axes[0];
-
-    // Shifted must be `x - max(x, axis)` (or `x + (-1) * max(x, axis)`).
-    let (x_node, max_side) = match peel_cast(shifted).op() {
-        Op::Binary(BinaryOp::Sub, x, m) => (x, m),
-        Op::Binary(BinaryOp::Add, a, b) => {
-            fn neg_of(n: &Arc<UOp>) -> Option<&Arc<UOp>> {
-                match peel_cast(n).op() {
-                    Op::Unary(UnaryOp::Neg, inner) => Some(inner),
-                    Op::Binary(BinaryOp::Mul, l, r) if const_f32_value(l).is_some_and(|v| (v + 1.0).abs() < 1e-4) => {
-                        Some(r)
-                    }
-                    Op::Binary(BinaryOp::Mul, l, r) if const_f32_value(r).is_some_and(|v| (v + 1.0).abs() < 1e-4) => {
-                        Some(l)
-                    }
-                    _ => None,
-                }
-            }
-            if let Some(m) = neg_of(b) {
-                (a, m)
-            } else {
-                let m = neg_of(a)?;
-                (b, m)
-            }
-        }
-        _ => return None,
-    };
-    let max_red = match peel_cast_expand(max_side).op() {
-        Op::Reshape(ops::Reshape { src, .. }) => peel_cast(src),
-        _ => peel_cast_expand(max_side),
-    };
-    let (max_src, ReduceOp::Max, max_axes) = match_direct_axis_reduce(max_red)? else {
-        return None;
-    };
-    if max_axes != [axis] || peel_cast(&max_src).id != peel_cast(x_node).id {
-        return None;
-    }
-    Some((Arc::clone(x_node), axis))
-}
-
 /// Matched unrolled single-input-channel / depthwise 2D/1D convolution tap sum
 /// (`Conv::forward_with_time` with `input == 1, stride == 1`).
 struct TapConvMatch {
@@ -1968,173 +1808,27 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// Lower a supported `"svod.*"` named `Op::Function` directly to native
-    /// CoreML MIL `ios18` op(s).
+    /// Lower a sealed `svod-ops` `Op::Function` (`ConvOp`, `LinearOp`, `SdpaOp`)
+    /// directly to native CoreML MIL `ios18` op(s).
     fn emit_semantic_function(
         &mut self,
         node: &Arc<UOp>,
-        name: &str,
-        info: &svod_ir::CallInfo,
+        op: crate::planner::SealedSemanticOp<'_>,
         args: &[Arc<UOp>],
     ) -> Result<(String, Vec<usize>, bool)> {
+        use crate::planner::SealedSemanticOp;
         let out_shape = static_shape(node)?;
         let out_numel: u64 = out_shape.iter().map(|&d| d as u64).product::<u64>().max(1);
-        let out_ty = format_type(&out_shape);
 
-        match name {
-            "svod.silu" | "svod.sigmoid" | "svod.tanh" => {
-                let (x_var, x_shape, _) = self.emit_node(&args[0])?;
-                let (x_var, _, _) = self.emit_reshape(&x_var, &x_shape, &out_shape, false);
-                let mil_op = match name {
-                    "svod.silu" => "silu",
-                    "svod.sigmoid" => "sigmoid",
-                    "svod.tanh" => "tanh",
-                    _ => unreachable!(),
-                };
-                let out_var = self.next_var(mil_op);
-                let _ = writeln!(
-                    self.body,
-                    "        {out_ty} {out_var} = {mil_op}(x = {x_var})[name = string(\"{out_var}\")];"
-                );
-                self.est_flops += 2 * out_numel;
-                Ok((out_var, out_shape, false))
-            }
-            "svod.gelu" => {
-                let (x_var, x_shape, _) = self.emit_node(&args[0])?;
-                let (x_var, _, _) = self.emit_reshape(&x_var, &x_shape, &out_shape, false);
-                let approx = info.attr_bool("approximate").unwrap_or(false);
-                let mode_c = self.emit_string_const(if approx { "TANH_APPROXIMATION" } else { "EXACT" });
-                let out_var = self.next_var("gelu");
-                let _ = writeln!(
-                    self.body,
-                    "        {out_ty} {out_var} = gelu(mode = {mode_c}, x = {x_var})[name = string(\"{out_var}\")];"
-                );
-                self.est_flops += 4 * out_numel;
-                Ok((out_var, out_shape, false))
-            }
-            "svod.softmax" => {
-                let (x_var, x_shape, _) = self.emit_node(&args[0])?;
-                let (x_var, _, _) = self.emit_reshape(&x_var, &x_shape, &out_shape, false);
-                let raw_axis = info
-                    .attr_int("axis")
-                    .ok_or_else(|| Error::GraphOffload { reason: "svod.softmax missing axis attribute".into() })?;
-                let rank = out_shape.len() as i64;
-                let axis = if raw_axis < 0 { raw_axis + rank } else { raw_axis } as i32;
-                let ax_c = self.emit_i32_const(axis);
-                let out_var = self.next_var("sm");
-                let _ = writeln!(
-                    self.body,
-                    "        {out_ty} {out_var} = softmax(axis = {ax_c}, x = {x_var})[name = string(\"{out_var}\")];"
-                );
-                self.est_flops += 5 * out_numel;
-                Ok((out_var, out_shape, false))
-            }
-            "svod.layernorm" => {
-                let (x_var, x_shape, _) = self.emit_node(&args[0])?;
-                let (x_var, _, _) = self.emit_reshape(&x_var, &x_shape, &out_shape, false);
-                let raw_axis = info
-                    .attr_int("axis")
-                    .ok_or_else(|| Error::GraphOffload { reason: "svod.layernorm missing axis attribute".into() })?;
-                let rank = out_shape.len() as i64;
-                let norm_axis = if raw_axis < 0 { raw_axis + rank } else { raw_axis } as usize;
-                let axes: Vec<i32> = (norm_axis..out_shape.len()).map(|a| a as i32).collect();
-                let norm_shape = &out_shape[norm_axis..];
-                let eps = info.attr_f64("eps").unwrap_or(1e-5) as f32;
-                let has_weight = info.attr_bool("has_weight").unwrap_or(false);
-                let has_bias = info.attr_bool("has_bias").unwrap_or(false);
-
-                let axes_c = self.emit_i32_tensor_const(&axes);
-                let eps_c = self.emit_fp16_const(eps);
-                let gamma_var = if has_weight { Some(self.emit_norm_param(&args[1], norm_shape)?) } else { None };
-                let beta_var = if has_bias {
-                    let b_idx = if has_weight { 2 } else { 1 };
-                    Some(self.emit_norm_param(&args[b_idx], norm_shape)?)
-                } else {
-                    None
-                };
-
-                let out_var = self.next_var("ln");
-                match (gamma_var, beta_var) {
-                    (Some(g), Some(b)) => {
-                        let _ = writeln!(
-                            self.body,
-                            "        {out_ty} {out_var} = layer_norm(axes = {axes_c}, beta = {b}, epsilon = {eps_c}, gamma = {g}, x = {x_var})[name = string(\"{out_var}\")];"
-                        );
-                    }
-                    (Some(g), None) => {
-                        let _ = writeln!(
-                            self.body,
-                            "        {out_ty} {out_var} = layer_norm(axes = {axes_c}, epsilon = {eps_c}, gamma = {g}, x = {x_var})[name = string(\"{out_var}\")];"
-                        );
-                    }
-                    (None, Some(b)) => {
-                        let _ = writeln!(
-                            self.body,
-                            "        {out_ty} {out_var} = layer_norm(axes = {axes_c}, beta = {b}, epsilon = {eps_c}, x = {x_var})[name = string(\"{out_var}\")];"
-                        );
-                    }
-                    (None, None) => {
-                        let _ = writeln!(
-                            self.body,
-                            "        {out_ty} {out_var} = layer_norm(axes = {axes_c}, epsilon = {eps_c}, x = {x_var})[name = string(\"{out_var}\")];"
-                        );
-                    }
-                }
-                self.est_flops += 6 * out_numel;
-                Ok((out_var, out_shape, false))
-            }
-            "svod.rmsnorm" => {
-                let (x_var, x_shape, _) = self.emit_node(&args[0])?;
-                let (x_var, _, _) = self.emit_reshape(&x_var, &x_shape, &out_shape, false);
-                let raw_axis = info
-                    .attr_int("axis")
-                    .ok_or_else(|| Error::GraphOffload { reason: "svod.rmsnorm missing axis attribute".into() })?;
-                let rank = out_shape.len() as i64;
-                let norm_axis = if raw_axis < 0 { raw_axis + rank } else { raw_axis } as usize;
-                let axes: Vec<i32> = (norm_axis..out_shape.len()).map(|a| a as i32).collect();
-                let eps = info.attr_f64("eps").unwrap_or(1e-5) as f32;
-                let has_weight = info.attr_bool("has_weight").unwrap_or(false);
-
-                let (mut rn_var, _, _) = self.emit_fp16_safe_rms_norm(&x_var, &out_shape, &axes, eps);
-                if has_weight {
-                    let norm_shape = &out_shape[norm_axis..];
-                    let w_var = self.emit_norm_param(&args[1], norm_shape)?;
-                    let scaled = self.next_var("rn_w");
-                    let _ = writeln!(
-                        self.body,
-                        "        {out_ty} {scaled} = mul(x = {rn_var}, y = {w_var})[name = string(\"{scaled}\")];"
-                    );
-                    self.est_flops += out_numel;
-                    rn_var = scaled;
-                }
-                Ok((rn_var, out_shape, false))
-            }
-            "svod.conv" => {
+        match op {
+            SealedSemanticOp::Conv(conv) => {
                 let x_shape = static_shape(&args[0])?;
                 let w_shape = static_shape(&args[1])?;
-                let strides: Vec<i32> = info
-                    .attr_ints("strides")
-                    .ok_or_else(|| Error::GraphOffload { reason: "svod.conv missing strides".into() })?
-                    .iter()
-                    .map(|&v| v as i32)
-                    .collect();
-                let dilations: Vec<i32> = info
-                    .attr_ints("dilations")
-                    .ok_or_else(|| Error::GraphOffload { reason: "svod.conv missing dilations".into() })?
-                    .iter()
-                    .map(|&v| v as i32)
-                    .collect();
-                let padding: Vec<i32> = info
-                    .attr_ints("padding")
-                    .ok_or_else(|| Error::GraphOffload { reason: "svod.conv missing padding".into() })?
-                    .iter()
-                    .map(|&v| v as i32)
-                    .collect();
-                let groups = info
-                    .attr_int("groups")
-                    .ok_or_else(|| Error::GraphOffload { reason: "svod.conv missing groups".into() })?
-                    as i32;
-                let has_bias = info.attr_bool("has_bias").unwrap_or(false);
+                let strides: Vec<i32> = conv.strides().iter().map(|&v| v as i32).collect();
+                let dilations: Vec<i32> = conv.dilations().iter().map(|&v| v as i32).collect();
+                let padding: Vec<i32> = conv.padding().iter().map(|&v| v as i32).collect();
+                let groups = conv.groups() as i32;
+                let has_bias = conv.has_bias();
 
                 let (x_var, x_cur_shape, _) = self.emit_node(&args[0])?;
                 let (mut x_var, _, _) = self.emit_reshape(&x_var, &x_cur_shape, &x_shape, false);
@@ -2255,12 +1949,12 @@ impl<'a> Emitter<'a> {
                 self.est_flops += 2u64.saturating_mul(out_numel).saturating_mul(k_prod);
                 Ok((out_var, out_shape, false))
             }
-            "svod.linear" => {
+            SealedSemanticOp::Linear(lin) => {
                 let x_shape = static_shape(&args[0])?;
                 let w_shape = static_shape(&args[1])?;
                 let d_out = w_shape[0];
                 let d_in = w_shape[1];
-                let has_bias = info.attr_bool("has_bias").unwrap_or(false);
+                let has_bias = lin.has_bias();
 
                 // Always flatten activations to 2D `[rows, d_in]` before native MIL `linear`.
                 // Apple's `ios18` `ANECompiler` rejects downstream 4D `matmul` graphs when fed
@@ -2330,13 +2024,13 @@ impl<'a> Emitter<'a> {
                 self.est_flops += 2u64.saturating_mul(out_numel).saturating_mul(d_in as u64);
                 Ok(self.emit_reshape(&lin_var, &lin_out_shape, &out_shape, false))
             }
-            "svod.sdpa" => {
+            SealedSemanticOp::Sdpa(sdpa) => {
                 let q_shape = static_shape(&args[0])?;
                 let k_shape = static_shape(&args[1])?;
                 let v_shape = static_shape(&args[2])?;
-                let is_causal = info.attr_bool("is_causal").unwrap_or(false);
-                let has_attn_mask = info.attr_bool("has_attn_mask").unwrap_or(false);
-                let custom_scale = info.attr_f64("scale");
+                let is_causal = sdpa.is_causal();
+                let has_attn_mask = sdpa.has_attn_mask();
+                let custom_scale = sdpa.scale();
 
                 let to_4d =
                     |s: &[usize]| -> Vec<usize> { if s.len() == 3 { vec![1, s[0], s[1], s[2]] } else { s.to_vec() } };
@@ -2599,7 +2293,6 @@ impl<'a> Emitter<'a> {
                     Ok(self.emit_reshape(&sdpa_var, &sdpa_out3, &out_shape, false))
                 }
             }
-            other => Err(Error::GraphOffload { reason: format!("unsupported ANE semantic function {other}") }),
         }
     }
 
@@ -2608,9 +2301,9 @@ impl<'a> Emitter<'a> {
             return Ok(existing.clone());
         }
 
-        // 0. Direct native MIL `ios18` lowering for named `"svod.*"` Op::Functions.
-        if let Some((name, info, args)) = crate::planner::as_supported_semantic_function(node) {
-            let out = self.emit_semantic_function(node, name, info, args)?;
+        // 0. Direct native MIL `ios18` lowering for sealed `svod-ops` Op::Functions.
+        if let Some((op, args)) = crate::planner::as_supported_semantic_function(node) {
+            let out = self.emit_semantic_function(node, op, args)?;
             self.emitted.insert(node.id, out.clone());
             return Ok(out);
         }
@@ -2671,42 +2364,152 @@ impl<'a> Emitter<'a> {
             return Ok(out);
         }
 
-        // 2. Check for native MIL `softmax` and scale-invariant fp16 `rms_norm`.
-        if let Some((x_src, axis)) = match_softmax(node) {
+        // 2. Structural `UOpMatcher` patterns for native MIL `ios18` algebraic ops
+        //    (matches both `svod-tensor` primitives and decomposed ONNX graphs).
+        if let Some((x_src, is_approx)) = crate::patterns::match_gelu(node) {
+            let out_shape = static_shape(node)?;
             let (x_var, x_shape, _) = self.emit_node(&x_src)?;
-            let (x_var, x_shape, _) = if x_shape.is_empty() {
-                let target = static_shape(&x_src)?;
-                self.emit_fill(&x_var, &target, false)
-            } else {
-                (x_var, x_shape, false)
-            };
+            let (x_var, _, _) = self.emit_reshape(&x_var, &x_shape, &out_shape, false);
+            let mode_c = self.emit_string_const(if is_approx { "TANH_APPROXIMATION" } else { "EXACT" });
+            let out_var = self.next_var("gelu");
+            let out_ty = format_type(&out_shape);
+            let _ = writeln!(
+                self.body,
+                "        {out_ty} {out_var} = gelu(mode = {mode_c}, x = {x_var})[name = string(\"{out_var}\")];"
+            );
+            let out_numel: u64 = out_shape.iter().map(|&d| d as u64).product::<u64>().max(1);
+            self.est_flops += 4 * out_numel;
+            let out = (out_var, out_shape, false);
+            self.emitted.insert(node.id, out.clone());
+            return Ok(out);
+        }
+        if let Some(x_src) = crate::patterns::match_tanh(node) {
+            let out_shape = static_shape(node)?;
+            let (x_var, x_shape, _) = self.emit_node(&x_src)?;
+            let (x_var, _, _) = self.emit_reshape(&x_var, &x_shape, &out_shape, false);
+            let out_var = self.next_var("tanh");
+            let out_ty = format_type(&out_shape);
+            let _ =
+                writeln!(self.body, "        {out_ty} {out_var} = tanh(x = {x_var})[name = string(\"{out_var}\")];");
+            let out_numel: u64 = out_shape.iter().map(|&d| d as u64).product::<u64>().max(1);
+            self.est_flops += 2 * out_numel;
+            let out = (out_var, out_shape, false);
+            self.emitted.insert(node.id, out.clone());
+            return Ok(out);
+        }
+        if let Some(x_src) = crate::patterns::match_silu(node) {
+            let out_shape = static_shape(node)?;
+            let (x_var, x_shape, _) = self.emit_node(&x_src)?;
+            let (x_var, _, _) = self.emit_reshape(&x_var, &x_shape, &out_shape, false);
+            let out_var = self.next_var("silu");
+            let out_ty = format_type(&out_shape);
+            let _ =
+                writeln!(self.body, "        {out_ty} {out_var} = silu(x = {x_var})[name = string(\"{out_var}\")];");
+            let out_numel: u64 = out_shape.iter().map(|&d| d as u64).product::<u64>().max(1);
+            self.est_flops += 2 * out_numel;
+            let out = (out_var, out_shape, false);
+            self.emitted.insert(node.id, out.clone());
+            return Ok(out);
+        }
+        if let Some(x_src) = crate::patterns::match_sigmoid(node) {
+            let out_shape = static_shape(node)?;
+            let (x_var, x_shape, _) = self.emit_node(&x_src)?;
+            let (x_var, _, _) = self.emit_reshape(&x_var, &x_shape, &out_shape, false);
+            let out_var = self.next_var("sigmoid");
+            let out_ty = format_type(&out_shape);
+            let _ =
+                writeln!(self.body, "        {out_ty} {out_var} = sigmoid(x = {x_var})[name = string(\"{out_var}\")];");
+            let out_numel: u64 = out_shape.iter().map(|&d| d as u64).product::<u64>().max(1);
+            self.est_flops += 2 * out_numel;
+            let out = (out_var, out_shape, false);
+            self.emitted.insert(node.id, out.clone());
+            return Ok(out);
+        }
+        if let Some((x_src, axis)) = crate::patterns::match_softmax(node) {
+            let out_shape = static_shape(node)?;
+            let (x_var, x_shape, _) = self.emit_node(&x_src)?;
+            let (x_var, _, _) = self.emit_reshape(&x_var, &x_shape, &out_shape, false);
             let ax = self.emit_i32_const(axis);
             let out_var = self.next_var("sm");
-            let ty = format_type(&x_shape);
+            let ty = format_type(&out_shape);
             let _ = writeln!(
                 self.body,
                 "        {ty} {out_var} = softmax(axis = {ax}, x = {x_var})[name = string(\"{out_var}\")];"
             );
-            let numel: u64 = x_shape.iter().map(|&d| d as u64).product::<u64>().max(1);
+            let numel: u64 = out_shape.iter().map(|&d| d as u64).product::<u64>().max(1);
             self.est_flops += 5 * numel;
-            let out = (out_var, x_shape, false);
+            let out = (out_var, out_shape, false);
             self.emitted.insert(node.id, out.clone());
             return Ok(out);
         }
-        if let Some((x_src, axis, eps)) = match_rms_norm(node) {
-            let (x_var, x_shape, _) = self.emit_node(&x_src)?;
-            let (x_var, x_shape, _) = if x_shape.is_empty() {
-                let target = static_shape(&x_src)?;
-                self.emit_fill(&x_var, &target, false)
-            } else {
-                (x_var, x_shape, false)
+        if let Some(ln) = crate::patterns::match_layernorm(node) {
+            let out_shape = static_shape(node)?;
+            let (x_var, x_shape, _) = self.emit_node(&ln.x)?;
+            let (x_var, _, _) = self.emit_reshape(&x_var, &x_shape, &out_shape, false);
+            let norm_shape: Vec<usize> = ln.axes.iter().map(|&a| out_shape[a as usize]).collect();
+            let axes_c = self.emit_i32_tensor_const(&ln.axes);
+            let eps_c = self.emit_fp16_const(ln.eps);
+            let gamma_var = match &ln.weight {
+                Some(w) => Some(self.emit_norm_param(w, &norm_shape)?),
+                None => None,
             };
-            if usize::try_from(axis).ok().is_none_or(|a| a >= x_shape.len()) {
-                return Err(Error::GraphOffload {
-                    reason: format!("MIL rms_norm axis {axis} out of range for shape {x_shape:?}"),
-                });
+            let beta_var = match &ln.bias {
+                Some(b) => Some(self.emit_norm_param(b, &norm_shape)?),
+                None => None,
+            };
+            let out_var = self.next_var("ln");
+            let out_ty = format_type(&out_shape);
+            match (gamma_var, beta_var) {
+                (Some(g), Some(b)) => {
+                    let _ = writeln!(
+                        self.body,
+                        "        {out_ty} {out_var} = layer_norm(axes = {axes_c}, beta = {b}, epsilon = {eps_c}, gamma = {g}, x = {x_var})[name = string(\"{out_var}\")];"
+                    );
+                }
+                (Some(g), None) => {
+                    let _ = writeln!(
+                        self.body,
+                        "        {out_ty} {out_var} = layer_norm(axes = {axes_c}, epsilon = {eps_c}, gamma = {g}, x = {x_var})[name = string(\"{out_var}\")];"
+                    );
+                }
+                (None, Some(b)) => {
+                    let _ = writeln!(
+                        self.body,
+                        "        {out_ty} {out_var} = layer_norm(axes = {axes_c}, beta = {b}, epsilon = {eps_c}, x = {x_var})[name = string(\"{out_var}\")];"
+                    );
+                }
+                (None, None) => {
+                    let _ = writeln!(
+                        self.body,
+                        "        {out_ty} {out_var} = layer_norm(axes = {axes_c}, epsilon = {eps_c}, x = {x_var})[name = string(\"{out_var}\")];"
+                    );
+                }
             }
-            let out = self.emit_fp16_safe_rms_norm(&x_var, &x_shape, &[axis], eps);
+            let out_numel: u64 = out_shape.iter().map(|&d| d as u64).product::<u64>().max(1);
+            self.est_flops += 6 * out_numel;
+            let out = (out_var, out_shape, false);
+            self.emitted.insert(node.id, out.clone());
+            return Ok(out);
+        }
+        if let Some(rn) = crate::patterns::match_rmsnorm(node) {
+            let out_shape = static_shape(node)?;
+            let (x_var, x_shape, _) = self.emit_node(&rn.x)?;
+            let (x_var, _, _) = self.emit_reshape(&x_var, &x_shape, &out_shape, false);
+            let (mut rn_var, _, _) = self.emit_fp16_safe_rms_norm(&x_var, &out_shape, &rn.axes, rn.eps);
+            if let Some(w) = &rn.weight {
+                let norm_shape: Vec<usize> = rn.axes.iter().map(|&a| out_shape[a as usize]).collect();
+                let w_var = self.emit_norm_param(w, &norm_shape)?;
+                let out_ty = format_type(&out_shape);
+                let scaled = self.next_var("rn_w");
+                let _ = writeln!(
+                    self.body,
+                    "        {out_ty} {scaled} = mul(x = {rn_var}, y = {w_var})[name = string(\"{scaled}\")];"
+                );
+                let out_numel: u64 = out_shape.iter().map(|&d| d as u64).product::<u64>().max(1);
+                self.est_flops += out_numel;
+                rn_var = scaled;
+            }
+            let out = (rn_var, out_shape, false);
             self.emitted.insert(node.id, out.clone());
             return Ok(out);
         }

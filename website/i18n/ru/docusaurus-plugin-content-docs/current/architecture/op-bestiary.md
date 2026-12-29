@@ -301,12 +301,12 @@ Call {
 
 | Поле | Тип | Назначение |
 |------|-----|------------|
-| `name` | `Option<String>` | Человекочитаемое имя вызываемого объекта (например, `"svod.conv"`, `"svod.sdpa"`) |
+| `name` | `Option<String>` | Человекочитаемая отладочная метка (никогда не используется бэкендами для определения семантики) |
 | `grad_tag` | `Option<String>` | Зарезервировано для идентичности gradient-callback |
 | `origin` | `Option<OriginId>` | Происхождение корня сохраняемого значения — на что списывается ядро |
 | `origins` | `OriginSet` | Все происхождения, достижимые в теле до его очистки |
 | `precompile` / `precompile_backward` | `bool` | Подсказки для eager-компиляции |
-| `attrs` | `SmallVec<[(String, CallAttr); 4]>` | Обобщённые атрибуты ключ–значение (`CallAttr::{Int, FloatBits, Bool, Ints, Str}`), прикреплённые к высокоуровневым семантическим `Op::Function`, чтобы планировщики `GraphPlanner` до rangeify могли понижать их нативно, пока `resolve_calls()` сохраняет точное примитивное тело отката |
+| `semantic` | `Option<SemanticOpRef>` | Открытый запечатанный контракт [`SemanticOp`] с идентификацией по `TypeId` (например, `svod_ops::{LinearOp, ConvOp, SdpaOp}`), приводимый через `CallInfo::semantic_as::<T>()`, чтобы планировщики `GraphPlanner` до rangeify могли понижать структурно сложные `Op::Function` нативно без доверия строкам `name`, пока `resolve_calls()` сохраняет точное примитивное тело отката |
 
 Именно в CALL ядра диспатч хранит атрибуцию, которую читают сводки профайлера; см.
 [Происхождение ядер](./kernel-origins.md).

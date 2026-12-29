@@ -294,12 +294,12 @@ Call {
 
 | फ़ील्ड | टाइप | उद्देश्य |
 |-------|------|---------|
-| `name` | `Option<String>` | पढ़ने लायक callable नाम (जैसे `"svod.conv"`, `"svod.sdpa"`) |
+| `name` | `Option<String>` | पढ़ने लायक डिबग/कॉलेबल लेबल (बैकएंड सिमैंटिक्स के लिए कभी मैच नहीं किया जाता) |
 | `grad_tag` | `Option<String>` | gradient-callback identity के लिए आरक्षित |
 | `origin` | `Option<OriginId>` | stored value के root का origin — कर्नेल किसके खाते में जाता है |
 | `origins` | `OriginSet` | body से हटाए जाने से पहले उसमें पहुँच योग्य हर origin |
 | `precompile` / `precompile_backward` | `bool` | Eager-compile संकेत |
-| `attrs` | `SmallVec<[(String, CallAttr); 4]>` | हाई-लेवल सिमैंटिक `Op::Function`s से जुड़े जेनेरिक key-value attributes (`CallAttr::{Int, FloatBits, Bool, Ints, Str}`) ताकि pre-rangeify `GraphPlanner`s उन्हें नेटिवली लोअर कर सकें जबकि `resolve_calls()` के पास सटीक प्रिमिटिव फ़ॉलबैक बॉडी बनी रहे |
+| `semantic` | `Option<SemanticOpRef>` | खुला, `TypeId`-आधारित सील्ड [`SemanticOp`] कॉन्ट्रैक्ट (जैसे `svod_ops::{LinearOp, ConvOp, SdpaOp}`), जिसे `CallInfo::semantic_as::<T>()` के ज़रिए डाउनकास्ट किया जाता है ताकि pre-rangeify `GraphPlanner`s `name` स्ट्रिंग्स पर भरोसा किए बिना लेआउट-हैवी `Op::Function`s को नेटिवली लोअर कर सकें जबकि `resolve_calls()` के पास सटीक प्रिमिटिव फ़ॉलबैक बॉडी बनी रहे |
 
 Kernel CALL वह जगह है जहाँ dispatch वह attribution रखता है जिसे profiler rollups पढ़ते हैं; देखें
 [कर्नेल Origins](./kernel-origins.md)।

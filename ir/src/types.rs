@@ -3,6 +3,7 @@
 //! This module contains all the fundamental type enums and structs used throughout
 //! the IR, including operation types, constant values, and metadata structures.
 
+use std::any::Any;
 use std::hash::{Hash, Hasher};
 use std::mem::discriminant;
 use std::sync::Arc;
@@ -552,28 +553,75 @@ pub struct ContiguousHint {
     pub arg: Option<i64>,
 }
 
-/// Generic typed attribute carried on [`CallInfo::attrs`] for high-level
-/// `Op::Function` / `Op::Call` annotations.
+/// Open, type-safe semantic contract attached to an [`Op::Function`](crate::Op::Function).
 ///
-/// Keeps `svod-ir` domain-agnostic: higher layers (such as `svod-tensor` and
-/// accelerator graph planners) attach named string keys and typed values here
-/// while the enclosing `Op::Function` still carries the exact decomposed
-/// primitive UOp graph in its `body`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub enum CallAttr {
-    Int(i64),
-    FloatBits(u64),
-    Bool(bool),
-    Ints(SmallVec<[i64; 4]>),
-    Str(String),
+/// Unlike [`CallInfo::name`] (which is a free-form human/debug label that
+/// backends must never match on), a `SemanticOp` is identified by its concrete
+/// Rust [`TypeId`](std::any::TypeId). Op-defining crates seal their marker
+/// structs behind private constructors so external callers cannot forge a
+/// marker with an unrelated fallback `body`.
+pub trait SemanticOp: Any + Send + Sync + std::fmt::Debug {
+    /// Human-readable canonical op name for diagnostics (e.g. `"svod.conv"`).
+    /// Backends must match via [`CallInfo::semantic_as`], never this string.
+    fn op_name(&self) -> &'static str;
+
+    /// Upcast to `&dyn Any` for concrete-type downcasting.
+    fn as_any(&self) -> &dyn Any;
+
+    /// Hash this marker's payload into `state` for `UOp` interning and caching.
+    fn hash_payload(&self, state: &mut dyn Hasher);
+
+    /// Structural equality against another `SemanticOp` of the same concrete type.
+    fn eq_payload(&self, other: &dyn SemanticOp) -> bool;
 }
 
-/// Metadata payload carried by CALL operations.
+/// Shared, hashable handle to a [`SemanticOp`] payload stored on [`CallInfo`].
+#[derive(Clone, Debug)]
+pub struct SemanticOpRef(Arc<dyn SemanticOp>);
+
+impl SemanticOpRef {
+    /// Wrap a concrete [`SemanticOp`] value into a shared handle.
+    pub fn new<T: SemanticOp + 'static>(op: T) -> Self {
+        Self(Arc::new(op))
+    }
+
+    /// Diagnostic op name reported by the underlying [`SemanticOp`].
+    pub fn op_name(&self) -> &'static str {
+        self.0.op_name()
+    }
+
+    /// Downcast to a concrete [`SemanticOp`] type `T`.
+    pub fn downcast_ref<T: SemanticOp + 'static>(&self) -> Option<&T> {
+        self.0.as_any().downcast_ref::<T>()
+    }
+}
+
+impl PartialEq for SemanticOpRef {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+            || (self.0.as_any().type_id() == other.0.as_any().type_id() && self.0.eq_payload(&*other.0))
+    }
+}
+
+impl Eq for SemanticOpRef {}
+
+impl Hash for SemanticOpRef {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.as_any().type_id().hash(state);
+        self.0.hash_payload(state);
+    }
+}
+
+/// Metadata payload carried by CALL and FUNCTION operations.
 ///
 /// `grad_tag` is a placeholder for future gradient callback identity; the origin
 /// fields are the kernel's attribution, harvested at the kernel cut from the nodes
 /// that were folded into the body. They live here rather than on the body SINK
 /// because the CALL is per dispatch while the body keys every kernel cache.
+///
+/// `name` is strictly a human/debug label; backends and planners must never
+/// assign semantics to `name` and should match sealed [`SemanticOp`] markers
+/// via [`CallInfo::semantic_as`] instead.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -586,54 +634,18 @@ pub struct CallInfo {
     pub name: Option<String>,
     pub precompile: bool,
     pub precompile_backward: bool,
-    /// Optional generic key-value attributes for callable annotations.
-    pub attrs: SmallVec<[(String, CallAttr); 4]>,
+    /// Optional sealed, type-safe semantic contract for high-level `Op::Function` ops.
+    ///
+    /// Omitted from serde wire formats because every `Op::Function` already
+    /// carries its full executable fallback `body` UOp graph.
+    #[serde(skip)]
+    pub semantic: Option<SemanticOpRef>,
 }
 
 impl CallInfo {
-    /// Look up an attribute by key.
-    pub fn attr(&self, key: &str) -> Option<&CallAttr> {
-        self.attrs.iter().find_map(|(k, v)| (k == key).then_some(v))
-    }
-
-    /// Look up an integer attribute by key.
-    pub fn attr_int(&self, key: &str) -> Option<i64> {
-        match self.attr(key)? {
-            CallAttr::Int(v) => Some(*v),
-            _ => None,
-        }
-    }
-
-    /// Look up a boolean attribute by key.
-    pub fn attr_bool(&self, key: &str) -> Option<bool> {
-        match self.attr(key)? {
-            CallAttr::Bool(v) => Some(*v),
-            _ => None,
-        }
-    }
-
-    /// Look up a floating-point attribute (stored as `f64::to_bits`) by key.
-    pub fn attr_f64(&self, key: &str) -> Option<f64> {
-        match self.attr(key)? {
-            CallAttr::FloatBits(bits) => Some(f64::from_bits(*bits)),
-            _ => None,
-        }
-    }
-
-    /// Look up an integer-list attribute by key.
-    pub fn attr_ints(&self, key: &str) -> Option<&[i64]> {
-        match self.attr(key)? {
-            CallAttr::Ints(v) => Some(v.as_slice()),
-            _ => None,
-        }
-    }
-
-    /// Look up a string attribute by key.
-    pub fn attr_str(&self, key: &str) -> Option<&str> {
-        match self.attr(key)? {
-            CallAttr::Str(s) => Some(s.as_str()),
-            _ => None,
-        }
+    /// Downcast [`CallInfo::semantic`] to a concrete [`SemanticOp`] type `T`.
+    pub fn semantic_as<T: SemanticOp + 'static>(&self) -> Option<&T> {
+        self.semantic.as_ref()?.downcast_ref::<T>()
     }
 }
 

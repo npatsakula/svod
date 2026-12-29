@@ -301,12 +301,12 @@ operations in `args` (range_start_index = 1; `body=0`, `args=1+`).
 
 | Field | Type | Purpose |
 |-------|------|---------|
-| `name` | `Option<String>` | Human-readable callable name (e.g. `"svod.conv"`, `"svod.sdpa"`) |
+| `name` | `Option<String>` | Human-readable debug/callable label (never matched for backend semantics) |
 | `grad_tag` | `Option<String>` | Reserved for gradient-callback identity |
 | `origin` | `Option<OriginId>` | Origin of the stored value's root — what the kernel is charged to |
 | `origins` | `OriginSet` | Every origin reachable in the body before it was stripped |
 | `precompile` / `precompile_backward` | `bool` | Eager-compile hints |
-| `attrs` | `SmallVec<[(String, CallAttr); 4]>` | Generic key-value attributes (`CallAttr::{Int, FloatBits, Bool, Ints, Str}`) attached to high-level semantic `Op::Function`s so pre-rangeify `GraphPlanner`s can lower them natively while `resolve_calls()` still has the exact primitive fallback body |
+| `semantic` | `Option<SemanticOpRef>` | Open, `TypeId`-keyed sealed [`SemanticOp`] contract (e.g. `svod_ops::{LinearOp, ConvOp, SdpaOp}`) downcast via `CallInfo::semantic_as::<T>()` so pre-rangeify `GraphPlanner`s can lower layout-heavy `Op::Function`s natively without trusting `name` strings while `resolve_calls()` still has the exact primitive fallback body |
 
 The kernel CALL is where a dispatch keeps the attribution the profiler rollups read; see
 [Kernel Origins](./kernel-origins.md).

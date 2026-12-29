@@ -112,17 +112,25 @@ Svod Apple Silicon macOS (`aarch64`) पर Apple Neural Engine (`ANE:0`) पर
 
 ### नेटिव MIL लोअरिंग
 
-`mil.rs` `ios18` को लक्षित करते हुए CoreML MIL `program(1.3)` उत्सर्जित करता है। नामित
-`"svod.*"` सिमैंटिक फ़ंक्शंस सीधे नेटिव MIL ऑप्स में लोअर होते हैं:
+`mil.rs` `ios18` को लक्षित करते हुए CoreML MIL `program(1.3)` उत्सर्जित करता है।
+हाई-लेवल ऑप्स दो स्पूफ़-प्रूफ़ तंत्रों के ज़रिए सीधे नेटिव MIL ऑप्स में लोअर होते हैं
+(कभी भी अविश्वसनीय `CallInfo::name` स्ट्रिंग्स से मैच नहीं किया जाता):
 
-| सिमैंटिक फ़ंक्शन | MIL लोअरिंग |
-|---|---|
-| `svod.linear` | एक्टिवेशन को 2D `[rows, d_in]` में फ़्लैटन करता है और जब वेट/बायस स्थिरांकों में फ़ोल्ड हो जाते हैं तो नेटिव `linear` उत्सर्जित करता है; रनटाइम weights के लिए `matmul(transpose_y = true)` (+ `add`) पर फ़ॉलबैक करता है |
-| `svod.conv` | कंपाइल-टाइम स्थिर वेट (`BLOBFILE`) के साथ नेटिव `conv`; `K > 15` वाले 1D कनवल्शन को 2D-H (`[N, C, L, 1]` / `[C_out, C_in/g, K, 1]`) में लिफ़्ट करता है क्योंकि ANE क्षैतिज `kW <= 15` तक सीमित है; असममित या बड़ी (`pad >= K` या `pad > 15`) पैडिंग को स्पष्ट `fill(0.0)` + `concat` के बाद `pad_type = "valid"` conv के ज़रिए मटेरियलाइज़ करता है |
-| `svod.sdpa` | नॉन-कॉज़ल होने, Q/K/V में `[B, H]` मेल खाने, और कोई स्थिर मास्क न होने पर 3D `[B*H, Q, D]` नेटिव `scaled_dot_product_attention` उत्सर्जित करता है; कॉज़ल, स्थिर-मास्क्ड, GQA हेड-रिपीटेड, या बैच-ब्रॉडकास्ट अटेंशन के लिए 3D-फ़्लैटन्ड `[B*H, ...]` विघटित `matmul(Q, K^T) * scale + mask -> softmax -> matmul(probs, V)` उत्सर्जित करता है (जिससे स्थिर `BLOBFILE` `attn_mask` को चुपचाप छोड़ देने और 4D `B > 1, H > 1` बैच्ड matmul सीमा जैसी `ANECompiler` की खामियों से बचा जा सके) |
-| `svod.layernorm`, `svod.rmsnorm` | नेटिव `layer_norm` / fp16-सुरक्षित स्केल्ड RMSNorm (`u = x / max(|x|)` ताकि `x^2` और `eps = 1e-6` पर fp16 फ़्लश-टू-ज़ीरो से बचा जा सके) |
-| `svod.softmax` | नेटिव `softmax` |
-| `svod.silu`, `svod.gelu`, `svod.sigmoid`, `svod.tanh` | नेटिव MIL एक्टिवेशन (`gelu` `approximate` एट्रिब्यूट का पालन करता है) |
+- **सील्ड `svod-ops` मार्कर** (`TypeId` के ज़रिए `CallInfo::semantic_as::<T>()`)
+  उन लेआउट-हैवी `Op::Function`s के लिए जिनका प्रिमिटिव फ़ॉलबैक DAG शेप, पैडिंग,
+  स्ट्राइड या मास्किंग के अनुसार बदलता है (`LinearOp`, `ConvOp`, `SdpaOp`)।
+- **संरचनात्मक `UOpMatcher` टेम्पलेट्स** (`svod_ir::TemplateBuilder` पर बना
+  `patterns.rs`) सीधे कच्चे प्रिमिटिव UOp ग्राफ़ पर बीजगणितीय ऑप्स के लिए — जो
+  `svod-tensor` आउटपुट और विघटित ONNX सबग्राफ़ दोनों को स्वतः मैच करते हैं।
+
+| मैच किया गया ऑप | तंत्र | MIL लोअरिंग |
+|---|---|---|
+| `svod_ops::LinearOp` | सील्ड `SemanticOp` | एक्टिवेशन को 2D `[rows, d_in]` में फ़्लैटन करता है और जब वेट/बायस स्थिरांकों में फ़ोल्ड हो जाते हैं तो नेटिव `linear` उत्सर्जित करता है; रनटाइम weights के लिए `matmul(transpose_y = true)` (+ `add`) पर फ़ॉलबैक करता है |
+| `svod_ops::ConvOp` | सील्ड `SemanticOp` | कंपाइल-टाइम स्थिर वेट (`BLOBFILE`) के साथ नेटिव `conv`; `K > 15` वाले 1D कनवल्शन को 2D-H (`[N, C, L, 1]` / `[C_out, C_in/g, K, 1]`) में लिफ़्ट करता है क्योंकि ANE क्षैतिज `kW <= 15` तक सीमित है; असममित या बड़ी (`pad >= K` या `pad > 15`) पैडिंग को स्पष्ट `fill(0.0)` + `concat` के बाद `pad_type = "valid"` conv के ज़रिए मटेरियलाइज़ करता है |
+| `svod_ops::SdpaOp` | सील्ड `SemanticOp` | नॉन-कॉज़ल होने, Q/K/V में `[B, H]` मेल खाने, और कोई स्थिर मास्क न होने पर 3D `[B*H, Q, D]` नेटिव `scaled_dot_product_attention` उत्सर्जित करता है; कॉज़ल, स्थिर-मास्क्ड, GQA हेड-रिपीटेड, या बैच-ब्रॉडकास्ट अटेंशन के लिए 3D-फ़्लैटन्ड `[B*H, ...]` विघटित `matmul(Q, K^T) * scale + mask -> softmax -> matmul(probs, V)` उत्सर्जित करता है (जिससे स्थिर `BLOBFILE` `attn_mask` को चुपचाप छोड़ देने और 4D `B > 1, H > 1` बैच्ड matmul सीमा जैसी `ANECompiler` की खामियों से बचा जा सके) |
+| LayerNorm, RMSNorm | `UOpMatcher` | नेटिव `layer_norm` (वैकल्पिक `gamma`/`beta` सहित) / fp16-सुरक्षित स्केल्ड RMSNorm (`u = x / max(|x|)` ताकि `x^2` और `eps = 1e-6` पर fp16 फ़्लश-टू-ज़ीरो से बचा जा सके) |
+| Softmax | `UOpMatcher` | नेटिव `softmax` |
+| SiLU, GELU (tanh व सटीक), Sigmoid, Tanh | `UOpMatcher` | नेटिव MIL एक्टिवेशन (`gelu` मैच किए गए UOp सूत्र से `TANH_APPROXIMATION` या `EXACT` चुनता है) |
 
 मानक प्रिमिटिव ऑप्स (`add`, `sub`, `mul`, `real_div`, `maximum`, `pow`, तुलनाएँ,
 `select`, `relu`, यूनरी मैथ, `reduce_sum`/`reduce_max`, `reshape`, `transpose`,
@@ -138,9 +146,9 @@ Svod Apple Silicon macOS (`aarch64`) पर Apple Neural Engine (`ANE:0`) पर
 1. बफ़र को `Tensor::mark_immutable()` / `Buffer::mark_immutable()`
    (`GraphPlanContext::is_immutable_buffer`) के ज़रिए स्पष्ट रूप से अपरिवर्तनीय सील किया
    गया हो, या
-2. बफ़र `svod.linear`, `svod.conv`, `svod.layernorm`, `svod.rmsnorm` (या किसी अनरोल्ड
-   टैप-कन्व) के संरचनात्मक वेट/बायस स्लॉट में हो और सबग्राफ़ में कहीं और डायनामिक
-   एक्टिवेशन के रूप में उपयोग न हो रहा हो।
+2. बफ़र किसी सील्ड `LinearOp` / `ConvOp`, `UOpMatcher`-मैच्ड LayerNorm / RMSNorm,
+   या अनरोल्ड टैप-कन्व के संरचनात्मक वेट/बायस स्लॉट में हो और सबग्राफ़ में कहीं
+   और डायनामिक एक्टिवेशन के रूप में उपयोग न हो रहा हो।
 
 बेक्ड weights पर व्यू चेन्स (`Reshape`, `Permute`, `Shrink`, `Expand`, `Flip`, `Cast`)
 कंपाइल के समय `@model_path/weights/weight.bin` (`BLOBFILE`) में 64-बाइट-संरेखित fp16

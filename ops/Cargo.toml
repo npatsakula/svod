@@ -1,0 +1,14 @@
+[package]
+name = "svod-ops"
+
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Sealed semantic Op::Function constructors for layout-heavy tensor operators"
+
+[dependencies]
+smallvec = { workspace = true }
+svod-dtype = { path = "../dtype", version = "=0.6.0" }
+svod-ir = { path = "../ir", version = "=0.6.0" }

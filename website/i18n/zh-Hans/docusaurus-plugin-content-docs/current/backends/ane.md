@@ -63,16 +63,19 @@ Svod 在 Apple Silicon macOS（`aarch64`）上通过 Apple Neural Engine（`ANE:
 
 ### 原生 MIL 降级
 
-`mil.rs` 发射面向 `ios18` 的 CoreML MIL `program(1.3)`。具名 `"svod.*"` 语义函数直接降级为原生 MIL 算子：
+`mil.rs` 发射面向 `ios18` 的 CoreML MIL `program(1.3)`。高层算子通过两种防伪造机制直接降级为原生 MIL 算子（绝不匹配不可信的 `CallInfo::name` 字符串）：
 
-| 语义函数 | MIL 降级 |
-|---|---|
-| `svod.linear` | 将激活展平为 2D `[rows, d_in]`，当权重/偏置折叠为常量时发射原生 `linear`；对于运行时权重回退到 `matmul(transpose_y = true)`（+ `add`） |
-| `svod.conv` | 带编译期常量权重（`BLOBFILE`）的原生 `conv`；由于 ANE 限制水平方向 `kW <= 15`，将 `K > 15` 的 1D 卷积提升为 2D-H（`[N, C, L, 1]` / `[C_out, C_in/g, K, 1]`）；对非对称或大填充（`pad >= K` 或 `pad > 15`）先以显式 `fill(0.0)` + `concat` 物化，再执行 `pad_type = "valid"` 卷积 |
-| `svod.sdpa` | 在非因果、Q/K/V 具有相同 `[B, H]` 且无常量掩码时，发射 3D `[B*H, Q, D]` 原生 `scaled_dot_product_attention`；对于因果、常量掩码、GQA 头重复或批维度广播的注意力，发射展平为 3D `[B*H, ...]` 的分解形式 `matmul(Q, K^T) * scale + mask -> softmax -> matmul(probs, V)`（以规避 `ANECompiler` 静默丢弃常量 `BLOBFILE` `attn_mask` 的问题及其 4D `B > 1, H > 1` 批量矩阵乘限制） |
-| `svod.layernorm`、`svod.rmsnorm` | 原生 `layer_norm` / fp16 安全的缩放 RMSNorm（通过 `u = x / max(|x|)` 避免 `x^2` 在 fp16 下下溢归零，并配合 `eps = 1e-6`） |
-| `svod.softmax` | 原生 `softmax` |
-| `svod.silu`、`svod.gelu`、`svod.sigmoid`、`svod.tanh` | 原生 MIL 激活函数（`gelu` 遵循 `approximate` 属性） |
+- **封闭 `svod-ops` 标记**（经由 `TypeId` 的 `CallInfo::semantic_as::<T>()`），用于回退原语 DAG 随形状、填充、步幅或掩码变化的布局密集型 `Op::Function`（`LinearOp`、`ConvOp`、`SdpaOp`）。
+- **结构化 `UOpMatcher` 模板**（基于 `svod_ir::TemplateBuilder` 的 `patterns.rs`），直接在原始原语 UOp 图上匹配代数算子，同时自动覆盖 `svod-tensor` 输出与展开后的 ONNX 子图。
+
+| 匹配的算子 | 机制 | MIL 降级 |
+|---|---|---|
+| `svod_ops::LinearOp` | 封闭 `SemanticOp` | 将激活展平为 2D `[rows, d_in]`，当权重/偏置折叠为常量时发射原生 `linear`；对于运行时权重回退到 `matmul(transpose_y = true)`（+ `add`） |
+| `svod_ops::ConvOp` | 封闭 `SemanticOp` | 带编译期常量权重（`BLOBFILE`）的原生 `conv`；由于 ANE 限制水平方向 `kW <= 15`，将 `K > 15` 的 1D 卷积提升为 2D-H（`[N, C, L, 1]` / `[C_out, C_in/g, K, 1]`）；对非对称或大填充（`pad >= K` 或 `pad > 15`）先以显式 `fill(0.0)` + `concat` 物化，再执行 `pad_type = "valid"` 卷积 |
+| `svod_ops::SdpaOp` | 封闭 `SemanticOp` | 在非因果、Q/K/V 具有相同 `[B, H]` 且无常量掩码时，发射 3D `[B*H, Q, D]` 原生 `scaled_dot_product_attention`；对于因果、常量掩码、GQA 头重复或批维度广播的注意力，发射展平为 3D `[B*H, ...]` 的分解形式 `matmul(Q, K^T) * scale + mask -> softmax -> matmul(probs, V)`（以规避 `ANECompiler` 静默丢弃常量 `BLOBFILE` `attn_mask` 的问题及其 4D `B > 1, H > 1` 批量矩阵乘限制） |
+| LayerNorm、RMSNorm | `UOpMatcher` | 原生 `layer_norm`（含可选 `gamma`/`beta`） / fp16 安全的缩放 RMSNorm（通过 `u = x / max(|x|)` 避免 `x^2` 在 fp16 下下溢归零，并配合 `eps = 1e-6`） |
+| Softmax | `UOpMatcher` | 原生 `softmax` |
+| SiLU、GELU（tanh 与精确）、Sigmoid、Tanh | `UOpMatcher` | 原生 MIL 激活函数（`gelu` 根据匹配的 UOp 公式自动选择 `TANH_APPROXIMATION` 或 `EXACT`） |
 
 标准原语算子（`add`、`sub`、`mul`、`real_div`、`maximum`、`pow`、比较、`select`、`relu`、一元数学、`reduce_sum`/`reduce_max`、`reshape`、`transpose`、`slice_by_index`、`pad`、`concat`、`log_softmax` 分解、展开的逐深度 tap-conv 求和，以及 `Reshape(Shrink(Reshape))` 步长切片）也会在被认领的子图内部降级。逐元素算子上的显式 `Op::Expand` 包装会被剥离，使 MIL 使用原生广播而不物化 `tile` 缓冲区。
 
@@ -81,7 +84,7 @@ Svod 在 Apple Silicon macOS（`aarch64`）上通过 Apple Neural Engine（`ANE:
 满足以下任一条件时，外部缓冲区会被归类为烘焙的 `weight_slots`：
 
 1. 该缓冲区已通过 `Tensor::mark_immutable()` / `Buffer::mark_immutable()` 显式封印为不可变（`GraphPlanContext::is_immutable_buffer`）；或
-2. 该缓冲区占据 `svod.linear`、`svod.conv`、`svod.layernorm`、`svod.rmsnorm`（或展开的 tap-conv）的结构性权重/偏置槽位，且未在子图其他位置作为动态激活使用。
+2. 该缓冲区占据封闭 `LinearOp` / `ConvOp`、经 `UOpMatcher` 匹配的 LayerNorm / RMSNorm 或展开 tap-conv 的结构性权重/偏置槽位，且未在子图其他位置作为动态激活使用。
 
 烘焙权重上的视图链（`Reshape`、`Permute`、`Shrink`、`Expand`、`Flip`、`Cast`）会在编译期折叠为 64 字节对齐的 fp16 BlobFile v2 数据块，写入 `@model_path/weights/weight.bin`（`BLOBFILE`），单个折叠张量上限为 **128 MiB**（`MAX_FOLDED_WEIGHT_BYTES`）。
 

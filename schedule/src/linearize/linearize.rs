@@ -557,15 +557,6 @@ pub(crate) fn tinygrad_tuplize_cmp(left: &Arc<UOp>, right: &Arc<UOp>) -> Option<
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-enum CallAttrKey {
-    Int(i64),
-    FloatBits(u64),
-    Bool(bool),
-    Ints(Vec<i64>),
-    Str(String),
-}
-
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum ArgKey {
     None,
     Const(ConstKey),
@@ -581,7 +572,7 @@ enum ArgKey {
     DefineVar(String, i64, i64),
     Reduce(u16, Vec<usize>, Option<usize>),
     ReduceDevice(u16, String),
-    Call(Option<String>, Vec<String>, Option<String>, bool, bool, Vec<(String, CallAttrKey)>),
+    Call(Option<String>, Vec<String>, Option<String>, bool, bool, Option<String>),
     Hints(Vec<(String, Option<usize>, Option<i64>)>),
     Bytes(Vec<u8>),
     OpaqueGraph(String, String, Vec<usize>, Vec<usize>, Vec<usize>, Vec<u8>),
@@ -698,19 +689,7 @@ fn arg_key(op: &Op) -> ArgKey {
             info.name.clone(),
             info.precompile,
             info.precompile_backward,
-            info.attrs
-                .iter()
-                .map(|(k, v)| {
-                    let key = match v {
-                        svod_ir::CallAttr::Int(n) => CallAttrKey::Int(*n),
-                        svod_ir::CallAttr::FloatBits(b) => CallAttrKey::FloatBits(*b),
-                        svod_ir::CallAttr::Bool(b) => CallAttrKey::Bool(*b),
-                        svod_ir::CallAttr::Ints(ns) => CallAttrKey::Ints(ns.to_vec()),
-                        svod_ir::CallAttr::Str(s) => CallAttrKey::Str(s.clone()),
-                    };
-                    (k.clone(), key)
-                })
-                .collect(),
+            info.semantic.as_ref().map(|s| format!("{}::{s:?}", s.op_name())),
         ),
         Op::Contiguous(ops::Contiguous { opts, .. }) => {
             ArgKey::Hints(opts.iter().map(|hint| (hint.op.clone(), hint.axis, hint.arg)).collect())
