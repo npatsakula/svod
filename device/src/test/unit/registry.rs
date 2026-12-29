@@ -79,6 +79,8 @@ fn custom_device_class_registration_and_reregistration() {
         }),
         use_buffer_pool: false,
         has_kernel_backend: false,
+        supported_storage_dtypes: None,
+        preferred_compute_dtype: None,
     });
 
     assert_eq!(reg.parse_spec("testnpu").unwrap(), DeviceSpec::indexed("TESTNPU", 0));
@@ -106,6 +108,8 @@ fn custom_device_class_registration_and_reregistration() {
         }),
         use_buffer_pool: true,
         has_kernel_backend: true,
+        supported_storage_dtypes: None,
+        preferred_compute_dtype: None,
     });
 
     let a3 = reg.get(&DeviceSpec::indexed("TESTNPU", 1)).unwrap();
@@ -129,6 +133,8 @@ fn global_device_class_hooks_into_dtype_max_buffers_and_env_parser() {
         create_allocator: Arc::new(|_| Ok(Arc::new(CpuAllocator))),
         use_buffer_pool: false,
         has_kernel_backend: true,
+        supported_storage_dtypes: None,
+        preferred_compute_dtype: None,
     });
 
     let parsed = DeviceSpec::parse("gtnpu:2").expect("global DeviceClass alias should parse");
@@ -158,8 +164,45 @@ fn allocator_factory_can_reentrantly_query_other_device() {
         }),
         use_buffer_pool: false,
         has_kernel_backend: true,
+        supported_storage_dtypes: None,
+        preferred_compute_dtype: None,
     });
 
     let alloc = reg.get(&DeviceSpec::indexed("REENTRANT_NPU", 0)).unwrap();
     assert_eq!(alloc.name(), "CPU");
+}
+
+#[test]
+fn device_class_storage_and_compute_dtype_hooks_work_for_builtins_and_custom_classes() {
+    use std::collections::HashSet;
+    use svod_dtype::{DType, ScalarDType};
+
+    let reg = DeviceRegistry::new();
+
+    // Built-in storage dtypes match per-family hardware support.
+    assert!(reg.supported_storage_dtypes(&DeviceSpec::cpu()).unwrap().contains(&ScalarDType::Float64));
+    assert!(!reg.supported_storage_dtypes(&DeviceSpec::metal(0)).unwrap().contains(&ScalarDType::Float64));
+    assert!(reg.supported_storage_dtypes(&DeviceSpec::metal(0)).unwrap().contains(&ScalarDType::Float32));
+    assert!(!reg.supported_storage_dtypes(&DeviceSpec::webgpu()).unwrap().contains(&ScalarDType::Float16));
+    assert_eq!(reg.preferred_compute_dtype(&DeviceSpec::cpu()), Some(DType::BFloat16));
+    assert_eq!(reg.preferred_compute_dtype(&DeviceSpec::metal(0)), Some(DType::BFloat16));
+
+    // Custom class hooks override both storage dtypes and preferred compute dtype.
+    reg.register_class(DeviceClass {
+        name: "CUSTOM_CAP",
+        aliases: &[],
+        max_buffers: Some(16),
+        parse_instance: None,
+        create_allocator: Arc::new(|_| Ok(Arc::new(CpuAllocator))),
+        use_buffer_pool: false,
+        has_kernel_backend: true,
+        supported_storage_dtypes: Some(Arc::new(|_| HashSet::from([ScalarDType::Float16, ScalarDType::Float32]))),
+        preferred_compute_dtype: Some(Arc::new(|_| DType::Float16)),
+    });
+
+    let custom = DeviceSpec::indexed("CUSTOM_CAP", 0);
+    let dtypes = reg.supported_storage_dtypes(&custom).expect("custom storage dtypes");
+    assert!(dtypes.contains(&ScalarDType::Float16));
+    assert!(!dtypes.contains(&ScalarDType::Float64));
+    assert_eq!(reg.preferred_compute_dtype(&custom), Some(DType::Float16));
 }

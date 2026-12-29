@@ -81,6 +81,13 @@ impl DTypeSet {
         Self(set)
     }
 
+    /// Query the registered [`svod_device::DeviceClass`] storage dtypes for `device`.
+    /// Returns `None` if the device class is unregistered or declares no hook.
+    pub fn from_registry(device: &DeviceSpec) -> Option<Self> {
+        svod_device::registry::supported_storage_dtypes(device)
+            .map(|set| Self::from_enum_set(set.into_iter().collect()))
+    }
+
     pub const fn as_enum_set(self) -> EnumSet<ScalarDType> {
         self.0
     }

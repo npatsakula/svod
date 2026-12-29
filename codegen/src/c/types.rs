@@ -1,89 +1,30 @@
 //! C type mapping and constant rendering for the C-family codegen backend.
 //!
-//! Every function takes the [`CDialect`]; the `Clang` arms are the original
-//! clang C spellings, the `Metal` arms the MSL ones.
+//! Dialect-specific spellings are delegated to [`CDialectHooks`]; the legacy
+//! [`CDialect`]-accepting helpers forward through `CDialect: CDialectHooks`.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use svod_dtype::{AddrSpace, DType, ScalarDType, cast::committed_float_bits};
 
-use super::dialect::{CDialect, addr_qualifier};
+use super::dialect::{CDialect, CDialectHooks, ClangDialect};
+pub use super::metal::reject_unsupported_metal_dtypes;
 use crate::common::value_width;
-use crate::{Error, Result};
 use svod_ir::{ConstValue, UOp};
 
 /// Convert a scalar dtype to its C / MSL type name.
 pub fn c_scalar(s: ScalarDType, dialect: CDialect) -> &'static str {
-    match dialect {
-        CDialect::Clang => match s {
-            ScalarDType::WeakInt | ScalarDType::WeakFloat => panic!("weak dtype reached C rendering"),
-            ScalarDType::Bool => "_Bool",
-            ScalarDType::Int8 => "signed char",
-            ScalarDType::UInt8 => "unsigned char",
-            ScalarDType::Int16 => "short",
-            ScalarDType::UInt16 => "unsigned short",
-            ScalarDType::Int32 => "int",
-            ScalarDType::UInt32 => "unsigned int",
-            ScalarDType::Int64 | ScalarDType::Index => "long long",
-            ScalarDType::UInt64 => "unsigned long long",
-            ScalarDType::Float16 => "_Float16",
-            ScalarDType::BFloat16 => "__bf16",
-            ScalarDType::Float32 => "float",
-            ScalarDType::Float64 => "double",
-            ScalarDType::Void => "void",
-            ScalarDType::FP8E4M3 | ScalarDType::FP8E5M2 => "unsigned char",
-            ScalarDType::FP8E4M3FNUZ | ScalarDType::FP8E5M2FNUZ => panic!("FNUZ reached C rendering"),
-        },
-        CDialect::Metal => match s {
-            ScalarDType::WeakInt | ScalarDType::WeakFloat => panic!("weak dtype reached MSL rendering"),
-            ScalarDType::Bool => "bool",
-            ScalarDType::Int8 => "char",
-            ScalarDType::UInt8 => "uchar",
-            ScalarDType::Int16 => "short",
-            ScalarDType::UInt16 => "ushort",
-            ScalarDType::Int32 => "int",
-            ScalarDType::UInt32 => "uint",
-            ScalarDType::Int64 | ScalarDType::Index => "long",
-            ScalarDType::UInt64 => "ulong",
-            ScalarDType::Float16 => "half",
-            ScalarDType::BFloat16 => "bfloat",
-            ScalarDType::Float32 => "float",
-            ScalarDType::Void => "void",
-            ScalarDType::Float64
-            | ScalarDType::FP8E4M3
-            | ScalarDType::FP8E5M2
-            | ScalarDType::FP8E4M3FNUZ
-            | ScalarDType::FP8E5M2FNUZ => {
-                panic!("{s:?} reached MSL rendering; reject_unsupported_metal_dtypes must run first")
-            }
-        },
-    }
+    dialect.scalar_type(s)
 }
 
-/// Space-free identifier base for vector type names (e.g. `uchar4`, `llong2`).
-/// MSL vector names are the scalar name plus the lane count.
-fn c_vector_base(s: ScalarDType, dialect: CDialect) -> &'static str {
-    match dialect {
-        CDialect::Metal => c_scalar(s, dialect),
-        CDialect::Clang => match s {
-            ScalarDType::WeakInt | ScalarDType::WeakFloat => panic!("weak dtype reached C vector rendering"),
-            ScalarDType::Bool => "bool",
-            ScalarDType::Int8 => "schar",
-            ScalarDType::UInt8 | ScalarDType::FP8E4M3 | ScalarDType::FP8E5M2 => "uchar",
-            ScalarDType::FP8E4M3FNUZ | ScalarDType::FP8E5M2FNUZ => panic!("FNUZ reached C vector rendering"),
-            ScalarDType::Int16 => "short",
-            ScalarDType::UInt16 => "ushort",
-            ScalarDType::Int32 => "int",
-            ScalarDType::UInt32 => "uint",
-            ScalarDType::Int64 | ScalarDType::Index => "llong",
-            ScalarDType::UInt64 => "ullong",
-            ScalarDType::Float16 => "half",
-            ScalarDType::BFloat16 => "bhalf",
-            ScalarDType::Float32 => "float",
-            ScalarDType::Float64 => "double",
-            ScalarDType::Void => "void",
-        },
+/// Convert a DType to its C type string using open dialect hooks.
+pub fn c_dtype_with(dtype: &DType, dialect: &dyn CDialectHooks) -> String {
+    match dtype {
+        DType::Scalar(s) => dialect.scalar_type(*s).to_string(),
+        DType::Vector { scalar, count } => format!("{}{}", dialect.vector_base_type(*scalar), count),
+        DType::Ptr { base, .. } => format!("{}*", c_dtype_with(base, dialect)),
+        DType::Image { .. } => "void*".to_string(),
     }
 }
 
@@ -93,25 +34,22 @@ fn c_vector_base(s: ScalarDType, dialect: CDialect) -> &'static str {
 /// returns the unqualified `T*`; use [`pointer_type`] where the address space
 /// matters.
 pub fn c_dtype(dtype: &DType, dialect: CDialect) -> String {
-    match dtype {
-        DType::Scalar(s) => c_scalar(*s, dialect).to_string(),
-        DType::Vector { scalar, count } => format!("{}{}", c_vector_base(*scalar, dialect), count),
-        DType::Ptr { base, .. } => format!("{}*", c_dtype(base, dialect)),
-        DType::Image { .. } => "void*".to_string(),
-    }
+    c_dtype_with(dtype, &dialect)
+}
+
+/// Pointer type to `elem` in `addrspace` using open dialect hooks.
+pub fn pointer_type_with(elem: &DType, addrspace: Option<AddrSpace>, dialect: &dyn CDialectHooks) -> String {
+    format!("{}{}*", dialect.addr_qualifier(addrspace), c_dtype_with(elem, dialect))
 }
 
 /// Pointer type to `elem` in `addrspace`: `T*` for C, `device T*` etc. for MSL.
 pub fn pointer_type(elem: &DType, addrspace: Option<AddrSpace>, dialect: CDialect) -> String {
-    format!("{}{}*", addr_qualifier(dialect, addrspace), c_dtype(elem, dialect))
+    pointer_type_with(elem, addrspace, &dialect)
 }
 
-/// Render a constant value as a C literal.
-pub fn c_const(val: &ConstValue, dtype: &DType, dialect: CDialect) -> String {
-    let (ll, ull) = match dialect {
-        CDialect::Clang => ("LL", "ULL"),
-        CDialect::Metal => ("L", "UL"),
-    };
+/// Render a constant value as a C literal using open dialect hooks.
+pub fn c_const_with(val: &ConstValue, dtype: &DType, dialect: &dyn CDialectHooks) -> String {
+    let (ll, ull) = dialect.int64_suffixes();
     match val {
         ConstValue::Invalid => panic!("Invalid reached C constant rendering"),
         ConstValue::Bool(b) => if *b { "1" } else { "0" }.to_string(),
@@ -129,8 +67,13 @@ pub fn c_const(val: &ConstValue, dtype: &DType, dialect: CDialect) -> String {
     }
 }
 
+/// Render a constant value as a C literal.
+pub fn c_const(val: &ConstValue, dtype: &DType, dialect: CDialect) -> String {
+    c_const_with(val, dtype, &dialect)
+}
+
 /// Render a float constant as a C literal.
-fn c_float(f: f64, dtype: &DType, dialect: CDialect) -> String {
+fn c_float(f: f64, dtype: &DType, dialect: &dyn CDialectHooks) -> String {
     let base = dtype.base();
 
     if base.is_fp8() {
@@ -138,26 +81,11 @@ fn c_float(f: f64, dtype: &DType, dialect: CDialect) -> String {
     }
 
     if f.is_nan() {
-        return match (dialect, base) {
-            (CDialect::Clang, ScalarDType::Float64) => "__builtin_nan(\"\")".to_string(),
-            (CDialect::Clang, ScalarDType::Float16) => "((_Float16)__builtin_nanf(\"\"))".to_string(),
-            (CDialect::Clang, _) => "__builtin_nanf(\"\")".to_string(),
-            (CDialect::Metal, ScalarDType::Float16) => "((half)NAN)".to_string(),
-            (CDialect::Metal, ScalarDType::BFloat16) => "((bfloat)NAN)".to_string(),
-            (CDialect::Metal, _) => "NAN".to_string(),
-        };
+        return dialect.nan_literal(base);
     }
 
     if f.is_infinite() {
-        let sign = if f.is_sign_negative() { "-" } else { "" };
-        return match (dialect, base) {
-            (CDialect::Clang, ScalarDType::Float64) => format!("{sign}__builtin_inf()"),
-            (CDialect::Clang, ScalarDType::Float16) => format!("((_Float16){sign}__builtin_inff())"),
-            (CDialect::Clang, _) => format!("{sign}__builtin_inff()"),
-            (CDialect::Metal, ScalarDType::Float16) => format!("((half){sign}INFINITY)"),
-            (CDialect::Metal, ScalarDType::BFloat16) => format!("((bfloat){sign}INFINITY)"),
-            (CDialect::Metal, _) => format!("{sign}INFINITY"),
-        };
+        return dialect.inf_literal(base, f.is_sign_negative());
     }
 
     match base {
@@ -181,7 +109,7 @@ fn c_float(f: f64, dtype: &DType, dialect: CDialect) -> String {
             }
         }
         ScalarDType::Float16 | ScalarDType::BFloat16 => {
-            format!("(({}){}f)", c_scalar(base, dialect), format_f32_literal(f as f32))
+            format!("(({}){}f)", dialect.scalar_type(base), format_f32_literal(f as f32))
         }
         _ => format!("{:e}f", f as f32),
     }
@@ -192,26 +120,28 @@ fn format_f32_literal(f: f32) -> String {
     if f.fract() == 0.0 && f.abs() < 1e15 { format!("{:.1}", f) } else { format!("{:e}", f) }
 }
 
+/// Render a vector constant using open dialect hooks.
+pub fn c_vconst_with(values: &[ConstValue], dtype: &DType, dialect: &dyn CDialectHooks) -> String {
+    let scalar_dtype = dtype.scalar_dtype();
+    let elements: Vec<String> = values.iter().map(|v| c_const_with(v, &scalar_dtype, dialect)).collect();
+    dialect.vector_literal(&c_dtype_with(dtype, dialect), &elements.join(", "))
+}
+
 /// Render a vector constant: a C compound literal or an MSL constructor call.
 pub fn c_vconst(values: &[ConstValue], dtype: &DType, dialect: CDialect) -> String {
-    let scalar_dtype = dtype.scalar_dtype();
-    let elements: Vec<String> = values.iter().map(|v| c_const(v, &scalar_dtype, dialect)).collect();
-    vector_literal(&c_dtype(dtype, dialect), &elements.join(", "), dialect)
+    c_vconst_with(values, dtype, &dialect)
 }
 
 /// `(float4){a, b}` in C; `float4(a, b)` in MSL.
 pub fn vector_literal(vector_type: &str, elements: &str, dialect: CDialect) -> String {
-    match dialect {
-        CDialect::Clang => format!("({vector_type}){{{elements}}}"),
-        CDialect::Metal => format!("{vector_type}({elements})"),
-    }
+    dialect.vector_literal(vector_type, elements)
 }
 
 /// Collect all vector types used in the linearized instruction stream
 /// and return the necessary clang typedef declarations (MSL vectors are
 /// native, so this is Clang-only).
 pub fn collect_vector_typedefs(nodes: &[Arc<UOp>]) -> Vec<String> {
-    let dialect = CDialect::Clang;
+    let dialect = ClangDialect;
     let mut seen = BTreeSet::new();
 
     for node in nodes {
@@ -233,8 +163,9 @@ pub fn collect_vector_typedefs(nodes: &[Arc<UOp>]) -> Vec<String> {
     seen.into_iter()
         .map(|(scalar, count)| {
             // Bool can't be used as ext_vector_type base; store as unsigned char
-            let storage_scalar = if scalar == ScalarDType::Bool { "unsigned char" } else { c_scalar(scalar, dialect) };
-            let vec_name = format!("{}{}", c_vector_base(scalar, dialect), count);
+            let storage_scalar =
+                if scalar == ScalarDType::Bool { "unsigned char" } else { dialect.scalar_type(scalar) };
+            let vec_name = format!("{}{}", dialect.vector_base_type(scalar), count);
             let bytes = scalar.bytes() * count;
             let alignment = if scalar == ScalarDType::Bool { 1 } else { 1usize << bytes.ilog2() };
             format!(
@@ -252,35 +183,6 @@ fn collect_vec_dtype(dtype: &DType, seen: &mut BTreeSet<(ScalarDType, usize)>) {
         DType::Ptr { base, .. } => collect_vec_dtype(base, seen),
         _ => {}
     }
-}
-
-/// MSL has no `double` and no fp8 storage type, and only 2/3/4-lane vectors.
-pub fn reject_unsupported_metal_dtypes(nodes: &[Arc<UOp>]) -> Result<()> {
-    for node in nodes {
-        let dtype = node.dtype();
-        let base = dtype.base();
-        if base == ScalarDType::Float64 {
-            return Err(Error::TypeError {
-                reason: format!("Metal renderer does not support Float64 on uop {}; MSL has no double type", node.id),
-            });
-        }
-        if base.is_fp8() {
-            return Err(Error::TypeError {
-                reason: format!("Metal renderer does not support {base:?} on uop {}; MSL has no fp8 type", node.id),
-            });
-        }
-        // An empty STACK has width 0 and renders nothing.
-        let width = value_width(node);
-        if width > 4 {
-            return Err(Error::TypeError {
-                reason: format!(
-                    "Metal renderer supports only 2-, 3- and 4-component vectors; got {width} lanes on uop {}",
-                    node.id
-                ),
-            });
-        }
-    }
-    Ok(())
 }
 
 /// Math builtins with a C-family spelling in both dialects.
@@ -308,7 +210,7 @@ pub enum MathFn {
 }
 
 impl MathFn {
-    fn stem(self) -> &'static str {
+    pub fn stem(self) -> &'static str {
         match self {
             MathFn::Sqrt => "sqrt",
             MathFn::Fma => "fma",
@@ -338,29 +240,15 @@ impl MathFn {
 /// `precise::` spelling (tinygrad parity; everything else is IEEE under
 /// `-fno-fast-math`).
 pub fn math_fn(f: MathFn, dtype: &DType, dialect: CDialect) -> String {
-    match dialect {
-        CDialect::Clang => format!("__builtin_{}{}", f.stem(), clang_float_suffix(dtype)),
-        CDialect::Metal if f == MathFn::Sin => "precise::sin".to_string(),
-        CDialect::Metal => f.stem().to_string(),
-    }
+    dialect.math_fn(f, dtype)
 }
 
-fn clang_float_suffix(dtype: &DType) -> &'static str {
-    if dtype.base() == ScalarDType::Float64 { "" } else { "f" }
-}
-
-/// Get the identity element for a reduce operation as a C literal.
-pub fn c_reduce_identity(op: svod_ir::ReduceOp, dtype: &DType, dialect: CDialect) -> String {
+/// Get the identity element for a reduce operation as a C literal using open dialect hooks.
+pub fn c_reduce_identity_with(op: svod_ir::ReduceOp, dtype: &DType, dialect: &dyn CDialectHooks) -> String {
     use svod_ir::ReduceOp;
     let is_f64 = matches!(dtype.base(), ScalarDType::Float64);
-    let inf = match dialect {
-        CDialect::Clang => format!("__builtin_inf{}()", clang_float_suffix(dtype)),
-        CDialect::Metal => "INFINITY".to_string(),
-    };
-    let (ll, ull) = match dialect {
-        CDialect::Clang => ("LL", "ULL"),
-        CDialect::Metal => ("L", "UL"),
-    };
+    let inf = dialect.reduce_inf_literal(dtype);
+    let (ll, ull) = dialect.int64_suffixes();
     match op {
         ReduceOp::Add => {
             if dtype.is_float() {
@@ -415,16 +303,23 @@ pub fn c_reduce_identity(op: svod_ir::ReduceOp, dtype: &DType, dialect: CDialect
     }
 }
 
-/// Get the C cast expression for converting between types.
-pub fn c_cast(val: &str, from: &DType, to: &DType, dialect: CDialect) -> String {
-    let to_str = c_dtype(to, dialect);
+/// Get the identity element for a reduce operation as a C literal.
+pub fn c_reduce_identity(op: svod_ir::ReduceOp, dtype: &DType, dialect: CDialect) -> String {
+    c_reduce_identity_with(op, dtype, &dialect)
+}
+
+/// Get the C cast expression for converting between types using open dialect hooks.
+pub fn c_cast_with(val: &str, from: &DType, to: &DType, dialect: &dyn CDialectHooks) -> String {
+    let to_str = c_dtype_with(to, dialect);
     // Pointer-to-integer casts go through the pointer-width integer type.
     if matches!(from, DType::Ptr { .. }) && !matches!(to, DType::Ptr { .. }) {
-        let word = match dialect {
-            CDialect::Clang => "long long",
-            CDialect::Metal => "long",
-        };
+        let word = dialect.ptr_int_type();
         return format!("({to_str})({word}){val}");
     }
     format!("({to_str}){val}")
+}
+
+/// Get the C cast expression for converting between types.
+pub fn c_cast(val: &str, from: &DType, to: &DType, dialect: CDialect) -> String {
+    c_cast_with(val, from, to, &dialect)
 }

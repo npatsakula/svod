@@ -38,17 +38,11 @@ pub fn default_compute_dtype() -> svod_dtype::DType {
     compute_dtype_for(&svod_dtype::default_device::default_device())
 }
 
-/// The dtype a transformer computes in on `device`: bf16, except on a CUDA
-/// device without bf16 tensor cores (pre-Ampere), whose profile stores no bf16
-/// at all, or one that cannot be opened to tell.
+/// The dtype a transformer computes in on `device`: queried from the device's
+/// registered [`svod_device::DeviceClass`] hook (bf16 by default, except on a
+/// CUDA device without bf16 tensor cores or one that cannot be opened to tell).
 pub fn compute_dtype_for(device: &svod_dtype::DeviceSpec) -> svod_dtype::DType {
-    match (device.base_type(), device.device_id()) {
-        ("CUDA", Some(device_id)) => match svod_device::registry::resolve_cuda_arch(device_id) {
-            Ok(arch) if arch.has_bf16_mma() => svod_dtype::DType::BFloat16,
-            _ => svod_dtype::DType::Float32,
-        },
-        _ => svod_dtype::DType::BFloat16,
-    }
+    svod_device::registry::preferred_compute_dtype(device).unwrap_or(svod_dtype::DType::BFloat16)
 }
 
 #[cfg(test)]

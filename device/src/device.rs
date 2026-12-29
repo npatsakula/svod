@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
+use smallvec::SmallVec;
 use svod_dtype::{AddrSpace, DType, DeviceSpec, ScalarDType};
 use svod_ir::ops;
 use svod_ir::{
@@ -1204,6 +1205,20 @@ pub trait Renderer: Send + Sync {
         None
     }
 
+    /// Opaque target architecture string for this renderer (e.g. `"sm_89"`,
+    /// `"gfx1201"`, `"Apple9"`), or `None` when the backend has no arch
+    /// distinction (such as CPU).
+    fn target_arch(&self) -> Option<String> {
+        None
+    }
+
+    /// Pure-data optimizer target specification for this renderer, allowing
+    /// core callers to construct `svod_schedule::OptimizerRenderer` directly
+    /// without matching on vendor names.
+    fn optimizer_spec(&self) -> Option<OptimizerSpec> {
+        None
+    }
+
     /// Operations this concrete code renderer accepts without decomposition.
     fn supported_ops(&self) -> svod_ir::RendererOps;
 
@@ -1260,6 +1275,137 @@ pub type GraphFactory = Arc<dyn Fn(&[GraphKernel<'_>]) -> Result<Option<Box<dyn 
 ///
 /// Devices can have multiple compiler pairs (e.g., different optimization levels).
 pub type CompilerPair = (Arc<dyn Renderer>, Arc<dyn Compiler>);
+
+/// Tensor core optimization operation.
+///
+/// Represents a single transformation step when applying tensor cores.
+/// Each operation splits a dimension and assigns it to a new axis type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TcOpt {
+    /// Upcast (vectorize) the specified dimension (0=N, 1=M, 2=K).
+    Upcast(usize),
+    /// Move the specified dimension to local memory (0=N, 1=M, 2=K).
+    Local(usize),
+}
+
+impl TcOpt {
+    /// Get the dimension index (0=N, 1=M, 2=K).
+    pub const fn dim(&self) -> usize {
+        match self {
+            Self::Upcast(dim) | Self::Local(dim) => *dim,
+        }
+    }
+
+    /// Returns true if this is an upcast operation.
+    pub const fn is_upcast(&self) -> bool {
+        matches!(self, Self::Upcast(_))
+    }
+
+    /// Returns true if this is a local operation.
+    pub const fn is_local(&self) -> bool {
+        matches!(self, Self::Local(_))
+    }
+}
+
+impl std::fmt::Display for TcOpt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Upcast(dim) => write!(f, "u{}", dim),
+            Self::Local(dim) => write!(f, "l{}", dim),
+        }
+    }
+}
+
+/// Swizzle axis specifier for tensor core data layout transformations.
+///
+/// Describes axis references in swizzle patterns that remap data layouts
+/// for optimal tensor core memory access. Unlike [`TcOpt`] (operations),
+/// `SwizzleAxis` describes axis identities in the remapping pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SwizzleAxis {
+    /// Upcast axis with index (0, 1, 2, ...).
+    Upcast(usize),
+    /// Local axis with index (0, 1, 2, ...).
+    Local(usize),
+    /// Reduce axis with index (0, 1, 2, ...).
+    Reduce(usize),
+}
+
+impl std::fmt::Display for SwizzleAxis {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Upcast(idx) => write!(f, "u{}", idx),
+            Self::Local(idx) => write!(f, "l{}", idx),
+            Self::Reduce(idx) => write!(f, "r{}", idx),
+        }
+    }
+}
+
+/// Pure-data specification of a hardware matrix-multiply (tensor core) unit,
+/// carried in [`OptimizerSpec::tensor_cores`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TensorCoreSpec {
+    /// Matrix dimensions `(N, M, K)`.
+    pub dims: (usize, usize, usize),
+    /// Number of threads required (typically warp/wave size: 32 or 64).
+    pub threads: usize,
+    /// Elements per thread in each dimension `(N, M, K)`.
+    pub elements_per_thread: (usize, usize, usize),
+    /// Input matrix data type (A and B matrices).
+    pub dtype_in: DType,
+    /// Output/accumulator data type (C matrix).
+    pub dtype_out: DType,
+    /// Optimization sequence for tensor core application.
+    pub opts: SmallVec<[TcOpt; 8]>,
+    /// Swizzle patterns for input permutation:
+    /// `((A_local, A_upcast, A_reduce), (B_local, B_upcast, B_reduce))`.
+    #[allow(clippy::type_complexity)]
+    pub swizzle: (
+        (SmallVec<[SwizzleAxis; 8]>, SmallVec<[SwizzleAxis; 8]>, SmallVec<[SwizzleAxis; 8]>),
+        (SmallVec<[SwizzleAxis; 8]>, SmallVec<[SwizzleAxis; 8]>, SmallVec<[SwizzleAxis; 8]>),
+    ),
+}
+
+/// Pure-data optimizer target specification reported by [`Renderer::optimizer_spec`].
+///
+/// Mirrors every hardware capability field needed to build
+/// `svod_schedule::OptimizerRenderer` directly without matching on vendor names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OptimizerSpec {
+    /// Backend device identifier.
+    pub device: svod_ir::RendererDevice,
+    /// Data-driven optimizer & benchmark profile.
+    pub profile: OptimizerProfile,
+    /// Exact target within the backend family (e.g. `"gfx1151"`, `"sm_86"`, `"Apple9"`).
+    pub target: Option<String>,
+    /// Whether the backend supports local/shared memory (GPU workgroups).
+    pub has_local: bool,
+    /// Whether the backend supports shared memory across threads in a workgroup.
+    pub has_shared: bool,
+    /// Whether the backend supports CPU-style threading.
+    pub has_threads: bool,
+    /// Maximum shared memory size in bytes.
+    pub shared_max: usize,
+    /// Maximum global work dimensions `[x, y, z]`, or `None` if unlimited.
+    pub global_max: Option<Vec<usize>>,
+    /// Maximum product of global and local size for each hardware axis.
+    pub global_prod_max: Option<Vec<usize>>,
+    /// Maximum local work group size (product of local dimensions).
+    pub local_max: Option<usize>,
+    /// Maximum vectorization width (upcast limit).
+    pub upcast_max: usize,
+    /// Maximum number of buffers/arguments per kernel.
+    pub buffer_max: Option<usize>,
+    /// Available hardware tensor core specifications.
+    pub tensor_cores: Vec<TensorCoreSpec>,
+    /// Whether the backend supports vector (float4-style) load/store.
+    pub supports_float4: bool,
+    /// Scalar storage and conversion formats accepted by this target.
+    pub supported_dtypes: std::collections::HashSet<ScalarDType>,
+    /// Whether BEAM candidate compilation should default to parallel worker
+    /// processes (`true` for GPU backends, `false` for CPU).
+    pub parallel_beam_compile: bool,
+}
 
 /// How the hand heuristic sizes the per-warp output tile after a tensor core.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -1498,7 +1644,10 @@ impl KernelBackend {
         compiler: Arc<dyn Compiler>,
         runtime: RuntimeFactory,
     ) -> Self {
-        let optimizer_profile = OptimizerProfile::for_device(&device, renderer.gpu_arch());
+        let optimizer_profile = renderer
+            .optimizer_spec()
+            .map(|spec| spec.profile)
+            .unwrap_or_else(|| OptimizerProfile::for_device(&device, renderer.gpu_arch()));
         let compilers = vec![(renderer.clone(), compiler.clone())];
         let runtime_device = device;
         let runtime_compiler_key = compiler.cache_key().to_string();

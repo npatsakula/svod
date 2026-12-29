@@ -1959,32 +1959,16 @@ fn compile_with_program_pipeline_components(
 /// Get the optimizer renderer for a device's kernel backend.
 pub(crate) fn get_optimizer_renderer(device: &Device) -> Result<svod_schedule::OptimizerRenderer> {
     let kernel = device.require_kernel().context(DeviceSnafu)?;
-    let renderer = match device.device.base_type() {
-        "CPU" => svod_schedule::OptimizerRenderer::cpu(),
-        "CUDA" => kernel
-            .renderer
-            .gpu_arch()
-            .and_then(svod_dtype::GpuArch::cuda)
-            .map(svod_schedule::OptimizerRenderer::for_cuda_arch)
-            .unwrap_or_else(svod_schedule::OptimizerRenderer::cuda),
-        "METAL" => kernel
-            .renderer
-            .gpu_arch()
-            .and_then(svod_dtype::GpuArch::metal)
-            .map(svod_schedule::OptimizerRenderer::for_metal_family)
-            .unwrap_or_else(svod_schedule::OptimizerRenderer::metal),
-        // AMD picks the profile (wave size, LDS, WMMA/MFMA tensor cores) from
-        // the opened device's arch, exposed via the renderer. Falls back to
-        // RDNA3 if the renderer can't report arch.
-        "AMD" => kernel
-            .renderer
-            .gpu_arch()
-            .and_then(svod_dtype::GpuArch::amd)
-            .map(svod_schedule::OptimizerRenderer::for_amd_arch)
-            .unwrap_or_else(svod_schedule::OptimizerRenderer::amd_rdna3),
-        _ => svod_schedule::OptimizerRenderer::cpu(),
-    };
-    Ok(renderer.with_optimizer_profile(kernel.optimizer_profile).with_codegen_renderer(kernel.renderer.as_ref()))
+    let spec = kernel
+        .renderer
+        .optimizer_spec()
+        .ok_or_else(|| svod_device::Error::Runtime {
+            message: format!("renderer for device {} provides no optimizer specification", device.device),
+        })
+        .context(DeviceSnafu)?;
+    Ok(svod_schedule::OptimizerRenderer::from_spec(spec)
+        .with_optimizer_profile(kernel.optimizer_profile)
+        .with_codegen_renderer(kernel.renderer.as_ref()))
 }
 
 /// Optimize a kernel AST using beam search auto-tuning.
@@ -1999,14 +1983,18 @@ fn beam_search_optimize(
     buffers: &[Buffer],
     config: &PrepareConfig,
 ) -> Result<Arc<UOp>> {
+    let kernel = device.require_kernel().context(DeviceSnafu)?;
+    let parallel_beam_compile = kernel.renderer.optimizer_spec().is_some_and(|spec| spec.parallel_beam_compile);
     let optimizer_config = &config.optimizer;
     let mut resolved_beam_config = optimizer_config.beam.clone();
-    // `PARALLEL` overrides for tinygrad parity; GPUs otherwise fan out over the
-    // thread budget, CPU compiles in-process.
-    let default_workers = match device.device.base_type() {
-        _ if resolved_beam_config.compile_workers > 0 => resolved_beam_config.compile_workers,
-        "CUDA" | "AMD" | "METAL" => config.threads,
-        _ => 0,
+    // `PARALLEL` overrides for tinygrad parity; parallel-compile backends (GPUs)
+    // otherwise fan out over the thread budget, CPU compiles in-process.
+    let default_workers = if resolved_beam_config.compile_workers > 0 {
+        resolved_beam_config.compile_workers
+    } else if parallel_beam_compile {
+        config.threads
+    } else {
+        0
     };
     resolved_beam_config.compile_workers =
         std::env::var("PARALLEL").ok().and_then(|value| value.parse().ok()).unwrap_or(default_workers);
@@ -2059,7 +2047,6 @@ fn beam_search_optimize(
     let buffers: Vec<Buffer> = buffers.to_vec();
 
     // Clone device components for the closure
-    let kernel = device.require_kernel().context(DeviceSnafu)?;
     let dev_compiler = kernel.compiler.clone();
 
     // When `BEAM_LOG_SURPASS_MAX` is set, every dropped candidate prints
@@ -2084,8 +2071,9 @@ fn beam_search_optimize(
         protocol_version: crate::beam_worker::BEAM_WORKER_PROTOCOL_VERSION,
         graph: wire_graph,
         device: device.device,
-        gpu_arch: kernel.renderer.gpu_arch(),
+        target_arch: kernel.renderer.target_arch(),
         compiler_key: dev_compiler.cache_key().to_string(),
+        register_symbol: svod_runtime::DEVICE_FACTORIES.worker_init_symbol(&device.device).map(str::to_string),
         renderer_fingerprint: renderer.cache_fingerprint(),
         base_opt_count: scheduler.applied_opts.len(),
         beam: beam_config.clone(),

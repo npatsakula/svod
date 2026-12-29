@@ -456,3 +456,85 @@ fn c_dialects_reject_a_tensor_map_param() {
         assert!(matches!(error, crate::Error::UnsupportedTensorMapParam { slot: 1, .. }), "{error:?}");
     }
 }
+
+#[test]
+fn c_renderer_supports_custom_open_dialect_hooks_and_optimizer_specs() {
+    use std::sync::Arc;
+
+    use crate::Renderer;
+    use crate::c::{CDialectHooks, CRenderer, ClangDialect};
+    use crate::llvm::LlvmTextRenderer;
+
+    struct CustomDialect;
+    impl CDialectHooks for CustomDialect {
+        fn backend_name(&self) -> &str {
+            "custom-c"
+        }
+        fn scalar_type(&self, s: svod_dtype::ScalarDType) -> &'static str {
+            ClangDialect.scalar_type(s)
+        }
+        fn nan_literal(&self, base: svod_dtype::ScalarDType) -> String {
+            ClangDialect.nan_literal(base)
+        }
+        fn inf_literal(&self, base: svod_dtype::ScalarDType, negative: bool) -> String {
+            ClangDialect.inf_literal(base, negative)
+        }
+        fn reduce_inf_literal(&self, dtype: &DType) -> String {
+            ClangDialect.reduce_inf_literal(dtype)
+        }
+        fn vector_literal(&self, vector_type: &str, elements: &str) -> String {
+            ClangDialect.vector_literal(vector_type, elements)
+        }
+        fn math_fn(&self, f: crate::c::types::MathFn, dtype: &DType) -> String {
+            ClangDialect.math_fn(f, dtype)
+        }
+        fn bitcast_expr(&self, to_type: &str, from_type: &str, src: &str) -> String {
+            ClangDialect.bitcast_expr(to_type, from_type, src)
+        }
+        fn validate_nodes(&self, nodes: &[Arc<UOp>]) -> crate::Result<()> {
+            ClangDialect.validate_nodes(nodes)
+        }
+        fn emit_prefix(&self, _nodes: &[Arc<UOp>], code_lines: &mut Vec<String>) {
+            code_lines.push("// custom dialect header".to_string());
+        }
+        fn format_buffer_param(&self, volatile: bool, elem_type: &str, name: &str) -> String {
+            ClangDialect.format_buffer_param(volatile, elem_type, name)
+        }
+        fn format_scalar_param(&self, scalar_type: &str, name: &str) -> String {
+            ClangDialect.format_scalar_param(scalar_type, name)
+        }
+        fn format_kernel_signature(&self, kernel_name: &str, params: &mut Vec<String>) -> String {
+            format!("__custom__ void {kernel_name}({}) {{", params.join(", "))
+        }
+        fn format_local_buffer(&self, base_type: &str, name: &str, size: usize) -> String {
+            ClangDialect.format_local_buffer(base_type, name, size)
+        }
+        fn target_arch(&self) -> Option<String> {
+            Some("custom_c_v1".to_string())
+        }
+    }
+
+    let custom = CRenderer::with_hooks(Arc::new(CustomDialect));
+    assert_eq!(custom.backend_name(), "custom-c");
+    assert_eq!(custom.target_arch().as_deref(), Some("custom_c_v1"));
+    let linear = UOp::linear(svod_schedule::linearize_with_cfg(UOp::sink(vec![])).into());
+    let rendered = custom.render(&linear, Some("k")).expect("custom dialect render");
+    assert!(rendered.code.contains("// custom dialect header"));
+    assert!(rendered.code.contains("__custom__ void k()"));
+
+    // Built-in C and LLVM renderers expose target_arch and optimizer_spec.
+    assert_eq!(CRenderer::new().target_arch(), None);
+    assert!(!CRenderer::new().optimizer_spec().unwrap().parallel_beam_compile);
+
+    let metal = CRenderer::metal_for_family(svod_dtype::MetalFamily::Apple(9));
+    assert_eq!(metal.target_arch().as_deref(), Some("Apple9"));
+    assert!(metal.optimizer_spec().unwrap().parallel_beam_compile);
+
+    let amd = LlvmTextRenderer::amd(svod_dtype::AmdArch::Gfx1201);
+    assert_eq!(amd.target_arch().as_deref(), Some("gfx1201"));
+    assert!(amd.optimizer_spec().unwrap().parallel_beam_compile);
+
+    let nvptx = LlvmTextRenderer::nvptx(svod_dtype::CudaArch::from_compute_capability(8, 9));
+    assert_eq!(nvptx.target_arch().as_deref(), Some("sm_89"));
+    assert!(nvptx.optimizer_spec().unwrap().parallel_beam_compile);
+}

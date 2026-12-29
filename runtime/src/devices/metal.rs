@@ -129,6 +129,14 @@ impl Renderer for MetalRendererWrapper {
         Some(GpuArch::Metal(self.family))
     }
 
+    fn target_arch(&self) -> Option<String> {
+        Some(self.family.to_string())
+    }
+
+    fn optimizer_spec(&self) -> Option<svod_device::OptimizerSpec> {
+        svod_codegen::Renderer::optimizer_spec(&CRenderer::metal_for_family(self.family))
+    }
+
     fn supported_ops(&self) -> svod_ir::RendererOps {
         // `sqrt/exp2/log2` are native and `sin` renders as `precise::sin`
         // (tinygrad's Metal choice); MSL has no erf().

@@ -92,6 +92,10 @@ pub enum Error {
     #[snafu(display("Device error: {source}"))]
     #[snafu(context(false))]
     Device { source: svod_device::Error },
+
+    /// Backend-specific error reported by a backend crate.
+    #[snafu(display("{backend} backend error: {reason}"))]
+    Backend { backend: &'static str, reason: String },
 }
 
 /// Underlying causes a [`Error::Jit`] can wrap. Boxed in the variant because

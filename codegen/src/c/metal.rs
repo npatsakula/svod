@@ -4,12 +4,220 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use svod_dtype::{AddrSpace, DType, MetalFamily, ScalarDType};
 use svod_ir::{Op, UOp, WmmaMetadata, ops};
 
-use super::dialect::CDialect;
+use super::dialect::CDialectHooks;
 use super::ops::CContext;
-use super::types::c_scalar;
-use crate::common::shaped_dtype;
+use super::types::MathFn;
+use crate::common::{shaped_dtype, value_width};
+use crate::{Error, Result};
+
+/// Metal Shading Language dialect implementing [`CDialectHooks`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MetalDialect {
+    pub family: Option<MetalFamily>,
+}
+
+impl MetalDialect {
+    pub const fn new() -> Self {
+        Self { family: None }
+    }
+
+    pub const fn for_family(family: MetalFamily) -> Self {
+        Self { family: Some(family) }
+    }
+}
+
+/// MSL has no `double` and no fp8 storage type, and only 2/3/4-lane vectors.
+pub fn reject_unsupported_metal_dtypes(nodes: &[Arc<UOp>]) -> Result<()> {
+    for node in nodes {
+        let dtype = node.dtype();
+        let base = dtype.base();
+        if base == ScalarDType::Float64 {
+            return Err(Error::TypeError {
+                reason: format!("Metal renderer does not support Float64 on uop {}; MSL has no double type", node.id),
+            });
+        }
+        if base.is_fp8() {
+            return Err(Error::TypeError {
+                reason: format!("Metal renderer does not support {base:?} on uop {}; MSL has no fp8 type", node.id),
+            });
+        }
+        // An empty STACK has width 0 and renders nothing.
+        let width = value_width(node);
+        if width > 4 {
+            return Err(Error::TypeError {
+                reason: format!(
+                    "Metal renderer supports only 2-, 3- and 4-component vectors; got {width} lanes on uop {}",
+                    node.id
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+impl CDialectHooks for MetalDialect {
+    fn backend_name(&self) -> &str {
+        "metal"
+    }
+
+    fn addr_qualifier(&self, addrspace: Option<AddrSpace>) -> &'static str {
+        match addrspace {
+            Some(AddrSpace::Global | AddrSpace::Swizzled { .. }) => "device ",
+            Some(AddrSpace::Local) => "threadgroup ",
+            Some(AddrSpace::Reg) | None => "thread ",
+        }
+    }
+
+    fn scalar_type(&self, s: ScalarDType) -> &'static str {
+        match s {
+            ScalarDType::WeakInt | ScalarDType::WeakFloat => panic!("weak dtype reached MSL rendering"),
+            ScalarDType::Bool => "bool",
+            ScalarDType::Int8 => "char",
+            ScalarDType::UInt8 => "uchar",
+            ScalarDType::Int16 => "short",
+            ScalarDType::UInt16 => "ushort",
+            ScalarDType::Int32 => "int",
+            ScalarDType::UInt32 => "uint",
+            ScalarDType::Int64 | ScalarDType::Index => "long",
+            ScalarDType::UInt64 => "ulong",
+            ScalarDType::Float16 => "half",
+            ScalarDType::BFloat16 => "bfloat",
+            ScalarDType::Float32 => "float",
+            ScalarDType::Void => "void",
+            ScalarDType::Float64
+            | ScalarDType::FP8E4M3
+            | ScalarDType::FP8E5M2
+            | ScalarDType::FP8E4M3FNUZ
+            | ScalarDType::FP8E5M2FNUZ => {
+                panic!("{s:?} reached MSL rendering; reject_unsupported_metal_dtypes must run first")
+            }
+        }
+    }
+
+    fn int64_suffixes(&self) -> (&'static str, &'static str) {
+        ("L", "UL")
+    }
+
+    fn ptr_int_type(&self) -> &'static str {
+        "long"
+    }
+
+    fn nan_literal(&self, base: ScalarDType) -> String {
+        match base {
+            ScalarDType::Float16 => "((half)NAN)".to_string(),
+            ScalarDType::BFloat16 => "((bfloat)NAN)".to_string(),
+            _ => "NAN".to_string(),
+        }
+    }
+
+    fn inf_literal(&self, base: ScalarDType, negative: bool) -> String {
+        let sign = if negative { "-" } else { "" };
+        match base {
+            ScalarDType::Float16 => format!("((half){sign}INFINITY)"),
+            ScalarDType::BFloat16 => format!("((bfloat){sign}INFINITY)"),
+            _ => format!("{sign}INFINITY"),
+        }
+    }
+
+    fn reduce_inf_literal(&self, _dtype: &DType) -> String {
+        "INFINITY".to_string()
+    }
+
+    fn vector_literal(&self, vector_type: &str, elements: &str) -> String {
+        format!("{vector_type}({elements})")
+    }
+
+    fn math_fn(&self, f: MathFn, _dtype: &DType) -> String {
+        if f == MathFn::Sin { "precise::sin".to_string() } else { f.stem().to_string() }
+    }
+
+    fn bitcast_expr(&self, to_type: &str, from_type: &str, src: &str) -> String {
+        format!("as_type<{to_type}>(({from_type})({src}))")
+    }
+
+    fn promote_bf16_math_arg(&self) -> bool {
+        true
+    }
+
+    fn int_pow_fn(&self) -> (&'static str, &'static str) {
+        ("float", "pow")
+    }
+
+    fn validate_nodes(&self, nodes: &[Arc<UOp>]) -> Result<()> {
+        crate::common::reject_unsupported_fnuz(nodes, "Metal")?;
+        reject_unsupported_metal_dtypes(nodes)
+    }
+
+    fn emit_prefix(&self, nodes: &[Arc<UOp>], code_lines: &mut Vec<String>) {
+        code_lines.push("#include <metal_stdlib>".to_string());
+        code_lines.push("using namespace metal;".to_string());
+        code_lines.push(String::new());
+        for helper in wmma_helper_prefix(nodes) {
+            code_lines.push(helper);
+            code_lines.push(String::new());
+        }
+    }
+
+    fn format_buffer_param(&self, volatile: bool, elem_type: &str, name: &str) -> String {
+        let volatile = if volatile { "volatile " } else { "" };
+        format!("{volatile}device {elem_type}* {name}")
+    }
+
+    fn format_scalar_param(&self, scalar_type: &str, name: &str) -> String {
+        format!("constant {scalar_type}& {name}")
+    }
+
+    fn format_kernel_signature(&self, kernel_name: &str, params: &mut Vec<String>) -> String {
+        // Launch ids are not ABI params: appended after the PARAM list so
+        // positional buffer indices stay equal to slots.
+        params.push("uint3 gid [[threadgroup_position_in_grid]]".to_string());
+        params.push("uint3 lid [[thread_position_in_threadgroup]]".to_string());
+        format!("kernel void {kernel_name}({}) {{", params.join(", "))
+    }
+
+    fn format_local_buffer(&self, base_type: &str, name: &str, size: usize) -> String {
+        format!("  threadgroup __attribute__((aligned(16))) {base_type} {name}[{size}];")
+    }
+
+    fn render_special(&self, uop: &Arc<UOp>, name: &str, ctx: &mut CContext, kernel: &mut Vec<String>) -> Option<()> {
+        render_special(uop, name, ctx, kernel)
+    }
+
+    fn render_barrier(&self, uop: &Arc<UOp>, ctx: &mut CContext, kernel: &mut Vec<String>) -> Option<()> {
+        let indent = ctx.indent();
+        kernel.push(format!("{indent}threadgroup_barrier(mem_flags::mem_threadgroup);"));
+        ctx.register(uop.id, String::new());
+        Some(())
+    }
+
+    fn render_wmma(
+        &self,
+        uop: &Arc<UOp>,
+        a: &Arc<UOp>,
+        b: &Arc<UOp>,
+        c: &Arc<UOp>,
+        metadata: &WmmaMetadata,
+        ctx: &mut CContext,
+        kernel: &mut Vec<String>,
+    ) -> Option<()> {
+        render_wmma(uop, a, b, c, metadata, ctx, kernel)
+    }
+
+    fn target_arch(&self) -> Option<String> {
+        self.family.map(|family| family.to_string())
+    }
+
+    fn optimizer_spec(&self) -> Option<svod_device::OptimizerSpec> {
+        let renderer = match self.family {
+            Some(family) => svod_schedule::OptimizerRenderer::for_metal_family(family),
+            None => svod_schedule::OptimizerRenderer::metal(),
+        };
+        Some(renderer.to_spec(true))
+    }
+}
 
 /// Parse a SPECIAL axis name: `'g'/'l'/'i'` prefix + 0/1/2 axis suffix. Same
 /// grammar as `crate::llvm::amd`; the producer is `ProgramSpec::special_launch_axis`.
@@ -95,8 +303,9 @@ pub(super) fn wmma_helper_prefix(nodes: &[Arc<UOp>]) -> Vec<String> {
 }
 
 fn wmma_helper(metadata: &WmmaMetadata) -> String {
-    let inp = c_scalar(metadata.dtype_in.base(), CDialect::Metal);
-    let out = c_scalar(metadata.dtype_out.base(), CDialect::Metal);
+    let dialect = MetalDialect::new();
+    let inp = dialect.scalar_type(metadata.dtype_in.base());
+    let out = dialect.scalar_type(metadata.dtype_out.base());
     let name = &metadata.name;
     format!(
         "{out}2 __{name}({inp}2 a, {inp}2 b, {out}2 c){{\n\

@@ -12,7 +12,7 @@ use parking_lot::RwLock;
 use svod_device::Result as DeviceResult;
 use svod_device::device::{Compiler, Device, Renderer};
 use svod_device::registry::DeviceRegistry;
-use svod_dtype::{DeviceSpec, GpuArch};
+use svod_dtype::DeviceSpec;
 
 use crate::error::{Result, UnsupportedDeviceSnafu};
 
@@ -27,8 +27,9 @@ pub type CodegenPair = (Arc<dyn Renderer>, Arc<dyn Compiler>);
 
 /// Factory function creating device-disabled `(Renderer, Compiler)` pairs for BEAM workers.
 ///
-/// Receives the target [`DeviceSpec`], optional [`GpuArch`], and parent compiler cache key.
-pub type CodegenFactory = Arc<dyn Fn(&DeviceSpec, Option<GpuArch>, &str) -> DeviceResult<CodegenPair> + Send + Sync>;
+/// Receives the target [`DeviceSpec`], optional opaque target architecture string
+/// (e.g. `"sm_89"`, `"gfx1201"`, `"Apple9"`), and parent compiler cache key.
+pub type CodegenFactory = Arc<dyn Fn(&DeviceSpec, Option<&str>, &str) -> DeviceResult<CodegenPair> + Send + Sync>;
 
 /// Per-spec construction slot: the mutex serializes same-spec construction
 /// outside the map locks; `None` means not yet (or unsuccessfully) built.
@@ -46,6 +47,10 @@ pub struct DeviceFactoryRegistry {
     /// Registered pre-rangeify graph planners (uppercase device family -> planner),
     /// queried during `SCHEDULE_CACHE` keying without opening hardware contexts.
     graph_planners: RwLock<HashMap<String, Arc<dyn svod_device::GraphPlanner>>>,
+    /// Optional C-ABI symbol names (`extern "C" fn()`) registered by backend crates
+    /// so spawned BEAM worker processes (which intercept before `main()`) can
+    /// self-register the target backend on demand via `dlsym`.
+    worker_init_symbols: RwLock<HashMap<String, &'static str>>,
 }
 
 impl DeviceFactoryRegistry {
@@ -57,6 +62,7 @@ impl DeviceFactoryRegistry {
             factories: RwLock::new(HashMap::new()),
             codegen_factories: RwLock::new(HashMap::new()),
             graph_planners: RwLock::new(HashMap::new()),
+            worker_init_symbols: RwLock::new(HashMap::new()),
         };
 
         register_builtin_factories(&registry);
@@ -79,6 +85,23 @@ impl DeviceFactoryRegistry {
     /// Register a device-disabled codegen factory for a device family (used by BEAM workers).
     pub fn register_codegen_factory(&self, device_type: &str, factory: CodegenFactory) {
         self.codegen_factories.write().insert(device_type.to_ascii_uppercase(), factory);
+    }
+
+    /// Register an exported `extern "C" fn()` symbol name for `device_type` so
+    /// spawned BEAM workers can invoke backend registration before `main()`.
+    ///
+    /// # Safety
+    ///
+    /// `symbol` must name an exported `extern "C" fn()` function present in the
+    /// current process image (resolvable via `dlsym(RTLD_DEFAULT, symbol)`) whose
+    /// execution is sound when invoked during BEAM worker initialization.
+    pub unsafe fn register_worker_init_symbol(&self, device_type: &str, symbol: &'static str) {
+        self.worker_init_symbols.write().insert(device_type.to_ascii_uppercase(), symbol);
+    }
+
+    /// Look up the BEAM worker init symbol for `spec`, if registered.
+    pub fn worker_init_symbol(&self, spec: &DeviceSpec) -> Option<&'static str> {
+        self.worker_init_symbols.read().get(spec.base_type()).copied()
     }
 
     /// Register a pre-rangeify graph planner for a device family (case-insensitive).
@@ -111,7 +134,7 @@ impl DeviceFactoryRegistry {
     }
 
     /// Construct a device-disabled `(Renderer, Compiler)` pair for BEAM candidate compilation.
-    pub fn codegen(&self, spec: &DeviceSpec, gpu_arch: Option<GpuArch>, compiler_key: &str) -> Result<CodegenPair> {
+    pub fn codegen(&self, spec: &DeviceSpec, target_arch: Option<&str>, compiler_key: &str) -> Result<CodegenPair> {
         let device_type = spec.base_type();
         let factory = self
             .codegen_factories
@@ -119,7 +142,7 @@ impl DeviceFactoryRegistry {
             .get(device_type)
             .cloned()
             .ok_or_else(|| UnsupportedDeviceSnafu { device: device_type.to_string() }.build())?;
-        Ok(factory(spec, gpu_arch, compiler_key)?)
+        Ok(factory(spec, target_arch, compiler_key)?)
     }
 
     /// Get or create a `Device` for the given specification.
@@ -220,7 +243,7 @@ fn register_builtin_factories(registry: &DeviceFactoryRegistry) {
 fn register_builtin_codegen_factories(registry: &DeviceFactoryRegistry) {
     registry.register_codegen_factory(
         "CPU",
-        Arc::new(|_spec, _gpu_arch, compiler_key| {
+        Arc::new(|_spec, _target_arch, compiler_key| {
             for backend in [crate::CpuBackend::Clang, crate::CpuBackend::Llvm] {
                 let candidate = crate::create_cpu_codegen(backend)?;
                 if candidate.1.cache_key() == compiler_key {
@@ -235,10 +258,15 @@ fn register_builtin_codegen_factories(registry: &DeviceFactoryRegistry) {
 
     registry.register_codegen_factory(
         "AMD",
-        Arc::new(|spec, gpu_arch, _compiler_key| {
+        Arc::new(|spec, target_arch, _compiler_key| {
             let device_id = require_indexed(spec, "AMD")?;
-            let arch = gpu_arch.and_then(GpuArch::amd).ok_or_else(|| svod_device::Error::DeviceUnavailable {
-                reason: "AMD codegen initialization has no target architecture".into(),
+            let arch = target_arch.and_then(svod_dtype::AmdArch::parse).ok_or_else(|| {
+                svod_device::Error::DeviceUnavailable {
+                    reason: match target_arch {
+                        Some(raw) => format!("unrecognized AMD target architecture: {raw:?}"),
+                        None => "AMD codegen initialization has no target architecture".into(),
+                    },
+                }
             })?;
             crate::create_amd_codegen(device_id, arch)
         }),
@@ -246,18 +274,30 @@ fn register_builtin_codegen_factories(registry: &DeviceFactoryRegistry) {
 
     registry.register_codegen_factory(
         "METAL",
-        Arc::new(|spec, _gpu_arch, _compiler_key| {
+        Arc::new(|spec, target_arch, _compiler_key| {
             let device_id = require_indexed(spec, "METAL")?;
+            if let Some(raw) = target_arch
+                && svod_dtype::MetalFamily::parse(raw).is_none()
+            {
+                return Err(svod_device::Error::DeviceUnavailable {
+                    reason: format!("unrecognized Metal target architecture: {raw:?}"),
+                });
+            }
             crate::create_metal_codegen(device_id)
         }),
     );
 
     registry.register_codegen_factory(
         "CUDA",
-        Arc::new(|spec, gpu_arch, _compiler_key| {
+        Arc::new(|spec, target_arch, _compiler_key| {
             let device_id = require_indexed(spec, "CUDA")?;
-            let arch = gpu_arch.and_then(GpuArch::cuda).ok_or_else(|| svod_device::Error::DeviceUnavailable {
-                reason: "CUDA codegen initialization has no target architecture".into(),
+            let arch = target_arch.and_then(|s| s.parse::<svod_dtype::CudaArch>().ok()).ok_or_else(|| {
+                svod_device::Error::DeviceUnavailable {
+                    reason: match target_arch {
+                        Some(raw) => format!("unrecognized CUDA target architecture: {raw:?}"),
+                        None => "CUDA codegen initialization has no target architecture".into(),
+                    },
+                }
             })?;
             crate::create_cuda_codegen(device_id, arch)
         }),

@@ -5,74 +5,11 @@
 //! and provides tensor core configurations for hardware-accelerated matrix multiplication.
 
 use smallvec::SmallVec;
-pub use svod_device::device::{OptimizerProfile, RDNA4_LANE_ACCUM_MAX, TcTilePolicy};
+pub use svod_device::device::{
+    OptimizerProfile, OptimizerSpec, RDNA4_LANE_ACCUM_MAX, SwizzleAxis, TcOpt, TcTilePolicy, TensorCoreSpec,
+};
 use svod_dtype::{AmdArch, CudaArch, DType, MetalFamily, ScalarDType};
 use svod_ir::{RendererDevice, RendererOps, TypedPatternMatcher};
-
-/// Tensor core optimization operation.
-///
-/// Represents a single transformation step when applying tensor cores.
-/// Each operation splits a dimension and assigns it to a new axis type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TcOpt {
-    /// Upcast (vectorize) the specified dimension (0=N, 1=M, 2=K).
-    Upcast(usize),
-    /// Move the specified dimension to local memory (0=N, 1=M, 2=K).
-    Local(usize),
-}
-
-impl TcOpt {
-    /// Get the dimension index (0=N, 1=M, 2=K).
-    pub const fn dim(&self) -> usize {
-        match self {
-            Self::Upcast(dim) | Self::Local(dim) => *dim,
-        }
-    }
-
-    /// Returns true if this is an upcast operation.
-    pub const fn is_upcast(&self) -> bool {
-        matches!(self, Self::Upcast(_))
-    }
-
-    /// Returns true if this is a local operation.
-    pub const fn is_local(&self) -> bool {
-        matches!(self, Self::Local(_))
-    }
-}
-
-impl std::fmt::Display for TcOpt {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Upcast(dim) => write!(f, "u{}", dim),
-            Self::Local(dim) => write!(f, "l{}", dim),
-        }
-    }
-}
-
-/// Swizzle axis specifier for tensor core data layout transformations.
-///
-/// Describes axis references in swizzle patterns that remap data layouts
-/// for optimal tensor core memory access. Unlike TcOpt (operations),
-/// SwizzleAxis describes axis identities in the remapping pattern.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SwizzleAxis {
-    /// Upcast axis with index (0, 1, 2, ...).
-    Upcast(usize),
-    /// Local axis with index (0, 1, 2, ...).
-    Local(usize),
-    /// Reduce axis with index (0, 1, 2, ...).
-    Reduce(usize),
-}
-
-impl std::fmt::Display for SwizzleAxis {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Upcast(idx) => write!(f, "u{}", idx),
-            Self::Local(idx) => write!(f, "l{}", idx),
-            Self::Reduce(idx) => write!(f, "r{}", idx),
-        }
-    }
-}
 
 /// Backend renderer capabilities.
 ///
@@ -212,6 +149,54 @@ impl Renderer {
     pub fn with_optimizer_profile(mut self, profile: OptimizerProfile) -> Self {
         self.profile = profile;
         self
+    }
+
+    /// Construct an optimizer renderer purely from a backend-supplied [`OptimizerSpec`].
+    pub fn from_spec(spec: OptimizerSpec) -> Self {
+        Self {
+            device: spec.device,
+            profile: spec.profile,
+            target: spec.target,
+            has_local: spec.has_local,
+            has_shared: spec.has_shared,
+            has_threads: spec.has_threads,
+            shared_max: spec.shared_max,
+            global_max: spec.global_max,
+            global_prod_max: spec.global_prod_max,
+            local_max: spec.local_max,
+            upcast_max: spec.upcast_max,
+            buffer_max: spec.buffer_max,
+            tensor_cores: spec.tensor_cores.into_iter().map(TensorCore::from_spec).collect(),
+            supports_float4: spec.supports_float4,
+            extra_matcher: None,
+            decomposition_matcher: None,
+            renderer_ops: None,
+            supported_dtypes: spec.supported_dtypes,
+            decomposition_profile: "none",
+            extra_profile: "none",
+        }
+    }
+
+    /// Export this optimizer renderer's hardware capability parameters as a pure-data [`OptimizerSpec`].
+    pub fn to_spec(&self, parallel_beam_compile: bool) -> OptimizerSpec {
+        OptimizerSpec {
+            device: self.device,
+            profile: self.profile,
+            target: self.target.clone(),
+            has_local: self.has_local,
+            has_shared: self.has_shared,
+            has_threads: self.has_threads,
+            shared_max: self.shared_max,
+            global_max: self.global_max.clone(),
+            global_prod_max: self.global_prod_max.clone(),
+            local_max: self.local_max,
+            upcast_max: self.upcast_max,
+            buffer_max: self.buffer_max,
+            tensor_cores: self.tensor_cores.iter().map(TensorCore::to_spec).collect(),
+            supports_float4: self.supports_float4,
+            supported_dtypes: self.supported_dtypes.clone(),
+            parallel_beam_compile,
+        }
     }
 
     fn dtype_set(dtypes: &[ScalarDType]) -> std::collections::HashSet<ScalarDType> {
@@ -659,7 +644,10 @@ impl Renderer {
         self.renderer_ops = Some(renderer.supported_ops());
         self.decomposition_matcher = renderer.decompositor();
         self.extra_matcher = renderer.extra_matcher();
-        self.target = renderer.gpu_arch().map(svod_dtype::GpuArch::target_name);
+        self.target = renderer
+            .target_arch()
+            .or_else(|| renderer.gpu_arch().map(svod_dtype::GpuArch::target_name))
+            .or(self.target);
         self.decomposition_profile =
             if self.decomposition_matcher.is_some() { self.profile.decomposition_profile } else { "none" };
         self.extra_profile = if self.extra_matcher.is_some() { self.profile.extra_profile } else { "none" };
@@ -837,6 +825,32 @@ pub struct TensorCore {
 }
 
 impl TensorCore {
+    /// Build a [`TensorCore`] from a pure-data [`TensorCoreSpec`].
+    pub fn from_spec(spec: TensorCoreSpec) -> Self {
+        Self {
+            dims: spec.dims,
+            threads: spec.threads,
+            elements_per_thread: spec.elements_per_thread,
+            dtype_in: spec.dtype_in,
+            dtype_out: spec.dtype_out,
+            opts: spec.opts,
+            swizzle: spec.swizzle,
+        }
+    }
+
+    /// Export this [`TensorCore`] as a pure-data [`TensorCoreSpec`].
+    pub fn to_spec(&self) -> TensorCoreSpec {
+        TensorCoreSpec {
+            dims: self.dims,
+            threads: self.threads,
+            elements_per_thread: self.elements_per_thread,
+            dtype_in: self.dtype_in.clone(),
+            dtype_out: self.dtype_out.clone(),
+            opts: self.opts.clone(),
+            swizzle: self.swizzle.clone(),
+        }
+    }
+
     /// The canonical `WMMA_{m}_{n}_{k}_{in}_{out}` identifier for this core. It is
     /// interpolated verbatim into generated source (the MSL renderer emits a helper
     /// function of this name), so it must stay a valid C identifier — spell the

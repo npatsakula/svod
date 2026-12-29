@@ -44,4 +44,16 @@ pub trait Renderer {
     /// }
     /// ```
     fn decompositor(&self) -> Option<TypedPatternMatcher<()>>;
+
+    /// Opaque target architecture string for this renderer (e.g. `"sm_89"`,
+    /// `"gfx1201"`, `"Apple9"`), or `None` when the backend has no arch
+    /// distinction (such as CPU).
+    fn target_arch(&self) -> Option<String> {
+        None
+    }
+
+    /// Pure-data optimizer target specification for this renderer.
+    fn optimizer_spec(&self) -> Option<svod_device::OptimizerSpec> {
+        None
+    }
 }

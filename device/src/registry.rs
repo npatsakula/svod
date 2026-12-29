@@ -1,10 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
 use parking_lot::{Mutex, RwLock};
 use snafu::OptionExt;
 
 pub use svod_dtype::DeviceSpec;
+use svod_dtype::{DType, ScalarDType};
 
 use crate::allocator::{Allocator, BufferPool, CpuAllocator, DiskAllocator};
 use crate::error::{DeviceUnavailableSnafu, InvalidDeviceSnafu, Result};
@@ -14,6 +15,12 @@ pub type AllocatorFactory = Arc<dyn Fn(&DeviceSpec) -> Result<Arc<dyn Allocator>
 
 /// Parser for the raw suffix after the first `':'` in a device specification string.
 pub type InstanceParser = fn(Option<&str>) -> Result<DeviceSpec>;
+
+/// Hook reporting the set of scalar storage dtypes supported by a [`DeviceSpec`].
+pub type StorageDTypesHook = Arc<dyn Fn(&DeviceSpec) -> HashSet<ScalarDType> + Send + Sync>;
+
+/// Hook reporting the preferred default compute [`DType`] for a [`DeviceSpec`].
+pub type PreferredComputeDTypeHook = Arc<dyn Fn(&DeviceSpec) -> DType + Send + Sync>;
 
 /// Registration metadata and allocator factory for a device family.
 ///
@@ -43,6 +50,13 @@ pub struct DeviceClass {
     /// core scheduler automatically routes any unclaimed ops on `false`
     /// devices to `companion_device` with explicit `Op::Copy` boundaries.
     pub has_kernel_backend: bool,
+    /// Optional hook returning the scalar storage dtypes supported by a device
+    /// in this class. When `None`, callers fall back to the default CPU set.
+    pub supported_storage_dtypes: Option<StorageDTypesHook>,
+    /// Optional hook returning the preferred default compute dtype for a device
+    /// in this class (e.g. `BFloat16` on bf16-capable hardware, `Float32` on
+    /// pre-Ampere CUDA). When `None`, callers fall back to `BFloat16`.
+    pub preferred_compute_dtype: Option<PreferredComputeDTypeHook>,
 }
 
 impl std::fmt::Debug for DeviceClass {
@@ -162,6 +176,20 @@ impl DeviceRegistry {
         self.classes.read().get(spec.base_type()).is_none_or(|class| class.has_kernel_backend)
     }
 
+    /// Query the supported scalar storage dtypes for `spec` from its registered
+    /// [`DeviceClass`] hook, or `None` if the class is unregistered or provides no hook.
+    pub fn supported_storage_dtypes(&self, spec: &DeviceSpec) -> Option<HashSet<ScalarDType>> {
+        let hook = self.classes.read().get(spec.base_type())?.supported_storage_dtypes.clone()?;
+        Some(hook(spec))
+    }
+
+    /// Query the preferred compute dtype for `spec` from its registered
+    /// [`DeviceClass`] hook, or `None` if the class is unregistered or provides no hook.
+    pub fn preferred_compute_dtype(&self, spec: &DeviceSpec) -> Option<DType> {
+        let hook = self.classes.read().get(spec.base_type())?.preferred_compute_dtype.clone()?;
+        Some(hook(spec))
+    }
+
     /// Get or create a device allocator.
     pub fn get(&self, spec: &DeviceSpec) -> Result<Arc<dyn Allocator>> {
         let slot = {
@@ -226,7 +254,39 @@ fn parse_disk_instance(suffix: Option<&str>) -> Result<DeviceSpec> {
     }
 }
 
+fn common_storage_dtypes() -> HashSet<ScalarDType> {
+    use ScalarDType::*;
+    [Bool, Int8, UInt8, Int16, UInt16, Int32, UInt32, Int64, UInt64, Float16, BFloat16, Float32, Float64]
+        .into_iter()
+        .collect()
+}
+
+fn fp8_storage_dtypes() -> HashSet<ScalarDType> {
+    let mut ret = common_storage_dtypes();
+    ret.extend([ScalarDType::FP8E4M3, ScalarDType::FP8E5M2]);
+    ret
+}
+
+fn pre_bf16_storage_dtypes() -> HashSet<ScalarDType> {
+    let mut ret = common_storage_dtypes();
+    ret.remove(&ScalarDType::BFloat16);
+    ret
+}
+
+fn metal_storage_dtypes() -> HashSet<ScalarDType> {
+    let mut ret = common_storage_dtypes();
+    ret.remove(&ScalarDType::Float64);
+    ret
+}
+
+fn webgpu_storage_dtypes() -> HashSet<ScalarDType> {
+    use ScalarDType::*;
+    [Bool, Int8, UInt8, Int16, UInt16, Int32, UInt32, Float32].into_iter().collect()
+}
+
 fn register_builtin_classes(reg: &DeviceRegistry) {
+    let bf16_compute: PreferredComputeDTypeHook = Arc::new(|_| DType::BFloat16);
+
     reg.register_class(DeviceClass {
         name: "CPU",
         aliases: &[],
@@ -235,6 +295,8 @@ fn register_builtin_classes(reg: &DeviceRegistry) {
         create_allocator: Arc::new(|_| Ok(Arc::new(CpuAllocator))),
         use_buffer_pool: true,
         has_kernel_backend: true,
+        supported_storage_dtypes: Some(Arc::new(|_| common_storage_dtypes())),
+        preferred_compute_dtype: Some(Arc::clone(&bf16_compute)),
     });
 
     reg.register_class(DeviceClass {
@@ -248,6 +310,26 @@ fn register_builtin_classes(reg: &DeviceRegistry) {
         }),
         use_buffer_pool: true,
         has_kernel_backend: true,
+        supported_storage_dtypes: Some(Arc::new(|spec| {
+            if let Some(device_id) = spec.device_id()
+                && let Ok(arch) = resolve_cuda_arch(device_id)
+                && !arch.has_bf16_mma()
+            {
+                pre_bf16_storage_dtypes()
+            } else {
+                common_storage_dtypes()
+            }
+        })),
+        preferred_compute_dtype: Some(Arc::new(|spec| {
+            if let Some(device_id) = spec.device_id() {
+                match resolve_cuda_arch(device_id) {
+                    Ok(arch) if arch.has_bf16_mma() => DType::BFloat16,
+                    _ => DType::Float32,
+                }
+            } else {
+                DType::BFloat16
+            }
+        })),
     });
 
     reg.register_class(DeviceClass {
@@ -261,6 +343,17 @@ fn register_builtin_classes(reg: &DeviceRegistry) {
         }),
         use_buffer_pool: true,
         has_kernel_backend: true,
+        supported_storage_dtypes: Some(Arc::new(|spec| {
+            if let Some(device_id) = spec.device_id()
+                && let Ok(arch) = resolve_amd_arch_from_topology(device_id)
+                && (matches!(arch, svod_dtype::AmdArch::Gfx942 | svod_dtype::AmdArch::Gfx950) || arch.is_rdna4())
+            {
+                fp8_storage_dtypes()
+            } else {
+                common_storage_dtypes()
+            }
+        })),
+        preferred_compute_dtype: Some(Arc::clone(&bf16_compute)),
     });
 
     reg.register_class(DeviceClass {
@@ -274,6 +367,8 @@ fn register_builtin_classes(reg: &DeviceRegistry) {
         }),
         use_buffer_pool: true,
         has_kernel_backend: true,
+        supported_storage_dtypes: Some(Arc::new(|_| metal_storage_dtypes())),
+        preferred_compute_dtype: Some(Arc::clone(&bf16_compute)),
     });
 
     reg.register_class(DeviceClass {
@@ -286,6 +381,8 @@ fn register_builtin_classes(reg: &DeviceRegistry) {
         }),
         use_buffer_pool: false,
         has_kernel_backend: true,
+        supported_storage_dtypes: Some(Arc::new(|_| webgpu_storage_dtypes())),
+        preferred_compute_dtype: Some(Arc::clone(&bf16_compute)),
     });
 
     reg.register_class(DeviceClass {
@@ -299,6 +396,8 @@ fn register_builtin_classes(reg: &DeviceRegistry) {
         }),
         use_buffer_pool: false,
         has_kernel_backend: false,
+        supported_storage_dtypes: Some(Arc::new(|_| common_storage_dtypes())),
+        preferred_compute_dtype: Some(bf16_compute),
     });
 }
 
@@ -340,6 +439,18 @@ pub fn device_class(name: &str) -> Option<Arc<DeviceClass>> {
 /// `KernelBackend` (defaults to `true` for unregistered test classes).
 pub fn has_kernel_backend(spec: &DeviceSpec) -> bool {
     registry().has_kernel_backend(spec)
+}
+
+/// Query the supported scalar storage dtypes for `spec` from its registered
+/// [`DeviceClass`] hook, or `None` if unregistered or unspecified.
+pub fn supported_storage_dtypes(spec: &DeviceSpec) -> Option<HashSet<ScalarDType>> {
+    registry().supported_storage_dtypes(spec)
+}
+
+/// Query the preferred compute dtype for `spec` from its registered
+/// [`DeviceClass`] hook, or `None` if unregistered or unspecified.
+pub fn preferred_compute_dtype(spec: &DeviceSpec) -> Option<DType> {
+    registry().preferred_compute_dtype(spec)
 }
 
 /// Directly register an allocator instance for `spec` in the global registry.

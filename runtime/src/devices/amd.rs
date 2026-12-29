@@ -166,6 +166,14 @@ impl Renderer for AmdRendererWrapper {
         Some(svod_dtype::GpuArch::Amd(self.arch))
     }
 
+    fn target_arch(&self) -> Option<String> {
+        Some(self.arch.to_string())
+    }
+
+    fn optimizer_spec(&self) -> Option<svod_device::OptimizerSpec> {
+        svod_codegen::Renderer::optimizer_spec(&crate::amd::renderer(self.arch))
+    }
+
     fn supported_ops(&self) -> svod_ir::RendererOps {
         amd_supported_ops()
     }
@@ -242,6 +250,14 @@ impl Renderer for LocatedAmd {
 
     fn supported_ops(&self) -> svod_ir::RendererOps {
         amd_supported_ops()
+    }
+
+    fn target_arch(&self) -> Option<String> {
+        svod_codegen::Renderer::target_arch(&self.renderer)
+    }
+
+    fn optimizer_spec(&self) -> Option<svod_device::OptimizerSpec> {
+        svod_codegen::Renderer::optimizer_spec(&self.renderer)
     }
 }
 
