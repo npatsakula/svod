@@ -286,6 +286,10 @@ pub enum Op {
         kind: CustomFunctionKind,
         attrs: SmallVec<[Arc<UOp>; 4]>,
     },
+    OpaqueGraph {
+        subgraph: Arc<UOp>,
+        info: Box<crate::types::OpaqueGraphInfo>,
+    },
     CustomI {
         deps: SmallVec<[Arc<UOp>; 4]>,
         code: String,
@@ -441,6 +445,7 @@ impl Op {
             }
             Self::Custom(ops::Custom { deps, .. }) | Self::CustomI(ops::CustomI { deps, .. }) => deps.iter().collect(),
             Self::CustomFunction(ops::CustomFunction { attrs, .. }) => attrs.iter().collect(),
+            Self::OpaqueGraph(ops::OpaqueGraph { subgraph, .. }) => SmallVec::from_slice(&[subgraph]),
 
             // Memory operations
             Self::Load(ops::Load { index, alt, gate }) => {

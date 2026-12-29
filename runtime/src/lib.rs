@@ -45,7 +45,10 @@ pub mod sqtt;
 pub mod test;
 
 pub use benchmark::{time_kernel, warmup_thread_pool};
-pub use custom_function::run_custom_function;
+pub use custom_function::{
+    CUSTOM_FUNCTIONS, CustomFunctionOutputRule, CustomFunctionRegistration, CustomFunctionRegistry,
+    CustomFunctionRunner, output_indices_for, run_custom_function,
+};
 pub use device_registry::{CodegenFactory, CodegenPair, DEVICE_FACTORIES, DeviceFactory, DeviceFactoryRegistry};
 pub use devices::{
     cpu::{
@@ -57,7 +60,8 @@ pub use devices::{
 };
 pub use error::*;
 pub use execution_plan::{
-    ExecutionPlan, ExecutionPlanBuilder, PreparedCopy, PreparedCustomFunction, PreparedKernel, PreparedOp,
+    ExecutionPlan, ExecutionPlanBuilder, PreparedCopy, PreparedCustomFunction, PreparedGraph, PreparedKernel,
+    PreparedOp,
 };
 pub use executor::{
     DeviceContext, ExecutionGraph, ExecutionNode, KernelBufferAccess, SyncStrategy, UnifiedExecutor, global_executor,

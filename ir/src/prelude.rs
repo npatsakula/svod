@@ -14,8 +14,8 @@ pub use crate::uop::{IntoUOp, UOp, UOpKey};
 
 // Operation types
 pub use crate::types::{
-    BinaryOp, BinaryStageIdentity, CallInfo, ConstValue, ConstValueHash, CustomFunctionKind, InsArg, ReduceOp,
-    RendererDevice, SourceStageIdentity, StageAbiParam, StageAbiParamKind, StageDigest, TernaryOp, UnaryOp,
+    BinaryOp, BinaryStageIdentity, CallInfo, ConstValue, ConstValueHash, CustomFunctionKind, InsArg, OpaqueGraphInfo,
+    ReduceOp, RendererDevice, SourceStageIdentity, StageAbiParam, StageAbiParamKind, StageDigest, TernaryOp, UnaryOp,
 };
 
 // Shape and indexing

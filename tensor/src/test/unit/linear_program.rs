@@ -96,24 +96,25 @@ fn input() -> (Tensor, Vec<f32>) {
 
 /// The direct path: optimizer, PROGRAM boundary, render, compile, run.
 fn compile_and_run(device: &Device, program: Arc<UOp>, buffers: &[svod_device::Buffer]) -> String {
-    let renderer = crate::realize::get_optimizer_renderer(device);
+    let kernel = device.require_kernel().unwrap();
+    let renderer = crate::realize::get_optimizer_renderer(device).unwrap();
     let optimized = svod_schedule::optimize_kernel_with_config(program.clone(), &renderer, &Default::default())
         .expect("optimizer passes a PROGRAM through");
     assert!(Arc::ptr_eq(&optimized, &program), "the optimizer must not touch a PROGRAM");
-    let program = program_pipeline::program_from_sink_with_renderer(optimized, device.renderer.as_ref()).unwrap();
+    let program = program_pipeline::program_from_sink_with_renderer(optimized, kernel.renderer.as_ref()).unwrap();
     let rendered = program_pipeline::get_program(
         &program,
-        device.renderer.as_ref(),
-        device.compiler.as_ref(),
+        kernel.renderer.as_ref(),
+        kernel.compiler.as_ref(),
         ProgramTarget::Source,
     )
     .unwrap();
     assert_eq!(linear_ops(&rendered), linear_ops(&program), "the LINEAR stage renders as authored");
-    let (compiled_program, compiled) = program_pipeline::do_compile(&rendered, device.compiler.as_ref()).unwrap();
+    let (compiled_program, compiled) = program_pipeline::do_compile(&rendered, kernel.compiler.as_ref()).unwrap();
     let spec = ProgramSpec::from_uop(&compiled_program).unwrap();
     let dims = spec.launch_dims(&HashMap::new()).unwrap();
     let ptrs: Vec<u64> = spec.globals.iter().map(|&slot| buffers[slot].device_address().unwrap()).collect();
-    let program = (device.runtime)(&compiled).unwrap();
+    let program = (kernel.runtime)(&compiled).unwrap();
     // SAFETY: every pointer is a live allocation sized for the kernel.
     unsafe { program.execute(&ptrs, &[], Some(dims.global_size), dims.local_size, true).unwrap() };
     spec.src
@@ -260,7 +261,8 @@ fn graph_kernel_compiles_a_source_rendered_ahead() {
     let out = Tensor::empty(&[N], DType::Float32);
     let y = Tensor::graph_kernel("linear_add_one", out, &[&x], |ph| {
         let program = add_one_program(&ph[0], &ph[1], spec);
-        let (rendered, _) = program_pipeline::do_render(&program, &Marked(device.renderer.as_ref())).unwrap();
+        let (rendered, _) =
+            program_pipeline::do_render(&program, &Marked(device.require_kernel().unwrap().renderer.as_ref())).unwrap();
         rendered.without_origins()
     })
     .unwrap();

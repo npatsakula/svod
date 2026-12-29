@@ -202,6 +202,14 @@ pub enum CanonicalArg {
     CustomFunction {
         kind_name: String,
     },
+    OpaqueGraph {
+        target: String,
+        planner_id: String,
+        input_slots: Vec<usize>,
+        weight_slots: Vec<usize>,
+        output_slots: Vec<usize>,
+        metadata: Vec<u8>,
+    },
     Program {
         name: String,
         global_size: Vec<CanonicalProgramValue>,
@@ -708,6 +716,14 @@ fn canonical_arg(node: &Arc<UOp>, ids: &FxHashMap<u64, usize>, verbose: bool) ->
         Op::CustomFunction(ops::CustomFunction { kind, .. }) => {
             CanonicalArg::CustomFunction { kind_name: format!("{kind:?}") }
         }
+        Op::OpaqueGraph(ops::OpaqueGraph { info, .. }) => CanonicalArg::OpaqueGraph {
+            target: info.target.canonicalize(),
+            planner_id: info.planner_id.clone(),
+            input_slots: info.input_slots.clone(),
+            weight_slots: info.weight_slots.clone(),
+            output_slots: info.output_slots.clone(),
+            metadata: info.metadata.clone(),
+        },
         Op::Program(ops::Program { info, .. }) => CanonicalArg::Program {
             name: info.name.clone(),
             global_size: info
@@ -822,6 +838,7 @@ fn canonical_op_name(op: &Op) -> String {
             Op::Precast(..) => "PRECAST",
             Op::Custom(..) => "CUSTOM",
             Op::CustomFunction(..) => "CUSTOM_FUNCTION",
+            Op::OpaqueGraph(..) => "OPAQUE_GRAPH",
             Op::CustomI(..) => "CUSTOMI",
             Op::Load(..) => "LOAD",
             Op::Store(..) => "STORE",

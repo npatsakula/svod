@@ -81,6 +81,9 @@ fn format_node(uop: &Arc<UOp>) -> String {
         Op::Copy(ops::Copy { device, .. }) => format!("COPY({device:?})"),
         Op::Custom(ops::Custom { code, .. }) => format!("CUSTOM('{}')", truncate_for_display(code)),
         Op::CustomFunction(ops::CustomFunction { kind, .. }) => format!("CUSTOM_FUNCTION({kind:?})"),
+        Op::OpaqueGraph(ops::OpaqueGraph { info, .. }) => {
+            format!("OPAQUE_GRAPH(target={}, planner={})", info.target, info.planner_id)
+        }
         Op::CustomI(ops::CustomI { code, .. }) => format!("CUSTOM_I('{}')", truncate_for_display(code)),
         Op::Unique(id) => format!("UNIQUE({id})"),
         Op::LUnique(id) => format!("LUNIQUE({id})"),

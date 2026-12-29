@@ -1,11 +1,119 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
+use parking_lot::RwLock;
 use svod_device::Buffer;
 use svod_dtype::{DType, ScalarDType};
 use svod_ir::{CustomFunctionKind, ReduceOp, UOp};
 
 use crate::{Error, Result};
+
+/// Runtime callback implementing a custom function op.
+pub type CustomFunctionRunner =
+    Arc<dyn Fn(&[Arc<UOp>], &mut [Buffer], &HashMap<String, i64>) -> Result<()> + Send + Sync>;
+
+/// Rule returning the positions within `buffer_indices` (`0..num_buffers`)
+/// written by a registered custom function.
+pub type CustomFunctionOutputRule = Arc<dyn Fn(&[Arc<UOp>], usize) -> Vec<usize> + Send + Sync>;
+
+/// Registration entry for an open custom function runner.
+#[derive(Clone)]
+pub struct CustomFunctionRegistration {
+    pub runner: CustomFunctionRunner,
+    pub output_indices: CustomFunctionOutputRule,
+}
+
+impl CustomFunctionRegistration {
+    /// Register a runner with explicit output buffer positions.
+    pub fn new(runner: CustomFunctionRunner, output_indices: CustomFunctionOutputRule) -> Self {
+        Self { runner, output_indices }
+    }
+
+    /// Convenience constructor for a runner that writes fixed output positions
+    /// (clamped to `< num_buffers`).
+    pub fn with_fixed_outputs(runner: CustomFunctionRunner, outputs: Vec<usize>) -> Self {
+        Self {
+            runner,
+            output_indices: Arc::new(move |_, num_buffers| {
+                outputs.iter().copied().filter(|&idx| idx < num_buffers).collect()
+            }),
+        }
+    }
+}
+
+/// Open registry mapping custom function names to runtime runners and
+/// write-set metadata.
+pub struct CustomFunctionRegistry {
+    runners: RwLock<HashMap<String, CustomFunctionRegistration>>,
+}
+
+impl CustomFunctionRegistry {
+    pub fn new() -> Self {
+        Self { runners: RwLock::new(HashMap::new()) }
+    }
+
+    /// Register (or replace) a custom function runner under `name`.
+    pub fn register(&self, name: impl Into<String>, registration: CustomFunctionRegistration) {
+        self.runners.write().insert(name.into(), registration);
+    }
+
+    /// Remove a previously registered custom function runner.
+    pub fn unregister(&self, name: &str) {
+        self.runners.write().remove(name);
+    }
+
+    /// Whether a runner is currently registered for `name`.
+    pub fn has(&self, name: &str) -> bool {
+        self.runners.read().contains_key(name)
+    }
+
+    fn get(&self, name: &str) -> Option<CustomFunctionRegistration> {
+        self.runners.read().get(name).cloned()
+    }
+}
+
+impl Default for CustomFunctionRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Global open custom-function runner registry.
+pub static CUSTOM_FUNCTIONS: LazyLock<CustomFunctionRegistry> = LazyLock::new(CustomFunctionRegistry::new);
+
+fn registry_key(kind: &CustomFunctionKind) -> &str {
+    match kind {
+        CustomFunctionKind::EncDec => "EncDec",
+        CustomFunctionKind::Graph => "Graph",
+        CustomFunctionKind::AllReduce { .. } => "AllReduce",
+        CustomFunctionKind::Named(name) => name.as_str(),
+    }
+}
+
+/// Resolve the written argument positions (`0..num_buffers`) for a custom
+/// function kind. Uses any registered runner's `output_indices` rule first,
+/// then built-in knowledge (`AllReduce` writes only slot `0`), and falls back
+/// conservatively to all buffer positions only for unknown unregistered kinds.
+pub fn output_indices_for(kind: &CustomFunctionKind, attrs: &[Arc<UOp>], num_buffers: usize) -> Vec<usize> {
+    if let Some(reg) = CUSTOM_FUNCTIONS.get(registry_key(kind)) {
+        let mut outputs = (reg.output_indices)(attrs, num_buffers);
+        outputs.sort_unstable();
+        outputs.dedup();
+        return outputs;
+    }
+    match kind {
+        CustomFunctionKind::AllReduce { .. } => {
+            if num_buffers > 0 {
+                vec![0]
+            } else {
+                Vec::new()
+            }
+        }
+        CustomFunctionKind::EncDec | CustomFunctionKind::Graph | CustomFunctionKind::Named(_) => {
+            (0..num_buffers).collect()
+        }
+    }
+}
 
 fn unsupported(kind: &str, attrs: &[Arc<UOp>], buffers: &[Buffer], vars: &HashMap<String, i64>) -> Error {
     Error::Unsupported {
@@ -25,10 +133,14 @@ pub fn run_custom_function(
     buffers: &mut [Buffer],
     vars: &HashMap<String, i64>,
 ) -> Result<()> {
+    if let Some(reg) = CUSTOM_FUNCTIONS.get(registry_key(kind)) {
+        return (reg.runner)(attrs, buffers, vars);
+    }
     match kind {
         CustomFunctionKind::EncDec => Err(unsupported("EncDec", attrs, buffers, vars)),
         CustomFunctionKind::Graph => Err(unsupported("Graph", attrs, buffers, vars)),
         CustomFunctionKind::AllReduce { reduce_op } => run_host_allreduce(*reduce_op, buffers),
+        CustomFunctionKind::Named(name) => Err(unsupported(name, attrs, buffers, vars)),
     }
 }
 

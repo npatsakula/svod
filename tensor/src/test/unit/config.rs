@@ -26,7 +26,10 @@ fn resolve_device_separates_backends() {
     let clang = PrepareConfig::for_cpu_backend(CpuBackend::Clang).resolve_device(&DeviceSpec::cpu(), registry).unwrap();
     let llvm = PrepareConfig::for_cpu_backend(CpuBackend::Llvm).resolve_device(&DeviceSpec::cpu(), registry).unwrap();
     assert!(!Arc::ptr_eq(&clang, &llvm));
-    assert_ne!(clang.compiler.cache_key(), llvm.compiler.cache_key());
+    assert_ne!(
+        clang.require_kernel().unwrap().compiler.cache_key(),
+        llvm.require_kernel().unwrap().compiler.cache_key()
+    );
 }
 
 #[test]

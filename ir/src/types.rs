@@ -585,6 +585,66 @@ pub enum CustomFunctionKind {
     Graph,
     /// Correctness-first host-staged collective over explicit shard buffers.
     AllReduce { reduce_op: ReduceOp },
+    /// Open plugin/user-registered custom function identified by name.
+    Named(String),
+}
+
+/// Metadata carried by [`Op::OpaqueGraph`](crate::Op::OpaqueGraph) inside an
+/// `Op::Call` body for whole-subgraph accelerator offload (e.g. Apple ANE,
+/// Rockchip RKNN, Qualcomm QNN HTP, AMD XDNA2).
+///
+/// Slot indices refer to positions in the enclosing `Op::Call::args` list
+/// (excluding scalar `Op::Bind` arguments, or referring directly to the
+/// buffer-argument positions resolved by schedule instantiation).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct OpaqueGraphInfo {
+    /// Target accelerator device for this subgraph.
+    pub target: DeviceSpec,
+    /// Stable identifier of the `GraphPlanner` that claimed this subgraph.
+    pub planner_id: String,
+    /// Disjoint buffer slot positions for dynamic inputs.
+    pub input_slots: Vec<usize>,
+    /// Disjoint buffer slot positions for baked/constant weights (sealed immutable).
+    pub weight_slots: Vec<usize>,
+    /// Disjoint buffer slot positions for outputs written by this graph.
+    pub output_slots: Vec<usize>,
+    /// Optional backend-private structural metadata (must not contain raw pointers or weight values).
+    #[serde(default)]
+    pub metadata: Vec<u8>,
+}
+
+impl OpaqueGraphInfo {
+    /// Validate that `output_slots` is non-empty and that `input_slots`,
+    /// `weight_slots`, and `output_slots` are pairwise disjoint, duplicate-free,
+    /// and strictly within `0..num_buffers`.
+    pub fn validate(&self, num_buffers: usize) -> std::result::Result<(), String> {
+        if self.output_slots.is_empty() {
+            return Err(format!("OpaqueGraph (planner={}) must declare at least one output slot", self.planner_id));
+        }
+        let mut seen = std::collections::HashSet::with_capacity(
+            self.input_slots.len() + self.weight_slots.len() + self.output_slots.len(),
+        );
+        for (role, slots) in
+            [("output", &self.output_slots), ("input", &self.input_slots), ("weight", &self.weight_slots)]
+        {
+            for &slot in slots {
+                if slot >= num_buffers {
+                    return Err(format!(
+                        "OpaqueGraph (planner={}) {role} slot {slot} out of range for {num_buffers} buffer args",
+                        self.planner_id
+                    ));
+                }
+                if !seen.insert(slot) {
+                    return Err(format!(
+                        "OpaqueGraph (planner={}) slot {slot} appears in multiple roles or is duplicated",
+                        self.planner_id
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Structural marker carried in `Op::Sink::info` indicating the SINK is a

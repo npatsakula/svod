@@ -129,6 +129,7 @@ fn op_value(op: &Op) -> u16 {
         Op::Multi(..) => 103,
         Op::DefineVar(..) => 106,
         Op::Precast(..) => 109,
+        Op::OpaqueGraph(..) => 110,
     }
 }
 
@@ -574,6 +575,7 @@ enum ArgKey {
     Call(Option<String>, Vec<String>, Option<String>, bool, bool),
     Hints(Vec<(String, Option<usize>, Option<i64>)>),
     Bytes(Vec<u8>),
+    OpaqueGraph(String, String, Vec<usize>, Vec<usize>, Vec<usize>, Vec<u8>),
     Wmma((usize, usize, usize), DTypeKey, String, usize, WmmaAxes),
 }
 
@@ -692,11 +694,22 @@ fn arg_key(op: &Op) -> ArgKey {
             ArgKey::Hints(opts.iter().map(|hint| (hint.op.clone(), hint.axis, hint.arg)).collect())
         }
         Op::ProgramBinary(ops::ProgramBinary { bytes, .. }) => ArgKey::Bytes(bytes.clone()),
-        Op::CustomFunction(ops::CustomFunction { kind, .. }) => ArgKey::Index(match kind {
-            svod_ir::CustomFunctionKind::EncDec => 0,
-            svod_ir::CustomFunctionKind::Graph => 1,
-            svod_ir::CustomFunctionKind::AllReduce { reduce_op } => 2 + usize::from(reduce_value(*reduce_op)),
-        }),
+        Op::CustomFunction(ops::CustomFunction { kind, .. }) => match kind {
+            svod_ir::CustomFunctionKind::EncDec => ArgKey::Index(0),
+            svod_ir::CustomFunctionKind::Graph => ArgKey::Index(1),
+            svod_ir::CustomFunctionKind::AllReduce { reduce_op } => {
+                ArgKey::Index(2 + usize::from(reduce_value(*reduce_op)))
+            }
+            svod_ir::CustomFunctionKind::Named(name) => ArgKey::Text(name.clone()),
+        },
+        Op::OpaqueGraph(ops::OpaqueGraph { info, .. }) => ArgKey::OpaqueGraph(
+            info.target.canonicalize(),
+            info.planner_id.clone(),
+            info.input_slots.clone(),
+            info.weight_slots.clone(),
+            info.output_slots.clone(),
+            info.metadata.clone(),
+        ),
         Op::Wmma(ops::Wmma { metadata, .. }) => ArgKey::Wmma(
             metadata.dims,
             dtype_key(&metadata.dtype_in),

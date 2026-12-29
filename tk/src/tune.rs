@@ -199,7 +199,7 @@ pub(crate) fn compiler(spec: &DeviceSpec) -> u64 {
     static DIGESTS: LazyLock<Once<DeviceSpec, u64>> = LazyLock::new(Mutex::default);
     once(&DIGESTS, spec, || {
         let device = svod_runtime::DEVICE_FACTORIES.device(spec, svod_device::registry::registry());
-        device.map_or(0, |device| digest(&device.compiler.cache_key()))
+        device.ok().and_then(|device| device.kernel().map(|k| digest(&k.compiler.cache_key()))).unwrap_or(0)
     })
 }
 

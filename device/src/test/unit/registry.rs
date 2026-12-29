@@ -78,9 +78,11 @@ fn custom_device_class_registration_and_reregistration() {
             Ok(Arc::new(CpuAllocator))
         }),
         use_buffer_pool: false,
+        has_kernel_backend: false,
     });
 
     assert_eq!(reg.parse_spec("testnpu").unwrap(), DeviceSpec::indexed("TESTNPU", 0));
+    assert!(!reg.has_kernel_backend(&DeviceSpec::indexed("TESTNPU", 0)));
     assert_eq!(reg.parse_spec("TNPU:3").unwrap(), DeviceSpec::indexed("TESTNPU", 3));
     assert!(reg.parse_spec("TESTNPU:bad").is_err());
     assert_eq!(reg.max_buffers(&DeviceSpec::indexed("TESTNPU", 0)), Some(Some(17)));
@@ -103,6 +105,7 @@ fn custom_device_class_registration_and_reregistration() {
             Ok(Arc::new(CpuAllocator))
         }),
         use_buffer_pool: true,
+        has_kernel_backend: true,
     });
 
     let a3 = reg.get(&DeviceSpec::indexed("TESTNPU", 1)).unwrap();
@@ -125,6 +128,7 @@ fn global_device_class_hooks_into_dtype_max_buffers_and_env_parser() {
         parse_instance: None,
         create_allocator: Arc::new(|_| Ok(Arc::new(CpuAllocator))),
         use_buffer_pool: false,
+        has_kernel_backend: true,
     });
 
     let parsed = DeviceSpec::parse("gtnpu:2").expect("global DeviceClass alias should parse");
@@ -153,6 +157,7 @@ fn allocator_factory_can_reentrantly_query_other_device() {
             Ok(Arc::new(CpuAllocator))
         }),
         use_buffer_pool: false,
+        has_kernel_backend: true,
     });
 
     let alloc = reg.get(&DeviceSpec::indexed("REENTRANT_NPU", 0)).unwrap();

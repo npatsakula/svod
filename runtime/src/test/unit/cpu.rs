@@ -30,17 +30,18 @@ fn llvm_jit_emits_reusable_object_bytes() {
         UOp::sink(vec![]),
     );
 
-    let compiled = device.compiler.compile(&spec).unwrap();
+    let kernel = device.require_kernel().unwrap();
+    let compiled = kernel.compiler.compile(&spec).unwrap();
     assert!(compiled.src.is_none(), "LLVM compiler should hand reusable object bytes to the runtime");
     assert!(!compiled.bytes.is_empty());
     crate::clang::validate_relocatable_object(&compiled.bytes, "source_only").unwrap();
     assert_eq!(device.base_device_key(), "CPU");
     let producer = if crate::llvm_inprocess::library().is_ok() { "cpu-llvm-inprocess:" } else { "cpu-llvm-clang:" };
-    assert!(device.compiler.cache_key().starts_with(producer), "{}", device.compiler.cache_key());
+    assert!(kernel.compiler.cache_key().starts_with(producer), "{}", kernel.compiler.cache_key());
 
     let invalid =
         ProgramSpec::new("test".into(), "this is not valid LLVM IR".into(), DeviceSpec::cpu(), UOp::sink(vec![]));
-    assert!(device.compiler.compile(&invalid).is_err(), "invalid LLVM IR must fail during object compilation");
+    assert!(kernel.compiler.compile(&invalid).is_err(), "invalid LLVM IR must fail during object compilation");
 }
 
 /// Only compiler output that carries a semantic PROGRAM stage identity may
@@ -50,8 +51,9 @@ fn llvm_jit_emits_reusable_object_bytes() {
 fn cpu_runtime_loads_only_authenticated_compiler_output() {
     let registry = DeviceRegistry::default();
     let device = create_cpu_device_with_backend(&registry, CpuBackend::Llvm).unwrap();
+    let kernel = device.require_kernel().unwrap();
 
-    let direct = device
+    let direct = kernel
         .compiler
         .compile(&ProgramSpec::new(
             "test_kernel".into(),
@@ -61,7 +63,7 @@ fn cpu_runtime_loads_only_authenticated_compiler_output() {
         ))
         .expect("direct-source compilation remains supported");
     assert_eq!(direct.name, "test_kernel");
-    let Err(err) = (device.runtime)(&direct) else { panic!("identity-less output must not reach the runtime") };
+    let Err(err) = (kernel.runtime)(&direct) else { panic!("identity-less output must not reach the runtime") };
     assert!(matches!(err, svod_device::Error::ProgramStageMismatch { .. }), "{err:?}");
 
     let mut count_only = svod_device::device::CompiledSpec::from_source(
@@ -72,18 +74,18 @@ fn cpu_runtime_loads_only_authenticated_compiler_output() {
     )
     .unwrap();
     count_only.buf_count = 1;
-    let Err(err) = (device.runtime)(&count_only) else { panic!("count-only ABI must be rejected before JIT creation") };
+    let Err(err) = (kernel.runtime)(&count_only) else { panic!("count-only ABI must be rejected before JIT creation") };
     assert!(matches!(err, svod_device::Error::ProgramStageMismatch { .. }), "{err:?}");
 
     let staged = svod_codegen::program_pipeline::program_from_sink(UOp::sink(vec![]), DeviceSpec::cpu()).unwrap();
-    let (staged, _) = svod_codegen::program_pipeline::do_render(&staged, device.renderer.as_ref()).unwrap();
-    let (_, mut compiled) = svod_codegen::program_pipeline::do_compile(&staged, device.compiler.as_ref()).unwrap();
-    let program = (device.runtime)(&compiled).expect("validated RuntimeFactory should succeed");
+    let (staged, _) = svod_codegen::program_pipeline::do_render(&staged, kernel.renderer.as_ref()).unwrap();
+    let (_, mut compiled) = svod_codegen::program_pipeline::do_compile(&staged, kernel.compiler.as_ref()).unwrap();
+    let program = (kernel.runtime)(&compiled).expect("validated RuntimeFactory should succeed");
     assert!(!program.name().is_empty());
     unsafe { program.execute(&[], &[], None, None, true).expect("execution should succeed") };
 
     compiled.bytes.push(0);
-    let Err(err) = (device.runtime)(&compiled) else { panic!("tampered output must not reach the runtime") };
+    let Err(err) = (kernel.runtime)(&compiled) else { panic!("tampered output must not reach the runtime") };
     assert!(matches!(err, svod_device::Error::ProgramStageMismatch { stage: "BINARY", .. }), "{err:?}");
 }
 
@@ -105,7 +107,7 @@ fn clang_object_cache_survives_fresh_process_without_invoking_clang() {
             DeviceSpec::cpu(),
             UOp::sink(vec![]),
         );
-        assert!(!device.compiler.compile(&spec).unwrap().bytes.is_empty());
+        assert!(!device.require_kernel().unwrap().compiler.compile(&spec).unwrap().bytes.is_empty());
         return;
     }
 
@@ -232,7 +234,10 @@ fn cpu_device_is_memoized_per_backend() {
 
     let llvm = cpu_device_with_backend(registry, CpuBackend::Llvm).expect("llvm device");
     assert!(!Arc::ptr_eq(&clang, &llvm), "distinct backends must get distinct devices");
-    assert_ne!(clang.compiler.cache_key(), llvm.compiler.cache_key());
+    assert_ne!(
+        clang.require_kernel().unwrap().compiler.cache_key(),
+        llvm.require_kernel().unwrap().compiler.cache_key()
+    );
 
     // A non-global allocator registry bypasses the cache: the cached device
     // holds the allocators of the registry it was built with.

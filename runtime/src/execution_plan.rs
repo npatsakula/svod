@@ -350,6 +350,11 @@ pub struct PreparedCustomFunction {
     /// Buffer indices in ExecutionPlan order.
     pub buffer_indices: Vec<usize>,
 
+    /// Explicit positions within `buffer_indices` written by this custom function.
+    /// Positions outside `output_indices` are treated as read-only for HCQ hazard
+    /// tracking and `ExecutionPlan::replicate()`.
+    pub output_indices: Vec<usize>,
+
     /// Bound variable values for this operation.
     pub fixedvars: HashMap<String, i64>,
 
@@ -368,11 +373,161 @@ pub struct PreparedCustomFunction {
     pub origins: OriginSet,
 }
 
+impl PreparedCustomFunction {
+    fn read_positions(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.buffer_indices.len()).filter(|pos| !self.output_indices.contains(pos))
+    }
+}
+
+/// Dummy `Program` descriptor carrying only a [`CompiledGraph`]'s name so
+/// [`KernelProfile`] / [`RunProfile`] aggregate and render compiled-graph
+/// dispatches alongside SIMT kernels without changing the profiler ABI.
+struct CompiledGraphProfileStub {
+    name: String,
+}
+
+impl svod_device::Program for CompiledGraphProfileStub {
+    unsafe fn execute(
+        &self,
+        _buffers: &[u64],
+        _vals: &[i64],
+        _global_size: Option<[usize; 3]>,
+        _local_size: Option<[usize; 3]>,
+        _wait: bool,
+    ) -> svod_device::Result<()> {
+        Err(svod_device::Error::Unsupported { op: "CompiledGraphProfileStub::execute" })
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// Prepared opaque compiled-subgraph operation (Apple ANE, Rockchip RKNN,
+/// Qualcomm QNN HTP, AMD XDNA2, etc.).
+///
+/// Unlike [`PreparedKernel`], a `PreparedGraph` executes against typed
+/// `&[&Buffer]` handles (never flat `&[u64]` device addresses), carries
+/// per-plan [`svod_device::GraphReplayState`] (re-minted on `replicate()`),
+/// and guards baked weight buffers against post-prepare replacement.
+pub struct PreparedGraph {
+    /// Unique operation identifier (from the CALL UOp id).
+    pub id: u64,
+
+    /// Target accelerator device for this graph.
+    pub device: DeviceSpec,
+
+    /// Compiled graph executable (`Arc`-shared across replicas).
+    pub graph: Arc<dyn svod_device::CompiledGraph>,
+
+    /// Per-plan mutable replay state (re-minted by `ExecutionPlan::replicate()`).
+    pub replay_state: Mutex<Box<dyn svod_device::GraphReplayState>>,
+
+    /// Indices into `ExecutionPlan::buffers` in the subgraph's slot order.
+    pub buffer_indices: Vec<usize>,
+
+    /// Disjoint positions within `buffer_indices` for dynamic inputs.
+    pub input_indices: Vec<usize>,
+
+    /// Disjoint positions within `buffer_indices` for baked/constant weights.
+    pub weight_indices: Vec<usize>,
+
+    /// Disjoint positions within `buffer_indices` for outputs written by this graph.
+    pub output_indices: Vec<usize>,
+
+    /// Bound `(plan_buffer_index, storage_id)` recorded at prepare time for every
+    /// weight slot; checked on every execute so replacing a baked weight via
+    /// `buffer_at_mut` fails loudly instead of replaying stale values.
+    pub bound_weight_storage_ids: Vec<(usize, BufferId)>,
+
+    /// Variable values in positional order (matches `graph.var_names()`).
+    pub vals: Vec<i64>,
+
+    /// Fixed variable bindings captured at prepare time (not overridden by `execute_with_vars`).
+    pub fixedvars: HashMap<String, i64>,
+
+    /// Operation IDs that must complete before this graph runs.
+    pub dependencies: Vec<u64>,
+
+    /// Cached runtime variable bounds for `execute_with_vars` validation.
+    pub runtime_vars: Vec<RuntimeVar>,
+
+    /// Scope this dispatch is charged to.
+    pub origin: Option<OriginId>,
+
+    /// Every scope folded into this graph.
+    pub origins: OriginSet,
+}
+
+impl PreparedGraph {
+    /// Replicate this graph op with a fresh per-plan [`svod_device::GraphReplayState`],
+    /// sharing the underlying `Arc<dyn CompiledGraph>` and baked-weight bindings.
+    fn replicate(&self) -> Result<Self> {
+        let replay_state = self
+            .graph
+            .new_replay_state()
+            .context(ExecSnafu { context: format!("replicate graph {} replay state", self.id) })?;
+        Ok(Self {
+            id: self.id,
+            device: self.device,
+            graph: Arc::clone(&self.graph),
+            replay_state: Mutex::new(replay_state),
+            buffer_indices: self.buffer_indices.clone(),
+            input_indices: self.input_indices.clone(),
+            weight_indices: self.weight_indices.clone(),
+            output_indices: self.output_indices.clone(),
+            bound_weight_storage_ids: self.bound_weight_storage_ids.clone(),
+            vals: self.vals.clone(),
+            fixedvars: self.fixedvars.clone(),
+            dependencies: self.dependencies.clone(),
+            runtime_vars: self.runtime_vars.clone(),
+            origin: self.origin,
+            origins: self.origins.clone(),
+        })
+    }
+
+    fn profile_descriptor(&self) -> Arc<CachedKernel> {
+        let name = self.graph.name().to_string();
+        Arc::new(CachedKernel {
+            program: Box::new(CompiledGraphProfileStub { name: name.clone() }),
+            device: self.device.canonical().to_string(),
+            code: String::new(),
+            entry_point: name,
+            var_names: self.graph.var_names().to_vec(),
+            globals: (0..self.buffer_indices.len()).collect(),
+            outs: self.output_indices.clone(),
+            ins: self.input_indices.iter().chain(&self.weight_indices).copied().collect(),
+            global_size: [UOp::index_const(1), UOp::index_const(1), UOp::index_const(1)],
+            local_size: None,
+        })
+    }
+}
+
+impl std::fmt::Debug for PreparedGraph {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedGraph")
+            .field("id", &self.id)
+            .field("name", &self.graph.name())
+            .field("device", &self.device)
+            .field("buffer_indices", &self.buffer_indices)
+            .field("input_indices", &self.input_indices)
+            .field("weight_indices", &self.weight_indices)
+            .field("output_indices", &self.output_indices)
+            .field("vals", &self.vals)
+            .field("dependencies", &self.dependencies)
+            .field("origins", &self.origins)
+            .finish()
+    }
+}
+
 /// Prepared execution item.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum PreparedOp {
-    /// Compiled kernel/program operation.
+    /// Compiled kernel/program operation (`&[u64]` flat-VA dispatch).
     CompiledProgram(PreparedKernel),
+
+    /// Compiled opaque subgraph operation (`&[&Buffer]` typed dispatch).
+    CompiledGraph(PreparedGraph),
 
     /// Direct buffer copy operation.
     BufferCopy(PreparedCopy),
@@ -381,9 +536,21 @@ pub enum PreparedOp {
     CustomFunction(PreparedCustomFunction),
 }
 
+impl PreparedOp {
+    fn replicate(&self) -> Result<Self> {
+        Ok(match self {
+            Self::CompiledProgram(kernel) => Self::CompiledProgram(kernel.clone()),
+            Self::CompiledGraph(graph) => Self::CompiledGraph(graph.replicate()?),
+            Self::BufferCopy(copy) => Self::BufferCopy(copy.clone()),
+            Self::CustomFunction(custom) => Self::CustomFunction(custom.clone()),
+        })
+    }
+}
+
 fn op_identity(op: &PreparedOp) -> (u64, Vec<u64>) {
     match op {
         PreparedOp::CompiledProgram(kernel) => (kernel.id, kernel.dependencies.clone()),
+        PreparedOp::CompiledGraph(graph) => (graph.id, graph.dependencies.clone()),
         PreparedOp::BufferCopy(copy) => (copy.id, copy.dependencies.clone()),
         PreparedOp::CustomFunction(custom) => (custom.id, custom.dependencies.clone()),
     }
@@ -472,6 +639,12 @@ pub struct ExecutionPlan {
     /// [`Self::storage_accesses`] resolves storages at every execute.
     written_indices: Vec<usize>,
 
+    /// Actual device-op write target buffer indices across `CompiledProgram`,
+    /// `CompiledGraph`, `BufferCopy`, and `CustomFunction`. Checked at both
+    /// `build()` and every `execute()`/`execute_profiled()` so post-`build()`
+    /// `mark_immutable()` or `buffer_at_mut()` swaps are rejected cleanly.
+    op_written_indices: Vec<usize>,
+
     /// Primary device for this plan.
     device: DeviceSpec,
 
@@ -490,6 +663,17 @@ pub struct ExecutionPlan {
     /// plans → distinct queues for cross-plan parallelism). `Some(None)` means
     /// the backend has no reusable context (CPU) → per-call `Program::execute`.
     plan_ctx: std::sync::OnceLock<Option<Box<dyn svod_device::PlanContext>>>,
+
+    /// Graph compilers registered for devices with `CompiledGraph` ops in this
+    /// plan, used to lazily mint per-plan [`svod_device::GraphStreamExecutor`]
+    /// instances (cloned into replicas while executors start fresh).
+    graph_compilers: HashMap<DeviceSpec, Arc<dyn svod_device::GraphCompiler>>,
+
+    /// Per-plan stream executors for batching consecutive same-device
+    /// [`PreparedOp::CompiledGraph`] runs into a single hardware stream
+    /// submission (e.g. Apple `e5rt_execution_stream`, Ascend ACL stream).
+    /// Lazily populated per device and freshly created on `replicate()`.
+    graph_stream_executors: Mutex<HashMap<DeviceSpec, Option<Box<dyn svod_device::GraphStreamExecutor>>>>,
 
     hcq_executor: Mutex<svod_device::hcq::CpuQueueExecutor>,
     hcq_linked: std::sync::OnceLock<HcqLinkedPlan>,
@@ -516,6 +700,44 @@ impl ExecutionPlan {
     fn check_no_host_writes(&self) -> Result<()> {
         for buffer in &self.buffers {
             buffer.ensure_no_host_write("launch").context(ExecSnafu { context: "bind plan buffers" })?;
+        }
+        Ok(())
+    }
+
+    /// Verify no baked weight buffer of a [`PreparedGraph`] was replaced via
+    /// [`Self::buffer_at_mut`] after compilation (preventing silent stale replay).
+    fn check_baked_weights(&self) -> Result<()> {
+        for op in &self.ops {
+            let PreparedOp::CompiledGraph(graph) = op else { continue };
+            for &(buf_idx, expected_storage) in &graph.bound_weight_storage_ids {
+                let actual = self.buffers.get(buf_idx).map(Buffer::storage_id);
+                if actual != Some(expected_storage) {
+                    return Err(crate::error::Error::Execution {
+                        reason: format!(
+                            "CompiledGraph {} ('{}') baked weight at buffer index {buf_idx} was replaced after preparation (expected storage {expected_storage:?}, found {actual:?})",
+                            graph.id,
+                            graph.graph.name()
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse to execute if any device-op write target was sealed immutable
+    /// after `build()` (e.g. via `mark_immutable()` or `buffer_at_mut()`).
+    fn check_mutable_write_targets(&self) -> Result<()> {
+        for &buf_idx in &self.op_written_indices {
+            if let Some(buf) = self.buffers.get(buf_idx)
+                && buf.is_immutable()
+            {
+                return Err(svod_device::Error::ImmutableBuffer {
+                    op: "execution_plan_write",
+                    storage: buf.storage_id().0,
+                })
+                .context(ExecSnafu { context: "validate immutable buffers" });
+            }
         }
         Ok(())
     }
@@ -558,6 +780,10 @@ impl ExecutionPlan {
                 bytes: usize,
             },
             Unsupported,
+        }
+
+        if self.ops.iter().any(|op| matches!(op, PreparedOp::CompiledGraph(_))) {
+            return Ok(NativeReplayOutcome::Declined(NativeReplayDecline::BackendUnsupported));
         }
 
         let devices = self
@@ -613,7 +839,7 @@ impl ExecutionPlan {
                         })
                         .collect(),
                 ),
-                PreparedOp::CustomFunction(_) => continue,
+                PreparedOp::CustomFunction(_) | PreparedOp::CompiledGraph(_) => continue,
             };
             for (argument, (buffer_index, endpoint)) in endpoints.into_iter().enumerate() {
                 let Some(buffer) = self.buffers.get(buffer_index) else { continue };
@@ -791,6 +1017,16 @@ impl ExecutionPlan {
                         kernel.output_indices.iter().map(|&position| kernel.buffer_indices[position]).collect();
                     (kernel.device, QueueKind::Compute(0), reads, writes, false)
                 }
+                PreparedOp::CompiledGraph(graph) => {
+                    let reads = graph
+                        .input_indices
+                        .iter()
+                        .chain(&graph.weight_indices)
+                        .map(|&position| graph.buffer_indices[position])
+                        .collect();
+                    let writes = graph.output_indices.iter().map(|&position| graph.buffer_indices[position]).collect();
+                    (graph.device, QueueKind::Compute(0), reads, writes, false)
+                }
                 PreparedOp::BufferCopy(copy) => {
                     let device = copy
                         .buffer_indices
@@ -805,15 +1041,10 @@ impl ExecutionPlan {
                     }
                 }
                 PreparedOp::CustomFunction(custom) => {
-                    // Custom functions do not expose an outs list. Conservatively
-                    // model every argument as both read and written.
-                    (
-                        self.device,
-                        QueueKind::Compute(0),
-                        custom.buffer_indices.clone(),
-                        custom.buffer_indices.clone(),
-                        false,
-                    )
+                    let reads = custom.read_positions().map(|position| custom.buffer_indices[position]).collect();
+                    let writes =
+                        custom.output_indices.iter().map(|&position| custom.buffer_indices[position]).collect();
+                    (self.device, QueueKind::Compute(0), reads, writes, false)
                 }
             };
             let map_access = |index| -> Result<BufferAccess> {
@@ -914,7 +1145,7 @@ impl ExecutionPlan {
             return Ok(None);
         }
         let dev = crate::device_registry::DEVICE_FACTORIES.device(&self.device, svod_device::registry::registry())?;
-        let Some(factory) = dev.graph.clone() else { return Ok(None) };
+        let Some(factory) = dev.kernel().and_then(|kernel| kernel.graph.clone()) else { return Ok(None) };
         // Capture in the SAME order `execute` runs the kernels — flatten
         // `op_levels` (level-by-level, intra-level in index order), NOT the flat
         // `op_order` topological sort. The two can differ, and a captured graph
@@ -1061,6 +1292,23 @@ impl ExecutionPlan {
                         }
                     }
                 }
+                PreparedOp::CompiledGraph(graph) => {
+                    for var in &graph.runtime_vars {
+                        if graph.fixedvars.contains_key(&var.name) || var.name == "core_id" {
+                            continue;
+                        }
+                        let current = graph
+                            .graph
+                            .var_names()
+                            .iter()
+                            .position(|name| name == &var.name)
+                            .and_then(|index| graph.vals.get(index))
+                            .copied();
+                        if let Some(value) = vals_map.get(var.name.as_str()).copied().or(current) {
+                            validate_var_bound(&var.name, value, var.min_val, var.max_val)?;
+                        }
+                    }
+                }
                 PreparedOp::CustomFunction(custom) => {
                     for var in &custom.runtime_vars {
                         if custom.fixedvars.contains_key(&var.name) || var.name == "core_id" {
@@ -1088,25 +1336,49 @@ impl ExecutionPlan {
             self.runtime_var_vals.insert(name.to_string(), value);
         }
         for op in &mut self.ops {
-            if let PreparedOp::CompiledProgram(kernel) = op {
-                for (idx, name) in kernel.kernel.var_names.iter().enumerate() {
-                    if kernel.fixedvars.contains_key(name) || name == "core_id" {
-                        continue;
-                    }
-                    if let Some(&v) = vals_map.get(name.as_str()) {
-                        let Some(slot) = kernel.vals.get_mut(idx) else {
-                            return Err(crate::error::Error::Execution {
-                                reason: format!(
-                                    "Kernel {} has {} var names but only {} values",
-                                    kernel.id,
-                                    kernel.kernel.var_names.len(),
-                                    kernel.vals.len()
-                                ),
-                            });
-                        };
-                        *slot = v;
+            match op {
+                PreparedOp::CompiledProgram(kernel) => {
+                    for (idx, name) in kernel.kernel.var_names.iter().enumerate() {
+                        if kernel.fixedvars.contains_key(name) || name == "core_id" {
+                            continue;
+                        }
+                        if let Some(&v) = vals_map.get(name.as_str()) {
+                            let Some(slot) = kernel.vals.get_mut(idx) else {
+                                return Err(crate::error::Error::Execution {
+                                    reason: format!(
+                                        "Kernel {} has {} var names but only {} values",
+                                        kernel.id,
+                                        kernel.kernel.var_names.len(),
+                                        kernel.vals.len()
+                                    ),
+                                });
+                            };
+                            *slot = v;
+                        }
                     }
                 }
+                PreparedOp::CompiledGraph(graph) => {
+                    let var_names = graph.graph.var_names();
+                    for (idx, name) in var_names.iter().enumerate() {
+                        if graph.fixedvars.contains_key(name) || name == "core_id" {
+                            continue;
+                        }
+                        if let Some(&v) = vals_map.get(name.as_str()) {
+                            let Some(slot) = graph.vals.get_mut(idx) else {
+                                return Err(crate::error::Error::Execution {
+                                    reason: format!(
+                                        "CompiledGraph {} has {} var names but only {} values",
+                                        graph.id,
+                                        var_names.len(),
+                                        graph.vals.len()
+                                    ),
+                                });
+                            };
+                            *slot = v;
+                        }
+                    }
+                }
+                PreparedOp::BufferCopy(_) | PreparedOp::CustomFunction(_) => {}
             }
         }
         Ok(())
@@ -1179,12 +1451,30 @@ impl ExecutionPlan {
         use svod_device::hcq::CopyLeg;
 
         match command.copy_leg {
-            None => self.execute_op(&self.ops[command.operation]),
+            None => {
+                let op = &self.ops[command.operation];
+                if matches!(
+                    op,
+                    PreparedOp::CompiledGraph(..) | PreparedOp::BufferCopy(..) | PreparedOp::CustomFunction(..)
+                ) && let Some(ctx) = self.plan_ctx.get().and_then(|context| context.as_deref())
+                {
+                    // Flush any queued async GPU dispatches on `plan_ctx` before
+                    // handing buffers to a cross-device copy, CompiledGraph, or CustomFunction.
+                    ctx.finish_replay().context(ExecSnafu { context: "flush plan context before cross-device op" })?;
+                }
+                self.execute_op(op)
+            }
             Some(CopyLeg::Direct) => {
+                if let Some(ctx) = self.plan_ctx.get().and_then(|context| context.as_deref()) {
+                    ctx.finish_replay().context(ExecSnafu { context: "flush plan context before direct copy" })?;
+                }
                 let PreparedOp::BufferCopy(copy) = &self.ops[command.operation] else { unreachable!() };
                 self.execute_copy(copy)
             }
             Some(CopyLeg::ToHost) => {
+                if let Some(ctx) = self.plan_ctx.get().and_then(|context| context.as_deref()) {
+                    ctx.finish_replay().context(ExecSnafu { context: "flush plan context before staged copy" })?;
+                }
                 let (_, src) = self.copy_buffers(command.operation)?;
                 let mut bytes = vec![0; src.size()];
                 src.copyout(&mut bytes).context(ExecSnafu { context: "HCQ staged copy to host" })?;
@@ -1235,10 +1525,231 @@ impl ExecutionPlan {
         })
     }
 
+    fn resolve_graph_buffers<'a>(&'a self, graph: &PreparedGraph) -> Result<SmallVec<[&'a Buffer; 8]>> {
+        let mut buffers: SmallVec<[&'a Buffer; 8]> = SmallVec::with_capacity(graph.buffer_indices.len());
+        for &idx in &graph.buffer_indices {
+            let Some(buffer) = self.buffers.get(idx) else {
+                return Err(crate::error::Error::Execution {
+                    reason: format!(
+                        "CompiledGraph {} ('{}') buffer index out of range: idx={}, total_buffers={}",
+                        graph.id,
+                        graph.graph.name(),
+                        idx,
+                        self.buffers.len()
+                    ),
+                });
+            };
+            if buffer.device_spec() != graph.device {
+                return Err(crate::error::Error::Execution {
+                    reason: format!(
+                        "CompiledGraph {} ('{}') buffer index {idx} is on {}, expected {}",
+                        graph.id,
+                        graph.graph.name(),
+                        buffer.device_spec(),
+                        graph.device
+                    ),
+                });
+            }
+            if !buffer
+                .with_storage(|storage| graph.graph.owns_storage(storage))
+                .context(ExecSnafu { context: format!("validate compiled graph {} buffer ownership", graph.id) })?
+            {
+                return Err(crate::error::Error::Execution {
+                    reason: format!(
+                        "CompiledGraph {} ('{}') buffer index {idx} storage is not owned by target {}",
+                        graph.id,
+                        graph.graph.name(),
+                        graph.device
+                    ),
+                });
+            }
+            buffers.push(buffer);
+        }
+        Ok(buffers)
+    }
+
+    #[inline]
+    fn execute_graph(&self, graph: &PreparedGraph) -> Result<()> {
+        let buffers = self.resolve_graph_buffers(graph)?;
+        let mut state = graph.replay_state.lock().map_err(|_| crate::error::Error::Execution {
+            reason: format!("CompiledGraph {} replay state lock poisoned", graph.id),
+        })?;
+        graph.graph.execute(&buffers, &graph.vals, state.as_mut()).context(ExecSnafu {
+            context: format!("execute compiled graph {} ('{}')", graph.id, graph.graph.name()),
+        })?;
+        if let Some(token) = graph.graph.completion_token(state.as_ref()) {
+            for (pos, &buffer) in buffers.iter().enumerate() {
+                buffer.record_completion(&token, graph.output_indices.contains(&pos));
+            }
+            token.published();
+        }
+        Ok(())
+    }
+
+    /// Flush a contiguous same-device run of [`PreparedOp::CompiledGraph`] ops,
+    /// using the device's [`svod_device::GraphStreamExecutor`] when 2+ ops are
+    /// queued and the backend supplies one.
+    fn flush_graph_batch(&self, pending: &mut Vec<usize>, device: &mut Option<DeviceSpec>) -> Result<()> {
+        let Some(dev) = device.take() else {
+            pending.clear();
+            return Ok(());
+        };
+        if pending.is_empty() {
+            return Ok(());
+        }
+        if let Some(ctx) = self.plan_ctx.get().and_then(|context| context.as_deref()) {
+            ctx.finish_replay().context(ExecSnafu { context: "flush plan context before compiled graph batch" })?;
+        }
+        let op_indices = std::mem::take(pending);
+        if op_indices.len() == 1 {
+            let PreparedOp::CompiledGraph(graph) = &self.ops[op_indices[0]] else { unreachable!() };
+            return self.execute_graph(graph);
+        }
+
+        let mut executors = self
+            .graph_stream_executors
+            .lock()
+            .map_err(|_| crate::error::Error::Execution { reason: "graph stream executors lock poisoned".into() })?;
+        let entry = match executors.entry(dev) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let minted = if let Some(compiler) = self.graph_compilers.get(&dev) {
+                    compiler
+                        .new_stream_executor()
+                        .context(ExecSnafu { context: format!("create graph stream executor for {dev}") })?
+                } else {
+                    None
+                };
+                e.insert(minted)
+            }
+        };
+
+        let Some(stream_exec) = entry.as_deref_mut() else {
+            drop(executors);
+            for idx in op_indices {
+                let PreparedOp::CompiledGraph(graph) = &self.ops[idx] else { unreachable!() };
+                self.execute_graph(graph)?;
+            }
+            return Ok(());
+        };
+
+        let mut graphs: Vec<&PreparedGraph> = Vec::with_capacity(op_indices.len());
+        let mut resolved_buffers: Vec<SmallVec<[&Buffer; 8]>> = Vec::with_capacity(op_indices.len());
+        for &idx in &op_indices {
+            let PreparedOp::CompiledGraph(graph) = &self.ops[idx] else { unreachable!() };
+            resolved_buffers.push(self.resolve_graph_buffers(graph)?);
+            graphs.push(graph);
+        }
+
+        let mut state_guards = Vec::with_capacity(graphs.len());
+        for graph in &graphs {
+            let guard = graph.replay_state.lock().map_err(|_| crate::error::Error::Execution {
+                reason: format!("CompiledGraph {} replay state lock poisoned", graph.id),
+            })?;
+            state_guards.push(guard);
+        }
+
+        let batch_set: HashSet<usize> = op_indices.iter().copied().collect();
+        let mut externally_observed_storages: HashSet<BufferId> = self
+            .output_buffer_indices
+            .iter()
+            .filter_map(|&idx| self.buffers.get(idx).map(Buffer::storage_id))
+            .collect();
+        for (op_idx, op) in self.ops.iter().enumerate() {
+            if batch_set.contains(&op_idx) {
+                continue;
+            }
+            match op {
+                PreparedOp::CompiledProgram(k) => {
+                    for pos in k.read_positions().chain(k.input_indices.iter().copied()) {
+                        if let Some(&buf_idx) = k.buffer_indices.get(pos)
+                            && let Some(buf) = self.buffers.get(buf_idx)
+                        {
+                            externally_observed_storages.insert(buf.storage_id());
+                        }
+                    }
+                }
+                PreparedOp::CompiledGraph(g) => {
+                    for &pos in g.input_indices.iter().chain(&g.weight_indices) {
+                        if let Some(&buf_idx) = g.buffer_indices.get(pos)
+                            && let Some(buf) = self.buffers.get(buf_idx)
+                        {
+                            externally_observed_storages.insert(buf.storage_id());
+                        }
+                    }
+                }
+                PreparedOp::BufferCopy(c) => {
+                    if let Some(&src_idx) = c.buffer_indices.get(1)
+                        && let Some(buf) = self.buffers.get(src_idx)
+                    {
+                        externally_observed_storages.insert(buf.storage_id());
+                    }
+                }
+                PreparedOp::CustomFunction(cf) => {
+                    for &buf_idx in &cf.buffer_indices {
+                        if let Some(buf) = self.buffers.get(buf_idx) {
+                            externally_observed_storages.insert(buf.storage_id());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut items: Vec<svod_device::GraphBatchItem<'_>> = Vec::with_capacity(graphs.len());
+        for ((graph, bufs), guard) in graphs.iter().zip(resolved_buffers.iter()).zip(state_guards.iter_mut()) {
+            let output_observed_outside_batch = graph
+                .output_indices
+                .iter()
+                .filter_map(|&pos| graph.buffer_indices.get(pos))
+                .filter_map(|&buf_idx| self.buffers.get(buf_idx))
+                .any(|buf| externally_observed_storages.contains(&buf.storage_id()));
+            items.push(svod_device::GraphBatchItem {
+                graph: graph.graph.as_ref(),
+                buffers: bufs.as_slice(),
+                vals: &graph.vals,
+                state: guard.as_mut(),
+                output_observed_outside_batch,
+            });
+        }
+
+        stream_exec
+            .execute_batch(&mut items)
+            .context(ExecSnafu { context: format!("execute compiled graph batch of {} ops on {dev}", graphs.len()) })?;
+
+        for ((graph, bufs), guard) in graphs.iter().zip(resolved_buffers.iter()).zip(state_guards.iter()) {
+            if let Some(token) = graph.graph.completion_token(guard.as_ref()) {
+                for (pos, &buffer) in bufs.iter().enumerate() {
+                    buffer.record_completion(&token, graph.output_indices.contains(&pos));
+                }
+                token.published();
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn execute_graph_timed(&self, graph: &PreparedGraph) -> Result<Option<std::time::Duration>> {
+        let buffers = self.resolve_graph_buffers(graph)?;
+        let mut state = graph.replay_state.lock().map_err(|_| crate::error::Error::Execution {
+            reason: format!("CompiledGraph {} replay state lock poisoned", graph.id),
+        })?;
+        let duration = graph.graph.execute_timed(&buffers, &graph.vals, state.as_mut()).context(ExecSnafu {
+            context: format!("execute timed compiled graph {} ('{}')", graph.id, graph.graph.name()),
+        })?;
+        if let Some(token) = graph.graph.completion_token(state.as_ref()) {
+            for (pos, &buffer) in buffers.iter().enumerate() {
+                buffer.record_completion(&token, graph.output_indices.contains(&pos));
+            }
+            token.published();
+        }
+        Ok(duration)
+    }
+
     #[inline]
     fn execute_op(&self, op: &PreparedOp) -> Result<()> {
         match op {
             PreparedOp::CompiledProgram(kernel) => self.execute_kernel(kernel, /*profile=*/ false).map(|_| ()),
+            PreparedOp::CompiledGraph(graph) => self.execute_graph(graph),
             PreparedOp::BufferCopy(copy) => self.execute_copy(copy),
             PreparedOp::CustomFunction(custom) => self.execute_custom_function(custom),
         }
@@ -1347,6 +1858,17 @@ impl ExecutionPlan {
             .collect()
     }
 
+    /// Get all prepared compiled graphs.
+    pub fn prepared_graphs(&self) -> Vec<&PreparedGraph> {
+        self.ops
+            .iter()
+            .filter_map(|op| match op {
+                PreparedOp::CompiledGraph(graph) => Some(graph),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Get all prepared operations in schedule order.
     pub fn prepared_ops(&self) -> &[PreparedOp] {
         &self.ops
@@ -1373,6 +1895,8 @@ impl ExecutionPlan {
     pub fn execute(&self) -> Result<()> {
         self.check_hcq_poison()?;
         self.check_no_host_writes()?;
+        self.check_baked_weights()?;
+        self.check_mutable_write_targets()?;
         // One plan has one mutable replay epoch regardless of backend path.
         // Native, graph, direct, and profiled execution share this lock.
         let mut executor = self
@@ -1399,6 +1923,8 @@ impl ExecutionPlan {
             }
             let linked = self.hcq_linked.get().expect("HCQ plan linked by builder");
             let mut staging = HashMap::new();
+            let mut pending_graphs: Vec<usize> = Vec::new();
+            let mut pending_device: Option<DeviceSpec> = None;
             // SAFETY: semantic plan submissions contain only waits, callback
             // execution, and timeline stores; copies are resolved by Buffer.
             unsafe {
@@ -1425,13 +1951,23 @@ impl ExecutionPlan {
                             graph.replay(&buffers, &vals).context(ExecSnafu { context: "graph replay" })?;
                             graph_replayed = true;
                         }
+                    } else if command.copy_leg.is_none()
+                        && let PreparedOp::CompiledGraph(cg) = &self.ops[command.operation]
+                    {
+                        if pending_device.is_some_and(|d| d != cg.device) {
+                            self.flush_graph_batch(&mut pending_graphs, &mut pending_device)?;
+                        }
+                        pending_device = Some(cg.device);
+                        pending_graphs.push(command.operation);
                     } else {
+                        self.flush_graph_batch(&mut pending_graphs, &mut pending_device)?;
                         self.execute_topology_command(command, &mut staging)?;
                     }
                     Ok(())
                 })
             }
             .map_err(Self::submission_error)?;
+            self.flush_graph_batch(&mut pending_graphs, &mut pending_device)?;
             if let Some(ctx) = self.plan_ctx.get().and_then(|context| context.as_deref()) {
                 ctx.finish_replay().context(ExecSnafu { context: "finish direct HCQ replay" })?;
             }
@@ -1488,6 +2024,8 @@ impl ExecutionPlan {
     fn execute_profiled_inner(&self, per_dispatch: bool, drain: bool) -> Result<Vec<KernelProfile>> {
         self.check_hcq_poison()?;
         self.check_no_host_writes()?;
+        self.check_baked_weights()?;
+        self.check_mutable_write_targets()?;
         let mut finalizer = SubmissionProfileFinalizer::with_capacity(self.op_order.len());
         let mut executor = self
             .hcq_executor
@@ -1591,8 +2129,47 @@ impl ExecutionPlan {
                                     false => finalizer.push(profile, handle),
                                 }
                             }
-                            PreparedOp::BufferCopy(copy) => self.execute_copy(copy)?,
-                            PreparedOp::CustomFunction(custom) => self.execute_custom_function(custom)?,
+                            PreparedOp::CompiledGraph(graph) => {
+                                if let Some(ctx) = self.plan_ctx.get().and_then(|context| context.as_deref()) {
+                                    ctx.finish_replay()
+                                        .context(ExecSnafu { context: "flush plan context before compiled graph" })?;
+                                }
+                                let start = Instant::now();
+                                let timed = self.execute_graph_timed(graph)?;
+                                let wall = start.elapsed();
+                                let (gpu_start_ns, gpu_end_ns) = match timed {
+                                    Some(dur) => (Some(0), Some(dur.as_nanos().min(u64::MAX as u128) as u64)),
+                                    None => (None, None),
+                                };
+                                let profile = KernelProfile {
+                                    kernel: graph.profile_descriptor(),
+                                    device: graph.device,
+                                    origin: graph.origin,
+                                    origins: graph.origins.clone(),
+                                    num_buffers: graph.buffer_indices.len(),
+                                    wall,
+                                    gpu_start_ns,
+                                    gpu_end_ns,
+                                    static_info: None,
+                                    counters: None,
+                                    sqtt: None,
+                                };
+                                finalizer.push(profile, None);
+                            }
+                            PreparedOp::BufferCopy(copy) => {
+                                if let Some(ctx) = self.plan_ctx.get().and_then(|context| context.as_deref()) {
+                                    ctx.finish_replay()
+                                        .context(ExecSnafu { context: "flush plan context before buffer copy" })?;
+                                }
+                                self.execute_copy(copy)?;
+                            }
+                            PreparedOp::CustomFunction(custom) => {
+                                if let Some(ctx) = self.plan_ctx.get().and_then(|context| context.as_deref()) {
+                                    ctx.finish_replay()
+                                        .context(ExecSnafu { context: "flush plan context before custom function" })?;
+                                }
+                                self.execute_custom_function(custom)?;
+                            }
                         }
                     }
                     Ok(())
@@ -1623,7 +2200,7 @@ impl ExecutionPlan {
     /// adds one disarmed pass and reports its timing alongside the counters.
     pub fn profile(&self, opts: &ProfileOptions) -> Result<RunProfile> {
         // A GPU idles its clock between runs; timed cold, the passes measure the clock lifting.
-        if !self.device.is_cpu() {
+        if !self.device.is_cpu() && !self.prepared_kernels().is_empty() {
             let mut failed = None;
             crate::benchmark::warm_clock(crate::benchmark::CLOCK_WARMUP, || {
                 let kernels = self.execute_profiled_inner(false, false).map_err(|e| failed = Some(e)).ok()?;
@@ -1705,14 +2282,15 @@ impl ExecutionPlan {
         }
         let mut report = result?;
         if opts.static_analysis {
-            // Profiles are in dispatch order; the compiled kernels in op_levels
-            // order line up one-to-one, so zip attaches each kernel's analysis.
-            let kernels = self.op_levels.iter().flatten().filter_map(|&idx| match &self.ops[idx] {
-                PreparedOp::CompiledProgram(k) => Some(k),
+            // Profiles are in dispatch order; compiled kernels and compiled graphs in
+            // op_levels order line up one-to-one, so zip attaches each op's analysis.
+            let ops_static = self.op_levels.iter().flatten().filter_map(|&idx| match &self.ops[idx] {
+                PreparedOp::CompiledProgram(k) => Some(self.kernel_static_info(k)),
+                PreparedOp::CompiledGraph(g) => Some(self.graph_static_info(g)),
                 _ => None,
             });
-            for (profile, pk) in report.stages[0].kernels.iter_mut().zip(kernels) {
-                profile.static_info = Some(self.kernel_static_info(pk));
+            for (profile, info) in report.stages[0].kernels.iter_mut().zip(ops_static) {
+                profile.static_info = Some(info);
             }
         }
         if let Some(sqtt) = &opts.sqtt {
@@ -1807,6 +2385,14 @@ impl ExecutionPlan {
         KernelStaticInfo { est_flops, est_bytes, resources }
     }
 
+    fn graph_static_info(&self, pg: &PreparedGraph) -> KernelStaticInfo {
+        let est_flops = pg.graph.est_flops();
+        let mut seen = std::collections::HashSet::new();
+        let est_bytes =
+            pg.buffer_indices.iter().filter(|&&i| seen.insert(i)).map(|&i| self.buffers[i].size() as u64).sum();
+        KernelStaticInfo { est_flops, est_bytes, resources: None }
+    }
+
     /// Re-execute the plan with different variable bindings.
     ///
     /// The kernel code is NOT recompiled; only the `vals` passed to each kernel
@@ -1855,17 +2441,29 @@ impl ExecutionPlan {
         self.written_indices.iter().filter_map(|&index| self.buffers.get(index).map(Buffer::storage_id)).collect()
     }
 
-    /// The indices [`Self::written_storage_ids`] resolves, from the ops.
-    fn written_indices(ops: &[PreparedOp], outputs: &[usize]) -> Vec<usize> {
-        let mut written: Vec<usize> = outputs.to_vec();
+    /// Actual device-op write target buffer indices across all ops.
+    fn op_written_indices(ops: &[PreparedOp]) -> Vec<usize> {
+        let mut written = Vec::new();
         for op in ops {
             match op {
                 PreparedOp::CompiledProgram(kernel) => written
                     .extend(kernel.output_indices.iter().filter_map(|&position| kernel.buffer_indices.get(position))),
+                PreparedOp::CompiledGraph(graph) => written
+                    .extend(graph.output_indices.iter().filter_map(|&position| graph.buffer_indices.get(position))),
                 PreparedOp::BufferCopy(copy) => written.extend(copy.buffer_indices.first()),
-                PreparedOp::CustomFunction(custom) => written.extend(&custom.buffer_indices),
+                PreparedOp::CustomFunction(custom) => written
+                    .extend(custom.output_indices.iter().filter_map(|&position| custom.buffer_indices.get(position))),
             }
         }
+        written.sort_unstable();
+        written.dedup();
+        written
+    }
+
+    /// The indices [`Self::written_storage_ids`] resolves, from the ops.
+    fn written_indices(ops: &[PreparedOp], outputs: &[usize]) -> Vec<usize> {
+        let mut written: Vec<usize> = outputs.to_vec();
+        written.extend(Self::op_written_indices(ops));
         written.sort_unstable();
         written.dedup();
         written
@@ -1979,14 +2577,17 @@ impl ExecutionPlan {
 
         // `build()` re-resolves buffer addresses/ids, recomputes the op order
         // and levels, captures fresh HCQ timelines, and leaves the graph and
-        // plan context lazily unset — exactly the per-replica state.
+        // plan context lazily unset — while `PreparedOp::replicate` re-mints
+        // fresh `GraphReplayState` for every `CompiledGraph`.
+        let replicated_ops = self.ops.iter().map(PreparedOp::replicate).collect::<Result<Vec<_>>>()?;
         let builder = ExecutionPlanBuilder {
-            ops: self.ops.clone(),
+            ops: replicated_ops,
             op_instance_dependencies: self.op_instance_dependencies.clone(),
             buffers,
             ast_to_buffer: self.ast_to_buffer.clone(),
             output_buffer_indices: self.output_buffer_indices.clone(),
             device: self.device,
+            graph_compilers: self.graph_compilers.clone(),
         };
         let mut plan = builder.build()?;
         plan.runtime_var_vals = self.runtime_var_vals.clone();
@@ -2044,6 +2645,7 @@ pub struct ExecutionPlanBuilder {
     ast_to_buffer: HashMap<u64, usize>,
     output_buffer_indices: Vec<usize>,
     device: DeviceSpec,
+    graph_compilers: HashMap<DeviceSpec, Arc<dyn svod_device::GraphCompiler>>,
 }
 
 impl ExecutionPlanBuilder {
@@ -2056,7 +2658,16 @@ impl ExecutionPlanBuilder {
             ast_to_buffer: HashMap::new(),
             output_buffer_indices: Vec::new(),
             device,
+            graph_compilers: HashMap::new(),
         }
+    }
+
+    /// Register the [`svod_device::GraphCompiler`] for `device` so the built
+    /// [`ExecutionPlan`] (and its replicas) can lazily mint a per-plan
+    /// [`svod_device::GraphStreamExecutor`] for batching contiguous
+    /// `CompiledGraph` ops on that device.
+    pub fn register_graph_compiler(&mut self, device: DeviceSpec, compiler: Arc<dyn svod_device::GraphCompiler>) {
+        self.graph_compilers.entry(device).or_insert(compiler);
     }
 
     /// Add a buffer to the plan. Returns the buffer index.
@@ -2100,6 +2711,11 @@ impl ExecutionPlanBuilder {
         self.op_instance_dependencies.push(instance_dependencies);
     }
 
+    /// Inspect all buffers added to the builder so far.
+    pub fn buffers(&self) -> &[Buffer] {
+        &self.buffers
+    }
+
     /// Number of prepared ops added so far. Callers use this to assert 1:1
     /// emission against their source schedule.
     pub fn op_count(&self) -> usize {
@@ -2126,7 +2742,75 @@ impl ExecutionPlanBuilder {
                         ),
                     });
                 }
-                PreparedOp::BufferCopy(_) | PreparedOp::CustomFunction(_) => continue,
+                PreparedOp::CompiledGraph(graph) => {
+                    if graph.output_indices.is_empty() {
+                        return Err(crate::error::Error::Execution {
+                            reason: format!(
+                                "CompiledGraph {} ('{}') has no output indices",
+                                graph.id,
+                                graph.graph.name()
+                            ),
+                        });
+                    }
+                    let mut seen_slots = HashSet::with_capacity(
+                        graph.input_indices.len() + graph.weight_indices.len() + graph.output_indices.len(),
+                    );
+                    for (role, positions) in [
+                        ("output", &graph.output_indices),
+                        ("input", &graph.input_indices),
+                        ("weight", &graph.weight_indices),
+                    ] {
+                        for &pos in positions {
+                            if pos >= graph.buffer_indices.len() {
+                                return Err(crate::error::Error::Execution {
+                                    reason: format!(
+                                        "CompiledGraph {} ('{}') {role} index {pos} out of range for {} buffers",
+                                        graph.id,
+                                        graph.graph.name(),
+                                        graph.buffer_indices.len()
+                                    ),
+                                });
+                            }
+                            if !seen_slots.insert(pos) {
+                                return Err(crate::error::Error::Execution {
+                                    reason: format!(
+                                        "CompiledGraph {} ('{}') slot {pos} is duplicated across input/weight/output roles",
+                                        graph.id,
+                                        graph.graph.name()
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    for &idx in &graph.buffer_indices {
+                        if idx >= self.buffers.len() {
+                            return Err(crate::error::Error::Execution {
+                                reason: format!(
+                                    "CompiledGraph {} ('{}') buffer index {idx} out of range ({} buffers)",
+                                    graph.id,
+                                    graph.graph.name(),
+                                    self.buffers.len()
+                                ),
+                            });
+                        }
+                    }
+                    continue;
+                }
+                PreparedOp::CustomFunction(custom) => {
+                    for &out_idx in &custom.output_indices {
+                        if out_idx >= custom.buffer_indices.len() {
+                            return Err(crate::error::Error::Execution {
+                                reason: format!(
+                                    "CustomFunction {} output index {out_idx} out of range for {} buffers",
+                                    custom.id,
+                                    custom.buffer_indices.len()
+                                ),
+                            });
+                        }
+                    }
+                    continue;
+                }
+                PreparedOp::BufferCopy(_) => continue,
             };
 
             if kernel.output_indices.is_empty() {
@@ -2191,10 +2875,49 @@ impl ExecutionPlanBuilder {
             });
         }
 
+        // Reject any device-side write targeting a buffer already sealed
+        // immutable or about to be sealed as a baked CompiledGraph weight.
+        // Validation runs BEFORE sealing any weight buffer so a failing
+        // `build()` never mutates caller buffers.
+        let mut baked_weight_storage_ids = HashSet::new();
+        for op in &self.ops {
+            if let PreparedOp::CompiledGraph(graph) = op {
+                for &pos in &graph.weight_indices {
+                    let buf_idx = graph.buffer_indices[pos];
+                    baked_weight_storage_ids.insert(self.buffers[buf_idx].storage_id());
+                }
+            }
+        }
+
+        let op_written_indices = ExecutionPlan::op_written_indices(&self.ops);
+        for &buf_idx in &op_written_indices {
+            if let Some(buf) = self.buffers.get(buf_idx)
+                && (buf.is_immutable() || baked_weight_storage_ids.contains(&buf.storage_id()))
+            {
+                return Err(svod_device::Error::ImmutableBuffer {
+                    op: "execution_plan_write",
+                    storage: buf.storage_id().0,
+                })
+                .context(ExecSnafu { context: "validate immutable buffers" });
+            }
+        }
+
         let written_indices = ExecutionPlan::written_indices(&self.ops, &self.output_buffer_indices);
 
         let op_order = compute_mixed_op_order_with_instance_dependencies(&self.ops, &self.op_instance_dependencies)?;
         let op_levels = compute_execution_levels_with_instance_dependencies(&self.ops, &self.op_instance_dependencies)?;
+
+        for op in &mut self.ops {
+            if let PreparedOp::CompiledGraph(graph) = op
+                && graph.bound_weight_storage_ids.is_empty()
+                && !graph.weight_indices.is_empty()
+            {
+                for &pos in &graph.weight_indices {
+                    let buf_idx = graph.buffer_indices[pos];
+                    graph.bound_weight_storage_ids.push((buf_idx, self.buffers[buf_idx].storage_id()));
+                }
+            }
+        }
 
         let plan = ExecutionPlan {
             ops: self.ops,
@@ -2206,10 +2929,13 @@ impl ExecutionPlanBuilder {
             output_buffer_indices: self.output_buffer_indices,
             input_buffer_indices: HashSet::new(),
             written_indices,
+            op_written_indices,
             device: self.device,
             runtime_var_vals: HashMap::new(),
             graph: std::sync::OnceLock::new(),
             plan_ctx: std::sync::OnceLock::new(),
+            graph_compilers: self.graph_compilers,
+            graph_stream_executors: Mutex::new(HashMap::new()),
             hcq_executor: Mutex::new(svod_device::hcq::CpuQueueExecutor::default()),
             hcq_linked: std::sync::OnceLock::new(),
             hcq_poison: std::sync::OnceLock::new(),
@@ -2219,6 +2945,15 @@ impl ExecutionPlanBuilder {
         plan.hcq_linked.set(linked).map_err(|_| crate::error::Error::Execution {
             reason: "HCQ plan linked twice during preparation".into(),
         })?;
+        // Seal baked CompiledGraph weight buffers only after every fallible
+        // validation and linking step has succeeded.
+        for op in &plan.ops {
+            if let PreparedOp::CompiledGraph(graph) = op {
+                for &pos in &graph.weight_indices {
+                    plan.buffers[graph.buffer_indices[pos]].mark_immutable();
+                }
+            }
+        }
         Ok(plan)
     }
 }

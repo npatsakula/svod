@@ -1261,73 +1261,244 @@ pub type GraphFactory = Arc<dyn Fn(&[GraphKernel<'_>]) -> Result<Option<Box<dyn 
 /// Devices can have multiple compiler pairs (e.g., different optimization levels).
 pub type CompilerPair = (Arc<dyn Renderer>, Arc<dyn Compiler>);
 
-/// A device that owns renderer, compiler, runtime, and allocator.
-///
-/// A Device is a complete compilation + execution unit for a specific backend.
-///
-/// # Example
-///
-/// A `CompiledSpec` reaches [`Device::runtime`] only with a bound semantic
-/// stage identity ([`CompiledSpec::bind_program_stage`]); driving
-/// [`Renderer`]/[`Compiler`] by hand skips that binding and every runtime
-/// factory then rejects the spec with [`Error::ProgramStageMismatch`]. The
-/// staged pipeline in `svod_codegen::program_pipeline` is the supported path
-/// (the example lives there because `svod-codegen` sits above this crate):
-///
-/// ```ignore
-/// let device = create_cpu_device()?;
-/// let program = program_pipeline::program_from_sink(sink, device.device.clone())?;
-/// let (program, _spec) = program_pipeline::do_render(&program, device.renderer.as_ref())?;
-/// let (_program, compiled) = program_pipeline::do_compile(&program, device.compiler.as_ref())?;
-/// let program = (device.runtime)(&compiled)?;
-/// unsafe { program.execute(&buffers, &vals, None, None, /*wait=*/ true)?; }
-/// ```
-pub struct Device {
-    /// Device specification
-    pub device: DeviceSpec,
-
-    /// Memory allocator for this device
-    pub allocator: Arc<dyn Allocator>,
-
-    /// Available (renderer, compiler) pairs for this device
-    ///
-    /// Most devices have one pair, but some may have multiple
-    /// (e.g., different optimization levels or compilation modes).
-    pub compilers: Vec<CompilerPair>,
-
-    /// Primary renderer for this device
-    ///
-    /// This is typically `compilers[0].0`, stored separately for convenience.
-    pub renderer: Arc<dyn Renderer>,
-
-    /// Primary compiler for this device
-    ///
-    /// This is typically `compilers[0].1`, stored separately for convenience.
-    pub compiler: Arc<dyn Compiler>,
-
-    /// Runtime factory for creating executable programs
-    ///
-    /// Takes (entry_point, compiled_bytes) and returns a Program.
-    pub runtime: RuntimeFactory,
-
-    /// Optional graph factory for capture/replay. `None` means per-call
-    /// dispatch only (CPU); a graphing backend installs one to capture/replay
-    /// kernel chains.
-    pub graph: Option<GraphFactory>,
+/// How the hand heuristic sizes the per-warp output tile after a tensor core.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum TcTilePolicy {
+    /// Fixed step: UPCAST M then N by the first of `[5, 4, 3, 2]` that divides
+    /// the leftover extent, then LOCAL N by the first of `[4, 2]`.
+    #[default]
+    FixedStep,
+    /// Grow the warp tile towards square until the lane holds `accum_max`
+    /// output elements, the grid runs out of warp tiles, or the K loop is too
+    /// short to amortise the accumulator.
+    LaneBudget { accum_max: usize },
 }
 
-impl Device {
-    /// Create a new device with a single compiler pair.
-    ///
-    /// This is a convenience constructor for the common case where
-    /// a device has only one renderer/compiler combination.
+/// Output elements an RDNA4 lane may hold as tensor-core accumulators.
+pub const RDNA4_LANE_ACCUM_MAX: usize = 96;
+
+/// Data-driven optimizer & benchmark behavior profile for a [`KernelBackend`].
+///
+/// Replaces closed `RendererDevice` behavior switches across optimizer heuristics,
+/// coalescing, and benchmarking so new kernel-capable accelerators (e.g. Ascend
+/// Vector) configure these parameters as plain data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OptimizerProfile {
+    /// Lanes a block's threads are issued in (64 on AMD CDNA, 32 elsewhere).
+    pub wave_size: usize,
+    /// Bytes one vector global access may move (16 on LLVM GPU targets, 8 elsewhere).
+    pub access_bytes: usize,
+    /// Per-warp output tile policy after tensor-core matching.
+    pub tc_tile_policy: TcTilePolicy,
+    /// Per-axis local workgroup size limits `(x, y, z)`, or `None` when only the
+    /// product cap applies.
+    pub local_max_axes: Option<[usize; 3]>,
+    /// True when the target stores/converts OCP FP8 natively without FP8 ALU
+    /// (AMD RDNA4 / CDNA3 / CDNA4), so FP8 arithmetic widens to f32.
+    pub emulate_fp8_alu: bool,
+    /// True when matvec heuristics assign one full wave per row group with
+    /// vector-width reduce unrolling (AMD targets) instead of the 8×4×4 split.
+    pub wave_matvec: bool,
+    /// True when the device drops its clock between dispatches and needs warm-up
+    /// load before benchmark timing.
+    pub idles_its_clock: bool,
+    /// True when software host-memory streaming evicts the cache the timed kernel
+    /// runs against (CPU only).
+    pub benchmark_evicts_via_host_stream: bool,
+    /// Stable semantic identity used in cache fingerprints when the codegen
+    /// renderer provides a decomposition matcher.
+    pub decomposition_profile: &'static str,
+    /// Stable semantic identity used in cache fingerprints when the codegen
+    /// renderer provides an extra matcher.
+    pub extra_profile: &'static str,
+}
+
+impl OptimizerProfile {
+    pub const fn cpu() -> Self {
+        Self {
+            wave_size: 32,
+            access_bytes: 8,
+            tc_tile_policy: TcTilePolicy::FixedStep,
+            local_max_axes: None,
+            emulate_fp8_alu: false,
+            wave_matvec: false,
+            idles_its_clock: false,
+            benchmark_evicts_via_host_stream: true,
+            decomposition_profile: "backend-decomposition-v1",
+            extra_profile: "llvm-cpu-extra-v1",
+        }
+    }
+
+    pub const fn cuda() -> Self {
+        Self {
+            wave_size: 32,
+            access_bytes: 16,
+            tc_tile_policy: TcTilePolicy::LaneBudget { accum_max: 128 },
+            local_max_axes: Some([1024, 1024, 64]),
+            emulate_fp8_alu: false,
+            wave_matvec: false,
+            idles_its_clock: true,
+            benchmark_evicts_via_host_stream: false,
+            decomposition_profile: "nvptx-decomposition-v1",
+            extra_profile: "llvm-nvptx-extra-v1",
+        }
+    }
+
+    pub const fn metal() -> Self {
+        Self {
+            wave_size: 32,
+            access_bytes: 8,
+            tc_tile_policy: TcTilePolicy::FixedStep,
+            local_max_axes: None,
+            emulate_fp8_alu: false,
+            wave_matvec: false,
+            idles_its_clock: true,
+            benchmark_evicts_via_host_stream: false,
+            decomposition_profile: "backend-decomposition-v1",
+            extra_profile: "backend-extra-v1",
+        }
+    }
+
+    pub const fn amd_rdna3() -> Self {
+        Self {
+            wave_size: 32,
+            access_bytes: 16,
+            tc_tile_policy: TcTilePolicy::FixedStep,
+            local_max_axes: None,
+            emulate_fp8_alu: false,
+            wave_matvec: true,
+            idles_its_clock: true,
+            benchmark_evicts_via_host_stream: false,
+            decomposition_profile: "amd-decomposition-v1",
+            extra_profile: "llvm-amd-fp8-extra-v1",
+        }
+    }
+
+    pub const fn amd_rdna4() -> Self {
+        Self {
+            wave_size: 32,
+            access_bytes: 16,
+            tc_tile_policy: TcTilePolicy::LaneBudget { accum_max: RDNA4_LANE_ACCUM_MAX },
+            local_max_axes: None,
+            emulate_fp8_alu: true,
+            wave_matvec: true,
+            idles_its_clock: true,
+            benchmark_evicts_via_host_stream: false,
+            decomposition_profile: "amd-decomposition-v1",
+            extra_profile: "llvm-amd-fp8-extra-v1",
+        }
+    }
+
+    pub const fn amd_cdna3() -> Self {
+        Self {
+            wave_size: 64,
+            access_bytes: 16,
+            tc_tile_policy: TcTilePolicy::FixedStep,
+            local_max_axes: None,
+            emulate_fp8_alu: true,
+            wave_matvec: true,
+            idles_its_clock: true,
+            benchmark_evicts_via_host_stream: false,
+            decomposition_profile: "amd-decomposition-v1",
+            extra_profile: "llvm-amd-fp8-extra-v1",
+        }
+    }
+
+    pub const fn amd_cdna4() -> Self {
+        Self::amd_cdna3()
+    }
+
+    pub const fn intel_xe() -> Self {
+        Self {
+            wave_size: 32,
+            access_bytes: 8,
+            tc_tile_policy: TcTilePolicy::FixedStep,
+            local_max_axes: None,
+            emulate_fp8_alu: false,
+            wave_matvec: false,
+            idles_its_clock: true,
+            benchmark_evicts_via_host_stream: false,
+            decomposition_profile: "backend-decomposition-v1",
+            extra_profile: "backend-extra-v1",
+        }
+    }
+
+    pub const fn webgpu() -> Self {
+        Self {
+            wave_size: 32,
+            access_bytes: 8,
+            tc_tile_policy: TcTilePolicy::FixedStep,
+            local_max_axes: Some([256, 256, 64]),
+            emulate_fp8_alu: false,
+            wave_matvec: false,
+            idles_its_clock: true,
+            benchmark_evicts_via_host_stream: false,
+            decomposition_profile: "backend-decomposition-v1",
+            extra_profile: "backend-extra-v1",
+        }
+    }
+
+    /// Derive a default optimizer profile for an in-tree device family and
+    /// optional GPU architecture; custom backends override via
+    /// [`Device::with_optimizer_profile`].
+    pub fn for_device(spec: &DeviceSpec, gpu_arch: Option<svod_dtype::GpuArch>) -> Self {
+        match spec.base_type() {
+            "CPU" => Self::cpu(),
+            "CUDA" => Self::cuda(),
+            "METAL" => Self::metal(),
+            "AMD" => match gpu_arch.and_then(svod_dtype::GpuArch::amd) {
+                Some(svod_dtype::AmdArch::Gfx942) => Self::amd_cdna3(),
+                Some(svod_dtype::AmdArch::Gfx950) => Self::amd_cdna4(),
+                Some(arch) if arch.is_rdna4() => Self::amd_rdna4(),
+                _ => Self::amd_rdna3(),
+            },
+            "WEBGPU" => Self::webgpu(),
+            _ => Self::cpu(),
+        }
+    }
+}
+
+impl Default for OptimizerProfile {
+    fn default() -> Self {
+        Self::cpu()
+    }
+}
+
+/// Optional SIMT/vector kernel compilation and execution capability of a [`Device`].
+///
+/// Present on general-purpose kernel backends (CPU, CUDA, AMD, Metal, Ascend Vector).
+/// Absent (`None`) on graph-only accelerators (Apple ANE, RKNN, Qualcomm QNN HTP,
+/// AMD XDNA2) that execute only via [`crate::GraphPlanner`] + [`crate::GraphCompiler`].
+pub struct KernelBackend {
+    /// Available (renderer, compiler) pairs for this device.
+    pub compilers: Vec<CompilerPair>,
+
+    /// Primary renderer for this device (`compilers[0].0`).
+    pub renderer: Arc<dyn Renderer>,
+
+    /// Primary compiler for this device (`compilers[0].1`).
+    pub compiler: Arc<dyn Compiler>,
+
+    /// Runtime factory for creating executable [`Program`]s from compiled specs.
+    pub runtime: RuntimeFactory,
+
+    /// Optional graph factory for capture/replay of static kernel chains.
+    pub graph: Option<GraphFactory>,
+
+    /// Data-driven optimizer & benchmark profile for this backend.
+    pub optimizer_profile: OptimizerProfile,
+}
+
+impl KernelBackend {
+    /// Create a kernel backend with a single `(renderer, compiler)` pair, wrapping
+    /// `runtime` with semantic stage-identity validation for `device`.
     pub fn new(
         device: DeviceSpec,
-        allocator: Arc<dyn Allocator>,
         renderer: Arc<dyn Renderer>,
         compiler: Arc<dyn Compiler>,
         runtime: RuntimeFactory,
     ) -> Self {
+        let optimizer_profile = OptimizerProfile::for_device(&device, renderer.gpu_arch());
         let compilers = vec![(renderer.clone(), compiler.clone())];
         let runtime_device = device;
         let runtime_compiler_key = compiler.cache_key().to_string();
@@ -1336,26 +1507,140 @@ impl Device {
             spec.validate_stage_identity(&runtime_device, &runtime_compiler_key)?;
             raw_runtime(spec)
         });
-        Self { device, allocator, compilers, renderer, compiler, runtime, graph: None }
+        Self { compilers, renderer, compiler, runtime, graph: None, optimizer_profile }
     }
 
-    /// Install a graph factory (capture/replay). Builder-style for backends
-    /// that can pre-build dispatch packets.
+    /// Install a kernel-chain capture/replay graph factory.
     pub fn with_graph(mut self, factory: GraphFactory) -> Self {
         self.graph = Some(factory);
         self
     }
 
+    /// Override the data-driven optimizer & benchmark profile.
+    pub fn with_optimizer_profile(mut self, profile: OptimizerProfile) -> Self {
+        self.optimizer_profile = profile;
+        self
+    }
+}
+
+/// Composable device abstraction combining storage allocation with optional
+/// kernel-level and/or graph-level execution capabilities.
+///
+/// - **SIMT/Vector backends** (CPU, CUDA, AMD, Metal): `kernel: Some(...)`
+/// - **Hybrid accelerators** (Ascend Cube+Vector, RDNA+tk): `kernel: Some(...)` +
+///   `graph_planner: Some(...)`
+/// - **Graph-only accelerators** (Apple ANE, RKNN, Qualcomm QNN HTP, AMD XDNA2):
+///   `kernel: None` + `graph_planner: Some(...)` + `graph_compiler: Some(...)`
+///
+/// # Example
+///
+/// A `CompiledSpec` reaches [`KernelBackend::runtime`] only with a bound semantic
+/// stage identity ([`CompiledSpec::bind_program_stage`]). The staged pipeline in
+/// `svod_codegen::program_pipeline` is the supported path:
+///
+/// ```ignore
+/// let device = create_cpu_device()?;
+/// let kernel = device.require_kernel()?;
+/// let program = program_pipeline::program_from_sink(sink, device.device)?;
+/// let (program, _spec) = program_pipeline::do_render(&program, kernel.renderer.as_ref())?;
+/// let (_program, compiled) = program_pipeline::do_compile(&program, kernel.compiler.as_ref())?;
+/// let program = (kernel.runtime)(&compiled)?;
+/// unsafe { program.execute(&buffers, &vals, None, None, /*wait=*/ true)?; }
+/// ```
+pub struct Device {
+    /// Device specification.
+    pub device: DeviceSpec,
+
+    /// Memory allocator for this device.
+    pub allocator: Arc<dyn Allocator>,
+
+    /// Optional kernel compilation/execution backend (CPU, CUDA, AMD, Metal, etc.).
+    pub kernel: Option<KernelBackend>,
+
+    /// Optional pre-rangeify graph planner for kernel or subgraph offload.
+    pub graph_planner: Option<Arc<dyn crate::graph_offload::GraphPlanner>>,
+
+    /// Optional prepare-time graph compiler for `Op::OpaqueGraph` offload.
+    pub graph_compiler: Option<Arc<dyn crate::graph_offload::GraphCompiler>>,
+}
+
+impl Device {
+    /// Create a kernel-capable device with a single `(renderer, compiler)` pair.
+    pub fn new(
+        device: DeviceSpec,
+        allocator: Arc<dyn Allocator>,
+        renderer: Arc<dyn Renderer>,
+        compiler: Arc<dyn Compiler>,
+        runtime: RuntimeFactory,
+    ) -> Self {
+        let kernel = KernelBackend::new(device, renderer, compiler, runtime);
+        Self { device, allocator, kernel: Some(kernel), graph_planner: None, graph_compiler: None }
+    }
+
+    /// Create a device without a generic SIMT kernel backend (for graph-only
+    /// accelerators such as Apple ANE, RKNN, Qualcomm QNN HTP, or AMD XDNA2).
+    pub fn without_kernel(device: DeviceSpec, allocator: Arc<dyn Allocator>) -> Self {
+        Self { device, allocator, kernel: None, graph_planner: None, graph_compiler: None }
+    }
+
+    /// Attach or replace the kernel backend.
+    pub fn with_kernel(mut self, kernel: KernelBackend) -> Self {
+        self.kernel = Some(kernel);
+        self
+    }
+
+    /// Install a kernel-chain graph factory (capture/replay) on this device's
+    /// kernel backend.
+    pub fn with_graph(mut self, factory: GraphFactory) -> Self {
+        if let Some(kernel) = &mut self.kernel {
+            kernel.graph = Some(factory);
+        }
+        self
+    }
+
+    /// Override the optimizer & benchmark profile on this device's kernel backend.
+    pub fn with_optimizer_profile(mut self, profile: OptimizerProfile) -> Self {
+        if let Some(kernel) = &mut self.kernel {
+            kernel.optimizer_profile = profile;
+        }
+        self
+    }
+
+    /// Attach a pre-rangeify graph planner.
+    pub fn with_graph_planner(mut self, planner: Arc<dyn crate::graph_offload::GraphPlanner>) -> Self {
+        self.graph_planner = Some(planner);
+        self
+    }
+
+    /// Attach a prepare-time graph compiler for `Op::OpaqueGraph` subgraphs.
+    pub fn with_graph_compiler(mut self, compiler: Arc<dyn crate::graph_offload::GraphCompiler>) -> Self {
+        self.graph_compiler = Some(compiler);
+        self
+    }
+
+    /// Return this device's kernel backend, if it supports generic kernel compilation.
+    pub fn kernel(&self) -> Option<&KernelBackend> {
+        self.kernel.as_ref()
+    }
+
+    /// Return this device's kernel backend or fail with [`Error::UnsupportedKernelBackend`].
+    pub fn require_kernel(&self) -> Result<&KernelBackend> {
+        self.kernel.as_ref().ok_or(Error::UnsupportedKernelBackend { device: self.device })
+    }
+
+    /// Return this device's pre-rangeify graph planner, if any.
+    pub fn graph_planner(&self) -> Option<&Arc<dyn crate::graph_offload::GraphPlanner>> {
+        self.graph_planner.as_ref()
+    }
+
+    /// Return this device's prepare-time graph compiler, if any.
+    pub fn graph_compiler(&self) -> Option<&Arc<dyn crate::graph_offload::GraphCompiler>> {
+        self.graph_compiler.as_ref()
+    }
+
     /// Get the base device key (strips device ID).
     ///
     /// Used for compiled byte cache sharing across device instances.
-    /// Examples:
-    /// - DeviceSpec::cpu() -> "CPU"
-    /// - DeviceSpec::cuda(0) -> "CUDA"
-    /// - DeviceSpec::cuda(1) -> "CUDA"
-    /// - DeviceSpec::metal(0) -> "Metal"
-    ///
-    /// This allows compiled CUDA kernels to be reused across CUDA:0 and CUDA:1.
     pub fn base_device_key(&self) -> &'static str {
         self.device.base_type()
     }

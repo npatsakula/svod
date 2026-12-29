@@ -114,3 +114,34 @@ fn host_allreduce_rejects_shape_and_element_alignment_mismatches() {
     let err = allreduce(svod_ir::ReduceOp::Add, &mut unaligned).unwrap_err();
     assert!(matches!(err, crate::Error::Execution { reason } if reason.contains("not aligned")));
 }
+
+#[test]
+fn open_custom_function_registry_executes_named_runner_and_reports_explicit_outputs() {
+    let name = "svod_test_scale_add_v1";
+    let kind = CustomFunctionKind::Named(name.to_string());
+
+    // Unregistered named custom function reports typed Unsupported and conservative outputs.
+    let mut bufs = vec![f32_buffer(&[0.0, 0.0]), f32_buffer(&[2.0, 5.0])];
+    let err = run_custom_function(&kind, &[], &mut bufs, &HashMap::new()).unwrap_err();
+    assert!(matches!(err, crate::Error::Unsupported { kind: ref k, .. } if k == name), "{err:?}");
+    assert_eq!(output_indices_for(&kind, &[], 2), vec![0, 1]);
+
+    // Register runner that writes only slot 0: out[i] = in[i] * scale + 1.
+    let runner: CustomFunctionRunner = Arc::new(|_attrs, buffers, vars| {
+        let scale = vars.get("scale").copied().unwrap_or(1) as f32;
+        let input = read_f32(&buffers[1]);
+        let output: Vec<u8> = input.into_iter().flat_map(|v| (v * scale + 1.0).to_le_bytes()).collect();
+        buffers[0].copyin(&output).map_err(|source| crate::Error::Exec { source, context: "custom scale_add".into() })
+    });
+    CUSTOM_FUNCTIONS.register(name, CustomFunctionRegistration::with_fixed_outputs(runner, vec![0]));
+    assert!(CUSTOM_FUNCTIONS.has(name));
+    assert_eq!(output_indices_for(&kind, &[], 2), vec![0]);
+
+    let vars = HashMap::from([("scale".to_string(), 3i64)]);
+    run_custom_function(&kind, &[], &mut bufs, &vars).unwrap();
+    assert_eq!(read_f32(&bufs[0]), vec![7.0, 16.0]);
+
+    // Clean up global registry so other tests stay isolated.
+    CUSTOM_FUNCTIONS.unregister(name);
+    assert!(!CUSTOM_FUNCTIONS.has(name));
+}

@@ -412,3 +412,39 @@ impl svod_device::device::Renderer for FakeCudaRenderer {
         Some(crate::devectorize::bool_storage_patterns().clone())
     }
 }
+
+#[test]
+fn optimizer_profile_drives_renderer_behavior_and_cache_fingerprint() {
+    let base = Renderer::cpu();
+    assert_eq!(base.wave_size(), 32);
+    assert_eq!(base.access_bytes(), 8);
+    assert_eq!(base.tc_tile_policy(), TcTilePolicy::FixedStep);
+    assert_eq!(base.local_max_axes(), None);
+    assert!(!base.idles_its_clock());
+    assert!(base.benchmark_evicts_via_host_stream());
+
+    let custom_profile = OptimizerProfile {
+        wave_size: 64,
+        access_bytes: 16,
+        tc_tile_policy: TcTilePolicy::LaneBudget { accum_max: 80 },
+        local_max_axes: Some([512, 256, 32]),
+        emulate_fp8_alu: true,
+        wave_matvec: true,
+        idles_its_clock: true,
+        benchmark_evicts_via_host_stream: false,
+        decomposition_profile: "custom-decomp-v1",
+        extra_profile: "custom-extra-v1",
+    };
+    let customized = base.clone().with_optimizer_profile(custom_profile);
+    assert_eq!(customized.wave_size(), 64);
+    assert_eq!(customized.access_bytes(), 16);
+    assert_eq!(customized.tc_tile_policy(), TcTilePolicy::LaneBudget { accum_max: 80 });
+    assert_eq!(customized.local_max_axes(), Some([512, 256, 32]));
+    assert!(customized.idles_its_clock());
+    assert!(!customized.benchmark_evicts_via_host_stream());
+    assert_ne!(
+        base.cache_fingerprint(),
+        customized.cache_fingerprint(),
+        "changing OptimizerProfile fields must invalidate optimizer cache fingerprints"
+    );
+}

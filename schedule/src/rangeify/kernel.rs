@@ -358,24 +358,40 @@ pub fn split_store(_ctx: &mut Vec<Arc<UOp>>, x: &Arc<UOp>) -> Option<Arc<UOp>> {
 /// turn a genuine cross-device store into a COPY. Without it a mixed-device CALL
 /// compiles for one device and is handed the other device's pointer.
 fn validate_normal_kernel_devices(root: &Arc<UOp>) -> svod_ir::Result<()> {
-    for node in root.toposort() {
+    for node in root.toposort_call_aware(false) {
         let Op::Call(ops::Call { body, args, .. }) = node.op() else { continue };
-        if !matches!(body.op(), Op::Sink(..)) {
-            continue;
-        }
-
-        let mut devices: Vec<svod_dtype::DeviceSpec> = Vec::new();
-        for arg in args {
-            if matches!(arg.op(), Op::Bind(..)) {
-                continue;
+        match body.op() {
+            Op::Sink(..) => {
+                let mut devices: Vec<svod_dtype::DeviceSpec> = Vec::new();
+                for arg in args {
+                    if matches!(arg.op(), Op::Bind(..)) {
+                        continue;
+                    }
+                    let Some(device) = arg.device_spec() else { continue };
+                    if !devices.contains(&device) {
+                        devices.push(device);
+                    }
+                }
+                if devices.len() > 1 {
+                    return Err(svod_ir::Error::KernelSplitMixedDevices { devices });
+                }
             }
-            let Some(device) = arg.device_spec() else { continue };
-            if !devices.contains(&device) {
-                devices.push(device);
+            Op::OpaqueGraph(ops::OpaqueGraph { info, .. }) => {
+                let mut devices: Vec<svod_dtype::DeviceSpec> = vec![info.target];
+                for arg in args {
+                    if matches!(arg.op(), Op::Bind(..)) {
+                        continue;
+                    }
+                    let Some(device) = arg.device_spec() else { continue };
+                    if !devices.contains(&device) {
+                        devices.push(device);
+                    }
+                }
+                if devices.len() > 1 {
+                    return Err(svod_ir::Error::KernelSplitMixedDevices { devices });
+                }
             }
-        }
-        if devices.len() > 1 {
-            return Err(svod_ir::Error::KernelSplitMixedDevices { devices });
+            _ => continue,
         }
     }
 
@@ -394,7 +410,8 @@ fn fix_assign(root: &Arc<UOp>) -> svod_ir::Result<Arc<UOp>> {
     let mut kernel_assign: HashMap<u64, Arc<UOp>> = HashMap::new();
     let mut assign_rep: HashMap<UOpKey, Arc<UOp>> = HashMap::new();
 
-    let afters: Vec<Arc<UOp>> = root.toposort().into_iter().filter(|u| matches!(u.op(), Op::After(..))).collect();
+    let afters: Vec<Arc<UOp>> =
+        root.toposort_call_aware(false).into_iter().filter(|u| matches!(u.op(), Op::After(..))).collect();
 
     for u in &afters {
         let Op::After(ops::After { passthrough, .. }) = u.op() else {
@@ -526,9 +543,12 @@ pub fn kernel_graph_pre_cut(root: Arc<UOp>) -> (Arc<UOp>, RangeifyBufferContext)
             use svod_ir::op::pattern_derived::OpKey;
             use svod_ir::pattern::RewriteResult;
             let mut matcher = pm_add_buffers_patterns().clone();
-            // Skip the SINK subtree of an already-formed kernel AST.
-            matcher.add(&[OpKey::Sink], |node, _ctx| {
-                if matches!(node.op(), Op::Sink(ops::Sink { info: Some(_), .. })) {
+            // Skip the SINK subtree of an already-formed kernel AST, PROGRAM, or OPAQUE_GRAPH.
+            matcher.add(&[OpKey::Sink, OpKey::Program, OpKey::OpaqueGraph], |node, _ctx| {
+                if matches!(
+                    node.op(),
+                    Op::Sink(ops::Sink { info: Some(_), .. }) | Op::Program(..) | Op::OpaqueGraph(..)
+                ) {
                     RewriteResult::Gate(node.clone())
                 } else {
                     RewriteResult::NoMatch
@@ -546,8 +566,13 @@ pub fn kernel_graph_pre_cut(root: Arc<UOp>) -> (Arc<UOp>, RangeifyBufferContext)
     // split_store includes pm_flatten_range but NOT pm_mops
     // (those were already applied in earlier pipeline stages). Running flatten_range once
     // on the full graph avoids redundant per-kernel traversals on overlapping subgraphs.
+    // Preserve opaque CALL bodies (such as OpaqueGraph subgraphs) untouched.
     let t_stage = std::time::Instant::now();
-    let after_ctx_free = graph_rewrite_bottom_up(super::transforms::pm_flatten_range(), after_buffers, &mut ());
+    let after_ctx_free = crate::rewrite::graph_rewrite_bottom_up_preserve_calls(
+        super::transforms::pm_flatten_range(),
+        after_buffers,
+        &mut (),
+    );
     tracing::debug!(
         elapsed_ms = t_stage.elapsed().as_millis() as u64,
         "kernel split: pm_flatten_range pre-pass complete"
@@ -577,9 +602,9 @@ fn split_all_stores(root: &Arc<UOp>) -> Arc<UOp> {
             if matches!(computation.op(), Op::Store(..) | Op::End(..))
             => split_store(ctx, node),
     };
-    // Skip the subtree of an already-formed kernel AST or PROGRAM.
-    matcher.add(&[OpKey::Sink, OpKey::Program], |node, _ctx| {
-        if matches!(node.op(), Op::Sink(ops::Sink { info: Some(_), .. }) | Op::Program(..)) {
+    // Skip the subtree of an already-formed kernel AST, PROGRAM, or OPAQUE_GRAPH.
+    matcher.add(&[OpKey::Sink, OpKey::Program, OpKey::OpaqueGraph], |node, _ctx| {
+        if matches!(node.op(), Op::Sink(ops::Sink { info: Some(_), .. }) | Op::Program(..) | Op::OpaqueGraph(..)) {
             RewriteResult::Gate(node.clone())
         } else {
             RewriteResult::NoMatch
