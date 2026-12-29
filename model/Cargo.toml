@@ -38,6 +38,7 @@ fearless_simd = "1"
 
 [dev-dependencies]
 svod-amd = { path = "../backends/svod-amd" }
+svod-ane = { path = "../backends/svod-ane" }
 svod-cpu = { path = "../backends/svod-cpu" }
 svod-cuda = { path = "../backends/svod-cuda" }
 svod-metal = { path = "../backends/svod-metal" }

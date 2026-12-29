@@ -14,6 +14,7 @@ extern "C" fn register_backends() {
     svod_metal::register();
     svod_cuda::register();
     svod_amd::register();
+    svod_ane::register();
 }
 
 /// Dims with a symbolic axis resolved to its upper bound. For graphs built with

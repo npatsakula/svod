@@ -9,11 +9,12 @@ publish = false
 description = "Runnable end-to-end model and benchmark examples for Svod with pluggable backend registration"
 
 [features]
-default = ["cpu", "metal", "cuda", "amd"]
+default = ["cpu", "metal", "cuda", "amd", "ane"]
 cpu = ["dep:svod-cpu"]
 metal = ["dep:svod-metal"]
 cuda = ["dep:svod-cuda"]
 amd = ["dep:svod-amd"]
+ane = ["dep:svod-ane"]
 
 [dependencies]
 svod-arch = { path = "../arch" }
@@ -30,6 +31,7 @@ svod-cpu = { path = "../backends/svod-cpu", optional = true }
 svod-metal = { path = "../backends/svod-metal", optional = true }
 svod-cuda = { path = "../backends/svod-cuda", optional = true }
 svod-amd = { path = "../backends/svod-amd", optional = true }
+svod-ane = { path = "../backends/svod-ane", optional = true }
 
 bytemuck = "1.25.0"
 clap = { version = "4.5", features = ["derive"] }

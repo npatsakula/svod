@@ -1,7 +1,7 @@
 //! Shared backend initialization for Svod's runnable examples.
 //!
 //! Call [`init`] at the start of `main()` in every binary under `examples/src/bin/`
-//! so all feature-enabled backends (`cpu`, `metal`, `cuda`, `amd`) register
+//! so all feature-enabled backends (`cpu`, `metal`, `cuda`, `amd`, `ane`) register
 //! cleanly after `main()` starts (avoiding pre-`main` dynamic-loader lock hazards
 //! on Linux) and the linker retains the library.
 
@@ -20,5 +20,7 @@ pub fn init() {
         svod_cuda::register();
         #[cfg(feature = "amd")]
         svod_amd::register();
+        #[cfg(feature = "ane")]
+        svod_ane::register();
     });
 }

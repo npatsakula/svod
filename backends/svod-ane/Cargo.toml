@@ -1,0 +1,46 @@
+[package]
+name = "svod-ane"
+
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Apple Neural Engine (ANE) graph-offload backend for Svod via Espresso e5rt and IOSurface"
+
+[features]
+default = []
+hw-tests = []
+onnx-conformance = ["svod-conformance/onnx"]
+
+[dependencies]
+libloading = "0.9"
+parking_lot = "0.12"
+sha2 = "0.11"
+smallvec = { workspace = true }
+svod-device = { path = "../../device", version = "=0.6.0" }
+svod-dtype = { path = "../../dtype", version = "=0.6.0" }
+svod-ir = { path = "../../ir", version = "=0.6.0" }
+svod-runtime = { path = "../../runtime", version = "=0.6.0" }
+tracing = "0.1"
+
+[dev-dependencies]
+proptest = "1.9"
+svod-conformance = { path = "../../conformance" }
+svod-cpu = { path = "../svod-cpu" }
+svod-tensor = { path = "../../tensor" }
+test-case = "3.3.1"
+
+[[test]]
+name = "conformance"
+harness = false
+required-features = ["hw-tests"]
+
+[[test]]
+name = "onnx_conformance"
+harness = false
+required-features = ["onnx-conformance"]
+
+[[test]]
+name = "ane_hardware"
+required-features = ["hw-tests"]

@@ -2,6 +2,8 @@ arch/src/test/
 backends/svod-amd/examples/
 backends/svod-amd/src/test/
 backends/svod-amd/tests/
+backends/svod-ane/src/test/
+backends/svod-ane/tests/
 backends/svod-cpu/src/test/
 backends/svod-cpu/tests/
 backends/svod-cuda/src/test/

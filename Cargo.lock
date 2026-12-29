@@ -3702,6 +3702,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "svod-ane"
+version = "0.6.0"
+dependencies = [
+ "libloading 0.9.0",
+ "parking_lot 0.12.5",
+ "proptest",
+ "sha2 0.11.0",
+ "smallvec",
+ "svod-conformance",
+ "svod-cpu",
+ "svod-device",
+ "svod-dtype",
+ "svod-ir",
+ "svod-runtime",
+ "svod-tensor",
+ "test-case",
+ "tracing",
+]
+
+[[package]]
 name = "svod-arch"
 version = "0.6.0"
 dependencies = [
@@ -3845,6 +3865,7 @@ dependencies = [
  "serde",
  "serde_json",
  "svod-amd",
+ "svod-ane",
  "svod-arch",
  "svod-cpu",
  "svod-cuda",
@@ -3940,6 +3961,7 @@ dependencies = [
  "serde_json",
  "snafu",
  "svod-amd",
+ "svod-ane",
  "svod-arch",
  "svod-cpu",
  "svod-cuda",
