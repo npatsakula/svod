@@ -46,8 +46,12 @@ pub fn f32_to_f16_bits(val: f32) -> u16 {
     if unbiased > 15 {
         return sign | 0x7c00; // overflow -> Inf
     }
-    if unbiased < -24 {
+    if unbiased < -25 {
         return sign; // underflow -> 0
+    }
+    if unbiased == -25 {
+        // Exactly 2^-25 ties with 0 (even) -> 0; any nonzero fraction > 2^-25 rounds up to 2^-24.
+        return if frac != 0 { sign | 1 } else { sign };
     }
     if unbiased < -14 {
         // Subnormal f16
@@ -99,6 +103,124 @@ pub fn f16_bits_to_f32(bits: u16) -> f32 {
     f32::from_bits(f32_bits)
 }
 
+/// Batch-convert little-endian `f32` bytes (`src.len() == 4 * n`) into
+/// little-endian `f16` bytes (`dst.len() >= 2 * n`), using ARMv8 NEON
+/// `fcvtn`/`fcvtn2` on Apple Silicon macOS and scalar IEEE-754 conversion elsewhere.
+pub(crate) fn convert_f32_bytes_to_f16_bytes(src: &[u8], dst: &mut [u8]) {
+    assert!(src.len().is_multiple_of(4), "f32 src byte length {} is not a multiple of 4", src.len());
+    let n = src.len() / 4;
+    assert!(dst.len() >= n * 2, "f16 dst byte length {} < required {}", dst.len(), n * 2);
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        let chunks = n / 8;
+        if chunks > 0 {
+            // SAFETY: `s` reads `chunks * 32` bytes within `src` and `d` writes
+            // `chunks * 16` bytes within `dst`; ARMv8 NEON `ldp`/`str` handle
+            // arbitrary byte alignment on normal memory.
+            unsafe {
+                core::arch::asm!(
+                    "2:",
+                    "ldp q0, q1, [{s}], #32",
+                    "fcvtn v2.4h, v0.4s",
+                    "fcvtn2 v2.8h, v1.4s",
+                    "str q2, [{d}], #16",
+                    "subs {cnt}, {cnt}, #1",
+                    "b.ne 2b",
+                    s = inout(reg) src.as_ptr() => _,
+                    d = inout(reg) dst.as_mut_ptr() => _,
+                    cnt = inout(reg) chunks => _,
+                    out("v0") _,
+                    out("v1") _,
+                    out("v2") _,
+                    options(nostack),
+                );
+            }
+        }
+        for i in (chunks * 8)..n {
+            let v = f32::from_le_bytes([src[i * 4], src[i * 4 + 1], src[i * 4 + 2], src[i * 4 + 3]]);
+            let h = f32_to_f16_bits(v).to_le_bytes();
+            dst[i * 2] = h[0];
+            dst[i * 2 + 1] = h[1];
+        }
+    }
+
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    {
+        for (i, chunk) in src.as_chunks::<4>().0.iter().enumerate() {
+            let h = f32_to_f16_bits(f32::from_le_bytes(*chunk)).to_le_bytes();
+            dst[i * 2] = h[0];
+            dst[i * 2 + 1] = h[1];
+        }
+    }
+}
+
+/// Batch-convert little-endian `f16` bytes (`src.len() == 2 * n`) into
+/// little-endian `f32` bytes (`dst.len() >= 4 * n`), using ARMv8 NEON
+/// `fcvtl`/`fcvtl2` on Apple Silicon macOS and scalar IEEE-754 conversion elsewhere.
+pub(crate) fn convert_f16_bytes_to_f32_bytes(src: &[u8], dst: &mut [u8]) {
+    assert!(src.len().is_multiple_of(2), "f16 src byte length {} is not a multiple of 2", src.len());
+    let n = src.len() / 2;
+    assert!(dst.len() >= n * 4, "f32 dst byte length {} < required {}", dst.len(), n * 4);
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        let chunks = n / 8;
+        if chunks > 0 {
+            // SAFETY: `s` reads `chunks * 16` bytes within `src` and `d` writes
+            // `chunks * 32` bytes within `dst`; ARMv8 NEON `ldr`/`stp` handle
+            // arbitrary byte alignment on normal memory.
+            unsafe {
+                core::arch::asm!(
+                    "2:",
+                    "ldr q0, [{s}], #16",
+                    "fcvtl v1.4s, v0.4h",
+                    "fcvtl2 v2.4s, v0.8h",
+                    "stp q1, q2, [{d}], #32",
+                    "subs {cnt}, {cnt}, #1",
+                    "b.ne 2b",
+                    s = inout(reg) src.as_ptr() => _,
+                    d = inout(reg) dst.as_mut_ptr() => _,
+                    cnt = inout(reg) chunks => _,
+                    out("v0") _,
+                    out("v1") _,
+                    out("v2") _,
+                    options(nostack),
+                );
+            }
+        }
+        for i in (chunks * 8)..n {
+            let v = f16_bits_to_f32(u16::from_le_bytes([src[i * 2], src[i * 2 + 1]]));
+            dst[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    {
+        for (i, chunk) in src.as_chunks::<2>().0.iter().enumerate() {
+            let v = f16_bits_to_f32(u16::from_le_bytes(*chunk));
+            dst[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+/// Batch-convert a `&[f32]` slice into packed little-endian `f16` bytes.
+pub fn convert_f32_slice_to_f16_bytes(src: &[f32], dst: &mut [u8]) {
+    assert!(dst.len() >= src.len() * 2, "dst length {} < required {}", dst.len(), src.len() * 2);
+    // SAFETY: `[f32]` has no padding and is valid to view as initialized bytes.
+    let src_bytes = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), std::mem::size_of_val(src)) };
+    convert_f32_bytes_to_f16_bytes(src_bytes, &mut dst[..src.len() * 2]);
+}
+
+/// Batch-convert packed little-endian `f16` bytes into a `&mut [f32]` slice.
+pub fn convert_f16_bytes_to_f32_slice(src: &[u8], dst: &mut [f32]) {
+    assert!(src.len() >= dst.len() * 2, "src length {} < required {}", src.len(), dst.len() * 2);
+    // SAFETY: `[f32]` has no padding and every bit pattern written is a valid `f32`.
+    let dst_bytes =
+        unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), std::mem::size_of_val(dst)) };
+    convert_f16_bytes_to_f32_bytes(&src[..dst.len() * 2], dst_bytes);
+}
+
 /// Convert a host buffer (`Float16` or `Float32`) into packed little-endian `fp16` bytes.
 pub fn buffer_bytes_to_fp16(bytes: &[u8], dtype: &DType) -> Result<Vec<u8>> {
     match dtype {
@@ -109,11 +231,8 @@ pub fn buffer_bytes_to_fp16(bytes: &[u8], dtype: &DType) -> Result<Vec<u8>> {
                     reason: format!("f32 weight byte length {} is not a multiple of 4", bytes.len()),
                 });
             }
-            let mut out = Vec::with_capacity(bytes.len() / 2);
-            for chunk in bytes.as_chunks::<4>().0 {
-                let v = f32::from_le_bytes(*chunk);
-                out.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
-            }
+            let mut out = vec![0u8; bytes.len() / 2];
+            convert_f32_bytes_to_f16_bytes(bytes, &mut out);
             Ok(out)
         }
         other => Err(Error::GraphOffload { reason: format!("ANE MIL only supports Float16/Float32, got {other:?}") }),
@@ -149,7 +268,7 @@ impl WeightBlobBuilder {
         let mut hdr = [0u8; 64];
         hdr[0..4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
         hdr[4..8].copy_from_slice(&1u32.to_le_bytes()); // BlobDataType::Float16 = 1
-        hdr[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        hdr[8..16].copy_from_slice(&(data.len() as u64).to_le_bytes());
         hdr[16..24].copy_from_slice(&data_offset.to_le_bytes());
         self.buf.extend_from_slice(&hdr);
         self.buf.extend_from_slice(data);
@@ -398,6 +517,16 @@ fn match_strided_slice(node: &Arc<UOp>) -> Option<StridedSliceMatch> {
     }
 
     Some(StridedSliceMatch { src: Arc::clone(src), begin, end, stride, dst_shape })
+}
+
+/// Maximum fp16 byte size allowed when compile-time folding baked weight view
+/// chains (e.g. `Op::Expand` / `Op::Shrink` / `Op::Permute`) into `weights.bin`.
+pub(crate) const MAX_FOLDED_WEIGHT_BYTES: usize = 128 * 1024 * 1024;
+
+/// Whether `node` matches a rank-preserving `Reshape(Shrink(Reshape(src)))`
+/// strided slice.
+pub(crate) fn is_strided_slice(node: &Arc<UOp>) -> bool {
+    match_strided_slice(node).is_some()
 }
 
 /// If `node` is a rank-preserving `Reshape(Shrink(Reshape(src)))` strided slice
@@ -871,9 +1000,9 @@ pub(crate) fn match_unrolled_tap_conv_weight_slots(
         loop {
             match cur.op() {
                 Op::Param(ops::Param { arg, .. }) if arg.addrspace.is_some() => return Some(arg.slot),
-                Op::Reshape(ops::Reshape { src, .. })
+                Op::Cast(ops::Cast { src, .. })
                 | Op::Expand(ops::Expand { src, .. })
-                | Op::Cast(ops::Cast { src, .. })
+                | Op::Reshape(ops::Reshape { src, .. })
                 | Op::Contiguous(ops::Contiguous { src, .. }) => cur = src,
                 _ => return None,
             }
@@ -881,7 +1010,6 @@ pub(crate) fn match_unrolled_tap_conv_weight_slots(
     });
     Some((tc.x, tc.weight_slot, bias_slot))
 }
-
 fn peel_expand(node: &Arc<UOp>) -> &Arc<UOp> {
     let n = peel_cast(node);
     match n.op() {
@@ -1032,6 +1160,11 @@ struct Emitter<'a> {
     emitted: HashMap<u64, (String, Vec<usize>, bool)>,
     reshape_origins: HashMap<String, (String, Vec<usize>, bool)>,
     const_scalars: HashSet<String>,
+    const_fp16: HashMap<u32, String>,
+    const_bool: HashMap<bool, String>,
+    const_i32: HashMap<i32, String>,
+    const_str: HashMap<String, String>,
+    const_i32_vec: HashMap<Vec<i32>, String>,
     body: String,
     seq: usize,
     est_flops: u64,
@@ -1045,34 +1178,55 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_fp16_const(&mut self, val: f32) -> String {
+        let rounded = clamp_to_fp16_f32(val);
+        let key = rounded.to_bits();
+        if let Some(existing) = self.const_fp16.get(&key) {
+            return existing.clone();
+        }
         let name = self.next_var("c");
-        let lit = format_f32_literal(val);
+        let lit = format_f32_literal(rounded);
         let _ = writeln!(self.body, "        fp16 {name} = const()[name = string(\"{name}\"), val = fp16({lit})];");
         self.const_scalars.insert(name.clone());
+        self.const_fp16.insert(key, name.clone());
         name
     }
 
     fn emit_bool_const(&mut self, val: bool) -> String {
+        if let Some(existing) = self.const_bool.get(&val) {
+            return existing.clone();
+        }
         let name = self.next_var("b");
         let _ = writeln!(self.body, "        bool {name} = const()[name = string(\"{name}\"), val = bool({val})];");
         self.const_scalars.insert(name.clone());
+        self.const_bool.insert(val, name.clone());
         name
     }
 
     fn emit_i32_const(&mut self, val: i32) -> String {
+        if let Some(existing) = self.const_i32.get(&val) {
+            return existing.clone();
+        }
         let name = self.next_var("is");
         let _ = writeln!(self.body, "        int32 {name} = const()[name = string(\"{name}\"), val = int32({val})];");
+        self.const_i32.insert(val, name.clone());
         name
     }
 
     fn emit_string_const(&mut self, val: &str) -> String {
+        if let Some(existing) = self.const_str.get(val) {
+            return existing.clone();
+        }
         let name = self.next_var("s");
         let _ =
             writeln!(self.body, "        string {name} = const()[name = string(\"{name}\"), val = string(\"{val}\")];");
+        self.const_str.insert(val.to_string(), name.clone());
         name
     }
 
     fn emit_i32_tensor_const(&mut self, vals: &[i32]) -> String {
+        if let Some(existing) = self.const_i32_vec.get(vals) {
+            return existing.clone();
+        }
         let name = self.next_var("i");
         let len = vals.len();
         let arr = format_i32_array(vals);
@@ -1080,6 +1234,7 @@ impl<'a> Emitter<'a> {
             self.body,
             "        tensor<int32, [{len}]> {name} = const()[name = string(\"{name}\"), val = tensor<int32, [{len}]>({arr})];"
         );
+        self.const_i32_vec.insert(vals.to_vec(), name.clone());
         name
     }
 
@@ -1097,22 +1252,44 @@ impl<'a> Emitter<'a> {
                 "        {ty} {out_var} = fill(shape = {shape_const}, value = {scalar_var})[name = string(\"{out_var}\")];"
             );
             (out_var, dst_shape.to_vec(), is_bool)
-        } else {
-            // CoreML MIL `fill(value = ...)` requires a `const` scalar; broadcast
-            // computed rank-0 scalars via a constant-zero fill + identity op.
-            let identity = if is_bool { self.emit_bool_const(false) } else { self.emit_fp16_const(0.0) };
+        } else if is_bool {
+            // CoreML MIL `fill(value = ...)` requires a `const` scalar, and ANE
+            // does not support `ios18.logical_or`. Broadcast a computed rank-0
+            // bool via `fp16` (`fill(0.0) + cast(scalar, fp16) > 0.0`).
+            let (sf, _, _) = self.emit_cast(scalar_var, &[], true, false);
+            let fty = format_type(dst_shape);
+            let zero = self.emit_fp16_const(0.0);
             let base_var = self.next_var("f");
             let _ = writeln!(
                 self.body,
-                "        {ty} {base_var} = fill(shape = {shape_const}, value = {identity})[name = string(\"{base_var}\")];"
+                "        {fty} {base_var} = fill(shape = {shape_const}, value = {zero})[name = string(\"{base_var}\")];"
             );
-            let out_var = self.next_var("fb");
-            let op = if is_bool { "logical_or" } else { "add" };
+            let sum_var = self.next_var("fbs");
             let _ = writeln!(
                 self.body,
-                "        {ty} {out_var} = {op}(x = {base_var}, y = {scalar_var})[name = string(\"{out_var}\")];"
+                "        {fty} {sum_var} = add(x = {base_var}, y = {sf})[name = string(\"{sum_var}\")];"
             );
-            (out_var, dst_shape.to_vec(), is_bool)
+            let out_var = self.next_var("fb");
+            let _ = writeln!(
+                self.body,
+                "        {ty} {out_var} = greater(x = {sum_var}, y = {zero})[name = string(\"{out_var}\")];"
+            );
+            (out_var, dst_shape.to_vec(), true)
+        } else {
+            // CoreML MIL `fill(value = ...)` requires a `const` scalar; broadcast
+            // computed rank-0 float scalars via a constant-zero fill + `add`.
+            let zero = self.emit_fp16_const(0.0);
+            let base_var = self.next_var("f");
+            let _ = writeln!(
+                self.body,
+                "        {ty} {base_var} = fill(shape = {shape_const}, value = {zero})[name = string(\"{base_var}\")];"
+            );
+            let out_var = self.next_var("fb");
+            let _ = writeln!(
+                self.body,
+                "        {ty} {out_var} = add(x = {base_var}, y = {scalar_var})[name = string(\"{out_var}\")];"
+            );
+            (out_var, dst_shape.to_vec(), false)
         }
     }
 
@@ -1155,12 +1332,17 @@ impl<'a> Emitter<'a> {
         src_shape: &[usize],
         dst_shape: &[usize],
         is_bool: bool,
-    ) -> (String, Vec<usize>, bool) {
+    ) -> Result<(String, Vec<usize>, bool)> {
         if src_shape == dst_shape {
-            return (src_var.to_string(), dst_shape.to_vec(), is_bool);
+            return Ok((src_var.to_string(), dst_shape.to_vec(), is_bool));
         }
         if src_shape.is_empty() {
-            return self.emit_fill(src_var, dst_shape, is_bool);
+            return Ok(self.emit_fill(src_var, dst_shape, is_bool));
+        }
+        if src_shape.len() > dst_shape.len() {
+            return Err(Error::GraphOffload {
+                reason: format!("ANE MIL emit_expand rank mismatch: src {src_shape:?} -> dst {dst_shape:?}"),
+            });
         }
         // Align rank by prepending 1s if needed.
         let (aligned_var, aligned_shape, _) = if src_shape.len() < dst_shape.len() {
@@ -1171,13 +1353,23 @@ impl<'a> Emitter<'a> {
             (src_var.to_string(), src_shape.to_vec(), is_bool)
         };
         if aligned_shape == dst_shape {
-            return (aligned_var, dst_shape.to_vec(), is_bool);
+            return Ok((aligned_var, dst_shape.to_vec(), is_bool));
         }
-        let reps: Vec<i32> = aligned_shape
-            .iter()
-            .zip(dst_shape.iter())
-            .map(|(&s, &d)| if s == d { 1 } else { (d / s.max(1)) as i32 })
-            .collect();
+        let mut reps = Vec::with_capacity(dst_shape.len());
+        for (&s, &d) in aligned_shape.iter().zip(dst_shape.iter()) {
+            if s == d {
+                reps.push(1);
+            } else if s == 1 {
+                let r = i32::try_from(d).map_err(|_| Error::GraphOffload {
+                    reason: format!("ANE MIL emit_expand dim {d} overflows i32"),
+                })?;
+                reps.push(r);
+            } else {
+                return Err(Error::GraphOffload {
+                    reason: format!("ANE MIL emit_expand incompatible broadcast {src_shape:?} -> {dst_shape:?}"),
+                });
+            }
+        }
         let reps_const = self.emit_i32_tensor_const(&reps);
         let out_var = self.next_var("t");
         let ty = format_elem_type(dst_shape, is_bool);
@@ -1185,7 +1377,7 @@ impl<'a> Emitter<'a> {
             self.body,
             "        {ty} {out_var} = tile(reps = {reps_const}, x = {aligned_var})[name = string(\"{out_var}\")];"
         );
-        (out_var, dst_shape.to_vec(), is_bool)
+        Ok((out_var, dst_shape.to_vec(), is_bool))
     }
 
     fn emit_cast(
@@ -1242,12 +1434,50 @@ impl<'a> Emitter<'a> {
         let fp16_bytes = buffer_bytes_to_fp16(&raw, &buf.dtype())?;
 
         let rank = src_shape.len();
+        if begin.len() != rank || sizes.len() != rank {
+            return Err(Error::GraphOffload {
+                reason: format!(
+                    "MIL weight slice rank mismatch: shape={src_shape:?}, begin={begin:?}, sizes={sizes:?}"
+                ),
+            });
+        }
+        let src_bytes_expected = src_shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| Error::GraphOffload { reason: format!("MIL weight shape overflow: {src_shape:?}") })?;
+        if fp16_bytes.len() != src_bytes_expected {
+            return Err(Error::GraphOffload {
+                reason: format!(
+                    "MIL weight slot {slot} fp16 byte length {} != expected {src_bytes_expected} for {src_shape:?}",
+                    fp16_bytes.len()
+                ),
+            });
+        }
+        let mut dst_shape = Vec::with_capacity(rank);
+        for d in 0..rank {
+            let b = usize::try_from(begin[d]).map_err(|_| Error::GraphOffload {
+                reason: format!("MIL weight slice negative begin {} at axis {d}", begin[d]),
+            })?;
+            let l = usize::try_from(sizes[d]).map_err(|_| Error::GraphOffload {
+                reason: format!("MIL weight slice negative size {} at axis {d}", sizes[d]),
+            })?;
+            if l == 0 || b.checked_add(l).is_none_or(|end| end > src_shape[d]) {
+                return Err(Error::GraphOffload {
+                    reason: format!("MIL weight slice [{b}..+{l}] out of bounds for dim {}", src_shape[d]),
+                });
+            }
+            dst_shape.push(l);
+        }
+
         let mut src_strides = vec![1usize; rank];
         for d in (0..rank.saturating_sub(1)).rev() {
             src_strides[d] = src_strides[d + 1] * src_shape[d + 1];
         }
-        let dst_shape: Vec<usize> = sizes.iter().map(|&s| s as usize).collect();
-        let dst_numel: usize = dst_shape.iter().product();
+        let dst_numel: usize = dst_shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| Error::GraphOffload { reason: format!("MIL sliced shape overflow: {dst_shape:?}") })?;
         let mut sliced = Vec::with_capacity(dst_numel * 2);
         let mut coords = vec![0usize; rank];
         for _ in 0..dst_numel {
@@ -1279,6 +1509,21 @@ impl<'a> Emitter<'a> {
     /// Emit a baked `BLOBFILE` constant directly at `shape` (reusing the packed
     /// fp16 bytes if this weight slot was already pushed to `self.weights`).
     fn emit_baked_weight_at_shape(&mut self, slot: usize, shape: &[usize]) -> Result<String> {
+        let buf = self.buffers.get(slot).ok_or_else(|| Error::GraphOffload {
+            reason: format!("MIL weight slot {slot} out of bounds for {} buffers", self.buffers.len()),
+        })?;
+        let expected_numel = shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| Error::GraphOffload { reason: format!("MIL weight shape overflow: {shape:?}") })?;
+        let actual_numel = buf.size() / buf.dtype().bytes().max(1);
+        if expected_numel != actual_numel {
+            return Err(Error::GraphOffload {
+                reason: format!(
+                    "MIL weight slot {slot} has {actual_numel} elements, cannot emit as {shape:?} ({expected_numel})"
+                ),
+            });
+        }
         let blob_offset = self.weight_blob_offset(slot)?;
         let w_var = self.next_var(&format!("w{slot}"));
         let ty = format_type(shape);
@@ -1289,9 +1534,1085 @@ impl<'a> Emitter<'a> {
         Ok(w_var)
     }
 
+    /// If `node` peels through layout-preserving wrappers (`Contiguous`,
+    /// `Reshape`, `Cast`) directly to a baked weight `Param(slot)`, return `slot`.
+    fn peel_layout_preserving_baked_slot(&self, mut node: &Arc<UOp>) -> Option<usize> {
+        loop {
+            match node.op() {
+                Op::Param(ops::Param { arg, .. })
+                    if arg.addrspace.is_some() && self.weight_slots.contains(&arg.slot) =>
+                {
+                    return Some(arg.slot);
+                }
+                Op::Contiguous(ops::Contiguous { src, .. }) | Op::Cast(ops::Cast { src, .. }) => node = src,
+                Op::Reshape(ops::Reshape { src, .. }) if match_strided_slice(node).is_none() => node = src,
+                _ => return None,
+            }
+        }
+    }
+
+    /// Evaluate a compile-time static view chain (`Const` / `Param` -> `Reshape`
+    /// / `Cast` / `Contiguous` / `Shrink` / `Permute` / `Expand` / `Flip`) over
+    /// a constant or baked weight slot into flat row-major fp16 bytes and its
+    /// shape. Returns `Ok(None)` if `node` depends on any runtime input or
+    /// compute op.
+    fn try_eval_baked_weight_f16(&self, node: &Arc<UOp>) -> Result<Option<(Vec<u8>, Vec<usize>)>> {
+        if !matches!(node.dtype(), DType::Scalar(ScalarDType::Float16 | ScalarDType::Float32)) {
+            return Ok(None);
+        }
+        match node.op() {
+            Op::Const(cv) => {
+                let v = match cv.0 {
+                    ConstValue::Float(v) if !v.is_nan() => clamp_to_fp16_f32(v as f32),
+                    ConstValue::Int(v) => clamp_to_fp16_f32(v as f32),
+                    ConstValue::UInt(v) => clamp_to_fp16_f32(v as f32),
+                    _ => return Ok(None),
+                };
+                Ok(Some((f32_to_f16_bits(v).to_le_bytes().to_vec(), Vec::new())))
+            }
+            Op::Param(ops::Param { arg, .. }) if arg.addrspace.is_some() && self.weight_slots.contains(&arg.slot) => {
+                let shape = static_shape(node)?;
+                let Some(expected) =
+                    shape.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d)).and_then(|n| n.checked_mul(2))
+                else {
+                    return Ok(None);
+                };
+                if expected > MAX_FOLDED_WEIGHT_BYTES {
+                    return Ok(None);
+                }
+                let buf = self.buffers.get(arg.slot).ok_or_else(|| Error::GraphOffload {
+                    reason: format!("MIL weight slot {} out of bounds for {} buffers", arg.slot, self.buffers.len()),
+                })?;
+                let mut raw = vec![0u8; buf.size()];
+                buf.copyout(&mut raw)?;
+                let fp16_bytes = buffer_bytes_to_fp16(&raw, &buf.dtype())?;
+                if expected != fp16_bytes.len() {
+                    return Ok(None);
+                }
+                Ok(Some((fp16_bytes, shape)))
+            }
+            Op::Contiguous(ops::Contiguous { src, .. }) | Op::Cast(ops::Cast { src, .. }) => {
+                self.try_eval_baked_weight_f16(src)
+            }
+            Op::Reshape(ops::Reshape { src, .. }) if match_strided_slice(node).is_none() => {
+                let Some((bytes, _)) = self.try_eval_baked_weight_f16(src)? else {
+                    return Ok(None);
+                };
+                let dst_shape = static_shape(node)?;
+                let expected =
+                    dst_shape.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d)).and_then(|n| n.checked_mul(2));
+                if expected != Some(bytes.len()) {
+                    return Ok(None);
+                }
+                Ok(Some((bytes, dst_shape)))
+            }
+            Op::Expand(ops::Expand { src, .. }) => {
+                let Some((src_bytes, src_shape)) = self.try_eval_baked_weight_f16(src)? else {
+                    return Ok(None);
+                };
+                let dst_shape = static_shape(node)?;
+                if src_shape.len() > dst_shape.len() {
+                    return Ok(None);
+                }
+                let rank = dst_shape.len();
+                let mut aligned = vec![1usize; rank - src_shape.len()];
+                aligned.extend_from_slice(&src_shape);
+                let src_expected =
+                    aligned.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d)).and_then(|n| n.checked_mul(2));
+                if src_expected != Some(src_bytes.len()) {
+                    return Ok(None);
+                }
+                if !aligned.iter().zip(dst_shape.iter()).all(|(&s, &d)| s == d || s == 1) {
+                    return Ok(None);
+                }
+                let Some(dst_numel) = dst_shape.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d)) else {
+                    return Ok(None);
+                };
+                let Some(dst_bytes) = dst_numel.checked_mul(2) else {
+                    return Ok(None);
+                };
+                if dst_bytes > MAX_FOLDED_WEIGHT_BYTES {
+                    return Ok(None);
+                }
+                let mut src_strides = vec![1usize; rank];
+                for d in (0..rank.saturating_sub(1)).rev() {
+                    src_strides[d] = src_strides[d + 1] * aligned[d + 1];
+                }
+                let mut expanded = Vec::with_capacity(dst_bytes);
+                let mut coords = vec![0usize; rank];
+                for _ in 0..dst_numel {
+                    let mut src_flat = 0usize;
+                    for d in 0..rank {
+                        if aligned[d] != 1 {
+                            src_flat += coords[d] * src_strides[d];
+                        }
+                    }
+                    expanded.push(src_bytes[src_flat * 2]);
+                    expanded.push(src_bytes[src_flat * 2 + 1]);
+                    for d in (0..rank).rev() {
+                        coords[d] += 1;
+                        if coords[d] < dst_shape[d] {
+                            break;
+                        }
+                        coords[d] = 0;
+                    }
+                }
+                Ok(Some((expanded, dst_shape)))
+            }
+            Op::Flip(ops::Flip { src, axes }) => {
+                let Some((src_bytes, src_shape)) = self.try_eval_baked_weight_f16(src)? else {
+                    return Ok(None);
+                };
+                let rank = src_shape.len();
+                if axes.len() != rank {
+                    return Ok(None);
+                }
+                let Some(numel) = src_shape.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d)) else {
+                    return Ok(None);
+                };
+                if numel.checked_mul(2) != Some(src_bytes.len()) || src_bytes.len() > MAX_FOLDED_WEIGHT_BYTES {
+                    return Ok(None);
+                }
+                let mut strides = vec![1usize; rank];
+                for d in (0..rank.saturating_sub(1)).rev() {
+                    strides[d] = strides[d + 1] * src_shape[d + 1];
+                }
+                let mut flipped = Vec::with_capacity(src_bytes.len());
+                let mut coords = vec![0usize; rank];
+                for _ in 0..numel {
+                    let mut src_flat = 0usize;
+                    for d in 0..rank {
+                        let c = if axes[d] { src_shape[d] - 1 - coords[d] } else { coords[d] };
+                        src_flat += c * strides[d];
+                    }
+                    flipped.push(src_bytes[src_flat * 2]);
+                    flipped.push(src_bytes[src_flat * 2 + 1]);
+                    for d in (0..rank).rev() {
+                        coords[d] += 1;
+                        if coords[d] < src_shape[d] {
+                            break;
+                        }
+                        coords[d] = 0;
+                    }
+                }
+                Ok(Some((flipped, src_shape)))
+            }
+            Op::Shrink(ops::Shrink { src, offsets, sizes }) => {
+                let Some((src_bytes, src_shape)) = self.try_eval_baked_weight_f16(src)? else {
+                    return Ok(None);
+                };
+                let Ok(begin) = extract_i32_shape_vec(offsets) else {
+                    return Ok(None);
+                };
+                let Ok(lens) = extract_i32_shape_vec(sizes) else {
+                    return Ok(None);
+                };
+                let rank = src_shape.len();
+                if begin.len() != rank || lens.len() != rank {
+                    return Ok(None);
+                }
+                let src_expected =
+                    src_shape.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d)).and_then(|n| n.checked_mul(2));
+                if src_expected != Some(src_bytes.len()) {
+                    return Ok(None);
+                }
+                let mut dst_shape = Vec::with_capacity(rank);
+                for d in 0..rank {
+                    let Ok(b) = usize::try_from(begin[d]) else { return Ok(None) };
+                    let Ok(l) = usize::try_from(lens[d]) else { return Ok(None) };
+                    if l == 0 || b.checked_add(l).is_none_or(|end| end > src_shape[d]) {
+                        return Ok(None);
+                    }
+                    dst_shape.push(l);
+                }
+                let mut src_strides = vec![1usize; rank];
+                for d in (0..rank.saturating_sub(1)).rev() {
+                    src_strides[d] = src_strides[d + 1] * src_shape[d + 1];
+                }
+                let Some(dst_numel) = dst_shape.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d)) else {
+                    return Ok(None);
+                };
+                let Some(dst_bytes) = dst_numel.checked_mul(2) else {
+                    return Ok(None);
+                };
+                if dst_bytes > MAX_FOLDED_WEIGHT_BYTES {
+                    return Ok(None);
+                }
+                let mut sliced = Vec::with_capacity(dst_bytes);
+                let mut coords = vec![0usize; rank];
+                for _ in 0..dst_numel {
+                    let mut src_flat = 0usize;
+                    for d in 0..rank {
+                        src_flat += (begin[d] as usize + coords[d]) * src_strides[d];
+                    }
+                    sliced.push(src_bytes[src_flat * 2]);
+                    sliced.push(src_bytes[src_flat * 2 + 1]);
+                    for d in (0..rank).rev() {
+                        coords[d] += 1;
+                        if coords[d] < dst_shape[d] {
+                            break;
+                        }
+                        coords[d] = 0;
+                    }
+                }
+                Ok(Some((sliced, dst_shape)))
+            }
+            Op::Permute(ops::Permute { src, axes }) => {
+                let Some((src_bytes, src_shape)) = self.try_eval_baked_weight_f16(src)? else {
+                    return Ok(None);
+                };
+                let rank = src_shape.len();
+                if axes.len() != rank {
+                    return Ok(None);
+                }
+                let mut seen_axes = vec![false; rank];
+                for &a in axes {
+                    if a >= rank || seen_axes[a] {
+                        return Ok(None);
+                    }
+                    seen_axes[a] = true;
+                }
+                let src_expected =
+                    src_shape.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d)).and_then(|n| n.checked_mul(2));
+                if src_expected != Some(src_bytes.len()) {
+                    return Ok(None);
+                }
+                let mut src_strides = vec![1usize; rank];
+                for d in (0..rank.saturating_sub(1)).rev() {
+                    src_strides[d] = src_strides[d + 1] * src_shape[d + 1];
+                }
+                let dst_shape: Vec<usize> = axes.iter().map(|&a| src_shape[a]).collect();
+                let Some(dst_numel) = dst_shape.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d)) else {
+                    return Ok(None);
+                };
+                let Some(dst_bytes) = dst_numel.checked_mul(2) else {
+                    return Ok(None);
+                };
+                let mut permuted = Vec::with_capacity(dst_bytes);
+                let mut coords = vec![0usize; rank];
+                for _ in 0..dst_numel {
+                    let mut src_flat = 0usize;
+                    for d in 0..rank {
+                        src_flat += coords[d] * src_strides[axes[d]];
+                    }
+                    permuted.push(src_bytes[src_flat * 2]);
+                    permuted.push(src_bytes[src_flat * 2 + 1]);
+                    for d in (0..rank).rev() {
+                        coords[d] += 1;
+                        if coords[d] < dst_shape[d] {
+                            break;
+                        }
+                        coords[d] = 0;
+                    }
+                }
+                Ok(Some((permuted, dst_shape)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// If `node` folds cleanly to a compile-time `BLOBFILE` constant at
+    /// `target_shape`, emit and return its MIL `const` variable name.
+    fn try_emit_const_weight(&mut self, node: &Arc<UOp>, target_shape: &[usize]) -> Result<Option<String>> {
+        let target_bytes = target_shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| Error::GraphOffload { reason: format!("MIL weight shape overflow: {target_shape:?}") })?;
+        if let Some(slot) = self.peel_layout_preserving_baked_slot(node) {
+            let buf = self.buffers.get(slot).ok_or_else(|| Error::GraphOffload {
+                reason: format!("MIL weight slot {slot} out of bounds for {} buffers", self.buffers.len()),
+            })?;
+            let actual_numel = buf.size() / buf.dtype().bytes().max(1);
+            if actual_numel * 2 == target_bytes {
+                return Ok(Some(self.emit_baked_weight_at_shape(slot, target_shape)?));
+            }
+            return Ok(None);
+        }
+        if let Some((bytes, _)) = self.try_eval_baked_weight_f16(node)?
+            && bytes.len() == target_bytes
+        {
+            let blob_offset = self.weights.push_fp16(&bytes);
+            let w_var = self.next_var("wf");
+            let ty = format_type(target_shape);
+            let _ = writeln!(
+                self.body,
+                "        {ty} {w_var} = const()[name = string(\"{w_var}\"), val = {ty}(BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64({blob_offset})))];"
+            );
+            return Ok(Some(w_var));
+        }
+        Ok(None)
+    }
+
+    /// Emit a normalization weight/bias parameter at `norm_shape`, broadcasting
+    /// smaller compatible parameters via `emit_expand`.
+    fn emit_norm_param(&mut self, arg: &Arc<UOp>, norm_shape: &[usize]) -> Result<String> {
+        let arg_shape = static_shape(arg)?;
+        let arg_numel: usize = arg_shape.iter().product();
+        let norm_numel: usize = norm_shape.iter().product();
+        if arg_numel == norm_numel {
+            return self.emit_shaped_weight_or_node(arg, norm_shape);
+        }
+        let v = self.emit_shaped_weight_or_node(arg, &arg_shape)?;
+        let (expanded, _, _) = self.emit_expand(&v, &arg_shape, norm_shape, false)?;
+        Ok(expanded)
+    }
+
+    /// Emit `node` reshaped to `target_shape`, emitting a direct shaped
+    /// `BLOBFILE` constant whenever `node` folds to a baked weight view.
+    fn emit_shaped_weight_or_node(&mut self, node: &Arc<UOp>, target_shape: &[usize]) -> Result<String> {
+        if let Some(w_var) = self.try_emit_const_weight(node, target_shape)? {
+            return Ok(w_var);
+        }
+        let (v, s, _) = self.emit_node(peel_reshapes(node))?;
+        let (v, _, _) = self.emit_reshape(&v, &s, target_shape, false);
+        Ok(v)
+    }
+
+    /// Emit fp16-safe scale-invariant RMSNorm over `axes` using a single
+    /// reciprocal `inv_m = real_div(1.0, m_safe)` on the reduced `[..., 1]`
+    /// shape (`D`x fewer divisions than dividing the full activation tensor).
+    fn emit_fp16_safe_rms_norm(
+        &mut self,
+        x_var: &str,
+        x_shape: &[usize],
+        axes: &[i32],
+        eps: f32,
+    ) -> (String, Vec<usize>, bool) {
+        let ty = format_type(x_shape);
+        let mut red_shape = x_shape.to_vec();
+        for &ax in axes {
+            red_shape[ax as usize] = 1;
+        }
+        let rty = format_type(&red_shape);
+
+        let abs_v = self.next_var("rn_abs");
+        let _ = writeln!(self.body, "        {ty} {abs_v} = abs(x = {x_var})[name = string(\"{abs_v}\")];");
+        let axes_c = self.emit_i32_tensor_const(axes);
+        let kd_true = self.emit_bool_const(true);
+        let max_v = self.next_var("rn_max");
+        let _ = writeln!(
+            self.body,
+            "        {rty} {max_v} = reduce_max(axes = {axes_c}, keep_dims = {kd_true}, x = {abs_v})[name = string(\"{max_v}\")];"
+        );
+        // Clamp scale >= max(min_normal_fp16, sqrt(eps)) so `inv_m = 1 / m_safe`,
+        // `u = x * inv_m`, and `(sqrt(eps) * inv_m)^2 <= 1.0` stay cleanly in fp16
+        // normal range and never overflow even for large `eps` with tiny `x`.
+        let floor_val = 6.1035156e-5_f32.max(eps.sqrt());
+        let min_norm = self.emit_fp16_const(floor_val);
+        let m_safe = self.next_var("rn_ms");
+        let _ = writeln!(
+            self.body,
+            "        {rty} {m_safe} = maximum(x = {max_v}, y = {min_norm})[name = string(\"{m_safe}\")];"
+        );
+        let one_c = self.emit_fp16_const(1.0);
+        let inv_m = self.next_var("rn_invm");
+        let _ = writeln!(
+            self.body,
+            "        {rty} {inv_m} = real_div(x = {one_c}, y = {m_safe})[name = string(\"{inv_m}\")];"
+        );
+        let u_v = self.next_var("rn_u");
+        let _ = writeln!(self.body, "        {ty} {u_v} = mul(x = {x_var}, y = {inv_m})[name = string(\"{u_v}\")];");
+        let u2_v = self.next_var("rn_u2");
+        let _ = writeln!(self.body, "        {ty} {u2_v} = mul(x = {u_v}, y = {u_v})[name = string(\"{u2_v}\")];");
+        let mean_v = self.next_var("rn_mean");
+        let _ = writeln!(
+            self.body,
+            "        {rty} {mean_v} = reduce_mean(axes = {axes_c}, keep_dims = {kd_true}, x = {u2_v})[name = string(\"{mean_v}\")];"
+        );
+        let sqrt_eps = self.emit_fp16_const(eps.sqrt());
+        let eps_r = self.next_var("rn_er");
+        let _ = writeln!(
+            self.body,
+            "        {rty} {eps_r} = mul(x = {sqrt_eps}, y = {inv_m})[name = string(\"{eps_r}\")];"
+        );
+        let eps_sq = self.next_var("rn_esq");
+        let _ =
+            writeln!(self.body, "        {rty} {eps_sq} = mul(x = {eps_r}, y = {eps_r})[name = string(\"{eps_sq}\")];");
+        let den_v = self.next_var("rn_den");
+        let _ =
+            writeln!(self.body, "        {rty} {den_v} = add(x = {mean_v}, y = {eps_sq})[name = string(\"{den_v}\")];");
+        let zero_c = self.emit_fp16_const(0.0);
+        let inv_v = self.next_var("rn_inv");
+        let _ = writeln!(
+            self.body,
+            "        {rty} {inv_v} = rsqrt(epsilon = {zero_c}, x = {den_v})[name = string(\"{inv_v}\")];"
+        );
+        let out_var = self.next_var("rn_out");
+        let _ =
+            writeln!(self.body, "        {ty} {out_var} = mul(x = {u_v}, y = {inv_v})[name = string(\"{out_var}\")];");
+        let numel: u64 = x_shape.iter().map(|&d| d as u64).product::<u64>().max(1);
+        self.est_flops += 6 * numel;
+        (out_var, x_shape.to_vec(), false)
+    }
+
+    /// Returns true if `node` resolves purely to a compile-time constant or
+    /// baked weight slot (no runtime input dependence).
+    fn is_const_or_baked(&self, node: &Arc<UOp>) -> bool {
+        let mut cur = node;
+        loop {
+            match cur.op() {
+                Op::Cast(ops::Cast { src, .. })
+                | Op::Reshape(ops::Reshape { src, .. })
+                | Op::Expand(ops::Expand { src, .. })
+                | Op::Permute(ops::Permute { src, .. })
+                | Op::Shrink(ops::Shrink { src, .. })
+                | Op::Flip(ops::Flip { src, .. })
+                | Op::Contiguous(ops::Contiguous { src, .. }) => cur = src,
+                Op::Const(_) | Op::VConst(_) => return true,
+                Op::Param(ops::Param { arg, .. }) if arg.addrspace.is_some() => {
+                    return self.weight_slots.contains(&arg.slot);
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    /// Lower a supported `"svod.*"` named `Op::Function` directly to native
+    /// CoreML MIL `ios18` op(s).
+    fn emit_semantic_function(
+        &mut self,
+        node: &Arc<UOp>,
+        name: &str,
+        info: &svod_ir::CallInfo,
+        args: &[Arc<UOp>],
+    ) -> Result<(String, Vec<usize>, bool)> {
+        let out_shape = static_shape(node)?;
+        let out_numel: u64 = out_shape.iter().map(|&d| d as u64).product::<u64>().max(1);
+        let out_ty = format_type(&out_shape);
+
+        match name {
+            "svod.silu" | "svod.sigmoid" | "svod.tanh" => {
+                let (x_var, x_shape, _) = self.emit_node(&args[0])?;
+                let (x_var, _, _) = self.emit_reshape(&x_var, &x_shape, &out_shape, false);
+                let mil_op = match name {
+                    "svod.silu" => "silu",
+                    "svod.sigmoid" => "sigmoid",
+                    "svod.tanh" => "tanh",
+                    _ => unreachable!(),
+                };
+                let out_var = self.next_var(mil_op);
+                let _ = writeln!(
+                    self.body,
+                    "        {out_ty} {out_var} = {mil_op}(x = {x_var})[name = string(\"{out_var}\")];"
+                );
+                self.est_flops += 2 * out_numel;
+                Ok((out_var, out_shape, false))
+            }
+            "svod.gelu" => {
+                let (x_var, x_shape, _) = self.emit_node(&args[0])?;
+                let (x_var, _, _) = self.emit_reshape(&x_var, &x_shape, &out_shape, false);
+                let approx = info.attr_bool("approximate").unwrap_or(false);
+                let mode_c = self.emit_string_const(if approx { "TANH_APPROXIMATION" } else { "EXACT" });
+                let out_var = self.next_var("gelu");
+                let _ = writeln!(
+                    self.body,
+                    "        {out_ty} {out_var} = gelu(mode = {mode_c}, x = {x_var})[name = string(\"{out_var}\")];"
+                );
+                self.est_flops += 4 * out_numel;
+                Ok((out_var, out_shape, false))
+            }
+            "svod.softmax" => {
+                let (x_var, x_shape, _) = self.emit_node(&args[0])?;
+                let (x_var, _, _) = self.emit_reshape(&x_var, &x_shape, &out_shape, false);
+                let raw_axis = info
+                    .attr_int("axis")
+                    .ok_or_else(|| Error::GraphOffload { reason: "svod.softmax missing axis attribute".into() })?;
+                let rank = out_shape.len() as i64;
+                let axis = if raw_axis < 0 { raw_axis + rank } else { raw_axis } as i32;
+                let ax_c = self.emit_i32_const(axis);
+                let out_var = self.next_var("sm");
+                let _ = writeln!(
+                    self.body,
+                    "        {out_ty} {out_var} = softmax(axis = {ax_c}, x = {x_var})[name = string(\"{out_var}\")];"
+                );
+                self.est_flops += 5 * out_numel;
+                Ok((out_var, out_shape, false))
+            }
+            "svod.layernorm" => {
+                let (x_var, x_shape, _) = self.emit_node(&args[0])?;
+                let (x_var, _, _) = self.emit_reshape(&x_var, &x_shape, &out_shape, false);
+                let raw_axis = info
+                    .attr_int("axis")
+                    .ok_or_else(|| Error::GraphOffload { reason: "svod.layernorm missing axis attribute".into() })?;
+                let rank = out_shape.len() as i64;
+                let norm_axis = if raw_axis < 0 { raw_axis + rank } else { raw_axis } as usize;
+                let axes: Vec<i32> = (norm_axis..out_shape.len()).map(|a| a as i32).collect();
+                let norm_shape = &out_shape[norm_axis..];
+                let eps = info.attr_f64("eps").unwrap_or(1e-5) as f32;
+                let has_weight = info.attr_bool("has_weight").unwrap_or(false);
+                let has_bias = info.attr_bool("has_bias").unwrap_or(false);
+
+                let axes_c = self.emit_i32_tensor_const(&axes);
+                let eps_c = self.emit_fp16_const(eps);
+                let gamma_var = if has_weight { Some(self.emit_norm_param(&args[1], norm_shape)?) } else { None };
+                let beta_var = if has_bias {
+                    let b_idx = if has_weight { 2 } else { 1 };
+                    Some(self.emit_norm_param(&args[b_idx], norm_shape)?)
+                } else {
+                    None
+                };
+
+                let out_var = self.next_var("ln");
+                match (gamma_var, beta_var) {
+                    (Some(g), Some(b)) => {
+                        let _ = writeln!(
+                            self.body,
+                            "        {out_ty} {out_var} = layer_norm(axes = {axes_c}, beta = {b}, epsilon = {eps_c}, gamma = {g}, x = {x_var})[name = string(\"{out_var}\")];"
+                        );
+                    }
+                    (Some(g), None) => {
+                        let _ = writeln!(
+                            self.body,
+                            "        {out_ty} {out_var} = layer_norm(axes = {axes_c}, epsilon = {eps_c}, gamma = {g}, x = {x_var})[name = string(\"{out_var}\")];"
+                        );
+                    }
+                    (None, Some(b)) => {
+                        let _ = writeln!(
+                            self.body,
+                            "        {out_ty} {out_var} = layer_norm(axes = {axes_c}, beta = {b}, epsilon = {eps_c}, x = {x_var})[name = string(\"{out_var}\")];"
+                        );
+                    }
+                    (None, None) => {
+                        let _ = writeln!(
+                            self.body,
+                            "        {out_ty} {out_var} = layer_norm(axes = {axes_c}, epsilon = {eps_c}, x = {x_var})[name = string(\"{out_var}\")];"
+                        );
+                    }
+                }
+                self.est_flops += 6 * out_numel;
+                Ok((out_var, out_shape, false))
+            }
+            "svod.rmsnorm" => {
+                let (x_var, x_shape, _) = self.emit_node(&args[0])?;
+                let (x_var, _, _) = self.emit_reshape(&x_var, &x_shape, &out_shape, false);
+                let raw_axis = info
+                    .attr_int("axis")
+                    .ok_or_else(|| Error::GraphOffload { reason: "svod.rmsnorm missing axis attribute".into() })?;
+                let rank = out_shape.len() as i64;
+                let norm_axis = if raw_axis < 0 { raw_axis + rank } else { raw_axis } as usize;
+                let axes: Vec<i32> = (norm_axis..out_shape.len()).map(|a| a as i32).collect();
+                let eps = info.attr_f64("eps").unwrap_or(1e-5) as f32;
+                let has_weight = info.attr_bool("has_weight").unwrap_or(false);
+
+                let (mut rn_var, _, _) = self.emit_fp16_safe_rms_norm(&x_var, &out_shape, &axes, eps);
+                if has_weight {
+                    let norm_shape = &out_shape[norm_axis..];
+                    let w_var = self.emit_norm_param(&args[1], norm_shape)?;
+                    let scaled = self.next_var("rn_w");
+                    let _ = writeln!(
+                        self.body,
+                        "        {out_ty} {scaled} = mul(x = {rn_var}, y = {w_var})[name = string(\"{scaled}\")];"
+                    );
+                    self.est_flops += out_numel;
+                    rn_var = scaled;
+                }
+                Ok((rn_var, out_shape, false))
+            }
+            "svod.conv" => {
+                let x_shape = static_shape(&args[0])?;
+                let w_shape = static_shape(&args[1])?;
+                let strides: Vec<i32> = info
+                    .attr_ints("strides")
+                    .ok_or_else(|| Error::GraphOffload { reason: "svod.conv missing strides".into() })?
+                    .iter()
+                    .map(|&v| v as i32)
+                    .collect();
+                let dilations: Vec<i32> = info
+                    .attr_ints("dilations")
+                    .ok_or_else(|| Error::GraphOffload { reason: "svod.conv missing dilations".into() })?
+                    .iter()
+                    .map(|&v| v as i32)
+                    .collect();
+                let padding: Vec<i32> = info
+                    .attr_ints("padding")
+                    .ok_or_else(|| Error::GraphOffload { reason: "svod.conv missing padding".into() })?
+                    .iter()
+                    .map(|&v| v as i32)
+                    .collect();
+                let groups = info
+                    .attr_int("groups")
+                    .ok_or_else(|| Error::GraphOffload { reason: "svod.conv missing groups".into() })?
+                    as i32;
+                let has_bias = info.attr_bool("has_bias").unwrap_or(false);
+
+                let (x_var, x_cur_shape, _) = self.emit_node(&args[0])?;
+                let (mut x_var, _, _) = self.emit_reshape(&x_var, &x_cur_shape, &x_shape, false);
+
+                // Apple ANE hardware limits 1D / horizontal kernel width to `kW <= 15`,
+                // while vertical `kH` in 2D convs supports `K = 20..31+` natively (e.g.
+                // FireRedVAD depthwise 1D FSMN `K=20`, Conformer `K=31`). Lift 1D convs
+                // with `K > 15` to 2D `[N, C, L, 1]` with weight `[C_out, C_in/g, K, 1]`.
+                let lift_1d_to_2d_h = strides.len() == 1 && w_shape[2] > 15;
+                let (eff_x_shape, eff_w_shape, eff_out_shape, eff_strides, eff_dilations, eff_padding) =
+                    if lift_1d_to_2d_h {
+                        let ex = vec![x_shape[0], x_shape[1], x_shape[2], 1];
+                        let ew = vec![w_shape[0], w_shape[1], w_shape[2], 1];
+                        let eo = vec![out_shape[0], out_shape[1], out_shape[2], 1];
+                        let (lifted_x, _, _) = self.emit_reshape(&x_var, &x_shape, &ex, false);
+                        x_var = lifted_x;
+                        (ex, ew, eo, vec![strides[0], 1], vec![dilations[0], 1], vec![padding[0], padding[1], 0, 0])
+                    } else {
+                        (x_shape.clone(), w_shape.clone(), out_shape.clone(), strides, dilations, padding)
+                    };
+
+                let w_var = self.try_emit_const_weight(&args[1], &eff_w_shape)?.ok_or_else(|| Error::GraphOffload {
+                    reason: "svod.conv requires a compile-time constant weight on ANE".into(),
+                })?;
+                let const_bias = if has_bias { self.try_emit_const_weight(&args[2], &[eff_w_shape[0]])? } else { None };
+
+                // Apple's `ANECompiler` (`H16C`) rejects asymmetric or large
+                // (`pad >= kernel_size`) `conv(pad_type = "custom")` padding, and
+                // silently mis-fuses MIL `pad` + `conv` when `pad > 15` (shifting
+                // output indices on `H16C`). Materialize such padding via explicit
+                // `fill(0.0)` + `concat` along each padded spatial axis followed
+                // by `pad_type = "valid"` conv!
+                let spatial_dims = eff_strides.len();
+                let needs_explicit_pad = (0..spatial_dims).any(|i| {
+                    let p_lo = eff_padding[2 * i];
+                    let p_hi = eff_padding[2 * i + 1];
+                    let k = eff_w_shape[2 + i] as i32;
+                    p_lo != p_hi || p_lo >= k || p_hi >= k || p_lo > 15 || p_hi > 15
+                });
+                let conv_padding = if needs_explicit_pad {
+                    let mut cur_shape = eff_x_shape.clone();
+                    let zero_c = self.emit_fp16_const(0.0);
+                    let interleave_f = self.emit_bool_const(false);
+                    for i in 0..spatial_dims {
+                        let p_lo = eff_padding[2 * i] as usize;
+                        let p_hi = eff_padding[2 * i + 1] as usize;
+                        if p_lo == 0 && p_hi == 0 {
+                            continue;
+                        }
+                        let axis = 2 + i;
+                        let mut parts: Vec<String> = Vec::with_capacity(3);
+                        if p_lo > 0 {
+                            let mut s = cur_shape.clone();
+                            s[axis] = p_lo;
+                            let (z, _, _) = self.emit_fill(&zero_c, &s, false);
+                            parts.push(z);
+                        }
+                        parts.push(x_var);
+                        if p_hi > 0 {
+                            let mut s = cur_shape.clone();
+                            s[axis] = p_hi;
+                            let (z, _, _) = self.emit_fill(&zero_c, &s, false);
+                            parts.push(z);
+                        }
+                        cur_shape[axis] += p_lo + p_hi;
+                        let ax_c = self.emit_i32_const(axis as i32);
+                        let cat_var = self.next_var("conv_pad");
+                        let cat_ty = format_type(&cur_shape);
+                        let joined = parts.join(", ");
+                        let _ = writeln!(
+                            self.body,
+                            "        {cat_ty} {cat_var} = concat(axis = {ax_c}, interleave = {interleave_f}, values = ({joined}))[name = string(\"{cat_var}\")];"
+                        );
+                        x_var = cat_var;
+                    }
+                    vec![0i32; eff_padding.len()]
+                } else {
+                    eff_padding
+                };
+
+                let st_c = self.emit_i32_tensor_const(&eff_strides);
+                let dl_c = self.emit_i32_tensor_const(&eff_dilations);
+                let pd_c = self.emit_i32_tensor_const(&conv_padding);
+                let pt_c =
+                    self.emit_string_const(if conv_padding.iter().all(|&p| p == 0) { "valid" } else { "custom" });
+                let gr_c = self.emit_i32_const(groups);
+
+                let eff_out_ty = format_type(&eff_out_shape);
+                let mut out_var = self.next_var("conv");
+                if let Some(b_var) = const_bias {
+                    let _ = writeln!(
+                        self.body,
+                        "        {eff_out_ty} {out_var} = conv(bias = {b_var}, dilations = {dl_c}, groups = {gr_c}, pad = {pd_c}, pad_type = {pt_c}, strides = {st_c}, weight = {w_var}, x = {x_var})[name = string(\"{out_var}\")];"
+                    );
+                } else {
+                    let _ = writeln!(
+                        self.body,
+                        "        {eff_out_ty} {out_var} = conv(dilations = {dl_c}, groups = {gr_c}, pad = {pd_c}, pad_type = {pt_c}, strides = {st_c}, weight = {w_var}, x = {x_var})[name = string(\"{out_var}\")];"
+                    );
+                    if has_bias {
+                        let (b_raw, b_s, _) = self.emit_node(peel_reshapes(&args[2]))?;
+                        let mut b_bcast_shape = vec![1usize; eff_out_shape.len()];
+                        b_bcast_shape[1] = eff_w_shape[0];
+                        let (b_var, _, _) = self.emit_reshape(&b_raw, &b_s, &b_bcast_shape, false);
+                        let added = self.next_var("conv_b");
+                        let _ = writeln!(
+                            self.body,
+                            "        {eff_out_ty} {added} = add(x = {out_var}, y = {b_var})[name = string(\"{added}\")];"
+                        );
+                        out_var = added;
+                    }
+                }
+                if lift_1d_to_2d_h {
+                    let (unlift, _, _) = self.emit_reshape(&out_var, &eff_out_shape, &out_shape, false);
+                    out_var = unlift;
+                }
+                let k_prod: u64 = w_shape.iter().skip(1).map(|&d| d as u64).product();
+                self.est_flops += 2u64.saturating_mul(out_numel).saturating_mul(k_prod);
+                Ok((out_var, out_shape, false))
+            }
+            "svod.linear" => {
+                let x_shape = static_shape(&args[0])?;
+                let w_shape = static_shape(&args[1])?;
+                let d_out = w_shape[0];
+                let d_in = w_shape[1];
+                let has_bias = info.attr_bool("has_bias").unwrap_or(false);
+
+                // Always flatten activations to 2D `[rows, d_in]` before native MIL `linear`.
+                // Apple's `ios18` `ANECompiler` rejects downstream 4D `matmul` graphs when fed
+                // from a rank-3 `linear -> reshape -> transpose`, whereas 2D `linear` maps
+                // directly onto ANE's matrix unit and composes cleanly with 4D attention.
+                let (x_raw, x_raw_shape, _) = self.emit_node(peel_reshapes(&args[0]))?;
+                let rows: usize = if x_shape.len() <= 1 { 1 } else { x_shape[..x_shape.len() - 1].iter().product() };
+                let lin_x_shape = vec![rows, d_in];
+                let lin_out_shape = vec![rows, d_out];
+                let (x_in, _, _) = self.emit_reshape(&x_raw, &x_raw_shape, &lin_x_shape, false);
+                let const_w = self.try_emit_const_weight(&args[1], &[d_out, d_in])?;
+                let const_b = if has_bias { self.try_emit_const_weight(&args[2], &[d_out])? } else { None };
+
+                // CoreML MIL `linear` requires compile-time `const` `weight` (and
+                // `bias` when present). Emit native `linear` whenever weight/bias
+                // fold to baked constants, and fall back to `matmul(transpose_y=true)`
+                // (+ `add` bias) for runtime-computed weights/biases.
+                let lin_ty = format_type(&lin_out_shape);
+                let lin_var = if let Some(ref w_var) = const_w
+                    && (!has_bias || const_b.is_some())
+                {
+                    let out_v = self.next_var("lin");
+                    if let Some(ref b_var) = const_b {
+                        let _ = writeln!(
+                            self.body,
+                            "        {lin_ty} {out_v} = linear(bias = {b_var}, weight = {w_var}, x = {x_in})[name = string(\"{out_v}\")];"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            self.body,
+                            "        {lin_ty} {out_v} = linear(weight = {w_var}, x = {x_in})[name = string(\"{out_v}\")];"
+                        );
+                    }
+                    out_v
+                } else {
+                    let w_var = match const_w {
+                        Some(w) => w,
+                        None => {
+                            let (v, s, _) = self.emit_node(peel_reshapes(&args[1]))?;
+                            self.emit_reshape(&v, &s, &[d_out, d_in], false).0
+                        }
+                    };
+                    let bf = self.emit_bool_const(false);
+                    let bt = self.emit_bool_const(true);
+                    let mut out_v = self.next_var("mm");
+                    let _ = writeln!(
+                        self.body,
+                        "        {lin_ty} {out_v} = matmul(transpose_x = {bf}, transpose_y = {bt}, x = {x_in}, y = {w_var})[name = string(\"{out_v}\")];"
+                    );
+                    if has_bias {
+                        let b_var = match const_b {
+                            Some(b) => b,
+                            None => {
+                                let (v, s, _) = self.emit_node(peel_reshapes(&args[2]))?;
+                                self.emit_reshape(&v, &s, &[1, d_out], false).0
+                            }
+                        };
+                        let added = self.next_var("lin_b");
+                        let _ = writeln!(
+                            self.body,
+                            "        {lin_ty} {added} = add(x = {out_v}, y = {b_var})[name = string(\"{added}\")];"
+                        );
+                        out_v = added;
+                    }
+                    out_v
+                };
+                self.est_flops += 2u64.saturating_mul(out_numel).saturating_mul(d_in as u64);
+                Ok(self.emit_reshape(&lin_var, &lin_out_shape, &out_shape, false))
+            }
+            "svod.sdpa" => {
+                let q_shape = static_shape(&args[0])?;
+                let k_shape = static_shape(&args[1])?;
+                let v_shape = static_shape(&args[2])?;
+                let is_causal = info.attr_bool("is_causal").unwrap_or(false);
+                let has_attn_mask = info.attr_bool("has_attn_mask").unwrap_or(false);
+                let custom_scale = info.attr_f64("scale");
+
+                let to_4d =
+                    |s: &[usize]| -> Vec<usize> { if s.len() == 3 { vec![1, s[0], s[1], s[2]] } else { s.to_vec() } };
+                let q4 = to_4d(&q_shape);
+                let k4 = to_4d(&k_shape);
+                let v4 = to_4d(&v_shape);
+                let batch_b = q4[0];
+                let heads_h = q4[1];
+                let q_len = q4[2];
+                let d = q4[3];
+                let k_len = k4[2];
+                let dv = v4[3];
+
+                let mask_is_const_blob = has_attn_mask && self.is_const_or_baked(&args[3]);
+                let needs_kv_broadcast = k4[0] != batch_b || v4[0] != batch_b || k4[1] != heads_h || v4[1] != heads_h;
+                // Apple's `ios18` `ANECompiler` (`H16C`) silently drops a compile-time
+                // constant `BLOBFILE` `attn_mask` passed to `scaled_dot_product_attention`
+                // (compiling with status 0 and producing unmasked attention!).
+                // - When `is_causal` is false, `attn_mask` is absent or a runtime tensor,
+                //   and K/V match Q's `[B, H]` directly, emit native MIL 3D
+                //   `scaled_dot_product_attention` (`[B*H, Q, D]`).
+                // - Otherwise (causal, const mask, GQA head repeat, or batch broadcast),
+                //   emit 4D `matmul(Q, K^T) * scale + mask -> softmax -> matmul(probs, V)`.
+                let use_decomposed = is_causal || mask_is_const_blob || needs_kv_broadcast;
+
+                let batch = (batch_b * heads_h) as u64;
+                self.est_flops += 2u64
+                    .saturating_mul(batch)
+                    .saturating_mul(q_len as u64)
+                    .saturating_mul(k_len as u64)
+                    .saturating_mul((d + dv) as u64);
+
+                if use_decomposed {
+                    let (q_raw, q_rs, _) = self.emit_node(&args[0])?;
+                    let (q_var, _, _) = self.emit_reshape(&q_raw, &q_rs, &q4, false);
+                    let (k_raw, k_rs, _) = self.emit_node(&args[1])?;
+                    let (mut k_var, mut k_cur, _) = self.emit_reshape(&k_raw, &k_rs, &k4, false);
+                    let (v_raw, v_rs, _) = self.emit_node(&args[2])?;
+                    let (mut v_var, mut v_cur, _) = self.emit_reshape(&v_raw, &v_rs, &v4, false);
+
+                    // Support batch broadcast (`k_cur[0] == 1 < batch_b`).
+                    if k_cur[0] != batch_b {
+                        let kb = vec![batch_b, k_cur[1], k_len, d];
+                        (k_var, k_cur, _) = self.emit_expand(&k_var, &k_cur, &kb, false)?;
+                    }
+                    if v_cur[0] != batch_b {
+                        let vb = vec![batch_b, v_cur[1], k_len, dv];
+                        (v_var, v_cur, _) = self.emit_expand(&v_var, &v_cur, &vb, false)?;
+                    }
+
+                    // Support GQA (`k_cur[1] < heads_h`) via head repeat when needed.
+                    if k_cur[1] != heads_h && k_cur[1] > 0 && heads_h.is_multiple_of(k_cur[1]) {
+                        let rep = heads_h / k_cur[1];
+                        let k_split = vec![batch_b, k_cur[1], 1, k_len, d];
+                        let k_exp = vec![batch_b, k_cur[1], rep, k_len, d];
+                        let k_rep = vec![batch_b, heads_h, k_len, d];
+                        let (ks, _, _) = self.emit_reshape(&k_var, &k_cur, &k_split, false);
+                        let (ke, _, _) = self.emit_expand(&ks, &k_split, &k_exp, false)?;
+                        let (kr, _, _) = self.emit_reshape(&ke, &k_exp, &k_rep, false);
+                        k_var = kr;
+
+                        let v_split = vec![batch_b, v_cur[1], 1, k_len, dv];
+                        let v_exp = vec![batch_b, v_cur[1], rep, k_len, dv];
+                        let v_rep = vec![batch_b, heads_h, k_len, dv];
+                        let (vs, _, _) = self.emit_reshape(&v_var, &v_cur, &v_split, false);
+                        let (ve, _, _) = self.emit_expand(&vs, &v_split, &v_exp, false)?;
+                        let (vr, _, _) = self.emit_reshape(&ve, &v_exp, &v_rep, false);
+                        v_var = vr;
+                    }
+
+                    // Flatten 4D `[B, H, ...]` -> 3D `[B*H, ...]` for both
+                    // matmuls so Apple's `ANECompiler` never hits its 4D
+                    // `B > 1, H > 1` batched matmul restriction.
+                    let merged_bh = batch_b * heads_h;
+                    let q3_shape = vec![merged_bh, q_len, d];
+                    let k3_shape = vec![merged_bh, k_len, d];
+                    let v3_shape = vec![merged_bh, k_len, dv];
+                    let scores3_shape = vec![merged_bh, q_len, k_len];
+                    let out3_shape = vec![merged_bh, q_len, dv];
+                    let (q3_var, _, _) = self.emit_reshape(&q_var, &q4, &q3_shape, false);
+                    let (k3_var, _, _) = self.emit_reshape(&k_var, &[batch_b, heads_h, k_len, d], &k3_shape, false);
+                    let (v3_var, _, _) = self.emit_reshape(&v_var, &[batch_b, heads_h, k_len, dv], &v3_shape, false);
+
+                    let bf = self.emit_bool_const(false);
+                    let bt = self.emit_bool_const(true);
+                    let scores3_ty = format_type(&scores3_shape);
+                    let qk3_var = self.next_var("sdpa_qk");
+                    let _ = writeln!(
+                        self.body,
+                        "        {scores3_ty} {qk3_var} = matmul(transpose_x = {bf}, transpose_y = {bt}, x = {q3_var}, y = {k3_var})[name = string(\"{qk3_var}\")];"
+                    );
+
+                    let scores_shape = vec![batch_b, heads_h, q_len, k_len];
+                    let scores_ty = format_type(&scores_shape);
+                    let (qk_var, _, _) = self.emit_reshape(&qk3_var, &scores3_shape, &scores_shape, false);
+
+                    let scale_val = custom_scale.unwrap_or_else(|| 1.0 / (d as f64).sqrt()) as f32;
+                    let sc_c = self.emit_fp16_const(scale_val);
+                    let mut scores_var = self.next_var("sdpa_sc");
+                    let _ = writeln!(
+                        self.body,
+                        "        {scores_ty} {scores_var} = mul(x = {qk_var}, y = {sc_c})[name = string(\"{scores_var}\")];"
+                    );
+
+                    if is_causal {
+                        let zero_bits = f32_to_f16_bits(0.0).to_le_bytes();
+                        let neg_bits = f32_to_f16_bits(-65504.0).to_le_bytes();
+                        let mut bytes = Vec::with_capacity(q_len * k_len * 2);
+                        for qi in 0..q_len {
+                            for ki in 0..k_len {
+                                let b = if ki <= qi { zero_bits } else { neg_bits };
+                                bytes.extend_from_slice(&b);
+                            }
+                        }
+                        let offset = self.weights.push_fp16(&bytes);
+                        let cm_shape = vec![1, 1, q_len, k_len];
+                        let cm_var = self.next_var("causal");
+                        let cm_ty = format_type(&cm_shape);
+                        let _ = writeln!(
+                            self.body,
+                            "        {cm_ty} {cm_var} = const()[name = string(\"{cm_var}\"), val = {cm_ty}(BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64({offset})))];"
+                        );
+                        let masked = self.next_var("sdpa_cm");
+                        let _ = writeln!(
+                            self.body,
+                            "        {scores_ty} {masked} = add(x = {scores_var}, y = {cm_var})[name = string(\"{masked}\")];"
+                        );
+                        scores_var = masked;
+                    }
+
+                    if has_attn_mask {
+                        let (m_var, m_shape, m_bool) = self.emit_node(&args[3])?;
+                        let mut m4_shape = m_shape.clone();
+                        while m4_shape.len() < 4 {
+                            m4_shape.insert(0, 1);
+                        }
+                        let (m4_var, _, _) = self.emit_reshape(&m_var, &m_shape, &m4_shape, m_bool);
+                        let masked = self.next_var("sdpa_um");
+                        if m_bool {
+                            let neg_inf = self.emit_fp16_const(-65504.0);
+                            // Svod bool attn_mask polarity: `true` = masked OUT -> -65504.0.
+                            let _ = writeln!(
+                                self.body,
+                                "        {scores_ty} {masked} = select(cond = {m4_var}, a = {neg_inf}, b = {scores_var})[name = string(\"{masked}\")];"
+                            );
+                        } else {
+                            let _ = writeln!(
+                                self.body,
+                                "        {scores_ty} {masked} = add(x = {scores_var}, y = {m4_var})[name = string(\"{masked}\")];"
+                            );
+                        }
+                        scores_var = masked;
+                    }
+
+                    let ax3 = self.emit_i32_const(3);
+                    let probs_var = self.next_var("sdpa_sm");
+                    let _ = writeln!(
+                        self.body,
+                        "        {scores_ty} {probs_var} = softmax(axis = {ax3}, x = {scores_var})[name = string(\"{probs_var}\")];"
+                    );
+
+                    let (probs3_var, _, _) = self.emit_reshape(&probs_var, &scores_shape, &scores3_shape, false);
+                    let out3_ty = format_type(&out3_shape);
+                    let out_var = self.next_var("sdpa_out");
+                    let _ = writeln!(
+                        self.body,
+                        "        {out3_ty} {out_var} = matmul(transpose_x = {bf}, transpose_y = {bf}, x = {probs3_var}, y = {v3_var})[name = string(\"{out_var}\")];"
+                    );
+                    Ok(self.emit_reshape(&out_var, &out3_shape, &out_shape, false))
+                } else {
+                    // Apple's `ANECompiler` handles 3D `scaled_dot_product_attention`
+                    // (`[B*H, Q, D]`) reliably across standalone SDPA and full
+                    // multi-head transformer blocks when `attn_mask` is absent or runtime.
+                    let merged_bh = batch_b * heads_h;
+                    let sdpa_q3 = vec![merged_bh, q_len, d];
+                    let sdpa_k3 = vec![k4[0] * k4[1], k_len, d];
+                    let sdpa_v3 = vec![v4[0] * v4[1], k_len, dv];
+                    let sdpa_out3 = vec![merged_bh, q_len, dv];
+
+                    let (q_raw, q_rs, _) = self.emit_node(&args[0])?;
+                    let (mut q_var, _, _) = self.emit_reshape(&q_raw, &q_rs, &sdpa_q3, false);
+                    let (k_raw, k_rs, _) = self.emit_node(&args[1])?;
+                    let (k_var, _, _) = self.emit_reshape(&k_raw, &k_rs, &sdpa_k3, false);
+                    let (v_raw, v_rs, _) = self.emit_node(&args[2])?;
+                    let (v_var, _, _) = self.emit_reshape(&v_raw, &v_rs, &sdpa_v3, false);
+
+                    // MIL `scaled_dot_product_attention` scales by `1 / sqrt(D)`.
+                    // Adjust `q` when a custom `scale` was requested.
+                    if let Some(s) = custom_scale {
+                        let default_scale = 1.0 / (d as f64).sqrt();
+                        if (s - default_scale).abs() > 1e-6 {
+                            let factor = (s * (d as f64).sqrt()) as f32;
+                            let fc = self.emit_fp16_const(factor);
+                            let q_sc = self.next_var("sdpa_q");
+                            let q_ty = format_type(&sdpa_q3);
+                            let _ = writeln!(
+                                self.body,
+                                "        {q_ty} {q_sc} = mul(x = {q_var}, y = {fc})[name = string(\"{q_sc}\")];"
+                            );
+                            q_var = q_sc;
+                        }
+                    }
+
+                    // Build optional runtime additive fp16 attention mask (0.0 = keep, -65504.0 = mask out)
+                    // shaped as 3D `[1 | B*H, Q_or_1, K_or_1]`.
+                    let final_mask: Option<String> = if has_attn_mask {
+                        let (m_var, m_shape, m_bool) = self.emit_node(&args[3])?;
+                        let (add_m, add_shape) = if m_bool {
+                            let neg_inf = self.emit_fp16_const(-65504.0);
+                            let zero = self.emit_fp16_const(0.0);
+                            let sel = self.next_var("sdpa_m");
+                            let m_ty = format_type(&m_shape);
+                            // Svod bool attn_mask polarity: `true` = masked OUT -> -65504.0.
+                            let _ = writeln!(
+                                self.body,
+                                "        {m_ty} {sel} = select(cond = {m_var}, a = {neg_inf}, b = {zero})[name = string(\"{sel}\")];"
+                            );
+                            (sel, m_shape)
+                        } else {
+                            (m_var, m_shape)
+                        };
+                        let mut m4_shape = add_shape.clone();
+                        while m4_shape.len() < 4 {
+                            m4_shape.insert(0, 1);
+                        }
+                        let m_merged_var = if m4_shape[0] == 1 && m4_shape[1] == 1 {
+                            let target = vec![1, m4_shape[2], m4_shape[3]];
+                            let (mv, _, _) = self.emit_reshape(&add_m, &add_shape, &target, false);
+                            mv
+                        } else if m4_shape[0] == batch_b && m4_shape[1] == heads_h {
+                            let target = vec![merged_bh, m4_shape[2], m4_shape[3]];
+                            let (mv, _, _) = self.emit_reshape(&add_m, &add_shape, &target, false);
+                            mv
+                        } else {
+                            let (m4_var, _, _) = self.emit_reshape(&add_m, &add_shape, &m4_shape, false);
+                            let exp_shape = vec![batch_b, heads_h, m4_shape[2], m4_shape[3]];
+                            let (ev, _, _) = self.emit_expand(&m4_var, &m4_shape, &exp_shape, false)?;
+                            let target = vec![merged_bh, m4_shape[2], m4_shape[3]];
+                            let (mv, _, _) = self.emit_reshape(&ev, &exp_shape, &target, false);
+                            mv
+                        };
+                        Some(m_merged_var)
+                    } else {
+                        None
+                    };
+
+                    let sdpa_var = self.next_var("sdpa");
+                    let sdpa_ty = format_type(&sdpa_out3);
+                    if let Some(mask_var) = final_mask {
+                        let _ = writeln!(
+                            self.body,
+                            "        {sdpa_ty} {sdpa_var} = scaled_dot_product_attention(attn_mask = {mask_var}, key = {k_var}, query = {q_var}, value = {v_var})[name = string(\"{sdpa_var}\")];"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            self.body,
+                            "        {sdpa_ty} {sdpa_var} = scaled_dot_product_attention(key = {k_var}, query = {q_var}, value = {v_var})[name = string(\"{sdpa_var}\")];"
+                        );
+                    }
+                    Ok(self.emit_reshape(&sdpa_var, &sdpa_out3, &out_shape, false))
+                }
+            }
+            other => Err(Error::GraphOffload { reason: format!("unsupported ANE semantic function {other}") }),
+        }
+    }
+
     fn emit_node(&mut self, node: &Arc<UOp>) -> Result<(String, Vec<usize>, bool)> {
         if let Some(existing) = self.emitted.get(&node.id) {
             return Ok(existing.clone());
+        }
+
+        // 0. Direct native MIL `ios18` lowering for named `"svod.*"` Op::Functions.
+        if let Some((name, info, args)) = crate::planner::as_supported_semantic_function(node) {
+            let out = self.emit_semantic_function(node, name, info, args)?;
+            self.emitted.insert(node.id, out.clone());
+            return Ok(out);
         }
 
         // 1. Check for unrolled depthwise / stem Conv tap sum -> native MIL `conv`!
@@ -1380,75 +2701,12 @@ impl<'a> Emitter<'a> {
             } else {
                 (x_var, x_shape, false)
             };
-            let ax = usize::try_from(axis).ok().filter(|&a| a < x_shape.len()).ok_or_else(|| Error::GraphOffload {
-                reason: format!("MIL rms_norm axis {axis} out of range for shape {x_shape:?}"),
-            })?;
-            let ty = format_type(&x_shape);
-            let mut red_shape = x_shape.clone();
-            red_shape[ax] = 1;
-            let rty = format_type(&red_shape);
-
-            let abs_v = self.next_var("rn_abs");
-            let _ = writeln!(self.body, "        {ty} {abs_v} = abs(x = {x_var})[name = string(\"{abs_v}\")];");
-            let axes_c = self.emit_i32_tensor_const(&[axis]);
-            let kd_true = self.emit_bool_const(true);
-            let max_v = self.next_var("rn_max");
-            let _ = writeln!(
-                self.body,
-                "        {rty} {max_v} = reduce_max(axes = {axes_c}, keep_dims = {kd_true}, x = {abs_v})[name = string(\"{max_v}\")];"
-            );
-            // Clamp scale >= max(min_normal_fp16, sqrt(eps)) so `u = x / m`,
-            // `sqrt(eps) / m`, and `(sqrt(eps) / m)^2` stay strictly <= 1.0 and
-            // never overflow fp16 even for large `eps` with tiny `x`.
-            let floor_val = 6.1035156e-5_f32.max(eps.sqrt());
-            let min_norm = self.emit_fp16_const(floor_val);
-            let m_safe = self.next_var("rn_ms");
-            let _ = writeln!(
-                self.body,
-                "        {rty} {m_safe} = maximum(x = {max_v}, y = {min_norm})[name = string(\"{m_safe}\")];"
-            );
-            let u_v = self.next_var("rn_u");
-            let _ = writeln!(
-                self.body,
-                "        {ty} {u_v} = real_div(x = {x_var}, y = {m_safe})[name = string(\"{u_v}\")];"
-            );
-            let u2_v = self.next_var("rn_u2");
-            let _ = writeln!(self.body, "        {ty} {u2_v} = mul(x = {u_v}, y = {u_v})[name = string(\"{u2_v}\")];");
-            let mean_v = self.next_var("rn_mean");
-            let _ = writeln!(
-                self.body,
-                "        {rty} {mean_v} = reduce_mean(axes = {axes_c}, keep_dims = {kd_true}, x = {u2_v})[name = string(\"{mean_v}\")];"
-            );
-            let sqrt_eps = self.emit_fp16_const(eps.sqrt());
-            let eps_r = self.next_var("rn_er");
-            let _ = writeln!(
-                self.body,
-                "        {rty} {eps_r} = real_div(x = {sqrt_eps}, y = {m_safe})[name = string(\"{eps_r}\")];"
-            );
-            let eps_sq = self.next_var("rn_esq");
-            let _ = writeln!(
-                self.body,
-                "        {rty} {eps_sq} = mul(x = {eps_r}, y = {eps_r})[name = string(\"{eps_sq}\")];"
-            );
-            let den_v = self.next_var("rn_den");
-            let _ = writeln!(
-                self.body,
-                "        {rty} {den_v} = add(x = {mean_v}, y = {eps_sq})[name = string(\"{den_v}\")];"
-            );
-            let zero_c = self.emit_fp16_const(0.0);
-            let inv_v = self.next_var("rn_inv");
-            let _ = writeln!(
-                self.body,
-                "        {rty} {inv_v} = rsqrt(epsilon = {zero_c}, x = {den_v})[name = string(\"{inv_v}\")];"
-            );
-            let out_var = self.next_var("rn_out");
-            let _ = writeln!(
-                self.body,
-                "        {ty} {out_var} = mul(x = {u_v}, y = {inv_v})[name = string(\"{out_var}\")];"
-            );
-            let numel: u64 = x_shape.iter().map(|&d| d as u64).product::<u64>().max(1);
-            self.est_flops += 6 * numel;
-            let out = (out_var, x_shape, false);
+            if usize::try_from(axis).ok().is_none_or(|a| a >= x_shape.len()) {
+                return Err(Error::GraphOffload {
+                    reason: format!("MIL rms_norm axis {axis} out of range for shape {x_shape:?}"),
+                });
+            }
+            let out = self.emit_fp16_safe_rms_norm(&x_var, &x_shape, &[axis], eps);
             self.emitted.insert(node.id, out.clone());
             return Ok(out);
         }
@@ -1607,7 +2865,28 @@ impl<'a> Emitter<'a> {
                 if s_shape.is_empty() {
                     (s_var, Vec::new(), s_bool)
                 } else {
-                    self.emit_expand(&s_var, &s_shape, &dst_shape, s_bool)
+                    self.emit_expand(&s_var, &s_shape, &dst_shape, s_bool)?
+                }
+            }
+            Op::Flip(ops::Flip { src, axes }) => {
+                let (mut s_var, s_shape, s_bool) = self.emit_node(src)?;
+                let dst_shape = static_shape(node)?;
+                if s_shape.is_empty() {
+                    let src_shape = static_shape(src)?;
+                    (s_var, _, _) = self.emit_fill(&s_var, &src_shape, s_bool);
+                }
+                let flip_axes: Vec<i32> = axes.iter().enumerate().filter_map(|(i, &f)| f.then_some(i as i32)).collect();
+                if flip_axes.is_empty() {
+                    (s_var, dst_shape, s_bool)
+                } else {
+                    let axes_const = self.emit_i32_tensor_const(&flip_axes);
+                    let out_var = self.next_var("rev");
+                    let ty = format_elem_type(&dst_shape, s_bool);
+                    let _ = writeln!(
+                        self.body,
+                        "        {ty} {out_var} = reverse(axes = {axes_const}, x = {s_var})[name = string(\"{out_var}\")];"
+                    );
+                    (out_var, dst_shape, s_bool)
                 }
             }
             Op::Permute(ops::Permute { src, axes }) => {
@@ -1857,6 +3136,107 @@ impl<'a> Emitter<'a> {
                             "        {ty} {out_var} = mul(x = {s_var}, y = {s_var})[name = string(\"{out_var}\")];"
                         );
                     }
+                    UnaryOp::Round => {
+                        // CoreML MIL `round` uses round-half-away-from-zero, whereas
+                        // Svod / ONNX / IEEE-754 `UnaryOp::Round` is round-half-to-even.
+                        // Decompose with ANE-native ops:
+                        //   fl = floor(x); frac = x - fl;
+                        //   is_odd = floor(fl * 0.5) != fl * 0.5;
+                        //   inc = select(frac == 0.5, select(is_odd, 1, 0), select(frac > 0.5, 1, 0));
+                        //   out = fl + inc
+                        let bty = format_bool_type(&s_shape);
+                        let half_c = self.emit_fp16_const(0.5);
+                        let one_c = self.emit_fp16_const(1.0);
+                        let zero_c = self.emit_fp16_const(0.0);
+                        let fl_v = self.next_var("rnd_fl");
+                        let frac_v = self.next_var("rnd_fr");
+                        let hfl_v = self.next_var("rnd_hf");
+                        let fhfl_v = self.next_var("rnd_fhf");
+                        let odd_v = self.next_var("rnd_odd");
+                        let gt_v = self.next_var("rnd_gt");
+                        let eq_v = self.next_var("rnd_eq");
+                        let tie_inc = self.next_var("rnd_ti");
+                        let norm_inc = self.next_var("rnd_ni");
+                        let inc_v = self.next_var("rnd_inc");
+                        let _ =
+                            writeln!(self.body, "        {ty} {fl_v} = floor(x = {s_var})[name = string(\"{fl_v}\")];");
+                        let _ = writeln!(
+                            self.body,
+                            "        {ty} {frac_v} = sub(x = {s_var}, y = {fl_v})[name = string(\"{frac_v}\")];"
+                        );
+                        let _ = writeln!(
+                            self.body,
+                            "        {ty} {hfl_v} = mul(x = {fl_v}, y = {half_c})[name = string(\"{hfl_v}\")];"
+                        );
+                        let _ = writeln!(
+                            self.body,
+                            "        {ty} {fhfl_v} = floor(x = {hfl_v})[name = string(\"{fhfl_v}\")];"
+                        );
+                        let _ = writeln!(
+                            self.body,
+                            "        {bty} {odd_v} = not_equal(x = {fhfl_v}, y = {hfl_v})[name = string(\"{odd_v}\")];"
+                        );
+                        let _ = writeln!(
+                            self.body,
+                            "        {bty} {gt_v} = greater(x = {frac_v}, y = {half_c})[name = string(\"{gt_v}\")];"
+                        );
+                        let _ = writeln!(
+                            self.body,
+                            "        {bty} {eq_v} = equal(x = {frac_v}, y = {half_c})[name = string(\"{eq_v}\")];"
+                        );
+                        let _ = writeln!(
+                            self.body,
+                            "        {ty} {tie_inc} = select(a = {one_c}, b = {zero_c}, cond = {odd_v})[name = string(\"{tie_inc}\")];"
+                        );
+                        let _ = writeln!(
+                            self.body,
+                            "        {ty} {norm_inc} = select(a = {one_c}, b = {zero_c}, cond = {gt_v})[name = string(\"{norm_inc}\")];"
+                        );
+                        let _ = writeln!(
+                            self.body,
+                            "        {ty} {inc_v} = select(a = {tie_inc}, b = {norm_inc}, cond = {eq_v})[name = string(\"{inc_v}\")];"
+                        );
+                        let _ = writeln!(
+                            self.body,
+                            "        {ty} {out_var} = add(x = {fl_v}, y = {inc_v})[name = string(\"{out_var}\")];"
+                        );
+                    }
+                    UnaryOp::Trunc => {
+                        // CoreML MIL has no `trunc` operator; decompose as
+                        // `select(x >= 0, floor(x), ceil(x))`.
+                        let bty = format_bool_type(&s_shape);
+                        let zero_c = self.emit_fp16_const(0.0);
+                        let ge_v = self.next_var("tr_ge");
+                        let fl_v = self.next_var("tr_fl");
+                        let cl_v = self.next_var("tr_cl");
+                        let _ = writeln!(
+                            self.body,
+                            "        {bty} {ge_v} = greater_equal(x = {s_var}, y = {zero_c})[name = string(\"{ge_v}\")];"
+                        );
+                        let _ =
+                            writeln!(self.body, "        {ty} {fl_v} = floor(x = {s_var})[name = string(\"{fl_v}\")];");
+                        let _ =
+                            writeln!(self.body, "        {ty} {cl_v} = ceil(x = {s_var})[name = string(\"{cl_v}\")];");
+                        let _ = writeln!(
+                            self.body,
+                            "        {ty} {out_var} = select(a = {fl_v}, b = {cl_v}, cond = {ge_v})[name = string(\"{out_var}\")];"
+                        );
+                    }
+                    UnaryOp::Erf | UnaryOp::Sin | UnaryOp::Cos | UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Sign => {
+                        let mil_op = match op {
+                            UnaryOp::Erf => "erf",
+                            UnaryOp::Sin => "sin",
+                            UnaryOp::Cos => "cos",
+                            UnaryOp::Floor => "floor",
+                            UnaryOp::Ceil => "ceil",
+                            UnaryOp::Sign => "sign",
+                            _ => unreachable!(),
+                        };
+                        let _ = writeln!(
+                            self.body,
+                            "        {ty} {out_var} = {mil_op}(x = {s_var})[name = string(\"{out_var}\")];"
+                        );
+                    }
                     other => {
                         return Err(Error::GraphOffload {
                             reason: format!("ANE MIL emitter does not support unary op {other:?}"),
@@ -1888,7 +3268,7 @@ impl<'a> Emitter<'a> {
                 let numel: u64 = out_shape.iter().map(|&d| d as u64).product::<u64>().max(1);
                 let out_var = self.next_var("bin");
                 let out_bool = match op {
-                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Fdiv | BinaryOp::Max => {
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Fdiv | BinaryOp::Max | BinaryOp::Pow => {
                         let ty = format_type(&out_shape);
                         let mil_op = match op {
                             BinaryOp::Add => "add",
@@ -1896,6 +3276,7 @@ impl<'a> Emitter<'a> {
                             BinaryOp::Mul => "mul",
                             BinaryOp::Fdiv => "real_div",
                             BinaryOp::Max => "maximum",
+                            BinaryOp::Pow => "pow",
                             _ => unreachable!(),
                         };
                         let _ = writeln!(
@@ -1914,9 +3295,20 @@ impl<'a> Emitter<'a> {
                                 );
                             }
                             BinaryOp::Or => {
+                                // ANE does not support `ios18.logical_or`; cast booleans
+                                // to `fp16` (`0.0` / `1.0`) and compute `(lf + rf) > 0.0`.
+                                let (lf, _, _) = self.emit_cast(&l_var, &l_shape, true, false);
+                                let (rf, _, _) = self.emit_cast(&r_var, &r_shape, true, false);
+                                let fty = format_type(&out_shape);
+                                let sum_var = self.next_var("or_s");
+                                let zero_c = self.emit_fp16_const(0.0);
                                 let _ = writeln!(
                                     self.body,
-                                    "        {ty} {out_var} = logical_or(x = {l_var}, y = {r_var})[name = string(\"{out_var}\")];"
+                                    "        {fty} {sum_var} = add(x = {lf}, y = {rf})[name = string(\"{sum_var}\")];"
+                                );
+                                let _ = writeln!(
+                                    self.body,
+                                    "        {ty} {out_var} = greater(x = {sum_var}, y = {zero_c})[name = string(\"{out_var}\")];"
                                 );
                             }
                             BinaryOp::Ne | BinaryOp::Eq => {
@@ -1959,7 +3351,7 @@ impl<'a> Emitter<'a> {
                 };
                 self.est_flops += numel;
                 if !out_shape.is_empty() && out_shape != expected_shape {
-                    self.emit_expand(&out_var, &out_shape, &expected_shape, out_bool)
+                    self.emit_expand(&out_var, &out_shape, &expected_shape, out_bool)?
                 } else {
                     (out_var, out_shape, out_bool)
                 }
@@ -2013,7 +3405,7 @@ impl<'a> Emitter<'a> {
                     );
                     self.est_flops += numel;
                     if !out_shape.is_empty() && out_shape != expected_shape {
-                        self.emit_expand(&out_var, &out_shape, &expected_shape, false)
+                        self.emit_expand(&out_var, &out_shape, &expected_shape, false)?
                     } else {
                         (out_var, out_shape, false)
                     }
@@ -2031,7 +3423,7 @@ impl<'a> Emitter<'a> {
                 let (mut s_var, mut s_shape, _) = self.emit_node(&src_uop)?;
                 let full_src = static_shape(&src_uop)?;
                 if s_shape != full_src {
-                    (s_var, s_shape, _) = self.emit_expand(&s_var, &s_shape, &full_src, false);
+                    (s_var, s_shape, _) = self.emit_expand(&s_var, &s_shape, &full_src, false)?;
                 }
                 let dst_shape = static_shape(node)?;
                 let numel: u64 = s_shape.iter().map(|&d| d as u64).product();
@@ -2059,7 +3451,7 @@ impl<'a> Emitter<'a> {
                 let (mut s_var, mut s_shape, _) = self.emit_node(src)?;
                 let full_src = static_shape(src)?;
                 if s_shape != full_src {
-                    (s_var, s_shape, _) = self.emit_expand(&s_var, &s_shape, &full_src, false);
+                    (s_var, s_shape, _) = self.emit_expand(&s_var, &s_shape, &full_src, false)?;
                 }
                 let dst_shape = static_shape(node)?;
                 let numel: u64 = s_shape.iter().map(|&d| d as u64).product();
@@ -2118,6 +3510,11 @@ pub fn emit_mil(request: &GraphCompileRequest<'_>) -> Result<EmittedMil> {
         emitted: HashMap::new(),
         reshape_origins: HashMap::new(),
         const_scalars: HashSet::new(),
+        const_fp16: HashMap::new(),
+        const_bool: HashMap::new(),
+        const_i32: HashMap::new(),
+        const_str: HashMap::new(),
+        const_i32_vec: HashMap::new(),
         body: String::new(),
         seq: 0,
         est_flops: 0,

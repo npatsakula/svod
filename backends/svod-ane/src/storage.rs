@@ -279,6 +279,10 @@ impl Allocator for AneAllocator {
         src_device.is_cpu() || src_device.base_type() == "METAL"
     }
 
+    fn supports_foreign_copy_to(&self, dst_device: &DeviceSpec) -> bool {
+        dst_device.is_cpu() || dst_device.base_type() == "METAL"
+    }
+
     fn try_copy_from_foreign(
         &self,
         dst: &dyn Storage,
@@ -317,6 +321,56 @@ impl Allocator for AneAllocator {
             dst_bytes[dst_off..dst_end].copy_from_slice(src_bytes);
             Ok(())
         })??;
+        self.metrics.foreign_copies.fetch_add(1, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    fn try_copy_to_foreign(
+        &self,
+        dst: &dyn Storage,
+        dst_off: usize,
+        src: &dyn Storage,
+        src_off: usize,
+        size: usize,
+    ) -> Result<bool> {
+        // Unified-memory SoC direct 1-copy path: locked IOSurface copies directly
+        // into a host-mapped peer storage (CPU or Metal shared buffer) without
+        // allocating an intermediate staging Vec.
+        let Some(mapped) = dst.host_mapped() else {
+            return Ok(false);
+        };
+        let src_surf = Self::downcast(src, "try_copy_to_foreign")?;
+        let dst_end =
+            dst_off.checked_add(size).ok_or(Error::SizeMismatch { expected: dst.size(), actual: usize::MAX })?;
+        let src_end =
+            src_off.checked_add(size).ok_or(Error::SizeMismatch { expected: src_surf.size, actual: usize::MAX })?;
+        if dst_end > dst.size() {
+            return Err(Error::SizeMismatch { expected: dst.size(), actual: dst_end });
+        }
+        if src_end > src_surf.size {
+            return Err(Error::SizeMismatch { expected: src_surf.size, actual: src_end });
+        }
+        if size == 0 {
+            return Ok(true);
+        }
+        struct FinishHostWriteGuard<'a>(&'a dyn svod_device::HostMapped);
+        impl Drop for FinishHostWriteGuard<'_> {
+            fn drop(&mut self) {
+                self.0.finish_host_write();
+            }
+        }
+        let ptr = mapped.host_write_ptr(dst_off)?;
+        let _finish_guard = FinishHostWriteGuard(mapped);
+        // SAFETY: `host_write_ptr` fenced `dst` (CPU/Metal) and `dst_off + size <= dst.size()`.
+        let dst_bytes = unsafe { std::slice::from_raw_parts_mut(ptr, size) };
+        src_surf.surface.with_read_lock(|src_bytes| {
+            if src_end > src_bytes.len() {
+                return Err(Error::SizeMismatch { expected: src_end, actual: src_bytes.len() });
+            }
+            dst_bytes.copy_from_slice(&src_bytes[src_off..src_end]);
+            Ok(())
+        })??;
+        drop(_finish_guard);
         self.metrics.foreign_copies.fetch_add(1, Ordering::Relaxed);
         Ok(true)
     }

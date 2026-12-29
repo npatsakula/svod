@@ -18,9 +18,12 @@ use svod_dtype::{DType, ScalarDType};
 
 use crate::ffi::{
     E5BufferObject, E5ComputeOp, E5ExecutionStream, E5IoPort, E5PortLayout, E5ProgramFunction, IoSurfaceHandle,
-    compile_mil_ane_only,
+    compile_mil_ane_only, load_precompiled_e5_bundle,
 };
-use crate::mil::{MilPortSpec, emit_mil, f16_bits_to_f32, f32_to_f16_bits};
+use crate::mil::{
+    MilPortSpec, convert_f16_bytes_to_f32_bytes, convert_f32_bytes_to_f16_bytes, emit_mil, f16_bits_to_f32,
+    f32_to_f16_bits,
+};
 use crate::storage::{AneMetrics, AneSurfaceStorage};
 
 /// Configuration for [`AneGraphCompiler`].
@@ -201,7 +204,42 @@ impl GraphCompileSession for AneCompileSession {
                     }
                 }
 
-                let func = Arc::new(compile_mil_ane_only(&mil_path, &bundle_cache_dir, self.config.force_recompile)?);
+                let bundle_path_file = artifact_dir.join("bundle_path.txt");
+                let mut warm_load_failed = false;
+                let loaded_warm = if !self.config.force_recompile {
+                    fs::read_to_string(&bundle_path_file).ok().and_then(|saved| {
+                        let trimmed = saved.trim();
+                        let path = Path::new(trimmed);
+                        if !trimmed.is_empty() && path.exists() {
+                            match load_precompiled_e5_bundle(path) {
+                                Ok(func) => Some(func),
+                                Err(_) => {
+                                    warm_load_failed = true;
+                                    let _ = fs::remove_file(&bundle_path_file);
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
+
+                let func = if let Some(warm_fn) = loaded_warm {
+                    Arc::new(warm_fn)
+                } else {
+                    let compiled_fn = compile_mil_ane_only(
+                        &mil_path,
+                        &bundle_cache_dir,
+                        self.config.force_recompile || warm_load_failed,
+                    )?;
+                    if let Some(bundle_path) = compiled_fn.bundle_path() {
+                        let _ = write_file_atomic(&bundle_path_file, bundle_path.to_string_lossy().as_bytes());
+                    }
+                    Arc::new(compiled_fn)
+                };
                 drop(lock_file);
                 self.metrics.compiles.fetch_add(1, Ordering::Relaxed);
 
@@ -419,14 +457,15 @@ impl BoundPort {
     /// Clear any active batch forwarding on this input port, restoring its own
     /// staging binding (if staged) or letting `ensure_zero_copy_bound` rebind.
     fn clear_forwarding(&mut self, encoded_in: &mut Option<Arc<Mutex<SharedE5Stream>>>) -> Result<bool> {
-        if self.forwarded_from.take().is_some() {
-            if let Some(staging) = &self.staging {
-                detach_stream(encoded_in)?;
-                self.port.bind(&staging.e5_buf)?;
-            }
-            return Ok(true);
+        if self.forwarded_from.is_none() {
+            return Ok(false);
         }
-        Ok(false)
+        detach_stream(encoded_in)?;
+        if let Some(staging) = &self.staging {
+            self.port.bind(&staging.e5_buf)?;
+        }
+        self.forwarded_from = None;
+        Ok(true)
     }
 
     /// Ensure the port is bound to `buf`'s surface (for zero-copy ports) and
@@ -541,12 +580,7 @@ fn pack_to_e5_fp16(
                 return Ok(());
             }
             DType::Scalar(ScalarDType::Float32) => {
-                for (i, chunk) in src[..src_required].as_chunks::<4>().0.iter().enumerate() {
-                    let v = f32::from_le_bytes(*chunk);
-                    let h = f32_to_f16_bits(v).to_le_bytes();
-                    dst[i * 2] = h[0];
-                    dst[i * 2 + 1] = h[1];
-                }
+                convert_f32_bytes_to_f16_bytes(&src[..src_required], &mut dst[..compact_fp16]);
                 return Ok(());
             }
             DType::Scalar(ScalarDType::Bool) => {
@@ -579,6 +613,67 @@ fn pack_to_e5_fp16(
             })
         })
         .collect::<Result<_>>()?;
+
+    // Fast row-wise path for the standard ANE 64B-padded row layout (contiguous innermost axis).
+    if rank >= 1 && strides[rank - 1] == 2 {
+        let last_dim = shape[rank - 1];
+        let outer_rank = rank - 1;
+        let outer_rows = numel / last_dim;
+        let row_fp16_bytes = last_dim
+            .checked_mul(2)
+            .ok_or_else(|| Error::GraphOffload { reason: "e5rt strided row fp16 byte size overflow".into() })?;
+        let row_src_bytes = last_dim
+            .checked_mul(src_elem_bytes)
+            .ok_or_else(|| Error::GraphOffload { reason: "e5rt strided row source byte size overflow".into() })?;
+        let zero = f32_to_f16_bits(0.0).to_le_bytes();
+        let one = f32_to_f16_bits(1.0).to_le_bytes();
+        let mut coords = vec![0usize; outer_rank];
+
+        for row in 0..outer_rows {
+            let mut dst_off = 0usize;
+            for d in 0..outer_rank {
+                let term = coords[d].checked_mul(strides[d]).ok_or_else(|| Error::GraphOffload {
+                    reason: "e5rt strided destination byte offset overflow".into(),
+                })?;
+                dst_off = dst_off.checked_add(term).ok_or_else(|| Error::GraphOffload {
+                    reason: "e5rt strided destination byte offset overflow".into(),
+                })?;
+            }
+            let dst_end = dst_off
+                .checked_add(row_fp16_bytes)
+                .ok_or_else(|| Error::GraphOffload { reason: "e5rt strided destination end offset overflow".into() })?;
+            if dst_end > dst.len() {
+                return Err(Error::SizeMismatch { expected: dst_end, actual: dst.len() });
+            }
+            let src_start = row * row_src_bytes;
+            let src_end = src_start + row_src_bytes;
+            match *src_dtype {
+                DType::Scalar(ScalarDType::Float16) => {
+                    dst[dst_off..dst_end].copy_from_slice(&src[src_start..src_end]);
+                }
+                DType::Scalar(ScalarDType::Float32) => {
+                    convert_f32_bytes_to_f16_bytes(&src[src_start..src_end], &mut dst[dst_off..dst_end]);
+                }
+                DType::Scalar(ScalarDType::Bool) => {
+                    let dst_row = &mut dst[dst_off..dst_end];
+                    for (i, &b) in src[src_start..src_end].iter().enumerate() {
+                        let h = if b != 0 { one } else { zero };
+                        dst_row[i * 2] = h[0];
+                        dst_row[i * 2 + 1] = h[1];
+                    }
+                }
+                _ => unreachable!("checked above"),
+            }
+            for d in (0..outer_rank).rev() {
+                coords[d] += 1;
+                if coords[d] < shape[d] {
+                    break;
+                }
+                coords[d] = 0;
+            }
+        }
+        return Ok(());
+    }
 
     let mut coords = vec![0usize; rank];
     for flat in 0..numel {
@@ -661,10 +756,7 @@ fn unpack_from_e5_fp16(
                 return Ok(());
             }
             DType::Scalar(ScalarDType::Float32) => {
-                for (i, chunk) in src[..compact_fp16].as_chunks::<2>().0.iter().enumerate() {
-                    let v = f16_bits_to_f32(u16::from_le_bytes(*chunk));
-                    dst[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-                }
+                convert_f16_bytes_to_f32_bytes(&src[..compact_fp16], &mut dst[..dst_required]);
                 return Ok(());
             }
             _ => unreachable!("checked above"),
@@ -686,6 +778,57 @@ fn unpack_from_e5_fp16(
             })
         })
         .collect::<Result<_>>()?;
+
+    // Fast row-wise path for the standard ANE 64B-padded row layout (contiguous innermost axis).
+    if rank >= 1 && strides[rank - 1] == 2 {
+        let last_dim = shape[rank - 1];
+        let outer_rank = rank - 1;
+        let outer_rows = numel / last_dim;
+        let row_fp16_bytes = last_dim
+            .checked_mul(2)
+            .ok_or_else(|| Error::GraphOffload { reason: "e5rt strided row fp16 byte size overflow".into() })?;
+        let row_dst_bytes = last_dim
+            .checked_mul(dst_elem_bytes)
+            .ok_or_else(|| Error::GraphOffload { reason: "e5rt strided row destination byte size overflow".into() })?;
+        let mut coords = vec![0usize; outer_rank];
+
+        for row in 0..outer_rows {
+            let mut src_off = 0usize;
+            for d in 0..outer_rank {
+                let term = coords[d]
+                    .checked_mul(strides[d])
+                    .ok_or_else(|| Error::GraphOffload { reason: "e5rt strided source byte offset overflow".into() })?;
+                src_off = src_off
+                    .checked_add(term)
+                    .ok_or_else(|| Error::GraphOffload { reason: "e5rt strided source byte offset overflow".into() })?;
+            }
+            let src_end = src_off
+                .checked_add(row_fp16_bytes)
+                .ok_or_else(|| Error::GraphOffload { reason: "e5rt strided source end offset overflow".into() })?;
+            if src_end > src.len() {
+                return Err(Error::SizeMismatch { expected: src_end, actual: src.len() });
+            }
+            let dst_start = row * row_dst_bytes;
+            let dst_end = dst_start + row_dst_bytes;
+            match *dst_dtype {
+                DType::Scalar(ScalarDType::Float16) => {
+                    dst[dst_start..dst_end].copy_from_slice(&src[src_off..src_end]);
+                }
+                DType::Scalar(ScalarDType::Float32) => {
+                    convert_f16_bytes_to_f32_bytes(&src[src_off..src_end], &mut dst[dst_start..dst_end]);
+                }
+                _ => unreachable!("checked above"),
+            }
+            for d in (0..outer_rank).rev() {
+                coords[d] += 1;
+                if coords[d] < shape[d] {
+                    break;
+                }
+                coords[d] = 0;
+            }
+        }
+        return Ok(());
+    }
 
     let mut coords = vec![0usize; rank];
     for flat in 0..numel {
@@ -821,6 +964,7 @@ impl CompiledGraph for AneCompiledGraph {
             guard.reset_if_encoded()?;
             replay.op.prepare_for_encode()?;
             guard.stream.encode(&replay.op)?;
+            guard.stream.prewire_in_use_allocations();
             guard.encoded = true;
             replay.encoded_in = Some(Arc::clone(&single_arc));
             guard.stream.execute_sync()?;
@@ -966,6 +1110,7 @@ impl AneStreamExecutor {
                 guard.encoded = true;
                 replay.encoded_in = Some(Arc::clone(&stream_arc));
             }
+            guard.stream.prewire_in_use_allocations();
             guard.stream.execute_sync()?;
         } else {
             let mut guard = stream_arc.lock();

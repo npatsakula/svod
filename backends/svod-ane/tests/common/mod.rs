@@ -14,6 +14,42 @@ fn ane_rtol(_dtype: &DType) -> f32 {
     2e-2
 }
 
+/// Official ONNX `node/` cases that intrinsically require IEEE-754 fp32 range
+/// or exact integer-valued transcendental precision beyond Apple ANE's native
+/// fp16 arithmetic (`max = 65504.0`, 10-bit mantissa).
+const ANE_UNSUPPORTED_ONNX_CASES: &[(&str, &str)] = &[
+    (
+        "onnx::node::test_softmax_large_number",
+        "ANE native fp16 ULP=8 at 10000 collapses [10000..10003] to equal values",
+    ),
+    (
+        "onnx::node::test_softmax_large_number_expanded",
+        "ANE native fp16 ULP=8 at 10000 collapses [10000..10003] to equal values",
+    ),
+    (
+        "onnx::node::test_softmax_large_number_expanded_ver18",
+        "ANE native fp16 ULP=8 at 10000 collapses [10000..10003] to equal values",
+    ),
+    (
+        "onnx::node::test_logsoftmax_large_number",
+        "ANE native fp16 ULP=8 at 10000 collapses [10000..10003] to equal values",
+    ),
+    (
+        "onnx::node::test_logsoftmax_large_number_expanded",
+        "ANE native fp16 ULP=8 at 10000 collapses [10000..10003] to equal values",
+    ),
+    (
+        "onnx::node::test_logsoftmax_large_number_expanded_ver18",
+        "ANE native fp16 ULP=8 at 10000 collapses [10000..10003] to equal values",
+    ),
+    ("onnx::node::test_pow_types_int32_float32", "ANE native fp16 pow(3, 6) = 728.5 truncates to int 728 != 729"),
+    ("onnx::node::test_pow_types_int64_float32", "ANE native fp16 pow(3, 6) = 728.5 truncates to int 728 != 729"),
+    (
+        "onnx::node::test_gridsample_reflection_padding",
+        "ANE native fp16 real_div(6, 6) = 6 * fp16(1/6) < 1.0 shifts floor(1) -> 0",
+    ),
+];
+
 impl ConformanceTarget for AneTarget {
     fn name(&self) -> &str {
         "ane"
@@ -40,19 +76,11 @@ impl ConformanceTarget for AneTarget {
             features: FeatureFlags::PROFILING
                 | FeatureFlags::REPLICATE
                 | FeatureFlags::MUTATING_INPUTS
+                | FeatureFlags::BAKED_WEIGHTS
                 | FeatureFlags::COMPANION_FALLBACK,
             atol: ane_atol,
             rtol: ane_rtol,
-            unsupported_cases: &[
-                (
-                    "matmul_conv::conv1d_depthwise_bias",
-                    "svod-tensor conv1d currently lowers via rank-6 im2col exceeding ANE MIL rank-5 limit",
-                ),
-                (
-                    "matmul_conv::conv2d_3x3_bias",
-                    "svod-tensor conv2d currently lowers via rank-8 im2col exceeding ANE MIL rank-5 limit",
-                ),
-            ],
+            unsupported_cases: ANE_UNSUPPORTED_ONNX_CASES,
         })
     }
 }

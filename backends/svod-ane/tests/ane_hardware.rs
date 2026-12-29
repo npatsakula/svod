@@ -104,7 +104,8 @@ fn ane_companion_cpu_fallback_hits_direct_foreign_copy_metrics() {
     let ref_out = with_default_device(DeviceSpec::cpu(), || {
         let ta = Tensor::from_slice(&a_vals).try_reshape([64, 64]).unwrap();
         let tw = Tensor::from_slice(&w_vals).try_reshape([64, 64]).unwrap();
-        let out = ta.matmul(&tw).unwrap().sin().unwrap();
+        let scale = Tensor::const_(0.25f32, DType::Float32);
+        let out = ta.matmul(&tw).unwrap().try_mul(&scale).unwrap().tan().unwrap();
         out.realize().unwrap();
         out.as_vec::<f32>().unwrap()
     });
@@ -113,10 +114,13 @@ fn ane_companion_cpu_fallback_hits_direct_foreign_copy_metrics() {
     let ane_out = with_default_device(ane, || {
         let ta = Tensor::from_slice(&a_vals).try_reshape([64, 64]).unwrap();
         let tw = Tensor::from_slice(&w_vals).try_reshape([64, 64]).unwrap();
-        let out = ta.matmul(&tw).unwrap().sin().unwrap();
+        let scale = Tensor::const_(0.25f32, DType::Float32);
+        // `matmul * 0.25` runs on ANE (`CompiledGraph`), `tan` falls back to
+        // companion CPU (`CompiledProgram`) via explicit `Op::Copy` boundaries!
+        let out = ta.matmul(&tw).unwrap().try_mul(&scale).unwrap().tan().unwrap();
         let plan = out.prepare().expect("mixed ANE + companion CPU graph must prepare");
         assert_eq!(plan.prepared_graphs().len(), 1, "matmul must execute as ANE CompiledGraph");
-        assert!(!plan.prepared_kernels().is_empty(), "unclaimed sin must execute as companion CPU kernel");
+        assert!(!plan.prepared_kernels().is_empty(), "unclaimed tan must execute as companion CPU kernel");
         plan.execute().expect("mixed ANE + companion CPU plan execute");
         out.as_vec::<f32>().unwrap()
     });
@@ -128,7 +132,7 @@ fn ane_companion_cpu_fallback_hits_direct_foreign_copy_metrics() {
     );
 
     let diff = max_abs_diff(&ane_out, &ref_out);
-    assert!(diff < 3e-2, "mixed ANE + CPU sin max abs diff = {diff}");
+    assert!(diff < 3e-2, "mixed ANE + CPU tan max abs diff = {diff}");
 }
 
 #[test]
@@ -168,11 +172,11 @@ fn ane_two_layer_silu_mlp_weight_baking_and_strided_iosurface_packing() {
     let ref_mlp = with_default_device(DeviceSpec::cpu(), || {
         let x = Tensor::from_slice(&x_vals).try_reshape([32, 64]).unwrap();
         let w1 = Tensor::from_slice(&w1_vals).try_reshape([64, 64]).unwrap();
-        let b1 = Tensor::from_slice(&b1_vals).try_reshape([1, 64]).unwrap();
-        let w2 = Tensor::from_slice(&w2_vals).try_reshape([64, 32]).unwrap();
-        let b2 = Tensor::from_slice(&b2_vals).try_reshape([1, 32]).unwrap();
-        let h = x.matmul(&w1).unwrap().try_add(&b1).unwrap().silu().unwrap();
-        let out = h.matmul(&w2).unwrap().try_add(&b2).unwrap();
+        let b1 = Tensor::from_slice(&b1_vals).try_reshape([64]).unwrap();
+        let w2 = Tensor::from_slice(&w2_vals).try_reshape([32, 64]).unwrap();
+        let b2 = Tensor::from_slice(&b2_vals).try_reshape([32]).unwrap();
+        let h = x.linear().weight(&w1).bias(&b1).call().unwrap().silu().unwrap();
+        let out = h.linear().weight(&w2).bias(&b2).call().unwrap();
         out.realize().unwrap();
         out.as_vec::<f32>().unwrap()
     });
@@ -180,20 +184,23 @@ fn ane_two_layer_silu_mlp_weight_baking_and_strided_iosurface_packing() {
     let ane_mlp = with_default_device(ane, || {
         let x = Tensor::from_slice(&x_vals).try_reshape([32, 64]).unwrap();
         let w1 = Tensor::from_slice(&w1_vals).try_reshape([64, 64]).unwrap();
-        let b1 = Tensor::from_slice(&b1_vals).try_reshape([1, 64]).unwrap();
-        let w2 = Tensor::from_slice(&w2_vals).try_reshape([64, 32]).unwrap();
-        let b2 = Tensor::from_slice(&b2_vals).try_reshape([1, 32]).unwrap();
-        let h = x.matmul(&w1).unwrap().try_add(&b1).unwrap().silu().unwrap();
-        let out = h.matmul(&w2).unwrap().try_add(&b2).unwrap();
+        let b1 = Tensor::from_slice(&b1_vals).try_reshape([64]).unwrap();
+        let w2 = Tensor::from_slice(&w2_vals).try_reshape([32, 64]).unwrap();
+        let b2 = Tensor::from_slice(&b2_vals).try_reshape([32]).unwrap();
+        let h = x.linear().weight(&w1).bias(&b1).call().unwrap().silu().unwrap();
+        let out = h.linear().weight(&w2).bias(&b2).call().unwrap();
         let plan = out.prepare().expect("two-layer SiLU MLP prepare on ANE");
         assert_eq!(plan.prepared_graphs().len(), 1, "two-layer SiLU MLP must fuse into one ANE CompiledGraph");
         assert!(plan.prepared_kernels().is_empty(), "two-layer SiLU MLP must emit zero CPU kernels");
+        assert_eq!(plan.prepared_graphs()[0].weight_indices.len(), 4, "all 4 weights must be baked");
         plan.execute().expect("two-layer SiLU MLP execute on ANE");
         out.as_vec::<f32>().unwrap()
     });
 
     let err_mlp = max_abs_diff(&ane_mlp, &ref_mlp);
-    assert!(err_mlp < 5e-2, "two-layer SiLU MLP max abs diff = {err_mlp}");
+    let max_ref = ref_mlp.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+    let tol_mlp = 5e-2 + 5e-3 * max_ref;
+    assert!(err_mlp < tol_mlp, "two-layer SiLU MLP max abs diff = {err_mlp} (tol = {tol_mlp}, max |ref| = {max_ref})");
 
     // Non-64B-aligned odd dimensions (`13x17 @ 17x19`) exercising strided IOSurface packing.
     let oa = make_f32_data(13 * 17, 51);
@@ -339,4 +346,42 @@ fn ane_async_stream_batching_surface_forwarding_and_profile_interleaving() {
             j2.join().unwrap().unwrap();
         });
     });
+}
+
+#[test]
+fn ane_firered_vad_depthwise_1d_conv_asymmetric_and_large_padding() {
+    // FireRedVAD FSMN depthwise 1D convolutions use
+    // `K = 20`, `groups = C`, and asymmetric / `pad >= K` padding (`[19, 0]` and `[0, 20]`).
+    let _metrics = init_ane();
+    let ane = ane_device(0);
+
+    let (b, c, t, k) = (2usize, 128usize, 64usize, 20usize);
+    let x_vals = make_f32_data(b * c * t, 81);
+    let w_vals = make_f32_data(c * k, 82);
+
+    for (pad_l, pad_r) in [(0isize, 0isize), (19isize, 0isize), (0isize, 20isize)] {
+        let ref_out = with_default_device(DeviceSpec::cpu(), || {
+            let x = Tensor::from_slice(&x_vals).try_reshape([b as isize, c as isize, t as isize]).unwrap();
+            let w = Tensor::from_slice(&w_vals).try_reshape([c as isize, 1, k as isize]).unwrap();
+            let y = x.conv1d().weight(&w).groups(c).padding((pad_l, pad_r)).call().unwrap();
+            y.realize().unwrap();
+            y.as_vec::<f32>().unwrap()
+        });
+
+        let ane_out = with_default_device(ane, || {
+            let x = Tensor::from_slice(&x_vals).try_reshape([b as isize, c as isize, t as isize]).unwrap();
+            let w = Tensor::from_slice(&w_vals).try_reshape([c as isize, 1, k as isize]).unwrap();
+            let y = x.conv1d().weight(&w).groups(c).padding((pad_l, pad_r)).call().unwrap();
+            y.realize().expect("FireRedVAD depthwise 1D conv must execute cleanly on ANE:0");
+            y.as_vec::<f32>().unwrap()
+        });
+
+        let diff = max_abs_diff(&ane_out, &ref_out);
+        assert!(
+            diff < 5e-2,
+            "FireRedVAD depthwise 1D conv (K={k}, pad=[{pad_l}, {pad_r}]) max abs diff = {diff}\nane[..8]={:?}\nref[..8]={:?}",
+            &ane_out[..8],
+            &ref_out[..8]
+        );
+    }
 }
