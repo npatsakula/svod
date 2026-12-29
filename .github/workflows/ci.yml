@@ -131,13 +131,16 @@ jobs:
           p3=$!
           publish_crate svod-amd &
           p4=$!
-          publish_crate svod-arch &
+          publish_crate svod-ane &
           p5=$!
-          wait "$p1" && wait "$p2" && wait "$p3" && wait "$p4" && wait "$p5"
+          publish_crate svod-arch &
+          p6=$!
+          wait "$p1" && wait "$p2" && wait "$p3" && wait "$p4" && wait "$p5" && wait "$p6"
           wait_for_crate svod-cpu "$VERSION"
           wait_for_crate svod-metal "$VERSION"
           wait_for_crate svod-cuda "$VERSION"
           wait_for_crate svod-amd "$VERSION"
+          wait_for_crate svod-ane "$VERSION"
           wait_for_crate svod-arch "$VERSION"
 
           # L7: svod-tensor (depends on svod-cpu)
@@ -184,7 +187,7 @@ jobs:
             echo "prerelease=false" >> "$GITHUB_OUTPUT"
           fi
 
-          CRATES="svod-dtype svod-macros svod-arch svod-ir svod-device svod-schedule svod-codegen svod-runtime svod-cpu svod-metal svod-cuda svod-amd svod-tensor svod-tk svod-onnx svod-conformance svod-model"
+          CRATES="svod-dtype svod-macros svod-arch svod-ir svod-device svod-schedule svod-codegen svod-runtime svod-cpu svod-metal svod-cuda svod-amd svod-ane svod-tensor svod-tk svod-onnx svod-conformance svod-model"
           {
             echo "links<<EOF"
             echo "## Crates"
