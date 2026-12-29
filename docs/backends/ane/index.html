@@ -1,0 +1,268 @@
+<!doctype html><html lang=en dir=ltr class="docs-wrapper plugin-docs plugin-id-default docs-version-current docs-doc-page docs-doc-id-backends/ane" data-has-hydrated=false><head><meta charset=UTF-8><meta name=generator content="Docusaurus v3.10.2"><title data-rh=true>The Apple Neural Engine Backend | Svod</title><meta data-rh=true name=viewport content="width=device-width, initial-scale=1.0"/><meta data-rh=true name=twitter:card content=summary_large_image /><meta data-rh=true property=og:image content=https://svod.vpermilp.online/img/docusaurus-social-card.jpg /><meta data-rh=true name=twitter:image content=https://svod.vpermilp.online/img/docusaurus-social-card.jpg /><meta data-rh=true property=og:url content=https://svod.vpermilp.online/docs/backends/ane /><meta data-rh=true property=og:locale content=en /><meta data-rh=true property=og:locale:alternate content=zh_CN /><meta data-rh=true property=og:locale:alternate content=ru /><meta data-rh=true property=og:locale:alternate content=hi /><meta data-rh=true name=docusaurus_locale content=en /><meta data-rh=true name=docsearch:language content=en /><meta data-rh=true name=docusaurus_version content=current /><meta data-rh=true name=docusaurus_tag content=docs-default-current /><meta data-rh=true name=docsearch:version content=current /><meta data-rh=true name=docsearch:docusaurus_tag content=docs-default-current /><meta data-rh=true property=og:title content="The Apple Neural Engine Backend | Svod"/><meta data-rh=true name=description content="Svod runs static neural subgraphs on the Apple Neural Engine (ANE:0) on Apple"/><meta data-rh=true property=og:description content="Svod runs static neural subgraphs on the Apple Neural Engine (ANE:0) on Apple"/><link data-rh=true rel=icon href=/img/favicon.ico /><link data-rh=true rel=canonical href=https://svod.vpermilp.online/docs/backends/ane /><link data-rh=true rel=alternate href=https://svod.vpermilp.online/docs/backends/ane hreflang=en /><link data-rh=true rel=alternate href=https://svod.vpermilp.online/zh-Hans/docs/backends/ane hreflang=zh-CN /><link data-rh=true rel=alternate href=https://svod.vpermilp.online/ru/docs/backends/ane hreflang=ru /><link data-rh=true rel=alternate href=https://svod.vpermilp.online/hi/docs/backends/ane hreflang=hi /><link data-rh=true rel=alternate href=https://svod.vpermilp.online/docs/backends/ane hreflang=x-default /><script data-rh=true type=application/ld+json>{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","item":"https://svod.vpermilp.online/docs/backends/ane","name":"Apple Neural Engine (ANE)","position":1}]}</script><link rel=stylesheet href=/assets/css/styles.cc2613da.css /><script src=/assets/js/runtime~main.eaa1c963.js defer></script><script src=/assets/js/main.8569a467.js defer></script></head><body><svg style="display: none;"><defs>
+<symbol id=theme-svg-external-link viewBox="0 0 24 24"><path fill=currentColor d="M21 13v10h-21v-19h12v2h-10v15h17v-8h2zm3-12h-10.988l4.035 4-6.977 7.07 2.828 2.828 6.977-7.07 4.125 4.172v-11z"/></symbol>
+</defs></svg>
+<script>!function(){var t=function(){try{return new URLSearchParams(window.location.search).get("docusaurus-theme")}catch(t){}}()||function(){try{return window.localStorage.getItem("theme-f0d")}catch(t){}}();document.documentElement.setAttribute("data-theme",t||(window.matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")),document.documentElement.setAttribute("data-theme-choice",t||"system")}(),function(){try{for(var[t,e]of new URLSearchParams(window.location.search).entries())if(t.startsWith("docusaurus-data-")){var a=t.replace("docusaurus-data-","data-");document.documentElement.setAttribute(a,e)}}catch(t){}}()</script><div id=__docusaurus><link rel=preload as=image href=/img/logo.svg /><div role=region aria-label="Skip to main content"><a class=skipToContent_fXgn href=#__docusaurus_skipToContent_fallback>Skip to main content</a></div><nav aria-label=Main class="theme-layout-navbar navbar navbar--fixed-top"><div class=navbar__inner><div class="theme-layout-navbar-left navbar__items"><button aria-label="Toggle navigation bar" aria-expanded=false class="navbar__toggle clean-btn" type=button><svg width=30 height=30 viewBox="0 0 30 30" aria-hidden=true><path stroke=currentColor stroke-linecap=round stroke-miterlimit=10 stroke-width=2 d="M4 7h22M4 15h22M4 23h22"/></svg></button><a class=navbar__brand href=/><div class=navbar__logo><img src=/img/logo.svg alt="Svod Logo" class="themedComponent_mlkZ themedComponent--light_NVdE"/><img src=/img/logo.svg alt="Svod Logo" class="themedComponent_mlkZ themedComponent--dark_xIcU"/></div><b class="navbar__title text--truncate">Svod</b></a><a aria-current=page class="navbar__item navbar__link navbar__link--active" href=/docs/introduction>Docs</a></div><div class="theme-layout-navbar-right navbar__items navbar__items--right"><div class="navbar__item dropdown dropdown--hoverable dropdown--right"><a href=# aria-haspopup=true aria-expanded=false role=button class=navbar__link><svg viewBox="0 0 24 24" width=20 height=20 aria-hidden=true class=iconLanguage_nlXk><path fill=currentColor d="M12.87 15.07l-2.54-2.51.03-.03c1.74-1.94 2.98-4.17 3.71-6.53H17V4h-7V2H8v2H1v1.99h11.17C11.5 7.92 10.44 9.75 9 11.35 8.07 10.32 7.3 9.19 6.69 8h-2c.73 1.63 1.73 3.17 2.98 4.56l-5.09 5.02L4 19l5-5 3.11 3.11.76-2.04zM18.5 10h-2L12 22h2l1.12-3h4.75L21 22h2l-4.5-12zm-2.62 7l1.62-4.33L19.12 17h-3.24z"/></svg>English</a><ul class=dropdown__menu><li><a href=/docs/backends/ane target=_self rel="noopener noreferrer" class="dropdown__link dropdown__link--active" lang=en>English</a><li><a href=/zh-Hans/docs/backends/ane target=_self rel="noopener noreferrer" class=dropdown__link lang=zh-CN>简体中文</a><li><a href=/ru/docs/backends/ane target=_self rel="noopener noreferrer" class=dropdown__link lang=ru>Русский</a><li><a href=/hi/docs/backends/ane target=_self rel="noopener noreferrer" class=dropdown__link lang=hi>हिन्दी</a></ul></div><a href=https://github.com/npatsakula/svod target=_blank rel="noopener noreferrer" class="navbar__item navbar__link">GitHub<svg width=13.5 height=13.5 aria-label="(opens in new tab)" class=iconExternalLink_nPIU><use href=#theme-svg-external-link /></svg></a><div class="toggle_vylO colorModeToggle_DEke"><button class="clean-btn toggleButton_gllP toggleButtonDisabled_aARS" type=button disabled title="system mode" aria-label="Switch between dark and light mode (currently system mode)"><svg viewBox="0 0 24 24" width=24 height=24 aria-hidden=true class="toggleIcon_g3eP lightToggleIcon_pyhR"><path fill=currentColor d="M12,9c1.65,0,3,1.35,3,3s-1.35,3-3,3s-3-1.35-3-3S10.35,9,12,9 M12,7c-2.76,0-5,2.24-5,5s2.24,5,5,5s5-2.24,5-5 S14.76,7,12,7L12,7z M2,13l2,0c0.55,0,1-0.45,1-1s-0.45-1-1-1l-2,0c-0.55,0-1,0.45-1,1S1.45,13,2,13z M20,13l2,0c0.55,0,1-0.45,1-1 s-0.45-1-1-1l-2,0c-0.55,0-1,0.45-1,1S19.45,13,20,13z M11,2v2c0,0.55,0.45,1,1,1s1-0.45,1-1V2c0-0.55-0.45-1-1-1S11,1.45,11,2z M11,20v2c0,0.55,0.45,1,1,1s1-0.45,1-1v-2c0-0.55-0.45-1-1-1C11.45,19,11,19.45,11,20z M5.99,4.58c-0.39-0.39-1.03-0.39-1.41,0 c-0.39,0.39-0.39,1.03,0,1.41l1.06,1.06c0.39,0.39,1.03,0.39,1.41,0s0.39-1.03,0-1.41L5.99,4.58z M18.36,16.95 c-0.39-0.39-1.03-0.39-1.41,0c-0.39,0.39-0.39,1.03,0,1.41l1.06,1.06c0.39,0.39,1.03,0.39,1.41,0c0.39-0.39,0.39-1.03,0-1.41 L18.36,16.95z M19.42,5.99c0.39-0.39,0.39-1.03,0-1.41c-0.39-0.39-1.03-0.39-1.41,0l-1.06,1.06c-0.39,0.39-0.39,1.03,0,1.41 s1.03,0.39,1.41,0L19.42,5.99z M7.05,18.36c0.39-0.39,0.39-1.03,0-1.41c-0.39-0.39-1.03-0.39-1.41,0l-1.06,1.06 c-0.39,0.39-0.39,1.03,0,1.41s1.03,0.39,1.41,0L7.05,18.36z"/></svg><svg viewBox="0 0 24 24" width=24 height=24 aria-hidden=true class="toggleIcon_g3eP darkToggleIcon_wfgR"><path fill=currentColor d="M9.37,5.51C9.19,6.15,9.1,6.82,9.1,7.5c0,4.08,3.32,7.4,7.4,7.4c0.68,0,1.35-0.09,1.99-0.27C17.45,17.19,14.93,19,12,19 c-3.86,0-7-3.14-7-7C5,9.07,6.81,6.55,9.37,5.51z M12,3c-4.97,0-9,4.03-9,9s4.03,9,9,9s9-4.03,9-9c0-0.46-0.04-0.92-0.1-1.36 c-0.98,1.37-2.58,2.26-4.4,2.26c-2.98,0-5.4-2.42-5.4-5.4c0-1.81,0.89-3.42,2.26-4.4C12.92,3.04,12.46,3,12,3L12,3z"/></svg><svg viewBox="0 0 24 24" width=24 height=24 aria-hidden=true class="toggleIcon_g3eP systemToggleIcon_QzmC"><path fill=currentColor d="m12 21c4.971 0 9-4.029 9-9s-4.029-9-9-9-9 4.029-9 9 4.029 9 9 9zm4.95-13.95c1.313 1.313 2.05 3.093 2.05 4.95s-0.738 3.637-2.05 4.95c-1.313 1.313-3.093 2.05-4.95 2.05v-14c1.857 0 3.637 0.737 4.95 2.05z"/></svg></button></div><div class=navbarSearchContainer_Bca1><div class="navbar__search searchBarContainer_NW3z" dir=ltr><svg aria-hidden=true class=searchIcon_T3tP focusable=false viewBox="0 0 16 16"><path fill=currentColor d="M6.02945 10.20327a4.17382 4.17382 0 1 1 4.17382-4.17382 4.15609 4.15609 0 0 1-4.17382 4.17382Zm9.69195 4.2199-4.8225-4.82338A5.88021 5.88021 0 0 0 12.058 6.02856 6.00467 6.00467 0 1 0 9.59979 10.8989l4.82338 4.82338a.89729.89729 0 0 0 1.29912 0 .89749.89749 0 0 0-.00087-1.29909Z"/></svg><input placeholder=Search aria-label=Search class="navbar__search-input searchInput_YFbd" value="" /><div class="loadingRing_RJI3 searchBarLoadingRing_YnHq"><div></div><div></div><div></div><div></div></div></div></div></div></div><div role=presentation class=navbar-sidebar__backdrop></div></nav><div id=__docusaurus_skipToContent_fallback class="theme-layout-main main-wrapper mainWrapper_z2l0"><div class=docsWrapper_hBAB><button aria-label="Scroll back to top" class="clean-btn theme-back-to-top-button backToTopButton_sjWU" type=button></button><div class=docRoot_UBD9><aside class="theme-doc-sidebar-container docSidebarContainer_YfHR"><div class=sidebarViewport_aRkj><div class=sidebar_njMd><nav aria-label="Docs sidebar" class="menu thin-scrollbar menu_SIkG"><ul class="theme-doc-sidebar-menu menu__list"><li class="theme-doc-sidebar-item-link theme-doc-sidebar-item-link-level-1 menu__list-item"><a class=menu__link href=/docs/introduction><span class=linkLabel_WmDU>Introduction</span></a><li class="theme-doc-sidebar-item-category theme-doc-sidebar-item-category-level-1 menu__list-item menu__list-item--collapsed"><div class=menu__list-item-collapsible><a class="categoryLink_byQd menu__link menu__link--sublist menu__link--sublist-caret" role=button aria-expanded=false href=/docs/examples><span class=categoryLinkLabel_W154>Getting Started</span></a></div><li class="theme-doc-sidebar-item-category theme-doc-sidebar-item-category-level-1 menu__list-item menu__list-item--collapsed"><div class=menu__list-item-collapsible><a class="categoryLink_byQd menu__link menu__link--sublist menu__link--sublist-caret" role=button aria-expanded=false href=/docs/architecture/ir-design><span class=categoryLinkLabel_W154>Architecture</span></a></div><li class="theme-doc-sidebar-item-category theme-doc-sidebar-item-category-level-1 menu__list-item menu__list-item--collapsed"><div class=menu__list-item-collapsible><a class="categoryLink_byQd menu__link menu__link--sublist menu__link--sublist-caret" role=button aria-expanded=false href=/docs/tile-kernels/overview><span class=categoryLinkLabel_W154>Tile Kernels (tk)</span></a></div><li class="theme-doc-sidebar-item-category theme-doc-sidebar-item-category-level-1 menu__list-item"><div class=menu__list-item-collapsible><a class="categoryLink_byQd menu__link menu__link--sublist menu__link--sublist-caret menu__link--active" role=button aria-expanded=true href=/docs/backends/overview><span class=categoryLinkLabel_W154>Backends</span></a></div><ul class=menu__list><li class="theme-doc-sidebar-item-link theme-doc-sidebar-item-link-level-2 menu__list-item"><a class=menu__link tabindex=0 href=/docs/backends/overview><span class=linkLabel_WmDU>Overview</span></a><li class="theme-doc-sidebar-item-link theme-doc-sidebar-item-link-level-2 menu__list-item"><a class=menu__link tabindex=0 href=/docs/backends/cpu><span class=linkLabel_WmDU>CPU</span></a><li class="theme-doc-sidebar-item-link theme-doc-sidebar-item-link-level-2 menu__list-item"><a class=menu__link tabindex=0 href=/docs/backends/jit-loader><span class=linkLabel_WmDU>ELF JIT Loader</span></a><li class="theme-doc-sidebar-item-link theme-doc-sidebar-item-link-level-2 menu__list-item"><a class=menu__link tabindex=0 href=/docs/backends/metal><span class=linkLabel_WmDU>Metal</span></a><li class="theme-doc-sidebar-item-link theme-doc-sidebar-item-link-level-2 menu__list-item"><a class="menu__link menu__link--active" aria-current=page tabindex=0 href=/docs/backends/ane><span class=linkLabel_WmDU>Apple Neural Engine (ANE)</span></a><li class="theme-doc-sidebar-item-category theme-doc-sidebar-item-category-level-2 menu__list-item menu__list-item--collapsed"><div class=menu__list-item-collapsible><a class="categoryLink_byQd menu__link menu__link--sublist menu__link--sublist-caret" role=button aria-expanded=false tabindex=0 href=/docs/backends/amd/overview><span class=categoryLinkLabel_W154>AMD Backend</span></a></div><li class="theme-doc-sidebar-item-category theme-doc-sidebar-item-category-level-2 menu__list-item menu__list-item--collapsed"><div class=menu__list-item-collapsible><a class="categoryLink_byQd menu__link menu__link--sublist menu__link--sublist-caret" role=button aria-expanded=false tabindex=0 href=/docs/backends/cuda/overview><span class=categoryLinkLabel_W154>CUDA Backend</span></a></div></ul></ul></nav></div></div></aside><main class=docMainContainer_TBSr><div class="container padding-top--md padding-bottom--lg"><div class=row><div class="col docItemCol_VOVn"><div class=docItemContainer_Djhp><article><nav class="theme-doc-breadcrumbs breadcrumbsContainer_Z_bl" aria-label=Breadcrumbs><ul class=breadcrumbs><li class=breadcrumbs__item><a aria-label="Home page" class=breadcrumbs__link href=/><svg viewBox="0 0 24 24" class=breadcrumbHomeIcon_YNFT><path d="M10 19v-5h4v5c0 .55.45 1 1 1h3c.55 0 1-.45 1-1v-7h1.7c.46 0 .68-.57.33-.87L12.67 3.6c-.38-.34-.96-.34-1.34 0l-8.36 7.53c-.34.3-.13.87.33.87H5v7c0 .55.45 1 1 1h3c.55 0 1-.45 1-1z" fill=currentColor /></svg></a><li class=breadcrumbs__item><span class=breadcrumbs__link>Backends</span><li class="breadcrumbs__item breadcrumbs__item--active"><span class=breadcrumbs__link>Apple Neural Engine (ANE)</span></ul></nav><div class="tocCollapsible_ETCw theme-doc-toc-mobile tocMobile_ITEo"><button type=button class="clean-btn tocCollapsibleButton_TO0P">On this page</button></div><div class="theme-doc-markdown markdown"><header><h1>The Apple Neural Engine Backend</h1></header>
+<p>Svod runs static neural subgraphs on the Apple Neural Engine (<code>ANE:0</code>) on Apple
+Silicon macOS (<code>aarch64</code>). Unlike the CPU and GPU backends, <code>svod-ane</code> is a
+pure <strong>graph-offload backend</strong> with no SIMT kernel compiler: a pre-rangeify
+<code>GraphPlanner</code> claims maximal static-shape subgraphs into <code>Op::OpaqueGraph</code>,
+lowers them to CoreML MIL (<code>program(1.3)</code> / <code>ios18</code>) with packed fp16 weights,
+and compiles and executes them through Apple's private <code>Espresso.framework</code>
+(<code>e5rt</code>) and <code>IOSurface.framework</code>.</p>
+<p>Nothing links against Apple frameworks at build time. <code>CoreFoundation</code>,
+<code>IOKit</code>, <code>IOSurface</code>, and <code>Espresso</code> are <code>dlopen</code>ed at run time with
+<code>libloading</code>, so <code>backends/svod-ane</code> compiles and runs its MIL and planner unit
+tests on both Linux and macOS. Unclaimed operations (unsupported ops, symbolic
+shapes, integer/f64 ops, or ops below the FLOP floor) are left intact by the
+planner and routed automatically to the companion <code>CPU</code> device with explicit
+<code>Op::Copy</code> boundaries by Svod's core scheduler.</p>
+<p>The code lives in <code>backends/svod-ane/src/</code>: <code>lib.rs</code> (registration and config),
+<code>ffi.rs</code> (runtime-bound <code>CoreFoundation</code> / <code>IOKit</code> / <code>IOSurface</code> / <code>e5rt</code> FFI),
+<code>storage.rs</code> (<code>AneSurfaceStorage</code>, <code>AneAllocator</code>, <code>AneMetrics</code>), <code>planner.rs</code>
+(<code>AneGraphPlanner</code>), <code>mil.rs</code> (MIL <code>ios18</code> emitter, BlobFile v2 weight packer,
+NEON <code>f32 &lt;-> f16</code> converters), and <code>compiler.rs</code> (<code>AneGraphCompiler</code>,
+<code>AneCompiledGraph</code>, <code>AneReplayState</code>, <code>AneStreamExecutor</code>).</p>
+<hr/>
+<h2 class="anchor anchorTargetStickyNavbar_Vzrq" id=status>Status<a href=#status class=hash-link aria-label="Direct link to Status" title="Direct link to Status" translate=no>​</a></h2>
+<p><code>ANE:0</code> is exercised on Apple Silicon macOS (<code>aarch64</code>), where the
+<code>svod-conformance</code> suite, ANE hardware integration tests, and ONNX conformance
+suite run via <code>hw-tests</code> / <code>onnx-conformance</code>. All MIL compute executes in
+native fp16 on the Neural Engine; <code>Float32</code> and <code>Bool</code> tensor buffers are
+supported at graph boundaries through staging conversion. Only device index <code>0</code>
+is exposed (<code>ANE:0</code>).</p>
+<hr/>
+<h2 class="anchor anchorTargetStickyNavbar_Vzrq" id=runtime-detection-and-registration>Runtime detection and registration<a href=#runtime-detection-and-registration class=hash-link aria-label="Direct link to Runtime detection and registration" title="Direct link to Runtime detection and registration" translate=no>​</a></h2>
+<p><code>svod_ane::has_devices()</code> probes availability once per process (<code>OnceLock</code>):</p>
+<ol>
+<li class="">Checks <code>cfg!(all(target_os = "macos", target_arch = "aarch64"))</code>.</li>
+<li class="">Queries IOKit (<code>IOServiceMatching</code> / <code>IOServiceGetMatchingService</code>) for a
+live ANE hardware service (<code>H1xANELoadBalancer</code>, <code>H11ANEIn</code>,
+<code>AppleH11ANEInterface</code>, or <code>AppleH13ANEInterface</code>).</li>
+<li class="">Dynamically loads <code>CoreFoundation.framework</code>, <code>IOSurface.framework</code>, and
+<code>Espresso.framework</code> and binds all required <code>IOSurface*</code> and <code>e5rt_*</code>
+symbols.</li>
+</ol>
+<p><code>svod_ane::register()</code> (or <code>register_with_config</code> / <code>register_with_metrics</code>)
+wires the backend through Svod's public plugin registries:</p>
+<ul>
+<li class=""><code>svod_device::register_device_class</code> registers <code>"ANE"</code> with
+<code>has_kernel_backend: false</code>, <code>use_buffer_pool: true</code>, supported storage
+dtypes <code>{Float16, Float32, Bool}</code>, and preferred compute dtype <code>Float16</code>.
+Requesting a device index other than <code>0</code> or opening on a host without ANE
+returns <code>Error::DeviceUnavailable</code>.</li>
+<li class=""><code>DEVICE_FACTORIES.register_graph_planner("ANE", ...)</code> registers
+<code>AneGraphPlanner</code> so schedule caching and pre-rangeify planning discover it
+without opening hardware state.</li>
+<li class=""><code>DEVICE_FACTORIES.register_factory("ANE", ...)</code> constructs
+<code>Device::without_kernel(spec, allocator).with_graph_planner(...).with_graph_compiler(...)</code>.</li>
+</ul>
+<p>Select the device with <code>SVOD_DEVICE=ANE:0</code> or <code>DeviceSpec::indexed("ANE", 0)</code>
+(<code>svod_ane::ane_device(0)</code>).</p>
+<hr/>
+<h2 class="anchor anchorTargetStickyNavbar_Vzrq" id=handle-only-storage>Handle-only storage<a href=#handle-only-storage class=hash-link aria-label="Direct link to Handle-only storage" title="Direct link to Handle-only storage" translate=no>​</a></h2>
+<p><code>AneSurfaceStorage</code> wraps an owned <code>IOSurfaceRef</code> (<code>IoSurfaceHandle</code>, released
+via <code>CFRelease</code> in <code>Drop</code>), allocated as a 1-D byte-addressed <code>IOSurface</code>.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<table><thead><tr><th>Property<th>Behavior on <code>ANE:0</code><tbody><tr><td><code>supports_views()</code><td><code>false</code> — <code>Buffer::view</code> returns <code>Error::Unsupported { op: "view" }</code><tr><td><code>device_address()</code><td><code>Err(Error::Unsupported { op: "device_address" })</code> — no flat VA<tr><td><code>host_mapped()</code><td><code>None</code> — <code>_copyin</code> / <code>_copyout</code> lock via <code>IOSurfaceLock</code> / <code>IOSurfaceUnlock</code> under an internal <code>RwLock</code><tr><td>Foreign copies<td><code>supports_foreign_copy_from</code> / <code>supports_foreign_copy_to</code> return <code>true</code> for <code>CPU</code> and <code>METAL</code>; <code>try_copy_from_foreign</code> and <code>try_copy_to_foreign</code> copy directly between the locked <code>IOSurface</code> and the peer storage's <code>HostMapped</code> pointer in one copy with no staging <code>Vec</code><tr><td>Pool & memory planner<td><code>BufferPool</code> matches exact <code>(spec, size, shape, dtype)</code>; the memory planner skips <code>!supports_views()</code> buffers under <code>PlannerMode::Arena</code> and allows exact-size, exact-shape whole-buffer reuse under <code>PlannerMode::Remap</code></table>
+<hr/>
+<h2 class="anchor anchorTargetStickyNavbar_Vzrq" id=graph-planning-and-mil-ios18-lowering>Graph planning and MIL <code>ios18</code> lowering<a href=#graph-planning-and-mil-ios18-lowering class=hash-link aria-label="Direct link to graph-planning-and-mil-ios18-lowering" title="Direct link to graph-planning-and-mil-ios18-lowering" translate=no>​</a></h2>
+<h3 class="anchor anchorTargetStickyNavbar_Vzrq" id=pre-rangeify-partitioning>Pre-rangeify partitioning<a href=#pre-rangeify-partitioning class=hash-link aria-label="Direct link to Pre-rangeify partitioning" title="Direct link to Pre-rangeify partitioning" translate=no>​</a></h3>
+<p><code>AneGraphPlanner</code> runs in <code>rangeify_with_map</code> <strong>before <code>resolve_calls()</code></strong>, so
+high-level semantic <code>"svod.*"</code> <code>Op::Function</code> nodes are still intact rather
+than expanded into low-level loops or high-rank im2col graphs. It partitions
+static-shape float subgraphs on <code>ANE:0</code> into <code>Op::Call(Op::OpaqueGraph)</code> nodes
+and enforces:</p>
+<ul>
+<li class=""><strong>Hardware bounds</strong>: non-empty static shapes, rank ≤ 5 (excluding transient
+internal nodes of a matched strided slice), per-dimension extent ≤ 65536, and
+convolution kernel ≤ 32 / stride ≤ 16 (covering vision CNNs, FireRedVAD
+<code>K=20</code>, and Conformer <code>K=31</code>, while declining DSP-scale STFT convolutions
+such as <code>K=512, stride=160</code>).</li>
+<li class=""><strong>Runtime input-port budget</strong>: at most <strong>64</strong> non-baked runtime input ports
+per subgraph (<code>ANE_MAX_SUBGRAPH_INPUTS</code>), propagated bottom-up so baked
+weights do not trigger spurious splits while deep networks stay within ANE's
+hardware surface limit.</li>
+<li class=""><strong>Diamond boundary materialization</strong>: compute nodes feeding two or more
+distinct downstream subgraph regions are materialized once to avoid
+cross-subgraph recomputation.</li>
+<li class=""><strong>Optional planner controls</strong> (<code>AnePlannerConfig</code>): <code>min_flops</code> cost floor
+(default <code>0</code>), <code>bake_weights</code> (default <code>true</code>), <code>max_subgraph_ops</code> soft
+subgraph cap (<code>0</code> = unlimited), and <code>decline</code> for testing fallback paths.</li>
+</ul>
+<h3 class="anchor anchorTargetStickyNavbar_Vzrq" id=native-mil-lowering>Native MIL lowering<a href=#native-mil-lowering class=hash-link aria-label="Direct link to Native MIL lowering" title="Direct link to Native MIL lowering" translate=no>​</a></h3>
+<p><code>mil.rs</code> emits CoreML MIL <code>program(1.3)</code> targeting <code>ios18</code>. High-level ops lower
+directly to native MIL ops via two spoof-proof mechanisms (never by matching
+untrusted <code>CallInfo::name</code> strings):</p>
+<ul>
+<li class=""><strong>Sealed <code>svod-ops</code> markers</strong> (<code>CallInfo::semantic_as::&lt;T>()</code> via <code>TypeId</code>)
+for layout-heavy <code>Op::Function</code>s whose primitive fallback DAG varies with
+shape, padding, stride, or masking (<code>LinearOp</code>, <code>ConvOp</code>, <code>SdpaOp</code>).</li>
+<li class=""><strong>Structural <code>UOpMatcher</code> templates</strong> (<code>patterns.rs</code> built on
+<code>svod_ir::TemplateBuilder</code>) for algebraic ops directly on raw primitive UOp
+graphs — automatically matching both <code>svod-tensor</code> outputs and decomposed
+ONNX subgraphs.</li>
+</ul>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<table><thead><tr><th>Matched op<th>Mechanism<th>MIL lowering<tbody><tr><td><code>svod_ops::LinearOp</code><td>Sealed <code>SemanticOp</code><td>Flattens activations to 2D <code>[rows, d_in]</code> and emits native <code>linear</code> when weight/bias fold to constants; falls back to <code>matmul(transpose_y = true)</code> (+ <code>add</code>) for runtime weights<tr><td><code>svod_ops::ConvOp</code><td>Sealed <code>SemanticOp</code><td>Native <code>conv</code> with compile-time constant weight (<code>BLOBFILE</code>); lifts 1D convolutions with <code>K > 15</code> to 2D-H (<code>[N, C, L, 1]</code> / <code>[C_out, C_in/g, K, 1]</code>) because ANE limits horizontal <code>kW &lt;= 15</code>; materializes asymmetric or large (<code>pad >= K</code> or <code>pad > 15</code>) padding via explicit <code>fill(0.0)</code> + <code>concat</code> followed by <code>pad_type = "valid"</code> conv<tr><td><code>svod_ops::SdpaOp</code><td>Sealed <code>SemanticOp</code><td>Emits 3D <code>[B*H, Q, D]</code> native <code>scaled_dot_product_attention</code> when non-causal, <code>[B, H]</code> matches across Q/K/V, and no constant mask is present; for causal, constant-masked, GQA head-repeated, or batch-broadcast attention, emits 3D-flattened <code>[B*H, ...]</code> decomposed <code>matmul(Q, K^T) * scale + mask -> softmax -> matmul(probs, V)</code> (avoiding <code>ANECompiler</code>'s silent drop of constant <code>BLOBFILE</code> <code>attn_mask</code> and its 4D <code>B > 1, H > 1</code> batched matmul limit)<tr><td>LayerNorm, RMSNorm<td><code>UOpMatcher</code><td>Native <code>layer_norm</code> (with optional affine <code>gamma</code>/<code>beta</code>) / fp16-safe scaled RMSNorm (`u = x / max(<tr><td>Softmax<td><code>UOpMatcher</code><td>Native <code>softmax</code><tr><td>SiLU, GELU (tanh & exact), Sigmoid, Tanh<td><code>UOpMatcher</code><td>Native MIL activations (<code>gelu</code> selects <code>TANH_APPROXIMATION</code> or <code>EXACT</code> from the matched UOp formula)</table>
+<p>Standard primitive ops (<code>add</code>, <code>sub</code>, <code>mul</code>, <code>real_div</code>, <code>maximum</code>, <code>pow</code>,
+comparisons, <code>select</code>, <code>relu</code>, unary math, <code>reduce_sum</code>/<code>reduce_max</code>,
+<code>reshape</code>, <code>transpose</code>, <code>slice_by_index</code>, <code>pad</code>, <code>concat</code>, <code>log_softmax</code>
+decompositions, unrolled depthwise tap-conv sums, and <code>Reshape(Shrink(Reshape))</code>
+strided slices) are also lowered inside claimed subgraphs. Explicit
+<code>Op::Expand</code> wrappers are peeled on elementwise ops so MIL uses native
+broadcasting instead of materializing <code>tile</code> buffers.</p>
+<h3 class="anchor anchorTargetStickyNavbar_Vzrq" id=weight-baking-and-blobfile-folding>Weight baking and <code>BLOBFILE</code> folding<a href=#weight-baking-and-blobfile-folding class=hash-link aria-label="Direct link to weight-baking-and-blobfile-folding" title="Direct link to weight-baking-and-blobfile-folding" translate=no>​</a></h3>
+<p>External buffers are classified as baked <code>weight_slots</code> when either:</p>
+<ol>
+<li class="">the buffer was explicitly sealed immutable via <code>Tensor::mark_immutable()</code> /
+<code>Buffer::mark_immutable()</code> (<code>GraphPlanContext::is_immutable_buffer</code>), or</li>
+<li class="">the buffer occupies a structural weight/bias slot of a sealed <code>LinearOp</code> /
+<code>ConvOp</code>, a <code>UOpMatcher</code>-matched LayerNorm / RMSNorm, or an unrolled
+tap-conv and is not also consumed as a dynamic activation elsewhere in the
+subgraph.</li>
+</ol>
+<p>View chains over baked weights (<code>Reshape</code>, <code>Permute</code>, <code>Shrink</code>, <code>Expand</code>,
+<code>Flip</code>, <code>Cast</code>) are folded at compile time into 64-byte-aligned fp16 BlobFile
+v2 chunks in <code>@model_path/weights/weight.bin</code> (<code>BLOBFILE</code>), up to a <strong>128 MiB</strong>
+cap per folded tensor (<code>MAX_FOLDED_WEIGHT_BYTES</code>).</p>
+<hr/>
+<h2 class="anchor anchorTargetStickyNavbar_Vzrq" id=e5rt-compilation-execution-and-caching><code>e5rt</code> compilation, execution, and caching<a href=#e5rt-compilation-execution-and-caching class=hash-link aria-label="Direct link to e5rt-compilation-execution-and-caching" title="Direct link to e5rt-compilation-execution-and-caching" translate=no>​</a></h2>
+<h3 class="anchor anchorTargetStickyNavbar_Vzrq" id=compilation-and-on-disk-cache>Compilation and on-disk cache<a href=#compilation-and-on-disk-cache class=hash-link aria-label="Direct link to Compilation and on-disk cache" title="Direct link to Compilation and on-disk cache" translate=no>​</a></h3>
+<p><code>AneGraphCompiler</code> compiles MIL subgraphs via Espresso <code>e5rt</code> with
+<code>e5rt_e5_compiler_options_set_compute_device_types_mask</code> set to <code>0x4</code>
+(ANE-only) and enables minimal-allocation reshape optimization when
+<code>e5rt_e5_compiler_options_set_enable_reshape_with_minimal_allocations</code> is
+exported.</p>
+<p>Artifacts and compiled E5 bundles are cached both in process and on disk,
+keyed by the 64-character SHA-256 hex digest of the MIL text and packed
+<code>weight.bin</code>:</p>
+<div class="language-text codeBlockContainer_Ckt0 theme-code-block" style=--prism-color:#393A34;--prism-background-color:#f6f8fa><div class=codeBlockContent_QJqH><pre tabindex=0 class="prism-code language-text codeBlock_bY9V thin-scrollbar" style=color:#393A34;background-color:#f6f8fa><code class=codeBlockLines_e6Vv><div class=token-line style=color:#393A34><span class="token plain">&lt;cache_root>/&lt;64-char sha256>/</span><br/></div><div class=token-line style=color:#393A34><span class="token plain">├── .compile.lock               # cross-process file lock</span><br/></div><div class=token-line style=color:#393A34><span class="token plain">├── bundle_path.txt             # cached path to compiled E5 bundle</span><br/></div><div class=token-line style=color:#393A34><span class="token plain">├── e5_cache/                   # e5rt compiler bundle cache directory</span><br/></div><div class=token-line style=color:#393A34><span class="token plain">└── model.mlmodelc/</span><br/></div><div class=token-line style=color:#393A34><span class="token plain">    ├── model.mil</span><br/></div><div class=token-line style=color:#393A34><span class="token plain">    └── weights/weight.bin</span><br/></div></code></pre></div></div>
+<p><code>&lt;cache_root></code> resolves to <code>AneCompilerConfig::cache_dir</code>, else
+<code>$SVOD_ANE_CACHE_DIR</code>, else <code>~/.cache/svod/ane</code>. Concurrent compiles of the
+same digest are serialized in-process (per-digest single-flight) and across
+processes (<code>.compile.lock</code>), and files are written atomically via temp-file
+rename. On a warm start, <code>bundle_path.txt</code> is loaded directly through
+<code>e5rt_program_library_create</code>, bypassing the MIL frontend compiler; if a cached
+bundle fails to load, <code>bundle_path.txt</code> is removed and the subgraph is
+recompiled.</p>
+<h3 class="anchor anchorTargetStickyNavbar_Vzrq" id=execution-staging-and-stream-batching>Execution, staging, and stream batching<a href=#execution-staging-and-stream-batching class=hash-link aria-label="Direct link to Execution, staging, and stream batching" title="Direct link to Execution, staging, and stream batching" translate=no>​</a></h3>
+<ul>
+<li class=""><strong>Per-plan replay state</strong>: <code>AneCompiledGraph::new_replay_state</code> mints an
+<code>AneReplayState</code> holding its own <code>E5ComputeOp</code>, <code>E5IoPort</code>s, and
+<code>SharedE5Stream</code>. <code>ExecutionPlan::replicate()</code> mints a fresh replay state per
+replica so concurrent replicas never share mutable <code>e5rt</code> stream state.</li>
+<li class=""><strong>Zero-copy vs. staging ports</strong>: a compact <code>Float16</code> buffer whose byte size
+matches <code>e5rt</code>'s reported <code>E5PortLayout</code> binds directly zero-copy to the
+<code>E5IoPort</code>. <code>Float32</code>, <code>Bool</code>, or 64-byte-row-strided ports use a dedicated
+staging <code>IOSurface</code>; <code>f32 &lt;-> f16</code> staging uses inline AArch64 NEON
+(<code>fcvtn</code>/<code>fcvtn2</code> and <code>fcvtl</code>/<code>fcvtl2</code>) on Apple Silicon macOS with a fast
+row-wise strided packer.</li>
+<li class=""><strong>Stream batching (<code>AneStreamExecutor</code>)</strong>: consecutive <code>AneCompiledGraph</code> ops
+in a plan are encoded into a single cached <code>e5rt_execution_stream</code> (<code>SharedE5Stream</code>).
+When an intermediate buffer is not observed outside the batch and producer
+and consumer ports share a compatible <code>IOSurface</code> layout, the downstream input
+port binds directly to the producer's on-chip staging <code>IOSurface</code>, avoiding
+CPU <code>f16 &lt;-> f32</code> round-trips.</li>
+<li class=""><strong>QoS and prewiring</strong>: when exported by <code>Espresso.framework</code>, new streams
+automatically set <code>QOS_CLASS_USER_INTERACTIVE</code> (<code>0x21</code>) via
+<code>e5rt_execution_stream_set_quality_of_service</code> and call
+<code>e5rt_execution_stream_prewire_in_use_allocations</code> after encoding.</li>
+</ul>
+<hr/>
+<h2 class="anchor anchorTargetStickyNavbar_Vzrq" id=environment-variables>Environment variables<a href=#environment-variables class=hash-link aria-label="Direct link to Environment variables" title="Direct link to Environment variables" translate=no>​</a></h2>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<table><thead><tr><th>Variable<th>Default<th>Effect<tbody><tr><td><code>SVOD_DEVICE</code><td><code>CPU</code><td>Set to <code>ANE:0</code> to target Apple Neural Engine<tr><td><code>SVOD_ANE_CACHE_DIR</code><td><code>~/.cache/svod/ane</code><td>Relocates the on-disk MIL artifact and compiled E5 bundle cache<tr><td><code>SVOD_MEMORY_PLANNER</code><td><code>arena</code><td><code>remap</code> enables exact-size, exact-shape whole-buffer reuse for non-viewable <code>IOSurface</code> intermediates</table>
+<hr/>
+<h2 class="anchor anchorTargetStickyNavbar_Vzrq" id=tests-and-examples>Tests and examples<a href=#tests-and-examples class=hash-link aria-label="Direct link to Tests and examples" title="Direct link to Tests and examples" translate=no>​</a></h2>
+<div class="language-bash codeBlockContainer_Ckt0 theme-code-block" style=--prism-color:#393A34;--prism-background-color:#f6f8fa><div class=codeBlockContent_QJqH><pre tabindex=0 class="prism-code language-bash codeBlock_bY9V thin-scrollbar" style=color:#393A34;background-color:#f6f8fa><code class=codeBlockLines_e6Vv><div class=token-line style=color:#393A34><span class="token plain"># Host-side MIL lowering, weight packing, and planner unit tests (Linux and macOS)</span><br/></div><div class=token-line style=color:#393A34><span class="token plain">cargo test -p svod-ane --lib</span><br/></div><div class=token-line style=color:#393A34><span class="token plain" style=display:inline-block></span><br/></div><div class=token-line style=color:#393A34><span class="token plain"># Hardware integration tests and svod-conformance suite (Apple Silicon macOS)</span><br/></div><div class=token-line style=color:#393A34><span class="token plain">cargo test -p svod-ane --features hw-tests</span><br/></div><div class=token-line style=color:#393A34><span class="token plain" style=display:inline-block></span><br/></div><div class=token-line style=color:#393A34><span class="token plain"># ONNX conformance suite on ANE:0 (Apple Silicon macOS)</span><br/></div><div class=token-line style=color:#393A34><span class="token plain">cargo test -p svod-ane --features onnx-conformance --test onnx_conformance</span><br/></div><div class=token-line style=color:#393A34><span class="token plain" style=display:inline-block></span><br/></div><div class=token-line style=color:#393A34><span class="token plain"># Auto-detecting workspace hardware runner (add --require ane to fail if absent)</span><br/></div><div class=token-line style=color:#393A34><span class="token plain">scripts/test-hw.sh</span><br/></div><div class=token-line style=color:#393A34><span class="token plain">scripts/test-hw.sh --require ane --onnx</span><br/></div><div class=token-line style=color:#393A34><span class="token plain" style=display:inline-block></span><br/></div><div class=token-line style=color:#393A34><span class="token plain"># End-to-end model inference on ANE:0</span><br/></div><div class=token-line style=color:#393A34><span class="token plain">SVOD_DEVICE=ANE:0 cargo run -p svod-examples --release --bin gigaam_infer -- audio.wav</span><br/></div></code></pre></div></div></div><footer class="theme-doc-footer docusaurus-mt-lg"><div class="row margin-top--sm theme-doc-footer-edit-meta-row"><div class="col noPrint_WFHX"><a href=https://github.com/npatsakula/svod/edit/main/website/docs/backends/ane.md target=_blank rel="noopener noreferrer" class=theme-edit-this-page><svg fill=currentColor height=20 width=20 viewBox="0 0 40 40" class=iconEdit_Z9Sw aria-hidden=true><g><path d="m34.5 11.7l-3 3.1-6.3-6.3 3.1-3q0.5-0.5 1.2-0.5t1.1 0.5l3.9 3.9q0.5 0.4 0.5 1.1t-0.5 1.2z m-29.5 17.1l18.4-18.5 6.3 6.3-18.4 18.4h-6.3v-6.2z"/></g></svg>Edit this page</a></div><div class="col lastUpdated_JAkA"></div></div></footer></article><nav class="docusaurus-mt-lg pagination-nav" aria-label="Docs pages"><a class="pagination-nav__link pagination-nav__link--prev" href=/docs/backends/metal><div class=pagination-nav__sublabel>Previous</div><div class=pagination-nav__label>Metal</div></a><a class="pagination-nav__link pagination-nav__link--next" href=/docs/backends/amd/overview><div class=pagination-nav__sublabel>Next</div><div class=pagination-nav__label>Overview</div></a></nav></div></div><div class="col col--3"><div class="tableOfContents_bqdL thin-scrollbar theme-doc-toc-desktop"><ul class="table-of-contents table-of-contents__left-border"><li><a href=#status class="table-of-contents__link toc-highlight">Status</a><li><a href=#runtime-detection-and-registration class="table-of-contents__link toc-highlight">Runtime detection and registration</a><li><a href=#handle-only-storage class="table-of-contents__link toc-highlight">Handle-only storage</a><li><a href=#graph-planning-and-mil-ios18-lowering class="table-of-contents__link toc-highlight">Graph planning and MIL <code>ios18</code> lowering</a><ul><li><a href=#pre-rangeify-partitioning class="table-of-contents__link toc-highlight">Pre-rangeify partitioning</a><li><a href=#native-mil-lowering class="table-of-contents__link toc-highlight">Native MIL lowering</a><li><a href=#weight-baking-and-blobfile-folding class="table-of-contents__link toc-highlight">Weight baking and <code>BLOBFILE</code> folding</a></ul><li><a href=#e5rt-compilation-execution-and-caching class="table-of-contents__link toc-highlight"><code>e5rt</code> compilation, execution, and caching</a><ul><li><a href=#compilation-and-on-disk-cache class="table-of-contents__link toc-highlight">Compilation and on-disk cache</a><li><a href=#execution-staging-and-stream-batching class="table-of-contents__link toc-highlight">Execution, staging, and stream batching</a></ul><li><a href=#environment-variables class="table-of-contents__link toc-highlight">Environment variables</a><li><a href=#tests-and-examples class="table-of-contents__link toc-highlight">Tests and examples</a></ul></div></div></div></div></main></div></div></div><footer class="theme-layout-footer footer footer--dark"><div class="container container-fluid"><div class="row footer__links"><div class="theme-layout-footer-column col footer__col"><div class=footer__title>Docs</div><ul class="footer__items clean-list"><li class=footer__item><a class=footer__link-item href=/docs/introduction>Introduction</a></ul></div><div class="theme-layout-footer-column col footer__col"><div class=footer__title>Community</div><ul class="footer__items clean-list"><li class=footer__item><a href=https://github.com/npatsakula/svod target=_blank rel="noopener noreferrer" class=footer__link-item>GitHub<svg width=13.5 height=13.5 aria-label="(opens in new tab)" class=iconExternalLink_nPIU><use href=#theme-svg-external-link /></svg></a></ul></div></div><div class="footer__bottom text--center"><div class=footer__copyright>Copyright © 2026 Svod. Built with Docusaurus.</div></div></div></footer></div></body>
