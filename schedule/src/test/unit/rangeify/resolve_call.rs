@@ -257,37 +257,30 @@ fn the_pipeline_preserves_a_kernel_call_body_boundary() {
 
 #[test]
 fn nested_non_precompile_functions_resolve_bottom_up_to_zero_functions() {
-    use svod_ir::{CallAttr, SInt};
+    use svod_ir::SInt;
 
     let shape = smallvec![SInt::Const(8)];
     // Inner: sigmoid(x) = reciprocal(1 + exp2(-x / ln2))
     let sig_param = UOp::function_param(0, &shape, DType::Float32);
     let sig_body = sig_param.neg().try_exp2().unwrap();
-    let make_sigmoid = |arg: Arc<UOp>| {
+    let make_inner = |arg: Arc<UOp>| {
         sig_body
-            .try_function(smallvec![arg], CallInfo { name: Some("svod.sigmoid".into()), ..CallInfo::default() })
+            .try_function(smallvec![arg], CallInfo { name: Some("test.inner".into()), ..CallInfo::default() })
             .unwrap()
             .try_gettuple(0)
             .unwrap()
     };
 
-    // Outer: tanh(x) = 2 * sigmoid(2 * x) - 1 (nested Function inside Function)
+    // Outer: nested Function inside Function
     let tanh_param = UOp::function_param(0, &shape, DType::Float32);
     let two = tanh_param.const_like(2.0f32);
     let one = tanh_param.const_like(1.0f32);
-    let inner_sig = make_sigmoid(tanh_param.try_mul(&two).unwrap());
+    let inner_sig = make_inner(tanh_param.try_mul(&two).unwrap());
     let tanh_body = two.try_mul(&inner_sig).unwrap().try_sub(&one).unwrap();
 
     let actual = buffer8();
     let outer = tanh_body
-        .try_function(
-            smallvec![actual.clone()],
-            CallInfo {
-                name: Some("svod.tanh".into()),
-                attrs: smallvec![("nested".into(), CallAttr::Bool(true))],
-                ..CallInfo::default()
-            },
-        )
+        .try_function(smallvec![actual.clone()], CallInfo { name: Some("test.outer".into()), ..CallInfo::default() })
         .unwrap()
         .try_gettuple(0)
         .unwrap();
@@ -309,12 +302,33 @@ fn nested_non_precompile_functions_resolve_bottom_up_to_zero_functions() {
 
 #[test]
 fn graph_planner_runs_before_resolve_calls_and_preserves_claimed_functions() {
+    use std::any::Any;
+    use std::hash::Hasher;
     use std::sync::atomic::{AtomicBool, Ordering};
     use svod_device::{GraphPlanContext, GraphPlanner};
-    use svod_ir::{OpaqueGraphInfo, SInt};
+    use svod_ir::{OpaqueGraphInfo, SInt, SemanticOp, SemanticOpRef};
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct TestSemanticOp;
+
+    impl SemanticOp for TestSemanticOp {
+        fn op_name(&self) -> &'static str {
+            "test.op"
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn hash_payload(&self, _state: &mut dyn Hasher) {}
+
+        fn eq_payload(&self, other: &dyn SemanticOp) -> bool {
+            other.as_any().is::<Self>()
+        }
+    }
 
     struct InspectAndClaimPlanner {
-        saw_named_function: Arc<AtomicBool>,
+        saw_semantic_function: Arc<AtomicBool>,
         claim: bool,
     }
 
@@ -334,8 +348,8 @@ fn graph_planner_runs_before_resolve_calls_and_preserves_claimed_functions() {
             let Op::Function(ops::Function { args, info, .. }) = func.op() else {
                 return Ok(sink);
             };
-            if info.name.as_deref() == Some("svod.sigmoid") {
-                self.saw_named_function.store(true, Ordering::SeqCst);
+            if info.semantic_as::<TestSemanticOp>().is_some() {
+                self.saw_semantic_function.store(true, Ordering::SeqCst);
             }
             if !self.claim {
                 return Ok(sink);
@@ -372,7 +386,10 @@ fn graph_planner_runs_before_resolve_calls_and_preserves_claimed_functions() {
     let body = formal.neg().try_exp2().unwrap();
     let input = buffer8();
     let fn_out = body
-        .try_function(smallvec![input], CallInfo { name: Some("svod.sigmoid".into()), ..CallInfo::default() })
+        .try_function(
+            smallvec![input],
+            CallInfo { semantic: Some(SemanticOpRef::new(TestSemanticOp)), ..CallInfo::default() },
+        )
         .unwrap()
         .try_gettuple(0)
         .unwrap();
@@ -381,17 +398,17 @@ fn graph_planner_runs_before_resolve_calls_and_preserves_claimed_functions() {
     // 1. When planner declines, it still saw the Function and resolve_calls inlines it cleanly.
     let saw_declined = Arc::new(AtomicBool::new(false));
     let decliner: Arc<dyn GraphPlanner> =
-        Arc::new(InspectAndClaimPlanner { saw_named_function: Arc::clone(&saw_declined), claim: false });
+        Arc::new(InspectAndClaimPlanner { saw_semantic_function: Arc::clone(&saw_declined), claim: false });
     let declined =
         crate::rangeify::rangeify_with_planners(sink.clone(), &[(DeviceSpec::cpu(), decliner)], DeviceSpec::cpu())
             .expect("declined plan must inline Function and rangeify");
-    assert!(saw_declined.load(Ordering::SeqCst), "planner must see named Function before resolve_calls");
+    assert!(saw_declined.load(Ordering::SeqCst), "planner must see sealed Function before resolve_calls");
     assert!(no_function(&declined.sink), "declined Function must be inlined by resolve_calls");
 
     // 2. When planner claims the Function into an OpaqueGraph, resolve_calls preserves it inside subgraph.
     let saw_claimed = Arc::new(AtomicBool::new(false));
     let claimer: Arc<dyn GraphPlanner> =
-        Arc::new(InspectAndClaimPlanner { saw_named_function: Arc::clone(&saw_claimed), claim: true });
+        Arc::new(InspectAndClaimPlanner { saw_semantic_function: Arc::clone(&saw_claimed), claim: true });
     let claimed = crate::rangeify::rangeify_with_planners(sink, &[(DeviceSpec::cpu(), claimer)], DeviceSpec::cpu())
         .expect("claimed OpaqueGraph containing Function must pass convexity and rangeify");
     assert!(saw_claimed.load(Ordering::SeqCst));
@@ -399,7 +416,7 @@ fn graph_planner_runs_before_resolve_calls_and_preserves_claimed_functions() {
         matches!(
             node.op(),
             Op::OpaqueGraph(ops::OpaqueGraph { subgraph, .. })
-                if has_op(subgraph, |op| matches!(op, Op::Function(ops::Function { info, .. }) if info.name.as_deref() == Some("svod.sigmoid")))
+                if has_op(subgraph, |op| matches!(op, Op::Function(ops::Function { info, .. }) if info.semantic_as::<TestSemanticOp>().is_some()))
         )
     });
     assert!(opaque_has_fn, "claimed OpaqueGraph must retain semantic Op::Function for GraphCompiler");

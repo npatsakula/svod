@@ -826,94 +826,87 @@ fn opaque_graph_nd_output_feeds_unclaimed_cpu_avg_pool() {
 }
 
 #[test]
-fn semantic_named_functions_carry_attrs_reach_planner_and_realize_cleanly() {
+fn sealed_semantic_ops_attach_typed_markers_while_algebraic_ops_stay_primitive() {
     use crate::nn::{Layer, Linear, RmsNorm};
 
-    fn expect_named_function(t: &Tensor, expected_name: &str) -> svod_ir::CallInfo {
+    fn expect_sealed<T: svod_ir::SemanticOp + Clone + 'static>(t: &Tensor) -> T {
         let uop = t.uop();
         let Op::GetTuple(ops::GetTuple { src, index: 0 }) = uop.op() else {
-            panic!("expected GetTuple(0) for {expected_name}, got {:?}", uop.op());
+            panic!("expected GetTuple(0), got {:?}", uop.op());
         };
         let Op::Function(ops::Function { info, .. }) = src.op() else {
-            panic!("expected Function under GetTuple for {expected_name}, got {:?}", src.op());
+            panic!("expected Function under GetTuple, got {:?}", src.op());
         };
-        assert_eq!(info.name.as_deref(), Some(expected_name));
-        (**info).clone()
+        info.semantic_as::<T>().expect("expected typed SemanticOp marker").clone()
+    }
+
+    fn expect_raw_primitive(t: &Tensor, label: &str) {
+        assert!(
+            !matches!(t.uop().op(), Op::GetTuple(ops::GetTuple { src, .. }) if matches!(src.op(), Op::Function(..))),
+            "{label} should emit raw primitive UOps (matched structurally via UOpMatcher), not Op::Function"
+        );
     }
 
     let x = Tensor::from_slice([0.5f32, -0.5, 1.0, -1.0]).try_reshape([1, 4]).unwrap();
 
-    // Activations + nested tanh/gelu/silu
-    expect_named_function(&x.sigmoid().unwrap(), "svod.sigmoid");
-    expect_named_function(&x.tanh().unwrap(), "svod.tanh");
-    expect_named_function(&x.silu().unwrap(), "svod.silu");
-    let gelu_info = expect_named_function(&x.gelu().unwrap(), "svod.gelu");
-    assert_eq!(gelu_info.attr_bool("approximate"), Some(true));
-    let gelu_exact_info = expect_named_function(&x.gelu_exact().unwrap(), "svod.gelu");
-    assert_eq!(gelu_exact_info.attr_bool("approximate"), Some(false));
-    let sm_info = expect_named_function(&x.softmax(-1).unwrap(), "svod.softmax");
-    assert_eq!(sm_info.attr_int("axis"), Some(1));
+    // Algebraic ops stay raw primitive UOp graphs.
+    expect_raw_primitive(&x.sigmoid().unwrap(), "sigmoid");
+    expect_raw_primitive(&x.tanh().unwrap(), "tanh");
+    expect_raw_primitive(&x.silu().unwrap(), "silu");
+    expect_raw_primitive(&x.gelu().unwrap(), "gelu");
+    expect_raw_primitive(&x.gelu_exact().unwrap(), "gelu_exact");
+    expect_raw_primitive(&x.softmax(-1).unwrap(), "softmax");
 
-    // Norms
     let w_norm = Tensor::from_slice([1.0f32; 4]);
     let b_norm = Tensor::from_slice([0.1f32; 4]);
-    let ln_info = expect_named_function(
+    expect_raw_primitive(
         &x.layernorm_with().axis(-1).eps(1e-5).weight(&w_norm).bias(&b_norm).call().unwrap(),
-        "svod.layernorm",
+        "layernorm",
     );
-    assert_eq!(ln_info.attr_int("axis"), Some(1));
-    assert_eq!(ln_info.attr_f64("eps"), Some(1e-5));
-    assert_eq!(ln_info.attr_bool("has_weight"), Some(true));
-    assert_eq!(ln_info.attr_bool("has_bias"), Some(true));
-
     let rms = RmsNorm::new(w_norm.clone(), 1e-6);
-    let rms_info = expect_named_function(&rms.forward(&x).unwrap(), "svod.rmsnorm");
-    assert_eq!(rms_info.attr_int("axis"), Some(1));
-    assert_eq!(rms_info.attr_f64("eps"), Some(1e-6));
-    assert_eq!(rms_info.attr_bool("has_weight"), Some(true));
+    expect_raw_primitive(&rms.forward(&x).unwrap(), "rmsnorm");
 
-    // Conv1d & Conv2d
+    // Layout-heavy ops carry sealed `svod_ops::*` markers.
     let x1d = Tensor::from_slice([1.0f32, 2.0, 3.0, 4.0]).try_reshape([1, 1, 4]).unwrap();
     let w1d = Tensor::from_slice([1.0f32, 1.0]).try_reshape([1, 1, 2]).unwrap();
-    let c1d_info = expect_named_function(&x1d.conv1d().weight(&w1d).padding((1, 0)).call().unwrap(), "svod.conv");
-    assert_eq!(c1d_info.attr_ints("strides"), Some(&[1][..]));
-    assert_eq!(c1d_info.attr_ints("dilations"), Some(&[1][..]));
-    assert_eq!(c1d_info.attr_ints("padding"), Some(&[1, 0][..]));
-    assert_eq!(c1d_info.attr_int("groups"), Some(1));
-    assert_eq!(c1d_info.attr_bool("has_bias"), Some(false));
+    let c1d = expect_sealed::<svod_ops::ConvOp>(&x1d.conv1d().weight(&w1d).padding((1, 0)).call().unwrap());
+    assert_eq!(c1d.strides(), &[1]);
+    assert_eq!(c1d.dilations(), &[1]);
+    assert_eq!(c1d.padding(), &[1, 0]);
+    assert_eq!(c1d.groups(), 1);
+    assert!(!c1d.has_bias());
 
     let x2d = Tensor::from_slice([1.0f32; 9]).try_reshape([1, 1, 3, 3]).unwrap();
     let w2d = Tensor::from_slice([1.0f32; 9]).try_reshape([1, 1, 3, 3]).unwrap();
     let b2d = Tensor::from_slice([2.0f32]);
-    let c2d_info = expect_named_function(
+    let c2d = expect_sealed::<svod_ops::ConvOp>(
         &x2d.conv2d().weight(&w2d).bias(&b2d).padding(&[(1, 1), (0, 2)]).call().unwrap(),
-        "svod.conv",
     );
-    assert_eq!(c2d_info.attr_ints("padding"), Some(&[1, 1, 0, 2][..]));
-    assert_eq!(c2d_info.attr_bool("has_bias"), Some(true));
+    assert_eq!(c2d.padding(), &[1, 1, 0, 2]);
+    assert!(c2d.has_bias());
 
-    // Linear
     let w_lin = Tensor::from_slice([1.0f32; 8]).try_reshape([2, 4]).unwrap();
     let b_lin = Tensor::from_slice([0.5f32, -0.5]);
     let lin = Linear::new(w_lin, Some(b_lin));
-    let lin_info = expect_named_function(&lin.forward(&x).unwrap(), "svod.linear");
-    assert_eq!(lin_info.attr_bool("has_bias"), Some(true));
+    let lin_op = expect_sealed::<svod_ops::LinearOp>(&lin.forward(&x).unwrap());
+    assert!(lin_op.has_bias());
 
-    // Scaled dot-product attention
     let q = Tensor::from_slice([0.1f32; 8]).try_reshape([1, 1, 2, 4]).unwrap();
     let k = Tensor::from_slice([0.2f32; 8]).try_reshape([1, 1, 2, 4]).unwrap();
     let v = Tensor::from_slice([0.3f32; 8]).try_reshape([1, 1, 2, 4]).unwrap();
     let sdpa = q.scaled_dot_product_attention().key(&k).value(&v).is_causal(true).scale(0.5).call().unwrap();
-    let sdpa_info = expect_named_function(&sdpa, "svod.sdpa");
-    assert_eq!(sdpa_info.attr_bool("is_causal"), Some(true));
-    assert_eq!(sdpa_info.attr_bool("has_attn_mask"), Some(false));
-    assert_eq!(sdpa_info.attr_f64("scale"), Some(0.5));
+    let sdpa_op = expect_sealed::<svod_ops::SdpaOp>(&sdpa);
+    assert!(sdpa_op.is_causal());
+    assert!(!sdpa_op.has_attn_mask());
+    assert_eq!(sdpa_op.scale(), Some(0.5));
 
-    // End-to-end realization on CPU (nested Functions resolve cleanly).
-    let y = x.gelu().unwrap();
+    // End-to-end realization on CPU (sealed Functions inline cleanly).
+    let y = lin.forward(&x).unwrap();
     let vals = y.to_vec::<f32>().unwrap();
-    assert_eq!(vals.len(), 4);
-    assert!((vals[0] - 0.3457).abs() < 1e-3);
+    assert_eq!(vals, vec![0.5, -0.5]);
+    let sv = sdpa.to_vec::<f32>().unwrap();
+    assert_eq!(sv.len(), 8);
+    assert!(sv.iter().all(|v| v.is_finite()));
 }
 
 #[test]
@@ -992,10 +985,11 @@ fn semantic_wrap_falls_back_on_detached_sharded_param_axis() {
     let shape = svod_ir::shape::shape_to_uop(&smallvec![svod_ir::SInt::from(4)]);
     let sharded = UOp::new(Op::Param(ops::Param { shape, arg: arg.into() }), DType::Float32);
     let detached = Tensor::from_lazy(sharded.detach());
-    let sig = detached.sigmoid().unwrap();
+    let w = Tensor::from_slice([1.0f32; 8]).try_reshape([2, 4]).unwrap();
+    let out = detached.linear().weight(&w).call().unwrap();
     assert!(
-        !matches!(sig.uop().op(), Op::GetTuple(ops::GetTuple { src, .. }) if matches!(src.op(), Op::Function(..))),
-        "Detach(Param(axis=Some(0))).sigmoid() must fall back instead of wrapping in Op::Function"
+        !matches!(out.uop().op(), Op::GetTuple(ops::GetTuple { src, .. }) if matches!(src.op(), Op::Function(..))),
+        "Detach(Param(axis=Some(0))).linear() must fall back instead of wrapping in Op::Function"
     );
 }
 

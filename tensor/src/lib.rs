@@ -70,7 +70,6 @@ pub mod reduce;
 mod scan;
 pub mod schedule;
 pub(crate) mod schedule_cache;
-pub(crate) mod semantic;
 pub mod shape_ops;
 pub mod tensor_registry;
 pub mod testing;

@@ -1,13 +1,11 @@
 //! Transformer building blocks: embedding, attention, rotary position embeddings.
 
 use crate::Tensor;
-use crate::semantic::wrap_function;
 use bon::bon;
-use smallvec::smallvec;
 use snafu::{OptionExt, ensure};
 use std::borrow::Cow;
 use svod_dtype::DType;
-use svod_ir::{CallAttr, ConstValue, SInt};
+use svod_ir::{ConstValue, SInt};
 
 use crate::error::{
     DivisibilitySnafu, FloatDTypeRequiredSnafu, NdimExactSnafu, NdimMinimumSnafu, ParamRangeSnafu,
@@ -430,22 +428,19 @@ impl Tensor {
         };
         let (key, value): (&Tensor, &Tensor) = (&gqa_key, &gqa_value);
 
-        if key_padding_mask.is_none() && window.is_none() && softcap.is_none() {
-            let has_attn_mask = attn_mask.is_some();
-            let mut args: smallvec::SmallVec<[&Tensor; 4]> = smallvec::smallvec![self, key, value];
-            if let Some(mask) = attn_mask {
-                args.push(mask);
-            }
-            let mut attrs = smallvec![
-                ("is_causal".into(), CallAttr::Bool(is_causal)),
-                ("has_attn_mask".into(), CallAttr::Bool(has_attn_mask)),
-            ];
-            if let Some(s) = scale {
-                attrs.push(("scale".into(), CallAttr::FloatBits(s.to_bits())));
-            }
-            return wrap_function("svod.sdpa", attrs, &args, |a| {
-                a[0].sdpa_body(&a[1], &a[2], has_attn_mask.then(|| &a[3]), None, scale, is_causal, None, None)
-            });
+        if key_padding_mask.is_none()
+            && window.is_none()
+            && softcap.is_none()
+            && let Some(sealed) = svod_ops::sdpa(
+                &self.uop(),
+                &key.uop(),
+                &value.uop(),
+                attn_mask.map(Tensor::uop).as_ref(),
+                scale,
+                is_causal,
+            )
+        {
+            return Ok(Tensor::from_lazy(sealed));
         }
 
         self.sdpa_body(key, value, attn_mask, key_padding_mask, scale, is_causal, window, softcap)

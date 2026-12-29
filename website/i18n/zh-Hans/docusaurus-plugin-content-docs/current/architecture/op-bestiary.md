@@ -300,12 +300,12 @@ Call {
 
 | 字段 | 类型 | 用途 |
 |-------|------|---------|
-| `name` | `Option<String>` | 人类可读的可调用对象名称（例如 `"svod.conv"`、`"svod.sdpa"`） |
+| `name` | `Option<String>` | 人类可读的调试/可调用对象标签（后端绝不据此匹配语义） |
 | `grad_tag` | `Option<String>` | 为梯度回调标识预留 |
 | `origin` | `Option<OriginId>` | 被存储值的根的来源——内核的开销归属于它 |
 | `origins` | `OriginSet` | 体被剥离之前其中可达的所有来源 |
 | `precompile` / `precompile_backward` | `bool` | 提前编译提示 |
-| `attrs` | `SmallVec<[(String, CallAttr); 4]>` | 附加在高层语义 `Op::Function` 上的通用键值属性（`CallAttr::{Int, FloatBits, Bool, Ints, Str}`），使 rangeify 前的 `GraphPlanner` 能够将其原生降级，同时 `resolve_calls()` 依然保有精确的原语回退体 |
+| `semantic` | `Option<SemanticOpRef>` | 基于 `TypeId` 的开放封闭 [`SemanticOp`] 契约（如 `svod_ops::{LinearOp, ConvOp, SdpaOp}`），通过 `CallInfo::semantic_as::<T>()` 向下转型，使 rangeify 前的 `GraphPlanner` 无需信任 `name` 字符串即可原生降级布局复杂的 `Op::Function`，同时 `resolve_calls()` 依然保有精确的原语回退体 |
 
 内核 CALL 是一次分派保存归属信息的地方，profiler 汇总读取的就是它；参见
 [内核来源](./kernel-origins.md)。

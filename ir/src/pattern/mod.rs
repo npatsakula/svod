@@ -6,6 +6,7 @@
 
 pub mod helpers;
 pub mod simplified;
+pub mod template;
 
 use crate::UOp;
 use std::sync::Arc;
@@ -61,6 +62,7 @@ impl IntoRewriteResult for RewriteResult {
 
 pub use helpers::{const_matches, is_any_const, is_neg_one, is_nonzero, is_one, is_zero, try_const};
 pub use simplified::{BlockFn, RuleMeta, SimplifiedPatternMatcher};
+pub use template::{TemplateBuilder, TemplateMatch, UOpMatcher};
 
 /// Type alias for backwards compatibility.
 pub type TypedPatternMatcher<C = ()> = SimplifiedPatternMatcher<C>;

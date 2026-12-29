@@ -12,6 +12,7 @@
 pub mod compiler;
 pub mod ffi;
 pub mod mil;
+pub(crate) mod patterns;
 pub mod planner;
 pub mod storage;
 

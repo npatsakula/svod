@@ -6,12 +6,10 @@
 use std::iter;
 
 use bon::bon;
-use smallvec::smallvec;
 use snafu::{ResultExt, ensure};
 use svod_dtype::DType;
-use svod_ir::{CallAttr, SInt, shape::Shape};
+use svod_ir::{SInt, shape::Shape};
 
-use crate::semantic::wrap_function;
 use crate::{Result, Tensor, UOpSnafu, error::*};
 
 impl Tensor {
@@ -212,18 +210,11 @@ impl Tensor {
             }
         };
 
-        if weight_shape.len() == 2 && dtype.as_ref().is_none_or(|dt| dt == &self.uop().dtype()) {
-            let has_bias = bias.is_some();
-            let mut args: smallvec::SmallVec<[&Tensor; 3]> = smallvec::smallvec![self, weight];
-            if let Some(b) = bias {
-                args.push(b);
-            }
-            return wrap_function(
-                "svod.linear",
-                smallvec![("has_bias".into(), CallAttr::Bool(has_bias))],
-                &args,
-                |a| build_linear(&a[0], &a[1], has_bias.then(|| &a[2])),
-            );
+        if weight_shape.len() == 2
+            && dtype.as_ref().is_none_or(|dt| dt == &self.uop().dtype())
+            && let Some(sealed) = svod_ops::linear(&self.uop(), &weight.uop(), bias.map(Tensor::uop).as_ref())
+        {
+            return Ok(Tensor::from_lazy(sealed));
         }
 
         build_linear(self, weight, bias)

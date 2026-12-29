@@ -114,17 +114,26 @@ and enforces:
 
 ### Native MIL lowering
 
-`mil.rs` emits CoreML MIL `program(1.3)` targeting `ios18`. Named `"svod.*"`
-semantic functions lower directly to native MIL ops:
+`mil.rs` emits CoreML MIL `program(1.3)` targeting `ios18`. High-level ops lower
+directly to native MIL ops via two spoof-proof mechanisms (never by matching
+untrusted `CallInfo::name` strings):
 
-| Semantic function | MIL lowering |
-|---|---|
-| `svod.linear` | Flattens activations to 2D `[rows, d_in]` and emits native `linear` when weight/bias fold to constants; falls back to `matmul(transpose_y = true)` (+ `add`) for runtime weights |
-| `svod.conv` | Native `conv` with compile-time constant weight (`BLOBFILE`); lifts 1D convolutions with `K > 15` to 2D-H (`[N, C, L, 1]` / `[C_out, C_in/g, K, 1]`) because ANE limits horizontal `kW <= 15`; materializes asymmetric or large (`pad >= K` or `pad > 15`) padding via explicit `fill(0.0)` + `concat` followed by `pad_type = "valid"` conv |
-| `svod.sdpa` | Emits 3D `[B*H, Q, D]` native `scaled_dot_product_attention` when non-causal, `[B, H]` matches across Q/K/V, and no constant mask is present; for causal, constant-masked, GQA head-repeated, or batch-broadcast attention, emits 3D-flattened `[B*H, ...]` decomposed `matmul(Q, K^T) * scale + mask -> softmax -> matmul(probs, V)` (avoiding `ANECompiler`'s silent drop of constant `BLOBFILE` `attn_mask` and its 4D `B > 1, H > 1` batched matmul limit) |
-| `svod.layernorm`, `svod.rmsnorm` | Native `layer_norm` / fp16-safe scaled RMSNorm (`u = x / max(|x|)` to avoid fp16 flush-to-zero on `x^2` and `eps = 1e-6`) |
-| `svod.softmax` | Native `softmax` |
-| `svod.silu`, `svod.gelu`, `svod.sigmoid`, `svod.tanh` | Native MIL activations (`gelu` honors the `approximate` attribute) |
+- **Sealed `svod-ops` markers** (`CallInfo::semantic_as::<T>()` via `TypeId`)
+  for layout-heavy `Op::Function`s whose primitive fallback DAG varies with
+  shape, padding, stride, or masking (`LinearOp`, `ConvOp`, `SdpaOp`).
+- **Structural `UOpMatcher` templates** (`patterns.rs` built on
+  `svod_ir::TemplateBuilder`) for algebraic ops directly on raw primitive UOp
+  graphs — automatically matching both `svod-tensor` outputs and decomposed
+  ONNX subgraphs.
+
+| Matched op | Mechanism | MIL lowering |
+|---|---|---|
+| `svod_ops::LinearOp` | Sealed `SemanticOp` | Flattens activations to 2D `[rows, d_in]` and emits native `linear` when weight/bias fold to constants; falls back to `matmul(transpose_y = true)` (+ `add`) for runtime weights |
+| `svod_ops::ConvOp` | Sealed `SemanticOp` | Native `conv` with compile-time constant weight (`BLOBFILE`); lifts 1D convolutions with `K > 15` to 2D-H (`[N, C, L, 1]` / `[C_out, C_in/g, K, 1]`) because ANE limits horizontal `kW <= 15`; materializes asymmetric or large (`pad >= K` or `pad > 15`) padding via explicit `fill(0.0)` + `concat` followed by `pad_type = "valid"` conv |
+| `svod_ops::SdpaOp` | Sealed `SemanticOp` | Emits 3D `[B*H, Q, D]` native `scaled_dot_product_attention` when non-causal, `[B, H]` matches across Q/K/V, and no constant mask is present; for causal, constant-masked, GQA head-repeated, or batch-broadcast attention, emits 3D-flattened `[B*H, ...]` decomposed `matmul(Q, K^T) * scale + mask -> softmax -> matmul(probs, V)` (avoiding `ANECompiler`'s silent drop of constant `BLOBFILE` `attn_mask` and its 4D `B > 1, H > 1` batched matmul limit) |
+| LayerNorm, RMSNorm | `UOpMatcher` | Native `layer_norm` (with optional affine `gamma`/`beta`) / fp16-safe scaled RMSNorm (`u = x / max(|x|)` to avoid fp16 flush-to-zero on `x^2` and `eps = 1e-6`) |
+| Softmax | `UOpMatcher` | Native `softmax` |
+| SiLU, GELU (tanh & exact), Sigmoid, Tanh | `UOpMatcher` | Native MIL activations (`gelu` selects `TANH_APPROXIMATION` or `EXACT` from the matched UOp formula) |
 
 Standard primitive ops (`add`, `sub`, `mul`, `real_div`, `maximum`, `pow`,
 comparisons, `select`, `relu`, unary math, `reduce_sum`/`reduce_max`,
@@ -140,9 +149,10 @@ External buffers are classified as baked `weight_slots` when either:
 
 1. the buffer was explicitly sealed immutable via `Tensor::mark_immutable()` /
    `Buffer::mark_immutable()` (`GraphPlanContext::is_immutable_buffer`), or
-2. the buffer occupies a structural weight/bias slot of `svod.linear`,
-   `svod.conv`, `svod.layernorm`, `svod.rmsnorm` (or an unrolled tap-conv) and
-   is not also consumed as a dynamic activation elsewhere in the subgraph.
+2. the buffer occupies a structural weight/bias slot of a sealed `LinearOp` /
+   `ConvOp`, a `UOpMatcher`-matched LayerNorm / RMSNorm, or an unrolled
+   tap-conv and is not also consumed as a dynamic activation elsewhere in the
+   subgraph.
 
 View chains over baked weights (`Reshape`, `Permute`, `Shrink`, `Expand`,
 `Flip`, `Cast`) are folded at compile time into 64-byte-aligned fp16 BlobFile

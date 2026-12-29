@@ -51,10 +51,10 @@ pub use sint::{IntoShrinkRange, SInt, ShrinkRange, sint_max, sint_min, sint_prod
 pub use tensor_map::{TensorMap, TensorMapSwizzle};
 pub use types::{
     AddrSpace, AxisId, AxisType, BINARY_STAGE_IDENTITY_VERSION, BarrierFence, BinaryOp, BinaryStageIdentity,
-    BufferizeOpts, CallAttr, CallInfo, ConstValue, ConstValueHash, ContiguousHint, CustomFunctionKind, InsArg,
-    KernelInfo, OpaqueGraphInfo, ParamArg, ProgramInfo, ReduceOp, RendererDevice, RendererOps,
-    SOURCE_STAGE_IDENTITY_VERSION, SourceStageIdentity, StageAbiParam, StageAbiParamKind, StageDigest, TernaryOp,
-    UnaryOp, WmmaMetadata, WmmaUpcastAxes, to_function_name,
+    BufferizeOpts, CallInfo, ConstValue, ConstValueHash, ContiguousHint, CustomFunctionKind, InsArg, KernelInfo,
+    OpaqueGraphInfo, ParamArg, ProgramInfo, ReduceOp, RendererDevice, RendererOps, SOURCE_STAGE_IDENTITY_VERSION,
+    SemanticOp, SemanticOpRef, SourceStageIdentity, StageAbiParam, StageAbiParamKind, StageDigest, TernaryOp, UnaryOp,
+    WmmaMetadata, WmmaUpcastAxes, to_function_name,
 };
 pub use uop::{
     CanonicalArg, CanonicalAxis, CanonicalConst, CanonicalDType, CanonicalGraph, CanonicalNode, CanonicalProgramValue,
@@ -63,7 +63,7 @@ pub use uop::{
 };
 
 // Re-export pattern matching and rewriting infrastructure
-pub use pattern::{Matcher, RewriteResult, TypedPatternMatcher};
+pub use pattern::{Matcher, RewriteResult, TemplateBuilder, TemplateMatch, TypedPatternMatcher, UOpMatcher};
 pub use rewrite::{
     graph_rewrite, graph_rewrite_bottom_up_preserve_calls, graph_rewrite_preserve_calls,
     graph_rewrite_walk_preserve_calls, graph_rewrite_with_bpm_preserve_calls,

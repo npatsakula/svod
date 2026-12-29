@@ -4,14 +4,12 @@
 //! including relu, sigmoid, tanh, softmax, and their variants.
 
 use bon::bon;
-use smallvec::smallvec;
 use snafu::{OptionExt, ResultExt, ensure};
 use svod_dtype::DType;
-use svod_ir::{CallAttr, ConstValue, UOp};
+use svod_ir::{ConstValue, UOp};
 
 use crate::error::{DivisibilitySnafu, ExclusiveParamsSnafu, SymbolicShapeUnsupportedSnafu};
 use crate::reduce::AxisSpec;
-use crate::semantic::wrap_function;
 use crate::{Result, Tensor, error::UOpSnafu};
 
 #[bon]
@@ -72,15 +70,13 @@ impl Tensor {
         origin_call!("sigmoid");
         // sigmoid(x) = 1 / (1 + exp(-x)) = 1 / (1 + 2^(-x/ln2))
         // Using exp2 matches Tinygrad's implementation for better hardware mapping.
-        wrap_function("svod.sigmoid", smallvec![], &[self], |args| {
-            args[0].in_math_dtype(|x| {
-                let scale = x.broadcast_scalar(ConstValue::Float(-1.0 / std::f64::consts::LN_2))?;
-                let scaled = x.try_mul(&scale)?;
-                let exp2_val = scaled.try_exp2()?;
-                let one = exp2_val.one()?;
-                let denominator = one.try_add(&exp2_val)?;
-                Ok(Self::new(UOp::try_reciprocal(&denominator.uop()).context(UOpSnafu)?))
-            })
+        self.in_math_dtype(|x| {
+            let scale = x.broadcast_scalar(ConstValue::Float(-1.0 / std::f64::consts::LN_2))?;
+            let scaled = x.try_mul(&scale)?;
+            let exp2_val = scaled.try_exp2()?;
+            let one = exp2_val.one()?;
+            let denominator = one.try_add(&exp2_val)?;
+            Ok(Self::new(UOp::try_reciprocal(&denominator.uop()).context(UOpSnafu)?))
         })
     }
 
@@ -98,15 +94,13 @@ impl Tensor {
     pub fn tanh(&self) -> Result<Self> {
         origin_call!("tanh");
         // tanh(x) = 2*sigmoid(2x) - 1
-        wrap_function("svod.tanh", smallvec![], &[self], |args| {
-            args[0].in_math_dtype(|x| {
-                let two = x.broadcast_scalar(ConstValue::Int(2))?;
-                let two_x = x.try_mul(&two)?;
-                let sig = two_x.sigmoid()?;
-                let two_sig = two.try_mul(&sig)?;
-                let one = sig.one()?;
-                two_sig.try_sub(&one)
-            })
+        self.in_math_dtype(|x| {
+            let two = x.broadcast_scalar(ConstValue::Int(2))?;
+            let two_x = x.try_mul(&two)?;
+            let sig = two_x.sigmoid()?;
+            let two_sig = two.try_mul(&sig)?;
+            let one = sig.one()?;
+            two_sig.try_sub(&one)
         })
     }
 
@@ -129,32 +123,13 @@ impl Tensor {
         origin_call!("softmax");
         let axis = axis.into();
 
-        let single_axis = match &axis {
-            AxisSpec::Single(a) => Some(*a),
-            AxisSpec::Multiple(axes) if axes.len() == 1 => Some(axes[0]),
-            _ => None,
-        };
-        let build = |x: &Tensor, ax: AxisSpec| -> Result<Self> {
-            // softmax(x) = exp(x - max(x)) / sum(exp(x - max(x)))
-            // keepdim preserves the reduced axis as size 1 for correct broadcasting
-            let max_val = x.max_with().axes(ax.clone()).keepdim(true).call()?;
-            let shifted = x.try_sub(&max_val)?;
-            let exp_shifted = shifted.try_exp()?;
-            let sum_exp = exp_shifted.sum_with().axes(ax).keepdim(true).call()?;
-            exp_shifted.try_div(&sum_exp)
-        };
-        if let Some(raw_axis) = single_axis
-            && let Ok(ndim) = self.ndim()
-            && let Ok(norm_axis) = Tensor::normalize_axis(raw_axis, ndim)
-        {
-            return wrap_function(
-                "svod.softmax",
-                smallvec![("axis".into(), CallAttr::Int(norm_axis as i64))],
-                &[self],
-                |args| build(&args[0], AxisSpec::Single(norm_axis as isize)),
-            );
-        }
-        build(self, axis)
+        // softmax(x) = exp(x - max(x)) / sum(exp(x - max(x)))
+        // keepdim preserves the reduced axis as size 1 for correct broadcasting
+        let max_val = self.max_with().axes(axis.clone()).keepdim(true).call()?;
+        let shifted = self.try_sub(&max_val)?;
+        let exp_shifted = shifted.try_exp()?;
+        let sum_exp = exp_shifted.sum_with().axes(axis).keepdim(true).call()?;
+        exp_shifted.try_div(&sum_exp)
     }
 
     /// Log-softmax activation: `log(softmax(x))`.
@@ -233,22 +208,20 @@ impl Tensor {
         origin_call!("gelu");
         // gelu(x) ≈ 0.5 * x * (1 + tanh(sqrt(2/π) * (x + 0.044715 * x^3)))
         // sqrt(2/π) ≈ 0.7978845608
-        wrap_function("svod.gelu", smallvec![("approximate".into(), CallAttr::Bool(true))], &[self], |args| {
-            args[0].in_math_dtype(|x| {
-                let half = x.broadcast_scalar(ConstValue::Float(0.5))?;
-                let one = x.broadcast_scalar(ConstValue::Float(1.0))?;
-                let coef1 = x.broadcast_scalar(ConstValue::Float(0.7978845608))?;
-                let coef2 = x.broadcast_scalar(ConstValue::Float(0.044715))?;
+        self.in_math_dtype(|x| {
+            let half = x.broadcast_scalar(ConstValue::Float(0.5))?;
+            let one = x.broadcast_scalar(ConstValue::Float(1.0))?;
+            let coef1 = x.broadcast_scalar(ConstValue::Float(0.7978845608))?;
+            let coef2 = x.broadcast_scalar(ConstValue::Float(0.044715))?;
 
-                // 0.044715 * x^3
-                let cubic_term = coef2.try_mul(&x.try_mul(x)?.try_mul(x)?)?;
+            // 0.044715 * x^3
+            let cubic_term = coef2.try_mul(&x.try_mul(x)?.try_mul(x)?)?;
 
-                // sqrt(2/π) * (x + 0.044715 * x^3)
-                let scaled = coef1.try_mul(&x.try_add(&cubic_term)?)?;
+            // sqrt(2/π) * (x + 0.044715 * x^3)
+            let scaled = coef1.try_mul(&x.try_add(&cubic_term)?)?;
 
-                // 0.5 * x * (1 + tanh(...))
-                half.try_mul(&x.try_mul(&one.try_add(&scaled.tanh()?)?)?)
-            })
+            // 0.5 * x * (1 + tanh(...))
+            half.try_mul(&x.try_mul(&one.try_add(&scaled.tanh()?)?)?)
         })
     }
 
@@ -256,14 +229,12 @@ impl Tensor {
     #[track_caller]
     pub fn gelu_exact(&self) -> Result<Self> {
         origin_call!("gelu_exact");
-        wrap_function("svod.gelu", smallvec![("approximate".into(), CallAttr::Bool(false))], &[self], |args| {
-            args[0].in_math_dtype(|x| {
-                let dtype = x.dtype();
-                let half = Tensor::const_(0.5f64, dtype.clone());
-                let one = Tensor::const_(1.0f64, dtype.clone());
-                let sqrt2 = Tensor::const_(std::f64::consts::SQRT_2, dtype);
-                half.try_mul(x)?.try_mul(&one.try_add(&x.try_div(&sqrt2)?.erf()?)?)
-            })
+        self.in_math_dtype(|x| {
+            let dtype = x.dtype();
+            let half = Tensor::const_(0.5f64, dtype.clone());
+            let one = Tensor::const_(1.0f64, dtype.clone());
+            let sqrt2 = Tensor::const_(std::f64::consts::SQRT_2, dtype);
+            half.try_mul(x)?.try_mul(&one.try_add(&x.try_div(&sqrt2)?.erf()?)?)
         })
     }
 
@@ -381,7 +352,7 @@ impl Tensor {
     pub fn swish(&self) -> Result<Self> {
         origin_call!("swish");
         // swish(x) = x * sigmoid(x)
-        wrap_function("svod.silu", smallvec![], &[self], |args| args[0].in_math_dtype(|x| x.try_mul(&x.sigmoid()?)))
+        self.in_math_dtype(|x| x.try_mul(&x.sigmoid()?))
     }
 
     /// Alias for `swish` (matches PyTorch naming).

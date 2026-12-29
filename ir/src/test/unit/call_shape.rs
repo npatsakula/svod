@@ -170,33 +170,71 @@ fn substituted_shape_is_deterministic_and_actuals_participate_in_identity() {
 }
 
 #[test]
-fn call_info_attrs_and_function_device_spec() {
-    use crate::{CallAttr, DeviceSpec};
+fn semantic_op_identity_and_function_device_spec() {
+    use std::any::Any;
+    use std::hash::{Hash, Hasher};
 
-    let info_a = CallInfo {
-        name: Some("svod.conv".into()),
-        attrs: smallvec![
-            ("groups".into(), CallAttr::Int(2)),
-            ("has_bias".into(), CallAttr::Bool(true)),
-            ("eps".into(), CallAttr::FloatBits(1e-5_f64.to_bits())),
-            ("strides".into(), CallAttr::Ints(smallvec![2, 2])),
-            ("mode".into(), CallAttr::Str("valid".into())),
-        ],
+    use crate::{DeviceSpec, SemanticOp, SemanticOpRef};
+
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct TestOpA {
+        groups: usize,
+    }
+    impl SemanticOp for TestOpA {
+        fn op_name(&self) -> &'static str {
+            "test.conv"
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn hash_payload(&self, mut state: &mut dyn Hasher) {
+            self.groups.hash(&mut state);
+        }
+        fn eq_payload(&self, other: &dyn SemanticOp) -> bool {
+            other.as_any().downcast_ref::<Self>().is_some_and(|o| o == self)
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct TestOpB {
+        groups: usize,
+    }
+    impl SemanticOp for TestOpB {
+        fn op_name(&self) -> &'static str {
+            // Identical diagnostic name, distinct Rust TypeId.
+            "test.conv"
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn hash_payload(&self, mut state: &mut dyn Hasher) {
+            self.groups.hash(&mut state);
+        }
+        fn eq_payload(&self, other: &dyn SemanticOp) -> bool {
+            other.as_any().downcast_ref::<Self>().is_some_and(|o| o == self)
+        }
+    }
+
+    let info_a1 = CallInfo {
+        name: Some("test.conv".into()),
+        semantic: Some(SemanticOpRef::new(TestOpA { groups: 2 })),
         ..CallInfo::default()
     };
-    assert_eq!(info_a.attr_int("groups"), Some(2));
-    assert_eq!(info_a.attr_bool("has_bias"), Some(true));
-    assert_eq!(info_a.attr_f64("eps"), Some(1e-5_f64));
-    assert_eq!(info_a.attr_ints("strides"), Some(&[2, 2][..]));
-    assert_eq!(info_a.attr_str("mode"), Some("valid"));
-    assert_eq!(info_a.attr_int("missing"), None);
-    assert_eq!(info_a.attr_bool("groups"), None);
-
+    let info_a2 = CallInfo {
+        name: Some("test.conv".into()),
+        semantic: Some(SemanticOpRef::new(TestOpA { groups: 1 })),
+        ..CallInfo::default()
+    };
     let info_b = CallInfo {
-        name: Some("svod.conv".into()),
-        attrs: smallvec![("groups".into(), CallAttr::Int(1))],
+        name: Some("test.conv".into()),
+        semantic: Some(SemanticOpRef::new(TestOpB { groups: 2 })),
         ..CallInfo::default()
     };
+
+    assert_eq!(info_a1.semantic_as::<TestOpA>(), Some(&TestOpA { groups: 2 }));
+    assert_eq!(info_a1.semantic_as::<TestOpB>(), None);
+    assert_eq!(info_b.semantic_as::<TestOpA>(), None);
+    assert_eq!(info_b.semantic_as::<TestOpB>(), Some(&TestOpB { groups: 2 }));
 
     let shape = smallvec![SInt::Const(4)];
     let formal = UOp::function_param(0, &shape, DType::Float32);
@@ -205,13 +243,16 @@ fn call_info_attrs_and_function_device_spec() {
 
     let target_dev = DeviceSpec::indexed("TESTNPU", 0);
     let actual = UOp::new_buffer(target_dev, 4, DType::Float32);
-    let fn_a = formal.try_function(smallvec![actual.clone()], info_a).unwrap();
+    let fn_a1 = formal.try_function(smallvec![actual.clone()], info_a1).unwrap();
+    let fn_a2 = formal.try_function(smallvec![actual.clone()], info_a2).unwrap();
     let fn_b = formal.try_function(smallvec![actual], info_b).unwrap();
 
     // Device comes from runtime args, never formal body placeholders.
-    assert_eq!(fn_a.device_spec(), Some(target_dev));
-    assert_eq!(fn_a.try_gettuple(0).unwrap().device_spec(), Some(target_dev));
-    // Distinct CallInfo::attrs must not hash-cons together.
-    assert!(!Arc::ptr_eq(&fn_a, &fn_b));
-    assert_ne!(fn_a.content_hash, fn_b.content_hash);
+    assert_eq!(fn_a1.device_spec(), Some(target_dev));
+    assert_eq!(fn_a1.try_gettuple(0).unwrap().device_spec(), Some(target_dev));
+    // Distinct payloads and distinct TypeIds must not hash-cons together.
+    assert!(!Arc::ptr_eq(&fn_a1, &fn_a2));
+    assert_ne!(fn_a1.content_hash, fn_a2.content_hash);
+    assert!(!Arc::ptr_eq(&fn_a1, &fn_b));
+    assert_ne!(fn_a1.content_hash, fn_b.content_hash);
 }

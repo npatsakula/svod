@@ -559,28 +559,13 @@ fn neon_vs_scalar_f32_f16_bit_exact_parity() {
 }
 
 #[test]
-fn emit_mil_lowers_named_semantic_functions_and_deduplicates_constants() {
-    use smallvec::{SmallVec, smallvec};
-    use svod_ir::{CallAttr, CallInfo, SInt};
+fn emit_mil_lowers_sealed_ops_and_uop_matcher_algebraic_ops_with_const_dedup() {
+    use smallvec::smallvec;
+    use svod_tensor::Tensor;
 
-    let make_fn = |name: &str,
-                   attrs: SmallVec<[(String, CallAttr); 4]>,
-                   args: SmallVec<[Arc<UOp>; 4]>,
-                   out_shape: &[usize]|
-     -> Arc<UOp> {
-        let out_sint: SmallVec<[SInt; 4]> = out_shape.iter().map(|&d| SInt::Const(d)).collect();
-        // Dummy body returning the expected static shape/dtype (never inspected by MIL emitter!).
-        let body = UOp::const_(DType::Float16, 0.0f32.into())
-            .try_reshape(&smallvec![SInt::Const(1); out_shape.len()])
-            .unwrap()
-            .try_expand(&out_sint)
-            .unwrap();
-        let info = CallInfo { name: Some(name.into()), attrs, ..CallInfo::default() };
-        body.function(args, info).try_gettuple(0).unwrap()
-    };
-
-    // 1. Chain: conv2d -> silu -> gelu(tanh) -> gelu(exact) -> tanh -> sigmoid -> softmax
-    //           -> layernorm -> rmsnorm -> linear -> sdpa(bool mask + causal)
+    // 1. Chain: conv2d (sealed) -> silu -> gelu(tanh) -> gelu(exact) -> tanh -> sigmoid
+    //           -> softmax -> layernorm -> rmsnorm (all matched structurally via UOpMatcher!)
+    //           -> linear (sealed) -> sdpa (sealed, bool mask + causal)
     let b_out = alloc_buf(DType::Float16, &[1, 2, 4, 4]);
     let b_x = alloc_buf(DType::Float16, &[1, 4, 4, 4]);
     let b_cw = alloc_buf(DType::Float16, &[8, 4, 3, 3]);
@@ -602,70 +587,30 @@ fn emit_mil_lowers_named_semantic_functions_and_deduplicates_constants() {
     let p_rn_w = ph(8, DType::Float16, &[8]);
     let p_mask = ph(9, DType::Bool, &[1, 1, 4, 4]);
 
-    let conv = make_fn(
-        "svod.conv",
-        smallvec![
-            ("strides".into(), CallAttr::Ints(smallvec![1, 1])),
-            ("dilations".into(), CallAttr::Ints(smallvec![1, 1])),
-            ("padding".into(), CallAttr::Ints(smallvec![1, 1, 1, 1])),
-            ("groups".into(), CallAttr::Int(1)),
-            ("has_bias".into(), CallAttr::Bool(true)),
-        ],
-        smallvec![p_x, p_cw, p_cb],
-        &[1, 8, 4, 4],
-    );
-    // Reshape [1, 8, 4, 4] -> [1, 16, 8] for linear/norms/activations
-    let h = conv.try_reshape(&smallvec![1.into(), 16.into(), 8.into()]).unwrap();
-    let h = make_fn("svod.silu", smallvec![], smallvec![h], &[1, 16, 8]);
-    let h = make_fn("svod.gelu", smallvec![("approximate".into(), CallAttr::Bool(true))], smallvec![h], &[1, 16, 8]);
-    let h = make_fn("svod.gelu", smallvec![("approximate".into(), CallAttr::Bool(false))], smallvec![h], &[1, 16, 8]);
-    let h = make_fn("svod.tanh", smallvec![], smallvec![h], &[1, 16, 8]);
-    let h = make_fn("svod.sigmoid", smallvec![], smallvec![h], &[1, 16, 8]);
-    let h = make_fn("svod.softmax", smallvec![("axis".into(), CallAttr::Int(2))], smallvec![h], &[1, 16, 8]);
-    let h = make_fn(
-        "svod.layernorm",
-        smallvec![
-            ("axis".into(), CallAttr::Int(2)),
-            ("eps".into(), CallAttr::FloatBits(1e-5f64.to_bits())),
-            ("has_weight".into(), CallAttr::Bool(true)),
-            ("has_bias".into(), CallAttr::Bool(true)),
-        ],
-        smallvec![h, p_ln_w, p_ln_b],
-        &[1, 16, 8],
-    );
-    let h = make_fn(
-        "svod.rmsnorm",
-        smallvec![
-            ("axis".into(), CallAttr::Int(2)),
-            ("eps".into(), CallAttr::FloatBits(1e-5f64.to_bits())),
-            ("has_weight".into(), CallAttr::Bool(true)),
-        ],
-        smallvec![h, p_rn_w],
-        &[1, 16, 8],
-    );
-    let h = make_fn(
-        "svod.linear",
-        smallvec![("has_bias".into(), CallAttr::Bool(true))],
-        smallvec![h, p_lw, p_lb],
-        &[1, 16, 8],
-    );
+    let conv = svod_ops::conv(&p_x, &p_cw, Some(&p_cb), &[1, 1], &[1, 1], &[(1, 1), (1, 1)], 1).unwrap();
+    // Reshape [1, 8, 4, 4] -> [1, 16, 8] for norms/activations/linear.
+    let h = Tensor::from_lazy(conv.try_reshape(&smallvec![1.into(), 16.into(), 8.into()]).unwrap());
+    let ln_w = Tensor::from_lazy(p_ln_w);
+    let ln_b = Tensor::from_lazy(p_ln_b);
+    let rn_w = Tensor::from_lazy(p_rn_w);
+
+    let h = h.silu().unwrap();
+    let h = h.gelu().unwrap();
+    let h = h.gelu_exact().unwrap();
+    let h = h.tanh().unwrap();
+    let h = h.sigmoid().unwrap();
+    let h = h.softmax(-1).unwrap();
+    let h = h.layernorm_with().axis(-1).eps(1e-5).weight(&ln_w).bias(&ln_b).call().unwrap();
+    let h = h.rms_norm_with().axis(-1).eps(1e-5).weight(&rn_w).call().unwrap();
+
+    let h = svod_ops::linear(&h.uop(), &p_lw, Some(&p_lb)).unwrap();
     // Reshape [1, 16, 8] -> [1, 2, 4, 16] and shrink to [1, 2, 4, 4] for SDPA (B=1, H=2, Q=4, D=4).
     let qkv = h.try_reshape(&smallvec![1.into(), 2.into(), 4.into(), 16.into()]).unwrap();
     let qkv = qkv
         .try_shrink(&[(0.into(), 1.into()), (0.into(), 2.into()), (0.into(), 4.into()), (0.into(), 4.into())])
         .unwrap();
-    let sdpa_rt = make_fn(
-        "svod.sdpa",
-        smallvec![("is_causal".into(), CallAttr::Bool(false)), ("has_attn_mask".into(), CallAttr::Bool(true))],
-        smallvec![qkv.clone(), qkv.clone(), qkv.clone(), p_mask],
-        &[1, 2, 4, 4],
-    );
-    let out = make_fn(
-        "svod.sdpa",
-        smallvec![("is_causal".into(), CallAttr::Bool(true)), ("has_attn_mask".into(), CallAttr::Bool(false))],
-        smallvec![sdpa_rt, qkv.clone(), qkv],
-        &[1, 2, 4, 4],
-    );
+    let sdpa_rt = svod_ops::sdpa(&qkv, &qkv, &qkv, Some(&p_mask), None, false).unwrap();
+    let out = svod_ops::sdpa(&sdpa_rt, &qkv, &qkv, None, None, true).unwrap();
 
     let buffers = [&b_out, &b_x, &b_cw, &b_cb, &b_lw, &b_lb, &b_ln_w, &b_ln_b, &b_rn_w, &b_mask];
     let req = GraphCompileRequest {
@@ -680,7 +625,7 @@ fn emit_mil_lowers_named_semantic_functions_and_deduplicates_constants() {
         fixedvars: &Default::default(),
     };
 
-    let emitted = emit_mil(&req).expect("MIL emission for all 10 semantic ops must succeed");
+    let emitted = emit_mil(&req).expect("MIL emission for all 10 ops must succeed");
     let mil = &emitted.mil_text;
     assert!(mil.contains("= conv(bias ="), "expected native MIL conv:\n{mil}");
     assert!(mil.contains("= silu(x ="), "expected native MIL silu:\n{mil}");
@@ -699,7 +644,7 @@ fn emit_mil_lowers_named_semantic_functions_and_deduplicates_constants() {
     assert!(mil.contains("= scaled_dot_product_attention(attn_mask ="), "expected native MIL sdpa:\n{mil}");
     assert!(mil.contains("causal_") && mil.contains("sdpa_qk_"), "expected ANE-safe causal SDPA path:\n{mil}");
 
-    // Verify constant deduplication: `val = fp16(0.0)`, `val = int32(2)`, and
+    // Verify constant deduplication: `val = fp16(0.0)`, `val = fp16(-65504.0)`, and
     // `val = tensor<int32, [1]>([2])` are referenced multiple times but emitted once each!
     assert_eq!(mil.matches("val = fp16(0.0)").count(), 1, "fp16(0.0) must be deduplicated:\n{mil}");
     assert_eq!(mil.matches("val = fp16(-65504.0)").count(), 1, "fp16(-65504.0) must be deduplicated:\n{mil}");
@@ -707,11 +652,160 @@ fn emit_mil_lowers_named_semantic_functions_and_deduplicates_constants() {
 }
 
 #[test]
+fn spoofed_function_names_cannot_hijack_ane_planner_or_mil() {
+    use smallvec::smallvec;
+    use svod_ir::{CallInfo, SInt};
+
+    let ane = crate::ane_device(0);
+    let x = UOp::new_buffer(ane, 16, DType::Float32).try_reshape(&smallvec![2.into(), 8.into()]).unwrap();
+    let w = UOp::new_buffer(ane, 32, DType::Float32).try_reshape(&smallvec![4.into(), 8.into()]).unwrap();
+
+    // A user builds an `Op::Function` named `"svod.silu"` or `"svod.linear"` whose
+    // body computes `x + 1.0` instead of `silu` / `linear`. Because ANE matches
+    // strictly on sealed `svod-ops` TypeIds and structural `UOpMatcher`s (never
+    // `CallInfo::name`), the planner MUST NOT claim the spoofed function.
+    let formal_x = UOp::function_param(0, &smallvec![SInt::Const(2), SInt::Const(8)], DType::Float32);
+    let one = UOp::const_(DType::Float32, 1.0f32.into())
+        .try_reshape(&smallvec![1.into(), 1.into()])
+        .unwrap()
+        .try_expand(&smallvec![2.into(), 8.into()])
+        .unwrap();
+    let bogus_body = formal_x.try_add(&one).unwrap();
+
+    for spoof_name in ["svod.silu", "svod.gelu", "svod.layernorm", "svod.linear", "svod.conv", "svod.sdpa"] {
+        let spoofed = bogus_body
+            .try_function(smallvec![Arc::clone(&x)], CallInfo { name: Some(spoof_name.into()), ..CallInfo::default() })
+            .unwrap()
+            .try_gettuple(0)
+            .unwrap();
+        assert!(
+            crate::planner::as_supported_semantic_function(&spoofed).is_none(),
+            "spoofed CallInfo::name={spoof_name:?} must NEVER match as a semantic function"
+        );
+    }
+
+    // Even with a 2-arg `"svod.linear"` shape match, no sealed `LinearOp` marker is present.
+    let formal_w = UOp::function_param(1, &smallvec![SInt::Const(4), SInt::Const(8)], DType::Float32);
+    let bogus_lin = formal_x
+        .try_add(&one)
+        .unwrap()
+        .try_function(smallvec![x, w], CallInfo { name: Some("svod.linear".into()), ..CallInfo::default() });
+    let _ = formal_w;
+    let spoofed_lin = bogus_lin.unwrap().try_gettuple(0).unwrap();
+    assert!(crate::planner::as_supported_semantic_function(&spoofed_lin).is_none());
+}
+
+#[test]
+fn emit_mil_matches_raw_decomposed_onnx_style_algebraic_ops() {
+    use smallvec::smallvec;
+    use svod_ir::{ConstValue, ReduceOp};
+
+    let b_out = alloc_buf(DType::Float16, &[1, 4, 8]);
+    let b_x = alloc_buf(DType::Float16, &[1, 4, 8]);
+    let b_w = alloc_buf(DType::Float16, &[8]);
+    let b_b = alloc_buf(DType::Float16, &[8]);
+
+    let p_x = ph(1, DType::Float16, &[1, 4, 8]);
+    let p_w = ph(2, DType::Float16, &[8]);
+    let p_b = ph(3, DType::Float16, &[8]);
+
+    let shape = smallvec![1.into(), 4.into(), 8.into()];
+    let kd = smallvec![1.into(), 4.into(), 1.into()];
+    let bcast_c = |v: f64| {
+        UOp::const_(DType::Float32, ConstValue::Float(v))
+            .try_reshape(&smallvec![1.into(), 1.into(), 1.into()])
+            .unwrap()
+            .try_expand(&shape)
+            .unwrap()
+    };
+
+    // 1. Decomposed ONNX-style exact GELU: `(0.5 * (1 + erf(x * (1/sqrt(2))))) * x`
+    let x32 = p_x.cast(DType::Float32);
+    let erf = x32.try_mul(&bcast_c(std::f64::consts::FRAC_1_SQRT_2)).unwrap().erf().unwrap();
+    let gelu = bcast_c(0.5).try_mul(&bcast_c(1.0).try_add(&erf).unwrap()).unwrap().try_mul(&x32).unwrap();
+
+    // 2. Decomposed pre-opset-17 ONNX LayerNorm: `(x - mean) / sqrt(mean((x-mean)*(x-mean)) + 1e-5) * w + b`
+    let mean = gelu
+        .try_reduce_axis(ReduceOp::Add, vec![2])
+        .unwrap()
+        .try_reshape(&kd)
+        .unwrap()
+        .try_div(
+            &UOp::const_(DType::Float32, ConstValue::Float(8.0))
+                .try_reshape(&smallvec![1.into(), 1.into(), 1.into()])
+                .unwrap()
+                .try_expand(&kd)
+                .unwrap(),
+        )
+        .unwrap()
+        .try_expand(&shape)
+        .unwrap();
+    let centered = gelu.try_sub(&mean).unwrap();
+    let var = centered
+        .try_mul(&centered)
+        .unwrap()
+        .try_reduce_axis(ReduceOp::Add, vec![2])
+        .unwrap()
+        .try_reshape(&kd)
+        .unwrap()
+        .try_mul(
+            &UOp::const_(DType::Float32, ConstValue::Float(1.0 / 8.0))
+                .try_reshape(&smallvec![1.into(), 1.into(), 1.into()])
+                .unwrap()
+                .try_expand(&kd)
+                .unwrap(),
+        )
+        .unwrap();
+    let std = var
+        .try_add(
+            &UOp::const_(DType::Float32, ConstValue::Float(1e-5))
+                .try_reshape(&smallvec![1.into(), 1.into(), 1.into()])
+                .unwrap()
+                .try_expand(&kd)
+                .unwrap(),
+        )
+        .unwrap()
+        .try_sqrt()
+        .unwrap()
+        .try_expand(&shape)
+        .unwrap();
+    let normed = centered.try_div(&std).unwrap();
+    let w32 = p_w
+        .cast(DType::Float32)
+        .try_reshape(&smallvec![1.into(), 1.into(), 8.into()])
+        .unwrap()
+        .try_expand(&shape)
+        .unwrap();
+    let b32 = p_b
+        .cast(DType::Float32)
+        .try_reshape(&smallvec![1.into(), 1.into(), 8.into()])
+        .unwrap()
+        .try_expand(&shape)
+        .unwrap();
+    let out = normed.try_mul(&w32).unwrap().try_add(&b32).unwrap().cast(DType::Float16);
+
+    let buffers = [&b_out, &b_x, &b_w, &b_b];
+    let req = GraphCompileRequest {
+        target: crate::ane_device(0),
+        planner_id: "test",
+        subgraph: &out,
+        buffers: &buffers,
+        input_slots: &[1],
+        weight_slots: &[2, 3],
+        output_slots: &[0],
+        metadata: b"onnx_decomposed",
+        fixedvars: &Default::default(),
+    };
+    let emitted = emit_mil(&req).expect("decomposed ONNX GELU + LayerNorm must emit cleanly");
+    assert!(emitted.mil_text.contains("= gelu(mode ="), "expected native MIL gelu:\n{}", emitted.mil_text);
+    assert!(emitted.mil_text.contains("= layer_norm(axes ="), "expected native MIL layer_norm:\n{}", emitted.mil_text);
+}
+
+#[test]
 fn ane_planner_weight_classification_structural_and_immutable() {
     use std::collections::HashSet;
 
-    use smallvec::{SmallVec, smallvec};
-    use svod_ir::{CallAttr, CallInfo, SInt};
+    use smallvec::smallvec;
 
     let ane = crate::ane_device(0);
     let extract_opaque_info = |rewritten: &Arc<UOp>| -> svod_ir::OpaqueGraphInfo {
@@ -757,38 +851,23 @@ fn ane_planner_weight_classification_structural_and_immutable() {
         assert_eq!(info.weight_slots.len(), 1, "immutable b must be baked as weight");
     }
 
-    // 3. `svod.linear(x, w, bias)` must structurally bake `w` and `bias`.
+    // 3. Sealed `svod_ops::linear(x, w, bias)` must structurally bake `w` and `bias`.
     {
         let metrics = AneMetrics::new();
         let planner = AneGraphPlanner::new(AnePlannerConfig::default(), metrics);
         let x = UOp::new_buffer(ane, 16, DType::Float32).try_reshape(&smallvec![2.into(), 8.into()]).unwrap();
         let w = UOp::new_buffer(ane, 32, DType::Float32).try_reshape(&smallvec![4.into(), 8.into()]).unwrap();
         let bias = UOp::new_buffer(ane, 4, DType::Float32).try_reshape(&smallvec![4.into()]).unwrap();
-        let body = UOp::const_(DType::Float32, 0.0f32.into())
-            .try_reshape(&smallvec![1.into(), 1.into()])
-            .unwrap()
-            .try_expand(&smallvec![2.into(), 4.into()])
-            .unwrap();
-        let lin = body
-            .function(
-                smallvec![x, w, bias],
-                CallInfo {
-                    name: Some("svod.linear".into()),
-                    attrs: smallvec![("has_bias".into(), CallAttr::Bool(true))],
-                    ..CallInfo::default()
-                },
-            )
-            .try_gettuple(0)
-            .unwrap();
+        let lin = svod_ops::linear(&x, &w, Some(&bias)).unwrap();
         let sink = UOp::sink(vec![lin.contiguous()]);
         let ctx = GraphPlanContext::new(ane, DeviceSpec::cpu(), vec![ane]);
         let info = extract_opaque_info(&planner.plan(sink, &ctx).unwrap());
-        assert_eq!(info.input_slots.len(), 1, "svod.linear input x must stay dynamic");
-        assert_eq!(info.weight_slots.len(), 2, "svod.linear weight & bias must be baked");
+        assert_eq!(info.input_slots.len(), 1, "svod_ops::linear input x must stay dynamic");
+        assert_eq!(info.weight_slots.len(), 2, "svod_ops::linear weight & bias must be baked");
     }
 
-    // 4. `svod.conv(x, w, bias)` with a rank-8 fallback body must claim directly
-    //    without touching the fallback body and bake `w` and `bias`.
+    // 4. Sealed `svod_ops::conv(x, w, bias)` with its real rank-8 im2col fallback body
+    //    must claim directly without entering the fallback body and bake `w` and `bias`.
     {
         let metrics = AneMetrics::new();
         let planner = AneGraphPlanner::new(AnePlannerConfig::default(), metrics);
@@ -799,34 +878,12 @@ fn ane_planner_weight_classification_structural_and_immutable() {
             .try_reshape(&smallvec![4.into(), 3.into(), 3.into(), 3.into()])
             .unwrap();
         let bias = UOp::new_buffer(ane, 4, DType::Float32).try_reshape(&smallvec![4.into()]).unwrap();
-        let out_sint: SmallVec<[SInt; 4]> = smallvec![1.into(), 4.into(), 8.into(), 8.into()];
-        let body = UOp::const_(DType::Float32, 0.0f32.into())
-            .try_reshape(&smallvec![1.into(), 1.into(), 1.into(), 1.into()])
-            .unwrap()
-            .try_expand(&out_sint)
-            .unwrap();
-        let conv = body
-            .function(
-                smallvec![x, w, bias],
-                CallInfo {
-                    name: Some("svod.conv".into()),
-                    attrs: smallvec![
-                        ("strides".into(), CallAttr::Ints(smallvec![1, 1])),
-                        ("dilations".into(), CallAttr::Ints(smallvec![1, 1])),
-                        ("padding".into(), CallAttr::Ints(smallvec![1, 1, 1, 1])),
-                        ("groups".into(), CallAttr::Int(1)),
-                        ("has_bias".into(), CallAttr::Bool(true)),
-                    ],
-                    ..CallInfo::default()
-                },
-            )
-            .try_gettuple(0)
-            .unwrap();
+        let conv = svod_ops::conv(&x, &w, Some(&bias), &[1, 1], &[1, 1], &[(1, 1), (1, 1)], 1).unwrap();
         let sink = UOp::sink(vec![conv.contiguous()]);
         let ctx = GraphPlanContext::new(ane, DeviceSpec::cpu(), vec![ane]);
         let info = extract_opaque_info(&planner.plan(sink, &ctx).unwrap());
-        assert_eq!(info.input_slots.len(), 1, "svod.conv input x must stay dynamic");
-        assert_eq!(info.weight_slots.len(), 2, "svod.conv weight & bias must be baked");
+        assert_eq!(info.input_slots.len(), 1, "svod_ops::conv input x must stay dynamic");
+        assert_eq!(info.weight_slots.len(), 2, "svod_ops::conv weight & bias must be baked");
     }
 
     // 5. Large flat 1D buffers (`numel > 65_536`, e.g. a `[512, 256]` weight = 131_072 elems)
@@ -839,22 +896,7 @@ fn ane_planner_weight_classification_structural_and_immutable() {
             .unwrap();
         let w =
             UOp::new_buffer(ane, 512 * 256, DType::Float16).try_reshape(&smallvec![512.into(), 256.into()]).unwrap();
-        let body = UOp::const_(DType::Float16, 0.0f32.into())
-            .try_reshape(&smallvec![1.into(), 1.into(), 1.into()])
-            .unwrap()
-            .try_expand(&smallvec![4.into(), 256.into(), 512.into()])
-            .unwrap();
-        let lin = body
-            .function(
-                smallvec![x, w],
-                CallInfo {
-                    name: Some("svod.linear".into()),
-                    attrs: smallvec![("has_bias".into(), CallAttr::Bool(false))],
-                    ..CallInfo::default()
-                },
-            )
-            .try_gettuple(0)
-            .unwrap();
+        let lin = svod_ops::linear(&x, &w, None).unwrap();
         let sink = UOp::sink(vec![lin.contiguous()]);
         let ctx = GraphPlanContext::new(ane, DeviceSpec::cpu(), vec![ane]);
         let info = extract_opaque_info(&planner.plan(sink, &ctx).unwrap());
@@ -862,7 +904,7 @@ fn ane_planner_weight_classification_structural_and_immutable() {
         assert_eq!(info.weight_slots.len(), 1, "large weight (>65536 elems) must be baked");
     }
 
-    // 6. A slot used as a `svod.linear` weight AND ALSO consumed as a dynamic
+    // 6. A slot used as a `svod_ops::linear` weight AND ALSO consumed as a dynamic
     //    activation (`w + z`) in the same subgraph must NOT be baked unless
     //    explicitly marked immutable.
     {
@@ -870,22 +912,7 @@ fn ane_planner_weight_classification_structural_and_immutable() {
         let planner = AneGraphPlanner::new(AnePlannerConfig::default(), metrics);
         let x = UOp::new_buffer(ane, 16, DType::Float32).try_reshape(&smallvec![4.into(), 4.into()]).unwrap();
         let w = UOp::new_buffer(ane, 16, DType::Float32).try_reshape(&smallvec![4.into(), 4.into()]).unwrap();
-        let body = UOp::const_(DType::Float32, 0.0f32.into())
-            .try_reshape(&smallvec![1.into(), 1.into()])
-            .unwrap()
-            .try_expand(&smallvec![4.into(), 4.into()])
-            .unwrap();
-        let lin = body
-            .function(
-                smallvec![x, w.clone()],
-                CallInfo {
-                    name: Some("svod.linear".into()),
-                    attrs: smallvec![("has_bias".into(), CallAttr::Bool(false))],
-                    ..CallInfo::default()
-                },
-            )
-            .try_gettuple(0)
-            .unwrap();
+        let lin = svod_ops::linear(&x, &w, None).unwrap();
         let out = lin.try_add(&w).unwrap();
         let sink = UOp::sink(vec![out.contiguous()]);
         let ctx = GraphPlanContext::new(ane, DeviceSpec::cpu(), vec![ane]);
@@ -893,12 +920,35 @@ fn ane_planner_weight_classification_structural_and_immutable() {
         assert_eq!(info.input_slots.len(), 2, "dual-use weight/activation w must stay dynamic");
         assert!(info.weight_slots.is_empty(), "dual-use weight/activation w must NOT be baked");
     }
+
+    // 7. Raw primitive `layernorm_with(weight, bias)` (no `Op::Function` wrapper)
+    //    must still structurally bake `weight` and `bias` via `UOpMatcher`.
+    {
+        use svod_tensor::Tensor;
+        let metrics = AneMetrics::new();
+        let planner = AneGraphPlanner::new(AnePlannerConfig::default(), metrics);
+        let x = UOp::new_buffer(ane, 32, DType::Float16).try_reshape(&smallvec![1.into(), 4.into(), 8.into()]).unwrap();
+        let w = UOp::new_buffer(ane, 8, DType::Float16).try_reshape(&smallvec![8.into()]).unwrap();
+        let b = UOp::new_buffer(ane, 8, DType::Float16).try_reshape(&smallvec![8.into()]).unwrap();
+        let ln = Tensor::from_lazy(x)
+            .layernorm_with()
+            .axis(-1)
+            .eps(1e-5)
+            .weight(&Tensor::from_lazy(w))
+            .bias(&Tensor::from_lazy(b))
+            .call()
+            .unwrap();
+        let sink = UOp::sink(vec![ln.uop().contiguous()]);
+        let ctx = GraphPlanContext::new(ane, DeviceSpec::cpu(), vec![ane]);
+        let info = extract_opaque_info(&planner.plan(sink, &ctx).unwrap());
+        assert_eq!(info.input_slots.len(), 1, "raw layernorm input x must stay dynamic");
+        assert_eq!(info.weight_slots.len(), 2, "raw layernorm weight & bias must be baked");
+    }
 }
 
 #[test]
 fn emit_mil_folds_sliced_baked_weights_and_falls_back_for_dynamic_linear_weight() {
     use smallvec::smallvec;
-    use svod_ir::{CallAttr, CallInfo};
 
     let b_out = alloc_buf(DType::Float16, &[2, 4, 8]);
     let b_x = alloc_buf(DType::Float16, &[2, 4, 8]);
@@ -909,43 +959,18 @@ fn emit_mil_folds_sliced_baked_weights_and_falls_back_for_dynamic_linear_weight(
     let p_w4d = ph(2, DType::Float16, &[8, 8, 1, 3]);
     let p_wdyn = ph(3, DType::Float16, &[8, 8]);
 
-    // 1. Nested `Shrink` -> `Reshape([8, 8])` of a baked 4D conv kernel fed into `svod.linear`
+    // 1. Nested `Shrink` -> `Reshape([8, 8])` of a baked 4D conv kernel fed into `svod_ops::linear`
     //    must fold at compile time into a `BLOBFILE` `const` so native MIL `linear` is valid.
     let w_slice = p_w4d
         .try_shrink(&[(0.into(), 8.into()), (0.into(), 8.into()), (0.into(), 1.into()), (1.into(), 2.into())])
         .unwrap()
         .try_reshape(&smallvec![8.into(), 8.into()])
         .unwrap();
-    let body = UOp::const_(DType::Float16, 0.0f32.into())
-        .try_reshape(&smallvec![1.into(), 1.into(), 1.into()])
-        .unwrap()
-        .try_expand(&smallvec![2.into(), 4.into(), 8.into()])
-        .unwrap();
-    let lin_const = body
-        .function(
-            smallvec![p_x, w_slice],
-            CallInfo {
-                name: Some("svod.linear".into()),
-                attrs: smallvec![("has_bias".into(), CallAttr::Bool(false))],
-                ..CallInfo::default()
-            },
-        )
-        .try_gettuple(0)
-        .unwrap();
+    let lin_const = svod_ops::linear(&p_x, &w_slice, None).unwrap();
 
-    // 2. Runtime (non-baked) weight in `svod.linear` must fall back to `matmul(transpose_y = true)`
+    // 2. Runtime (non-baked) weight in `svod_ops::linear` must fall back to `matmul(transpose_y = true)`
     //    instead of emitting invalid non-const `linear(weight = ...)`.
-    let lin_dyn = body
-        .function(
-            smallvec![lin_const, p_wdyn],
-            CallInfo {
-                name: Some("svod.linear".into()),
-                attrs: smallvec![("has_bias".into(), CallAttr::Bool(false))],
-                ..CallInfo::default()
-            },
-        )
-        .try_gettuple(0)
-        .unwrap();
+    let lin_dyn = svod_ops::linear(&lin_const, &p_wdyn, None).unwrap();
 
     let buffers = [&b_out, &b_x, &b_w4d, &b_wdyn];
     let req = GraphCompileRequest {

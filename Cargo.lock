@@ -3715,6 +3715,7 @@ dependencies = [
  "svod-device",
  "svod-dtype",
  "svod-ir",
+ "svod-ops",
  "svod-runtime",
  "svod-tensor",
  "test-case",
@@ -4000,6 +4001,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "svod-ops"
+version = "0.6.0"
+dependencies = [
+ "smallvec",
+ "svod-dtype",
+ "svod-ir",
+]
+
+[[package]]
 name = "svod-runtime"
 version = "0.6.0"
 dependencies = [
@@ -4074,6 +4084,7 @@ dependencies = [
  "svod-dtype",
  "svod-ir",
  "svod-macros",
+ "svod-ops",
  "svod-runtime",
  "svod-schedule",
  "test-case",

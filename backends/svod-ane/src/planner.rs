@@ -78,20 +78,16 @@ fn static_shape(node: &Arc<UOp>) -> Option<Vec<usize>> {
     node.shape().ok().flatten().and_then(svod_ir::shape::to_static).map(|s| s.to_vec())
 }
 
-pub(crate) type SemanticFunctionRef<'a> = (&'a str, &'a CallInfo, &'a SmallVec<[Arc<UOp>; 4]>);
-
-fn norm_param_compatible(param_shape: &[usize], norm_shape: &[usize]) -> bool {
-    let p_numel: usize = param_shape.iter().product();
-    let n_numel: usize = norm_shape.iter().product();
-    if p_numel == n_numel {
-        return true;
-    }
-    if param_shape.len() > norm_shape.len() {
-        return false;
-    }
-    let pad = norm_shape.len() - param_shape.len();
-    param_shape.iter().enumerate().all(|(i, &p)| p == 1 || p == norm_shape[pad + i])
+/// Sealed layout-heavy semantic op recognized on an `Op::Function` via
+/// [`CallInfo::semantic_as`] (never via untrusted `CallInfo::name` strings).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SealedSemanticOp<'a> {
+    Conv(&'a svod_ops::ConvOp),
+    Linear(&'a svod_ops::LinearOp),
+    Sdpa(&'a svod_ops::SdpaOp),
 }
+
+pub(crate) type SemanticFunctionRef<'a> = (SealedSemanticOp<'a>, &'a SmallVec<[Arc<UOp>; 4]>);
 
 fn peel_to_static_leaf(mut node: &Arc<UOp>) -> &Arc<UOp> {
     loop {
@@ -152,9 +148,12 @@ fn is_bakeable_conv_weight(node: &Arc<UOp>, bake_weights: bool, target: Option<s
     }
 }
 
-/// Match a named `"svod.*"` semantic `Op::Function` wrapped in `Op::GetTuple(_, 0)`
-/// that `svod-ane` lowers directly to native MIL `ios18` ops without inspecting
-/// its decomposed fallback body.
+/// Match a sealed `svod-ops` `Op::Function` (`ConvOp`, `LinearOp`, `SdpaOp`)
+/// wrapped in `Op::GetTuple(_, 0)` that `svod-ane` lowers directly to native
+/// MIL `ios18` ops without inspecting its decomposed fallback body.
+///
+/// Matches strictly via [`CallInfo::semantic_as`] (`TypeId`-keyed sealed
+/// markers) — never via untrusted `CallInfo::name` strings.
 pub(crate) fn as_supported_semantic_function(node: &Arc<UOp>) -> Option<SemanticFunctionRef<'_>> {
     as_supported_semantic_function_with_bake(node, true, None)
 }
@@ -170,22 +169,13 @@ fn as_supported_semantic_function_with_bake(
     let Op::Function(ops::Function { args, info, .. }) = src.op() else {
         return None;
     };
-    let name = info.name.as_deref()?;
-    if !matches!(
-        name,
-        "svod.silu"
-            | "svod.sigmoid"
-            | "svod.tanh"
-            | "svod.gelu"
-            | "svod.softmax"
-            | "svod.layernorm"
-            | "svod.rmsnorm"
-            | "svod.conv"
-            | "svod.linear"
-            | "svod.sdpa"
-    ) {
-        return None;
-    }
+    let sealed = if let Some(conv) = info.semantic_as::<svod_ops::ConvOp>() {
+        SealedSemanticOp::Conv(conv)
+    } else if let Some(lin) = info.semantic_as::<svod_ops::LinearOp>() {
+        SealedSemanticOp::Linear(lin)
+    } else {
+        SealedSemanticOp::Sdpa(info.semantic_as::<svod_ops::SdpaOp>()?)
+    };
     if !is_ane_float_dtype(&node.dtype()) {
         return None;
     }
@@ -203,83 +193,23 @@ fn as_supported_semantic_function_with_bake(
         arg_shapes.push(s);
     }
 
-    match name {
-        "svod.silu" | "svod.sigmoid" | "svod.tanh" | "svod.gelu" => {
-            if args.len() != 1 || !is_ane_float_dtype(&args[0].dtype()) {
-                return None;
-            }
-        }
-        "svod.softmax" => {
-            if args.len() != 1 || !is_ane_float_dtype(&args[0].dtype()) {
-                return None;
-            }
-            let axis = info.attr_int("axis")?;
-            let rank = arg_shapes[0].len() as i64;
-            let norm_axis = if axis < 0 { axis + rank } else { axis };
-            if norm_axis < 0 || norm_axis >= rank {
-                return None;
-            }
-        }
-        "svod.layernorm" => {
-            let has_weight = info.attr_bool("has_weight").unwrap_or(false);
-            let has_bias = info.attr_bool("has_bias").unwrap_or(false);
-            let expected = 1 + usize::from(has_weight) + usize::from(has_bias);
-            if args.len() != expected || !args.iter().all(|a| is_ane_float_dtype(&a.dtype())) {
-                return None;
-            }
-            let axis = info.attr_int("axis")?;
-            let eps = info.attr_f64("eps").unwrap_or(1e-5);
-            if !eps.is_finite() || eps < 0.0 {
-                return None;
-            }
-            let rank = arg_shapes[0].len() as i64;
-            let norm_axis = if axis < 0 { axis + rank } else { axis };
-            if norm_axis < 0 || norm_axis >= rank {
-                return None;
-            }
-            let norm_shape = &out_shape[norm_axis as usize..];
-            if !arg_shapes[1..].iter().all(|s| norm_param_compatible(s, norm_shape)) {
-                return None;
-            }
-        }
-        "svod.rmsnorm" => {
-            let has_weight = info.attr_bool("has_weight").unwrap_or(false);
-            let expected = 1 + usize::from(has_weight);
-            if args.len() != expected || !args.iter().all(|a| is_ane_float_dtype(&a.dtype())) {
-                return None;
-            }
-            let axis = info.attr_int("axis")?;
-            let eps = info.attr_f64("eps").unwrap_or(1e-5);
-            if !eps.is_finite() || eps < 0.0 {
-                return None;
-            }
-            let rank = arg_shapes[0].len() as i64;
-            let norm_axis = if axis < 0 { axis + rank } else { axis };
-            if norm_axis < 0 || norm_axis >= rank {
-                return None;
-            }
-            let norm_shape = &out_shape[norm_axis as usize..];
-            if !arg_shapes[1..].iter().all(|s| norm_param_compatible(s, norm_shape)) {
-                return None;
-            }
-        }
-        "svod.conv" => {
-            let has_bias = info.attr_bool("has_bias").unwrap_or(false);
+    match sealed {
+        SealedSemanticOp::Conv(conv) => {
+            let has_bias = conv.has_bias();
             let expected = 2 + usize::from(has_bias);
             if args.len() != expected || !args.iter().all(|a| is_ane_float_dtype(&a.dtype())) {
                 return None;
             }
-            let strides = info.attr_ints("strides")?;
-            let dilations = info.attr_ints("dilations")?;
-            let padding = info.attr_ints("padding")?;
-            let groups = info.attr_int("groups")?;
+            let strides = conv.strides();
+            let dilations = conv.dilations();
+            let padding = conv.padding();
+            let groups = conv.groups();
             if !(strides.len() == 1 || strides.len() == 2)
                 || dilations.len() != strides.len()
                 || padding.len() != strides.len() * 2
-                || groups < 1
-                || strides.iter().any(|&s| s < 1)
-                || dilations.iter().any(|&d| d < 1)
-                || padding.iter().any(|&p| p < 0)
+                || groups == 0
+                || strides.contains(&0)
+                || dilations.contains(&0)
             {
                 return None;
             }
@@ -290,7 +220,7 @@ fn as_supported_semantic_function_with_bake(
             // Apple H16C `ios18.conv` rejects huge DSP-scale kernels/strides
             // (e.g., 512-tap / stride-160 STFT convolutions). Keep neural conv
             // shapes (up to K=32, stride=16; covers Conformer K=31 & FSMN K=20).
-            if strides.iter().any(|&s| s > ANE_MAX_CONV_STRIDE)
+            if strides.iter().any(|&s| s > ANE_MAX_CONV_STRIDE as usize)
                 || arg_shapes[1][2..].iter().any(|&k| k == 0 || k > ANE_MAX_CONV_KERNEL)
             {
                 return None;
@@ -301,8 +231,8 @@ fn as_supported_semantic_function_with_bake(
             // If explicit MIL `concat` padding will be emitted for asymmetric/large
             // padding, verify padded spatial extents stay within ANE's per-dim limit.
             for i in 0..strides.len() {
-                let p_lo = padding[2 * i] as usize;
-                let p_hi = padding[2 * i + 1] as usize;
+                let p_lo = padding[2 * i];
+                let p_hi = padding[2 * i + 1];
                 let k = arg_shapes[1][2 + i];
                 if (p_lo != p_hi || p_lo >= k || p_hi >= k || p_lo > 15 || p_hi > 15)
                     && arg_shapes[0][2 + i].saturating_add(p_lo).saturating_add(p_hi) > ANE_MAX_DIM
@@ -320,8 +250,8 @@ fn as_supported_semantic_function_with_bake(
                 return None;
             }
         }
-        "svod.linear" => {
-            let has_bias = info.attr_bool("has_bias").unwrap_or(false);
+        SealedSemanticOp::Linear(lin) => {
+            let has_bias = lin.has_bias();
             let expected = 2 + usize::from(has_bias);
             if args.len() != expected || !args.iter().all(|a| is_ane_float_dtype(&a.dtype())) {
                 return None;
@@ -333,8 +263,8 @@ fn as_supported_semantic_function_with_bake(
                 return None;
             }
         }
-        "svod.sdpa" => {
-            let has_attn_mask = info.attr_bool("has_attn_mask").unwrap_or(false);
+        SealedSemanticOp::Sdpa(sdpa) => {
+            let has_attn_mask = sdpa.has_attn_mask();
             let expected = 3 + usize::from(has_attn_mask);
             if args.len() != expected {
                 return None;
@@ -366,10 +296,9 @@ fn as_supported_semantic_function_with_bake(
                 return None;
             }
         }
-        _ => return None,
     }
 
-    Some((name, info, args))
+    Some((sealed, args))
 }
 
 fn has_static_i32_shape_arg(uop: &Arc<UOp>) -> bool {
@@ -539,7 +468,7 @@ fn dataflow_sources(
     bake_weights: bool,
     target: Option<svod_dtype::DeviceSpec>,
 ) -> SmallVec<[Arc<UOp>; 4]> {
-    if let Some((_, _, args)) = as_supported_semantic_function_with_bake(node, bake_weights, target) {
+    if let Some((_, args)) = as_supported_semantic_function_with_bake(node, bake_weights, target) {
         return args.clone();
     }
     match node.op() {
@@ -621,20 +550,18 @@ fn estimate_subgraph_flops(
             continue;
         }
         let numel: u64 = static_shape(&node).map_or(1, |s| s.iter().map(|&d| d as u64).product());
-        if let Some((name, _, args)) =
-            as_supported_semantic_function_with_bake(&node, bake_weights, Some(target_device))
-        {
-            let op_flops = match name {
-                "svod.linear" => {
+        if let Some((op, args)) = as_supported_semantic_function_with_bake(&node, bake_weights, Some(target_device)) {
+            let op_flops = match op {
+                SealedSemanticOp::Linear(..) => {
                     let k = static_shape(&args[1]).and_then(|s| s.last().copied()).unwrap_or(1) as u64;
                     2u64.saturating_mul(numel).saturating_mul(k)
                 }
-                "svod.conv" => {
+                SealedSemanticOp::Conv(..) => {
                     let k_prod: u64 =
                         static_shape(&args[1]).map(|s| s.iter().skip(1).map(|&d| d as u64).product()).unwrap_or(1);
                     2u64.saturating_mul(numel).saturating_mul(k_prod)
                 }
-                "svod.sdpa" => {
+                SealedSemanticOp::Sdpa(..) => {
                     let q_s = static_shape(&args[0]).unwrap_or_default();
                     let k_s = static_shape(&args[1]).unwrap_or_default();
                     let v_s = static_shape(&args[2]).unwrap_or_default();
@@ -652,7 +579,6 @@ fn estimate_subgraph_flops(
                         numel.saturating_mul(4)
                     }
                 }
-                _ => numel.saturating_mul(4),
             };
             flops = flops.saturating_add(op_flops);
         } else {
@@ -803,9 +729,9 @@ impl<'a> Partitioner<'a> {
                 {
                     bakeable_weight_ids.insert(n.id);
                 }
-                if let Some((name, _, args)) =
+                if let Some((op, args)) =
                     as_supported_semantic_function_with_bake(&n, config.bake_weights, Some(ctx.device))
-                    && matches!(name, "svod.linear" | "svod.conv" | "svod.layernorm" | "svod.rmsnorm")
+                    && matches!(op, SealedSemanticOp::Linear(..) | SealedSemanticOp::Conv(..))
                 {
                     let act_leaf_id = peel_to_static_leaf(&args[0]).id;
                     for arg in args.iter().skip(1) {
@@ -820,6 +746,20 @@ impl<'a> Partitioner<'a> {
                     // Only traverse `args[0]` as dynamic activation so weight/bias
                     // leaves aren't miscounted as dynamic uses.
                     stack.push(Arc::clone(&args[0]));
+                    continue;
+                }
+                if let Some((x_act, norm_params)) = crate::patterns::match_norm_weight_inputs(&n) {
+                    let act_leaf_id = peel_to_static_leaf(&x_act).id;
+                    for param in &norm_params {
+                        let leaf = peel_to_static_leaf(param);
+                        if matches!(leaf.op(), Op::Buffer(..) | Op::Param(..))
+                            && is_ane_float_dtype(&leaf.dtype())
+                            && leaf.id != act_leaf_id
+                        {
+                            structural_weight_ids.insert(leaf.id);
+                        }
+                    }
+                    stack.push(x_act);
                     continue;
                 }
                 if matches!(n.op(), Op::Buffer(..) | Op::Param(..)) {
@@ -878,9 +818,8 @@ impl<'a> Partitioner<'a> {
                 }
                 let mut cur_inputs: Vec<u64> = Vec::new();
                 let semantic_weight_op =
-                    as_supported_semantic_function_with_bake(node, config.bake_weights, Some(ctx.device)).is_some_and(
-                        |(name, _, _)| matches!(name, "svod.linear" | "svod.conv" | "svod.layernorm" | "svod.rmsnorm"),
-                    );
+                    as_supported_semantic_function_with_bake(node, config.bake_weights, Some(ctx.device))
+                        .is_some_and(|(op, _)| matches!(op, SealedSemanticOp::Linear(..) | SealedSemanticOp::Conv(..)));
                 for (child_idx, child) in
                     dataflow_sources(node, config.bake_weights, Some(ctx.device)).into_iter().enumerate()
                 {
@@ -1248,10 +1187,11 @@ impl<'a> Partitioner<'a> {
         // Classify external slots into runtime `input_slots` vs baked
         // `weight_slots`.
         // 1. Honor explicit `Buffer::mark_immutable()` via `ctx.is_immutable_buffer`.
-        // 2. Identify structural weight/bias slots from named `Op::Function` ops
-        //    (`svod.linear`, `svod.conv`, `svod.layernorm`, `svod.rmsnorm`) and
-        //    unrolled tap-conv patterns — never if that same slot is also
-        //    consumed as a dynamic activation anywhere else in the subgraph.
+        // 2. Identify structural weight/bias slots from sealed `svod-ops`
+        //    `Op::Function` ops (`LinearOp`, `ConvOp`), `UOpMatcher`-matched
+        //    LayerNorm/RMSNorm expressions, and unrolled tap-conv patterns —
+        //    never if that same slot is also consumed as a dynamic activation
+        //    anywhere else in the subgraph.
         // 3. Never auto-bake raw 2-input `matmul` RHS or arbitrary sliced
         //    dynamic inputs unless explicitly marked immutable.
         let static_float_slots: HashSet<usize> = call_args
@@ -1297,9 +1237,8 @@ impl<'a> Partitioner<'a> {
                 if !visited.insert(n.id) {
                     continue;
                 }
-                if let Some((name, _, args)) =
-                    as_supported_semantic_function_with_bake(&n, self.config.bake_weights, None)
-                    && matches!(name, "svod.linear" | "svod.conv" | "svod.layernorm" | "svod.rmsnorm")
+                if let Some((op, args)) = as_supported_semantic_function_with_bake(&n, self.config.bake_weights, None)
+                    && matches!(op, SealedSemanticOp::Linear(..) | SealedSemanticOp::Conv(..))
                 {
                     let act_slot = peel_to_param_slot(&args[0]);
                     for arg in args.iter().skip(1) {
@@ -1313,6 +1252,19 @@ impl<'a> Partitioner<'a> {
                     // Only traverse `args[0]` as a dynamic activation so weight/bias
                     // subtrees aren't miscounted as dynamic activation uses.
                     stack.push(Arc::clone(&args[0]));
+                    continue;
+                }
+                if let Some((x_act, norm_params)) = crate::patterns::match_norm_weight_inputs(&n) {
+                    let act_slot = peel_to_param_slot(&x_act);
+                    for param in &norm_params {
+                        if let Some(slot) = peel_to_param_slot(param)
+                            && static_float_slots.contains(&slot)
+                            && act_slot != Some(slot)
+                        {
+                            structural_weight_slots.insert(slot);
+                        }
+                    }
+                    stack.push(x_act);
                     continue;
                 }
                 if let Some((x_input, w_slot, b_slot)) =

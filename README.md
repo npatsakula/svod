@@ -186,7 +186,8 @@ Morok was Svod's earlier name.
 | Crate | Role |
 |---|---|
 | [`dtype`](dtype/) | Scalar, vector, pointer and image types (including bf16 and fp8), open `DeviceId`/`DeviceSpec` |
-| [`ir`](ir/) | UOp graph IR with hash-consing, symbolic integers, `OpaqueGraph` and origins |
+| [`ir`](ir/) | UOp graph IR with hash-consing, symbolic integers, `SemanticOp`, `UOpMatcher`, `OpaqueGraph` and origins |
+| [`ops`](ops/) | Sealed semantic `Op::Function` constructors (`LinearOp`, `ConvOp`, `SdpaOp`) with canonical fallback UOp bodies |
 | [`macros`](macros/) | `patterns!` rewrite DSL and `jit_wrapper!` |
 | [`schedule`](schedule/) | RANGEIFY, pre-rangeify graph-planner hook, rewrite passes, heuristics and BEAM, Z3 verification |
 | [`codegen`](codegen/) | Generic LLVM IR and C renderers with open `LlvmTargetHooks` and `CDialectHooks` extension points |
