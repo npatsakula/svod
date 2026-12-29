@@ -21,8 +21,7 @@ fn storage(slot: usize) -> AbiParamDescriptor {
 }
 
 fn vadd_spec() -> ProgramSpec {
-    let mut spec =
-        ProgramSpec::new("vadd".into(), VADD_MSL.into(), DeviceSpec::Metal { device_id: 0 }, UOp::sink(vec![]));
+    let mut spec = ProgramSpec::new("vadd".into(), VADD_MSL.into(), DeviceSpec::metal(0), UOp::sink(vec![]));
     spec.abi = vec![storage(0), storage(1), storage(2)];
     spec.buf_count = 3;
     spec
@@ -40,7 +39,7 @@ fn skip() -> bool {
 /// through the process-global registry to a Metal device.
 #[test]
 fn factory_registered_iff_device_present() {
-    let spec = DeviceSpec::Metal { device_id: 0 };
+    let spec = DeviceSpec::metal(0);
     let resolved = crate::DEVICE_FACTORIES.device(&spec, svod_device::registry::registry());
     match resolved {
         Ok(device) => {
@@ -110,8 +109,8 @@ fn runtime_factory_rejects_empty_bytes_and_bad_abi() {
 #[test]
 fn metal_spec_round_trips_through_registry_parse() {
     use svod_device::registry::DeviceSpecExt;
-    assert_eq!(DeviceSpec::parse("METAL:1").unwrap(), DeviceSpec::Metal { device_id: 1 });
-    assert_eq!(DeviceSpec::Metal { device_id: 0 }.base_type(), "METAL");
+    assert_eq!(DeviceSpec::parse("METAL:1").unwrap(), DeviceSpec::metal(1));
+    assert_eq!(DeviceSpec::metal(0).base_type(), "METAL");
 }
 
 /// The device carries a graph factory, and a static chain of loaded kernels

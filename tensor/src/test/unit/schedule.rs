@@ -17,9 +17,9 @@ fn cpu_buffer(numel: usize) -> Buffer {
 
 #[test]
 fn slice_is_resolved_to_alias_handle_before_runtime_planning() {
-    let base_uop = UOp::new_buffer(DeviceSpec::Cpu, 8, DType::Float32);
-    let intermediate_uop = UOp::new_buffer(DeviceSpec::Cpu, 5, DType::Float32);
-    let output_uop = UOp::new_buffer(DeviceSpec::Cpu, 2, DType::Float32);
+    let base_uop = UOp::new_buffer(DeviceSpec::cpu(), 8, DType::Float32);
+    let intermediate_uop = UOp::new_buffer(DeviceSpec::cpu(), 5, DType::Float32);
+    let output_uop = UOp::new_buffer(DeviceSpec::cpu(), 2, DType::Float32);
     let first_slice = base_uop.contiguous_slice(5, 2, DType::Float32);
     let first_call =
         first_slice.call(smallvec::smallvec![intermediate_uop.clone(), base_uop.clone()], CallInfo::default());
@@ -99,7 +99,7 @@ fn test_schedule_item_creation() {
 
 #[test]
 fn test_create_schedule_after_uses_canonical_buffer_id() {
-    let buffer_uop = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let buffer_uop = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
     let after = buffer_uop.after(SmallVec::new());
     let body = UOp::sink(vec![UOp::native_const(0.0f32)]);
     let call = body.call(SmallVec::from_vec(vec![after.clone()]), CallInfo::default());
@@ -119,7 +119,7 @@ fn test_create_schedule_after_uses_canonical_buffer_id() {
 
 #[test]
 fn test_create_schedule_mselect_uses_canonical_buffer_id() {
-    let buffer_uop = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let buffer_uop = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
     let mstack = UOp::mstack(SmallVec::from_vec(vec![buffer_uop.clone()]));
     let mselect = mstack.mselect(0);
     let body = UOp::sink(vec![UOp::native_const(0.0f32)]);
@@ -139,7 +139,7 @@ fn test_create_schedule_mselect_uses_canonical_buffer_id() {
 }
 
 fn lane_buffers(count: usize) -> Vec<Arc<UOp>> {
-    (0..count).map(|_| UOp::new_buffer(DeviceSpec::Cpu, 1, DType::Float32)).collect()
+    (0..count).map(|_| UOp::new_buffer(DeviceSpec::cpu(), 1, DType::Float32)).collect()
 }
 
 fn mstack_of(lanes: &[Arc<UOp>]) -> Arc<UOp> {
@@ -196,7 +196,7 @@ fn test_create_schedule_binds_device_num_per_lane() {
 #[test]
 fn test_create_schedule_rejects_malformed_multi_device_calls() {
     let (a, b) = (lane_buffers(2), lane_buffers(1));
-    let ordinary = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let ordinary = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
     let zero = UOp::native_const(0.0f32);
     let reject = |sources: Vec<Arc<UOp>>, body: Arc<UOp>| {
         expect_schedule_error(create_schedule(
@@ -260,9 +260,9 @@ fn test_create_schedule_rejects_device_binding_conflict() {
 
 #[test]
 fn host_collective_schedule_item_depends_on_every_shard_producer() {
-    let output = UOp::new_buffer(DeviceSpec::Cpu, 2, DType::Float32);
-    let shard0 = UOp::new_buffer(DeviceSpec::Cpu, 2, DType::Float32);
-    let shard1 = UOp::new_buffer(DeviceSpec::Cpu, 2, DType::Float32);
+    let output = UOp::new_buffer(DeviceSpec::cpu(), 2, DType::Float32);
+    let shard0 = UOp::new_buffer(DeviceSpec::cpu(), 2, DType::Float32);
+    let shard1 = UOp::new_buffer(DeviceSpec::cpu(), 2, DType::Float32);
     let producer0 =
         UOp::sink(vec![UOp::native_const(0.0f32)]).call(SmallVec::from_vec(vec![shard0.clone()]), CallInfo::default());
     let producer1 =
@@ -298,7 +298,7 @@ fn host_collective_schedule_item_depends_on_every_shard_producer() {
 
 #[test]
 fn test_create_schedule_preserves_kernel_dependencies() {
-    let buffer_uop = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let buffer_uop = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
 
     let body1 = UOp::sink(vec![UOp::native_const(1.0f32)]);
     let kernel1 = body1.call(SmallVec::from_vec(vec![buffer_uop.clone()]), CallInfo::default());
@@ -325,7 +325,7 @@ fn test_create_schedule_preserves_kernel_dependencies() {
 
 #[test]
 fn test_create_schedule_supports_call_wrapper() {
-    let buffer_uop = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let buffer_uop = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
     let body = UOp::sink(vec![UOp::native_const(1.0f32)]);
     let call = body.call(SmallVec::from_vec(vec![buffer_uop.clone()]), CallInfo::default());
     let transformed = UOp::sink(vec![call.clone()]);
@@ -342,7 +342,7 @@ fn test_create_schedule_supports_call_wrapper() {
 
 #[test]
 fn test_create_schedule_preserves_call_dependencies_after_call() {
-    let buffer_uop = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let buffer_uop = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
 
     let producer_body = UOp::sink(vec![UOp::native_const(1.0f32)]);
     let producer = producer_body.call(SmallVec::from_vec(vec![buffer_uop.clone()]), CallInfo::default());
@@ -369,7 +369,7 @@ fn test_create_schedule_preserves_call_dependencies_after_call() {
 
 #[test]
 fn test_create_schedule_preserves_call_dependencies_end_call() {
-    let buffer_uop = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let buffer_uop = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
 
     let producer_body = UOp::sink(vec![UOp::native_const(1.0f32)]);
     let producer = producer_body.call(SmallVec::from_vec(vec![buffer_uop.clone()]), CallInfo::default());
@@ -392,8 +392,8 @@ fn test_create_schedule_preserves_call_dependencies_end_call() {
 
 #[test]
 fn test_create_schedule_preserves_call_arg_order() {
-    let a_uop = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
-    let b_uop = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let a_uop = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
+    let b_uop = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
 
     let body = UOp::sink(vec![UOp::native_const(3.0f32)]);
     let call = body.call(SmallVec::from_vec(vec![b_uop.clone(), a_uop.clone()]), CallInfo::default());
@@ -417,7 +417,7 @@ fn test_create_schedule_preserves_call_arg_order() {
 
 #[test]
 fn test_create_schedule_unrolls_call_bound_ranges() {
-    let buffer_uop = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let buffer_uop = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
     let outer_range = UOp::range_axis(UOp::index_const(3), svod_ir::AxisId::Renumbered(0), svod_ir::AxisType::Loop);
     let bind = UOp::define_var("outer_i".to_string(), 0, 2).bind(outer_range.clone());
     let body = UOp::sink(vec![UOp::native_const(1.0f32)]);
@@ -440,9 +440,9 @@ fn test_create_schedule_unrolls_call_bound_ranges() {
 
 #[test]
 fn test_create_schedule_collects_all_after_callable_dependencies() {
-    let in_a = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
-    let in_b = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
-    let passthrough = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let in_a = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
+    let in_b = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
+    let passthrough = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
 
     let p1 =
         UOp::sink(vec![UOp::native_const(1.0f32)]).call(SmallVec::from_vec(vec![in_a.clone()]), CallInfo::default());
@@ -470,9 +470,9 @@ fn test_create_schedule_collects_all_after_callable_dependencies() {
 
 #[test]
 fn test_create_schedule_collects_end_call_and_call_dependencies() {
-    let in_a = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
-    let in_b = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
-    let passthrough = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let in_a = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
+    let in_b = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
+    let passthrough = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
 
     let p1 =
         UOp::sink(vec![UOp::native_const(1.0f32)]).call(SmallVec::from_vec(vec![in_a.clone()]), CallInfo::default());
@@ -509,7 +509,7 @@ fn test_create_schedule_collects_end_call_and_call_dependencies() {
 /// that boundary: `create_schedule` must succeed on such a body.
 #[test]
 fn test_create_schedule_opaque_body_intra_kernel_after_end_store() {
-    let buffer_uop = UOp::new_buffer(DeviceSpec::Cpu, 1, DType::Float32);
+    let buffer_uop = UOp::new_buffer(DeviceSpec::cpu(), 1, DType::Float32);
 
     // Intra-kernel REG accumulator with the canonical `reduce_to_acc` edges.
     let acc = UOp::buffer(0, 1, DType::Float32, svod_ir::AddrSpace::Reg, None);
@@ -544,7 +544,7 @@ fn test_create_schedule_opaque_body_intra_kernel_after_end_store() {
 
 #[test]
 fn test_create_schedule_accepts_bind_callable_source() {
-    let buffer_uop = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let buffer_uop = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
     let bind = UOp::define_var("N".to_string(), 0, 4).bind(UOp::range_const(4, 0));
     let body = UOp::sink(vec![UOp::native_const(1.0f32)]);
     let call = body.call(SmallVec::from_vec(vec![buffer_uop.clone(), bind]), CallInfo::default());
@@ -564,8 +564,8 @@ fn test_create_schedule_accepts_bind_callable_source() {
 
 #[test]
 fn test_create_schedule_collects_nested_after_dependencies() {
-    let input = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
-    let passthrough = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let input = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
+    let passthrough = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
 
     let producer =
         UOp::sink(vec![UOp::native_const(1.0f32)]).call(SmallVec::from_vec(vec![input.clone()]), CallInfo::default());
@@ -588,7 +588,7 @@ fn test_create_schedule_collects_nested_after_dependencies() {
 
 #[test]
 fn test_create_schedule_rejects_non_callable_after_dependency() {
-    let passthrough = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let passthrough = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
     let invalid_dep = UOp::native_const(1.0f32);
     let after = passthrough.after(SmallVec::from_vec(vec![invalid_dep]));
     let consumer =
@@ -612,8 +612,8 @@ fn test_create_schedule_rejects_non_callable_after_dependency() {
 
 #[test]
 fn test_create_schedule_accepts_store_in_after_dependencies() {
-    let input = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
-    let passthrough = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let input = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
+    let passthrough = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
 
     let producer =
         UOp::sink(vec![UOp::native_const(1.0f32)]).call(SmallVec::from_vec(vec![input.clone()]), CallInfo::default());
@@ -640,9 +640,9 @@ fn test_create_schedule_accepts_store_in_after_dependencies() {
 
 #[test]
 fn test_create_schedule_avoids_false_dep_from_shared_passthrough_identity() {
-    let in_a = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
-    let in_b = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
-    let passthrough = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let in_a = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
+    let in_b = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
+    let passthrough = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
 
     let p1 =
         UOp::sink(vec![UOp::native_const(1.0f32)]).call(SmallVec::from_vec(vec![in_a.clone()]), CallInfo::default());
@@ -671,9 +671,9 @@ fn test_create_schedule_avoids_false_dep_from_shared_passthrough_identity() {
 
 #[test]
 fn test_create_schedule_preserves_ordering_only_dep_for_void_custom_call() {
-    let input = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
-    let producer_passthrough = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
-    let ordering_passthrough = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let input = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
+    let producer_passthrough = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
+    let ordering_passthrough = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
 
     let producer =
         UOp::sink(vec![UOp::native_const(1.0f32)]).call(SmallVec::from_vec(vec![input.clone()]), CallInfo::default());
@@ -698,10 +698,10 @@ fn test_create_schedule_preserves_ordering_only_dep_for_void_custom_call() {
 
 #[test]
 fn test_create_schedule_nested_after_mstack_mselect_dependencies_consistent() {
-    let in_a = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
-    let in_b = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
-    let out_a = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
-    let out_b = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let in_a = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
+    let in_b = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
+    let out_a = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
+    let out_b = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
 
     let p1 =
         UOp::sink(vec![UOp::native_const(1.0f32)]).call(SmallVec::from_vec(vec![in_a.clone()]), CallInfo::default());
@@ -757,7 +757,7 @@ fn test_create_schedule_treats_unended_bound_range_as_runtime_bind() {
     // `END(Call)`. A Bind whose value is a Range with no paired END is a
     // runtime variable bind (e.g. JIT variable), not a schedule loop — this
     // — the schedule has no public Range concept after eager unroll.
-    let buffer_uop = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let buffer_uop = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
     let outer_range = UOp::range_const(3, 0);
     let bind = UOp::define_var("outer_i".to_string(), 0, 2).bind(outer_range);
     let body = UOp::sink(vec![UOp::native_const(1.0f32)]);
@@ -776,7 +776,7 @@ fn test_create_schedule_treats_unended_bound_range_as_runtime_bind() {
 
 #[test]
 fn test_create_schedule_rejects_non_concrete_outer_range_bounds() {
-    let buffer_uop = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let buffer_uop = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
     let malformed_outer_range = UOp::new(
         Op::Range(ops::Range {
             end: UOp::native_const(3.0f32),
@@ -809,7 +809,7 @@ fn test_instantiate_schedule_rejects_invocation_with_unknown_kernel_id() {
     // remaining error path in `instantiate_schedule` is an `invocation` whose
     // `kernel_id` doesn't match any item template — exercise it here with a
     // fabricated `PreSchedule`.
-    let buffer_uop = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let buffer_uop = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
     let body = UOp::sink(vec![UOp::native_const(1.0f32)]);
     let call = body.call(SmallVec::from_vec(vec![buffer_uop.clone()]), CallInfo::default());
 

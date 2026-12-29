@@ -10,7 +10,7 @@ use svod_dtype::{DType, ScalarDType};
 
 /// Helper to create a pooling allocator for testing.
 fn allocator() -> Arc<BufferPool> {
-    Arc::new(BufferPool::new(Box::new(CpuAllocator)))
+    Arc::new(BufferPool::new(Arc::new(CpuAllocator)))
 }
 
 /// A buffer allocation case for property-based testing. (Named `AllocCase` to

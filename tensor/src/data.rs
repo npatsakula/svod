@@ -76,7 +76,7 @@ impl Tensor {
         let numel: usize = shape.iter().product();
         let ir_shape = Shape::from_iter(shape.iter().map(|&d| SInt::Const(d)));
 
-        let buffer_uop = UOp::new_buffer(device.clone(), numel, dtype.clone());
+        let buffer_uop = UOp::new_buffer(device, numel, dtype.clone());
 
         let allocator = registry::registry().get(&device).unwrap_or_else(|e| {
             panic!(
@@ -129,7 +129,7 @@ impl Tensor {
             .into());
         }
         let ir_shape = Shape::from_iter(key.shape.iter().map(|&d| SInt::Const(d)));
-        let (device, dtype) = (key.device.clone(), key.dtype.clone());
+        let (device, dtype) = (key.device, key.dtype.clone());
         let buffer_arc = crate::weight_cache::shared_weight_buffer(key, bytes);
         let buffer_uop = UOp::new_buffer(device, numel, dtype);
         let uop = buffer_uop.try_reshape(&ir_shape).expect("shape matches element count");

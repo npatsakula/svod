@@ -242,7 +242,7 @@ fn clang_narrows_promoted_arithmetic(dtype: DType, c_type: &str) {
 #[test]
 fn test_render_rejects_non_linear_inputs() {
     let sink = UOp::sink(vec![UOp::const_(DType::Float32, ConstValue::Float(1.0))]);
-    let info = svod_ir::ProgramInfo::from_sink(&sink, DeviceSpec::Cpu);
+    let info = svod_ir::ProgramInfo::from_sink(&sink, DeviceSpec::cpu());
     let program = UOp::program(sink.clone(), info, None, None, None);
 
     let err = render(&program, Some("test_program_input")).expect_err("PROGRAM input must fail");
@@ -254,7 +254,7 @@ fn test_render_rejects_non_linear_inputs() {
 
 #[test]
 fn test_getaddr_must_be_resolved_before_codegen() {
-    let buffer = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::UInt8);
+    let buffer = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::UInt8);
     let address = buffer.getaddr(None);
     let linear = UOp::linear(vec![buffer, address].into());
     let err = render(&linear, Some("getaddr")).expect_err("GETADDR is an HCQ runtime op, not a kernel op");

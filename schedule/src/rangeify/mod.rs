@@ -33,10 +33,10 @@ pub use kernel::SplitReduceOpConfig;
 // Pattern matchers
 pub use patterns::{
     apply_rangeify_patterns, buffer_folding, buffer_limit_patterns, dead_axis_removal, early_rewrites,
-    movement_op_patterns, pm_comparison_negations, pm_div_to_shr, pm_erf_decomposition, pm_fdiv_to_mul,
-    pm_fma_decomposition, pm_load_collapse, pm_max_decomposition, pm_mod_to_and, pm_mul_to_shl, pm_neg_from_mul,
-    pm_reduce_simplify, pm_remove_bufferize, pm_sqrt_decomposition, rangeify_codegen_patterns, split_reduceop_patterns,
-    to_param_patterns,
+    movement_op_patterns, per_device_buffer_limit_patterns, pm_comparison_negations, pm_div_to_shr,
+    pm_erf_decomposition, pm_fdiv_to_mul, pm_fma_decomposition, pm_load_collapse, pm_max_decomposition, pm_mod_to_and,
+    pm_mul_to_shl, pm_neg_from_mul, pm_reduce_simplify, pm_remove_bufferize, pm_sqrt_decomposition,
+    rangeify_codegen_patterns, split_reduceop_patterns, to_param_patterns,
 };
 
 // Transforms
@@ -48,7 +48,7 @@ pub use transforms::{
 
 // Utilities (re-exported from indexing)
 pub use indexing::{apply_movement_op, is_dead_axis, ranges_equal};
-pub use patterns::{extract_device_from_graph, is_elementwise};
+pub use patterns::{extract_device_from_graph, extract_devices_from_graph, is_elementwise};
 
 // Testing exports
 #[cfg(test)]

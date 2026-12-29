@@ -15,7 +15,7 @@ use crate::{Op, UOp};
 /// its own, carrying its device as typed metadata rather than as a source.
 #[test]
 fn getaddr_is_a_scalar_device_address() {
-    let buffer = UOp::new_buffer(DeviceSpec::Cpu, 100, DType::Float32);
+    let buffer = UOp::new_buffer(DeviceSpec::cpu(), 100, DType::Float32);
     let address = buffer.getaddr(None);
 
     assert_eq!(address.dtype(), DType::UInt64);
@@ -25,7 +25,7 @@ fn getaddr_is_a_scalar_device_address() {
     match address.op() {
         Op::GetAddr(ops::GetAddr { src, device }) => {
             assert!(std::sync::Arc::ptr_eq(src, &buffer));
-            assert_eq!(device, &DeviceSpec::Cpu);
+            assert_eq!(device, &DeviceSpec::cpu());
             assert_eq!(src.addrspace(), Some(AddrSpace::Global));
         }
         op => panic!("expected GETADDR, got {op:?}"),
@@ -37,12 +37,12 @@ fn getaddr_is_a_scalar_device_address() {
     assert_eq!(node.src.len(), 1);
     assert_eq!(node.arg, crate::CanonicalArg::Device { name: "CPU".to_string() });
 
-    assert_ne!(address.id, buffer.getaddr(Some(DeviceSpec::Cuda { device_id: 0 })).id, "device is part of identity");
+    assert_ne!(address.id, buffer.getaddr(Some(DeviceSpec::cuda(0))).id, "device is part of identity");
     assert!(std::sync::Arc::ptr_eq(&address.with_sources(vec![buffer]), &address));
 
     // Already-scalar sources have no address to take.
     let scalar = UOp::native_const(1u64);
-    assert!(std::sync::Arc::ptr_eq(&scalar.getaddr(Some(DeviceSpec::Cpu)), &scalar));
+    assert!(std::sync::Arc::ptr_eq(&scalar.getaddr(Some(DeviceSpec::cpu())), &scalar));
 }
 
 #[test]
@@ -51,14 +51,14 @@ fn test_stage_records_ranges_and_address_space() {
     let r1 = UOp::range_axis(UOp::native_const(10i32), AxisId::Renumbered(0), AxisType::Loop);
     let r2 = UOp::range_axis(UOp::native_const(20i32), AxisId::Renumbered(1), AxisType::Loop);
 
-    let stage = UOp::stage(compute.clone(), vec![r1, r2], BufferizeOpts::new(DeviceSpec::Cpu));
+    let stage = UOp::stage(compute.clone(), vec![r1, r2], BufferizeOpts::new(DeviceSpec::cpu()));
     assert_eq!(stage.dtype(), DType::Float32, "STAGE keeps the computed dtype");
     let Op::Stage(ops::Stage { compute: staged, ranges, opts }) = stage.op() else {
         panic!("expected STAGE, got {:?}", stage.op())
     };
     assert!(std::sync::Arc::ptr_eq(staged, &compute));
     assert_eq!(ranges.len(), 2);
-    assert_eq!(opts.device, Some(DeviceSpec::Cpu));
+    assert_eq!(opts.device, Some(DeviceSpec::cpu()));
     assert_eq!(opts.addrspace, AddrSpace::Global);
 
     let local = UOp::stage(compute, vec![], BufferizeOpts::local());
@@ -68,7 +68,7 @@ fn test_stage_records_ranges_and_address_space() {
 
 #[test]
 fn test_load() {
-    let buffer = UOp::new_buffer(DeviceSpec::Cpu, 100, DType::Float32);
+    let buffer = UOp::new_buffer(DeviceSpec::cpu(), 100, DType::Float32);
     let offset = UOp::index_const(0);
     let index = UOp::index().buffer(buffer.clone()).indices(vec![offset]).call().unwrap();
 
@@ -85,7 +85,7 @@ fn test_load() {
 
 #[test]
 fn test_store() {
-    let buffer = UOp::new_buffer(DeviceSpec::Cpu, 100, DType::Float32);
+    let buffer = UOp::new_buffer(DeviceSpec::cpu(), 100, DType::Float32);
     let index_offset = UOp::index_const(0);
     let value = UOp::native_const(42.0f32);
 
@@ -131,7 +131,7 @@ fn test_codegen_param() {
 /// shape, never lanes in the dtype.
 #[test]
 fn test_index_and_load_keep_scalar_element_dtype() {
-    let buffer = UOp::new_buffer(DeviceSpec::Cpu, 16, DType::Float32);
+    let buffer = UOp::new_buffer(DeviceSpec::cpu(), 16, DType::Float32);
     let scalar = UOp::index().buffer(buffer.clone()).indices(vec![UOp::index_const(0)]).call().unwrap();
     assert_eq!(scalar.dtype(), DType::Float32);
 
@@ -176,12 +176,12 @@ fn probe() -> (Arc<StorageProbe>, Arc<AtomicUsize>) {
 }
 
 fn runtime_buffer(slot: usize) -> Arc<UOp> {
-    UOp::buffer(slot, 4, DType::Float32, AddrSpace::Global, Some(DeviceSpec::Cpu))
+    UOp::buffer(slot, 4, DType::Float32, AddrSpace::Global, Some(DeviceSpec::cpu()))
 }
 
 #[test]
 fn storage_binds_once_and_the_loser_keeps_its_value() {
-    let node = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let node = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
     let (first, first_drops) = probe();
     let (second, second_drops) = probe();
     assert!(node.bind_storage(first.clone()).is_ok());
@@ -223,7 +223,7 @@ fn hash_consing_is_blind_to_storage() {
     let copy = bound.with_metadata_raw(Arc::new(()));
     assert!(!Arc::ptr_eq(&copy, &bound));
     assert!(!copy.has_storage(), "a metadata copy is another node and owns nothing");
-    assert!(!UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32).has_storage(), "a fresh allocation shares nothing");
+    assert!(!UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32).has_storage(), "a fresh allocation shares nothing");
 
     drop((bound, twin, rebuilt, committed, copy));
     assert_eq!(drops.load(Ordering::SeqCst), 1);
@@ -261,7 +261,7 @@ mod only_runtime_buffers_bind {
 
 #[test]
 fn storage_is_released_with_the_last_node_reference() {
-    let node = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let node = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
     let (storage, drops) = probe();
     node.bind_storage(storage.clone()).unwrap();
     let weak = Arc::downgrade(&storage);
@@ -277,7 +277,7 @@ fn storage_is_released_with_the_last_node_reference() {
 /// drain; its storage must be released there too, on the dropping thread.
 #[test]
 fn storage_is_released_when_the_node_dies_inside_a_deep_chain() {
-    let leaf = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let leaf = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
     let (storage, drops) = probe();
     leaf.bind_storage(storage.clone()).unwrap();
     drop(storage);
@@ -307,7 +307,7 @@ fn a_panic_releasing_a_storage_does_not_strand_later_graphs() {
             panic!("a backend free failed");
         }
     }
-    let doomed = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let doomed = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
     doomed.bind_storage(Arc::new(PanicOnDrop)).unwrap();
     let root = doomed.neg().neg();
     drop(doomed);
@@ -315,7 +315,7 @@ fn a_panic_releasing_a_storage_does_not_strand_later_graphs() {
     assert!(caught.is_err(), "the storage's release panicked inside the drain");
 
     // The thread still drains what it tears down.
-    let node = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let node = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
     let (storage, drops) = probe();
     node.bind_storage(storage.clone()).unwrap();
     let root = node.neg().neg();

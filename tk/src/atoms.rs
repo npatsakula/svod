@@ -585,16 +585,15 @@ impl Target {
     /// The target behind a device, when the backend reports its architecture.
     pub fn for_device(spec: &svod_dtype::DeviceSpec) -> Option<Self> {
         use svod_device::registry as reg;
-        use svod_dtype::DeviceSpec;
         let mut limits = None;
-        let arch = match spec {
-            DeviceSpec::Cuda { device_id } => {
-                limits = reg::resolve_cuda_limits(*device_id).ok();
-                GpuArch::Cuda(reg::resolve_cuda_arch(*device_id).ok()?)
+        let arch = match (spec.base_type(), spec.device_id()) {
+            ("CUDA", Some(device_id)) => {
+                limits = reg::resolve_cuda_limits(device_id).ok();
+                GpuArch::Cuda(reg::resolve_cuda_arch(device_id).ok()?)
             }
-            DeviceSpec::Amd { device_id } => {
-                let arch = reg::resolve_amd_arch_from_topology(*device_id).ok()?;
-                let node = svod_device::amd::topology::enumerate().into_iter().nth(*device_id);
+            ("AMD", Some(device_id)) => {
+                let arch = reg::resolve_amd_arch_from_topology(device_id).ok()?;
+                let node = svod_device::amd::topology::enumerate().into_iter().nth(device_id);
                 let mut target = Self::for_arch(GpuArch::Amd(arch));
                 if let Some(node) = node {
                     if node.lds_size_in_kb > 0 {
@@ -612,13 +611,15 @@ impl Target {
                 }
                 return Some(target);
             }
-            DeviceSpec::Metal { device_id } => GpuArch::Metal(reg::resolve_metal_family(*device_id).ok()?),
-            DeviceSpec::Cpu | DeviceSpec::WebGpu | DeviceSpec::Disk { .. } => return None,
+            ("METAL", Some(device_id)) => GpuArch::Metal(reg::resolve_metal_family(device_id).ok()?),
+            _ => return None,
         };
         let mut target = Self::for_arch(arch);
-        if let DeviceSpec::Cuda { device_id } = spec {
-            target.memory_bytes = reg::resolve_cuda_memory(*device_id).ok().map(|b| b as u64);
-            target.model = reg::resolve_cuda_name(*device_id).ok().map(|name| model_of(&name));
+        if spec.base_type() == "CUDA"
+            && let Some(device_id) = spec.device_id()
+        {
+            target.memory_bytes = reg::resolve_cuda_memory(device_id).ok().map(|b| b as u64);
+            target.model = reg::resolve_cuda_name(device_id).ok().map(|name| model_of(&name));
         }
         if let Some(limits) = limits {
             target.smem_bytes = limits.shared_per_block_optin as usize;

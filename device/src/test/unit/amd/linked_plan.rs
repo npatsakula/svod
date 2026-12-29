@@ -8,7 +8,7 @@ use svod_dtype::DeviceSpec;
 
 fn lane(device_id: usize, queue: QueueKind, operation: usize, copy_leg: Option<CopyLeg>) -> LaneSubmission {
     LaneSubmission {
-        lane: DeviceQueue { device: DeviceSpec::Amd { device_id }, queue },
+        lane: DeviceQueue { device: DeviceSpec::amd(device_id), queue },
         waits: vec![],
         commands: vec![TopologyCommand { operation, copy_leg }],
         signal_value: 1,
@@ -33,9 +33,7 @@ fn native_topology_rejects_mixed_devices() {
     let lanes = vec![lane(0, QueueKind::Compute(0), 0, None), lane(1, QueueKind::Compute(0), 1, None)];
     assert!(matches!(
         decline(lanes, true),
-        Some(NativeReplayDecline::MixedComputeDevices {
-            expected: DeviceSpec::Amd { device_id: 0 },
-            actual: DeviceSpec::Amd { device_id: 1 },
-        })
+        Some(NativeReplayDecline::MixedComputeDevices { expected, actual })
+            if expected == DeviceSpec::amd(0) && actual == DeviceSpec::amd(1)
     ));
 }

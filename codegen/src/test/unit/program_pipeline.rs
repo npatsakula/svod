@@ -22,7 +22,7 @@ fn committed_sink(sources: Vec<Arc<UOp>>) -> Arc<UOp> {
 }
 
 fn program(sink: Arc<UOp>, linear: Option<Arc<UOp>>, source: Option<Arc<UOp>>, binary: Option<Arc<UOp>>) -> Arc<UOp> {
-    let info = svod_ir::ProgramInfo::from_sink(&sink, DeviceSpec::Cpu);
+    let info = svod_ir::ProgramInfo::from_sink(&sink, DeviceSpec::cpu());
     UOp::program(sink, info, linear, source, binary)
 }
 
@@ -93,7 +93,7 @@ macro_rules! cpu_renderer {
             }
 
             fn device(&self) -> &DeviceSpec {
-                static DEVICE: DeviceSpec = DeviceSpec::Cpu;
+                static DEVICE: DeviceSpec = DeviceSpec::cpu();
                 &DEVICE
             }
         }
@@ -101,7 +101,7 @@ macro_rules! cpu_renderer {
 }
 
 fn text_spec(rendered: crate::RenderedKernel, ast: &Arc<UOp>, reverse_abi: bool) -> svod_device::Result<ProgramSpec> {
-    let mut spec = ProgramSpec::new(rendered.name, rendered.code, DeviceSpec::Cpu, ast.clone());
+    let mut spec = ProgramSpec::new(rendered.name, rendered.code, DeviceSpec::cpu(), ast.clone());
     spec.var_names = rendered.var_names;
     spec.buf_count = rendered.buffer_args.len();
     spec.abi = rendered.abi;
@@ -128,7 +128,7 @@ cpu_renderer!(WrongAbiRenderer, |ast: &Arc<UOp>, name: Option<&str>| {
     let mut spec = ProgramSpec::new(
         name.unwrap_or("kernel").to_string(),
         "// wrong ABI".to_string(),
-        DeviceSpec::Cpu,
+        DeviceSpec::cpu(),
         ast.clone(),
     );
     spec.buf_count = 1;
@@ -144,7 +144,7 @@ impl Renderer for MockRenderer {
         Ok(ProgramSpec::new(
             name.unwrap_or("kernel").to_string(),
             "// mock source".to_string(),
-            self.device.clone(),
+            self.device,
             ast.clone(),
         ))
     }
@@ -164,7 +164,7 @@ impl Renderer for LinearOnlyRenderer {
         Ok(ProgramSpec::new(
             name.unwrap_or("kernel").to_string(),
             "// linear source".to_string(),
-            self.device.clone(),
+            self.device,
             ast.clone(),
         ))
     }
@@ -175,7 +175,7 @@ impl Renderer for LinearOnlyRenderer {
 }
 
 fn mock() -> MockRenderer {
-    MockRenderer { device: DeviceSpec::Cpu }
+    MockRenderer { device: DeviceSpec::cpu() }
 }
 
 struct MockCompiler;
@@ -242,7 +242,7 @@ impl Renderer for MockIsaRenderer {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        Ok(ProgramSpec::new(name.unwrap_or("kernel").to_string(), source, self.device.clone(), ast.clone()))
+        Ok(ProgramSpec::new(name.unwrap_or("kernel").to_string(), source, self.device, ast.clone()))
     }
 
     fn device(&self) -> &DeviceSpec {
@@ -337,7 +337,7 @@ fn abi_slots_are_assigned_after_authored_storage(
     scalar_names: &[&str],
     scalar_slots: Vec<usize>,
 ) {
-    let program = program_from_sink(committed_sink(sources), DeviceSpec::Cpu).expect("final target graph");
+    let program = program_from_sink(committed_sink(sources), DeviceSpec::cpu()).expect("final target graph");
     let Op::Program(ops::Program { sink, info, .. }) = program.op() else { panic!("expected PROGRAM") };
 
     assert_eq!(info.globals, globals);
@@ -349,7 +349,7 @@ fn abi_slots_are_assigned_after_authored_storage(
 #[test]
 fn renderers_emit_the_sparse_abi_verbatim() {
     let program =
-        program_from_sink(committed_sink(sparse_globals_two_scalars()), DeviceSpec::Cpu).expect("sparse slots");
+        program_from_sink(committed_sink(sparse_globals_two_scalars()), DeviceSpec::cpu()).expect("sparse slots");
     let Op::Program(ops::Program { sink, .. }) = program.op() else { panic!("expected PROGRAM") };
     let linear = linear_of(sink);
 
@@ -374,7 +374,7 @@ fn renderers_emit_the_sparse_abi_verbatim() {
 #[test]
 fn reused_param_is_one_abi_argument() {
     let global = global(0);
-    let program = program_from_sink(committed_sink(vec![global.clone(), global]), DeviceSpec::Cpu)
+    let program = program_from_sink(committed_sink(vec![global.clone(), global]), DeviceSpec::cpu())
         .expect("the same PARAM reused is not a duplicate definition");
     let Op::Program(ops::Program { info, .. }) = program.op() else { panic!("PROGRAM") };
     assert_eq!(info.globals, vec![0]);
@@ -385,7 +385,7 @@ fn reused_param_is_one_abi_argument() {
 #[test]
 fn conflicting_and_unassigned_abi_slots_are_typed_errors() {
     let duplicate = committed_sink(vec![global(0), scalar_param("n", 0)]);
-    let err = program_from_sink(duplicate.clone(), DeviceSpec::Cpu).expect_err("duplicate authored ABI slots");
+    let err = program_from_sink(duplicate.clone(), DeviceSpec::cpu()).expect_err("duplicate authored ABI slots");
     assert!(matches!(err, svod_device::Error::DuplicateProgramParamSlot { slot: 0, .. }), "{err:?}");
 
     for (sink, expected_duplicate) in [(duplicate, true), (committed_sink(vec![var("n")]), false)] {
@@ -403,11 +403,12 @@ fn unnamed_scalar_and_non_param_program_info_var_are_typed_errors() {
     let mut arg = ParamArg::variable("n".into(), DType::Int32, 0, 16);
     arg.name = None;
     let unnamed = UOp::new(Op::Param(ops::Param { shape: UOp::index_const(1), arg: arg.into() }), DType::Int32);
-    let err = program_from_sink(committed_sink(vec![unnamed]), DeviceSpec::Cpu).expect_err("unnamed scalar must fail");
+    let err =
+        program_from_sink(committed_sink(vec![unnamed]), DeviceSpec::cpu()).expect_err("unnamed scalar must fail");
     assert!(matches!(err, svod_device::Error::ProgramAbiMismatch { .. }), "{err:?}");
 
     let sink = committed_sink(vec![UOp::const_(DType::Int32, 1.into())]);
-    let mut info = svod_ir::ProgramInfo::from_sink(&sink, DeviceSpec::Cpu);
+    let mut info = svod_ir::ProgramInfo::from_sink(&sink, DeviceSpec::cpu());
     info.vars.push(UOp::const_(DType::Int32, 2.into()));
     let malformed = UOp::program(sink, info, None, None, None);
     let err = do_linearize(&malformed).expect_err("non-PARAM ProgramInfo var must fail");
@@ -425,7 +426,7 @@ fn unnamed_scalar_and_non_param_program_info_var_are_typed_errors() {
 #[test_case::test_case(|arg| arg.axis = Some(2); "axis")]
 fn prebuilt_program_rejects_descriptor_equivalent_var_forgery(forge: fn(&mut ParamArg)) {
     let sink = committed_sink(vec![scalar_param("n", 0)]);
-    let mut info = svod_ir::ProgramInfo::from_sink(&sink, DeviceSpec::Cpu);
+    let mut info = svod_ir::ProgramInfo::from_sink(&sink, DeviceSpec::cpu());
     let Op::Param(ops::Param { shape, arg }) = info.vars[0].op() else { unreachable!() };
     let mut forged = arg.clone();
     forge(&mut forged);
@@ -457,7 +458,7 @@ fn prebuilt_program_rejects_descriptor_equivalent_var_forgery(forge: fn(&mut Par
 #[test]
 fn prebuilt_program_accepts_semantically_identical_nonidentical_var() {
     let sink = committed_sink(vec![scalar_param("n", 0)]);
-    let mut info = svod_ir::ProgramInfo::from_sink(&sink, DeviceSpec::Cpu);
+    let mut info = svod_ir::ProgramInfo::from_sink(&sink, DeviceSpec::cpu());
     let sink_var = info.vars[0].clone();
     let reconstructed = UOp::new(sink_var.op().clone(), sink_var.dtype()).with_metadata("detached variable");
     assert!(!Arc::ptr_eq(&sink_var, &reconstructed));
@@ -478,7 +479,7 @@ fn opaque_function_formals_stay_out_of_the_outer_abi() {
     let call = UOp::sink(vec![formal.clone()]).call(smallvec::smallvec![outer], svod_ir::CallInfo::default());
     let sink = number_params(svod_schedule::add_control_flow(committed_sink(vec![call])))
         .expect("opaque formal must not enter PROGRAM ABI");
-    let info = svod_ir::ProgramInfo::from_sink(&sink, DeviceSpec::Cpu);
+    let info = svod_ir::ProgramInfo::from_sink(&sink, DeviceSpec::cpu());
     assert_eq!(param_slot(&sink, "outer"), 0);
     assert_eq!(info.vars.len(), 1);
     let formal_slot = sink
@@ -501,8 +502,8 @@ fn opaque_function_formals_stay_out_of_the_outer_abi() {
 #[test]
 fn repeated_program_construction_has_identical_slots_and_identity() {
     let sink = committed_sink(vec![global(0), var("first").add(&var("second"))]);
-    let a = program_from_sink(sink.clone(), DeviceSpec::Cpu).expect("first PROGRAM");
-    let b = program_from_sink(sink, DeviceSpec::Cpu).expect("second PROGRAM");
+    let a = program_from_sink(sink.clone(), DeviceSpec::cpu()).expect("first PROGRAM");
+    let b = program_from_sink(sink, DeviceSpec::cpu()).expect("second PROGRAM");
     let Op::Program(ops::Program { info: ai, .. }) = a.op() else { unreachable!() };
     let Op::Program(ops::Program { info: bi, .. }) = b.op() else { unreachable!() };
     assert_eq!(ai, bi);
@@ -518,7 +519,7 @@ fn symbolic_program_render_compile_and_runtime_binding_share_canonical_abi() {
     let n = UOp::variable("n".into(), 1, 16, DType::Int32);
     let index = UOp::index().buffer(output).indices(vec![UOp::index_const(0)]).call().expect("output index");
     let sink = committed_sink(vec![index.store(n.cast(DType::Float32))]);
-    let program = program_from_sink(sink, DeviceSpec::Cpu).expect("PROGRAM");
+    let program = program_from_sink(sink, DeviceSpec::cpu()).expect("PROGRAM");
     let Op::Program(ops::Program { info, .. }) = program.op() else { unreachable!() };
     assert_eq!(info.globals, vec![0]);
     assert_eq!(param_slot(&program, "n"), 1);
@@ -558,7 +559,7 @@ fn number_params_uses_walk_after_control_flow_insertion() {
     let end0 = var("first").add(&r0.cast(DType::Int32)).end(smallvec::smallvec![r0]);
     let end1 = var("second").add(&r1.cast(DType::Int32)).end(smallvec::smallvec![r1]);
     let raw = committed_sink(vec![end0, end1]);
-    let premature = svod_ir::ProgramInfo::from_sink(&raw, DeviceSpec::Cpu);
+    let premature = svod_ir::ProgramInfo::from_sink(&raw, DeviceSpec::cpu());
     assert_eq!(var_slots(&premature), vec![usize::MAX, usize::MAX], "fixture must expose premature slots");
 
     let prepared = svod_schedule::add_control_flow(raw.clone());
@@ -574,7 +575,7 @@ fn number_params_uses_walk_after_control_flow_insertion() {
         })
         .collect();
 
-    let program = program_from_sink(raw, DeviceSpec::Cpu).expect("final target graph");
+    let program = program_from_sink(raw, DeviceSpec::cpu()).expect("final target graph");
     let Op::Program(ops::Program { sink, info, .. }) = program.op() else { panic!("expected PROGRAM") };
     let actual_names: Vec<String> = info
         .vars
@@ -596,7 +597,7 @@ fn number_params_uses_walk_after_control_flow_insertion() {
 #[test]
 fn test_program_pipeline_sets_all_stages() {
     let sink = committed_sink(vec![UOp::native_const(1.0f32)]);
-    let program = program_from_sink(sink.clone(), DeviceSpec::Cpu).expect("final target graph");
+    let program = program_from_sink(sink.clone(), DeviceSpec::cpu()).expect("final target graph");
     let (program, rendered_spec) = do_render(&program, &mock()).expect("render stage");
     let (program, compiled) = do_compile(&program, &MockCompiler).expect("compile stage");
     let spec = ProgramSpec::from_uop(&program).expect("ProgramSpec::from_uop");
@@ -622,10 +623,10 @@ fn test_program_pipeline_sets_all_stages() {
 #[test]
 fn test_do_render_uses_linear_stage_input() {
     let sink = committed_sink(vec![UOp::native_const(5.0f32)]);
-    let program = program_from_sink(sink, DeviceSpec::Cpu).expect("final target graph");
+    let program = program_from_sink(sink, DeviceSpec::cpu()).expect("final target graph");
     // The renderer asserts internally that it is handed LINEAR, not SINK.
     let (rendered_program, spec) =
-        do_render(&program, &LinearOnlyRenderer { device: DeviceSpec::Cpu }).expect("render stage should succeed");
+        do_render(&program, &LinearOnlyRenderer { device: DeviceSpec::cpu() }).expect("render stage should succeed");
 
     assert_eq!(spec.name, "test");
     assert!(matches!(spec.ast.op(), Op::Sink(..)));
@@ -637,8 +638,8 @@ fn test_do_render_uses_linear_stage_input() {
 #[test]
 fn prebuilt_program_target_must_match_renderer() {
     let sink = committed_sink(vec![UOp::native_const(1i32)]);
-    let program = program_from_sink(sink, DeviceSpec::Cpu).expect("PROGRAM");
-    let renderer = LinearOnlyRenderer { device: DeviceSpec::Amd { device_id: 0 } };
+    let program = program_from_sink(sink, DeviceSpec::cpu()).expect("PROGRAM");
+    let renderer = LinearOnlyRenderer { device: DeviceSpec::amd(0) };
     let err = do_render(&program, &renderer).expect_err("target mismatch must fail");
     assert!(matches!(err, svod_device::Error::ProgramTargetMismatch { .. }), "{err:?}");
 }
@@ -647,7 +648,7 @@ fn prebuilt_program_target_must_match_renderer() {
 #[test_case::test_case(&ReversedStorageRenderer; "same-count descriptors in the wrong order")]
 fn do_render_rejects_renderer_abi_disagreeing_with_program_info(renderer: &dyn Renderer) {
     let sink = committed_sink(vec![UOp::param(0, 1, DType::Float32, None), UOp::param(1, 1, DType::Int32, None)]);
-    let program = program_from_sink(sink, DeviceSpec::Cpu).expect("PROGRAM");
+    let program = program_from_sink(sink, DeviceSpec::cpu()).expect("PROGRAM");
     let err = do_render(&program, renderer).expect_err("renderer ABI disagreement must fail");
     assert!(matches!(err, svod_device::Error::ProgramAbiMismatch { .. }), "{err:?}");
 }
@@ -659,7 +660,7 @@ fn final_sink_verification_cannot_be_bypassed_by_a_staged_linear() {
     let valid = committed_sink(vec![UOp::native_const(5.0f32)]);
     let malformed = UOp::new(valid.op().clone(), DType::Float32);
 
-    let err = program_from_sink(malformed.clone(), DeviceSpec::Cpu).expect_err("SINK dtype must be checked");
+    let err = program_from_sink(malformed.clone(), DeviceSpec::cpu()).expect_err("SINK dtype must be checked");
     assert!(format!("{err}").contains("SINK must be void"), "unexpected error: {err:?}");
 
     let staged = program(malformed, Some(linear_of(&valid)), None, None);
@@ -681,7 +682,7 @@ fn a_kernels_text_does_not_depend_on_the_uops_minted_before_it() {
             .call()
             .expect("index");
         let store = out_index.store_gated(UOp::native_const(1.0f32), UOp::native_const(true));
-        let program = program_from_sink(committed_sink(vec![store]), DeviceSpec::Cpu).expect("final target graph");
+        let program = program_from_sink(committed_sink(vec![store]), DeviceSpec::cpu()).expect("final target graph");
         let linearized = do_linearize(&program).expect("linearize");
         let Op::Program(ops::Program { linear: Some(linear), .. }) = linearized.op() else { panic!("LINEAR") };
         crate::llvm::text::render(linear, Some("gated")).expect("render").code
@@ -704,7 +705,7 @@ fn gated_store_linearizes_to_a_verified_if_block() {
         .call()
         .expect("index");
     let store = out_index.store_gated(UOp::native_const(1.0f32), UOp::native_const(true));
-    let program = program_from_sink(committed_sink(vec![store]), DeviceSpec::Cpu).expect("final target graph");
+    let program = program_from_sink(committed_sink(vec![store]), DeviceSpec::cpu()).expect("final target graph");
 
     let linearized = do_linearize(&program).expect("linearize stage should succeed");
     let Op::Program(ops::Program { linear: Some(linear), .. }) = linearized.op() else {
@@ -760,7 +761,7 @@ fn test_hand_lowered_final_rewrite_stays_invalid_free_through_linearize() {
         "mandatory final rewrite must remove Invalid from hand-lowered kernels"
     );
 
-    let program = program_from_sink(optimized, DeviceSpec::Amd { device_id: 0 }).expect("final target graph");
+    let program = program_from_sink(optimized, DeviceSpec::amd(0)).expect("final target graph");
     let linearized = do_linearize(&program).expect("PROGRAM -> LINEAR");
     let Op::Program(ops::Program { linear: Some(linear), .. }) = linearized.op() else {
         panic!("expected LINEAR stage")
@@ -786,7 +787,7 @@ fn test_structured_custom_name_wins_over_optimizer_shape_name() {
     )
     .with_metadata(svod_schedule::optimizer::KernelInfo::new("E_L2L48", vec![], false));
 
-    let program = program_from_sink(sink, DeviceSpec::Cpu).expect("program");
+    let program = program_from_sink(sink, DeviceSpec::cpu()).expect("program");
     let Op::Program(ops::Program { info, .. }) = program.op() else { panic!("expected PROGRAM") };
     assert_eq!(info.name, "flash_attention");
 }
@@ -824,7 +825,7 @@ fn test_structured_symbolic_name_is_sanitized_at_renderer_boundary() {
 /// parent PROGRAMs are never interned as the ones the pipeline produces.
 #[test]
 fn semantic_stage_identity_defeats_preinterned_children_and_parent_programs() {
-    let initial = program_from_sink(committed_sink(vec![UOp::native_const(11.0f32)]), DeviceSpec::Cpu).unwrap();
+    let initial = program_from_sink(committed_sink(vec![UOp::native_const(11.0f32)]), DeviceSpec::cpu()).unwrap();
     let linearized = do_linearize(&initial).unwrap();
     let Op::Program(ops::Program { sink, info, linear: Some(linear), .. }) = linearized.op() else { unreachable!() };
 
@@ -887,7 +888,7 @@ fn source_stages_without_a_matching_identity_are_rejected() {
     let err = do_render(&staged, &mock()).expect_err("render must reject SOURCE without renderer identity");
     assert!(matches!(err, svod_device::Error::ProgramStageMismatch { stage: "SOURCE", .. }), "{err:?}");
 
-    let initial = program_from_sink(committed_sink(vec![UOp::native_const(4.0f32)]), DeviceSpec::Cpu).unwrap();
+    let initial = program_from_sink(committed_sink(vec![UOp::native_const(4.0f32)]), DeviceSpec::cpu()).unwrap();
     let (rendered, _) = do_render(&initial, &mock()).unwrap();
     let Op::Program(ops::Program { sink, info, linear, .. }) = rendered.op() else { unreachable!() };
     let tampered = UOp::program(
@@ -907,7 +908,7 @@ fn source_stages_without_a_matching_identity_are_rejected() {
 #[test]
 fn binary_stages_from_another_signature_or_compiler_are_rejected() {
     let render_compiled = |sink| {
-        let program = program_from_sink(sink, DeviceSpec::Cpu).unwrap();
+        let program = program_from_sink(sink, DeviceSpec::cpu()).unwrap();
         do_render(&program, &CAbiRenderer).unwrap().0
     };
     let first = render_compiled(committed_sink(vec![UOp::param(0, 4, DType::Float32, None)]));
@@ -925,7 +926,7 @@ fn binary_stages_from_another_signature_or_compiler_are_rejected() {
         .expect_err("binary identity from another signature must not be reusable");
     assert!(matches!(err, svod_device::Error::ProgramStageMismatch { stage: "BINARY", .. }), "{err:?}");
 
-    let program = program_from_sink(committed_sink(vec![UOp::native_const(2.0f32)]), DeviceSpec::Cpu).unwrap();
+    let program = program_from_sink(committed_sink(vec![UOp::native_const(2.0f32)]), DeviceSpec::cpu()).unwrap();
     let (program, _) = do_render(&program, &mock()).unwrap();
     let (program, _) = do_compile(&program, &MockCompiler).unwrap();
     let err = do_compile(&program, &OtherCompiler).expect_err("binary from another compiler key must not be reused");
@@ -940,7 +941,7 @@ fn test_do_compile_reuses_existing_binary_stage() {
     // ignores meta work sizes by design), so seed a `gidx0` with bound 4 to get
     // global_size == [4, 1, 1].
     let sink = committed_sink(vec![UOp::native_const(2.0f32), UOp::special(UOp::index_const(4), "gidx0".to_string())]);
-    let program = program_from_sink(sink, DeviceSpec::Cpu).unwrap();
+    let program = program_from_sink(sink, DeviceSpec::cpu()).unwrap();
     let (program, _) = do_render(&program, &mock()).unwrap();
     let (program, _) = do_compile(&program, &MockCompiler).unwrap();
 
@@ -964,7 +965,7 @@ fn test_do_compile_reuses_existing_binary_stage() {
 
 fn no_source_stage() -> (Arc<UOp>, &'static str) {
     let sink = committed_sink(vec![UOp::native_const(1.0f32)]);
-    (program_from_sink(sink, DeviceSpec::Cpu).expect("final target graph"), "PROGRAM has no SOURCE stage")
+    (program_from_sink(sink, DeviceSpec::cpu()).expect("final target graph"), "PROGRAM has no SOURCE stage")
 }
 
 fn binary_stage_is_not_a_program_binary() -> (Arc<UOp>, &'static str) {
@@ -977,7 +978,7 @@ fn binary_stage_is_not_a_program_binary() -> (Arc<UOp>, &'static str) {
 fn empty_source_stage() -> (Arc<UOp>, &'static str) {
     let sink = committed_sink(vec![UOp::native_const(7.0f32)]);
     let linear = linear_of(&sink);
-    let mut meta = ProgramSpec::new("empty_source".to_string(), String::new(), DeviceSpec::Cpu, sink.clone());
+    let mut meta = ProgramSpec::new("empty_source".to_string(), String::new(), DeviceSpec::cpu(), sink.clone());
     meta.set_var_names(vec!["N".to_string()]);
     meta.buf_count = 1;
     (program(sink, Some(linear), Some(UOp::source(String::new())), None).with_metadata(meta), "empty SOURCE stage")
@@ -1007,7 +1008,7 @@ fn test_do_render_rejects_program_with_existing_binary_stage() {
 fn get_program_advances_any_staged_program_to_a_reusable_binary() {
     let sink = committed_sink(vec![UOp::native_const(3.0f32)]);
     let stage1 = program(sink.clone(), Some(linear_of(&sink)), None, None);
-    let stage2 = do_render(&program_from_sink(sink, DeviceSpec::Cpu).unwrap(), &mock()).unwrap().0;
+    let stage2 = do_render(&program_from_sink(sink, DeviceSpec::cpu()).unwrap(), &mock()).unwrap().0;
 
     for staged in [stage1, stage2] {
         let advanced = get_program(&staged, &mock(), &MockCompiler, ProgramTarget::Binary)
@@ -1035,10 +1036,10 @@ fn get_program_rejects_non_advanceable_input(input: Arc<UOp>, reason: &str) {
 #[test]
 fn isa_selection_is_bottom_up_after_program_info_and_renders_program_source() {
     let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let renderer = MockIsaRenderer { device: DeviceSpec::Cpu, events: events.clone() };
+    let renderer = MockIsaRenderer { device: DeviceSpec::cpu(), events: events.clone() };
     let sink = committed_sink(vec![UOp::const_(DType::Int32, 1.into()).add(&UOp::const_(DType::Int32, 2.into()))]);
     let expected_info =
-        svod_ir::ProgramInfo::from_sink(&svod_schedule::add_control_flow(sink.clone()), DeviceSpec::Cpu);
+        svod_ir::ProgramInfo::from_sink(&svod_schedule::add_control_flow(sink.clone()), DeviceSpec::cpu());
 
     let program = program_from_sink_with_renderer(sink, &renderer).expect("ISA PROGRAM");
     let Op::Program(ops::Program { sink: selected, info, .. }) = program.op() else { panic!("expected PROGRAM") };

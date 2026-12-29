@@ -167,7 +167,7 @@ fn tiny_plans(model: XlmRobertaTokenClassificationModel) -> HeadPlans<XlmRoberta
 /// shapes reuse that plan with exact parity against another head.
 #[test]
 fn warm_up_prepares_the_plan_a_batch_runs_on() {
-    with_default_device(DeviceSpec::Cpu, || {
+    with_default_device(DeviceSpec::cpu(), || {
         let model = XlmRobertaTokenClassificationModel::empty(tiny_cfg());
         let (mut warm, mut cold) = (tiny_plans(model.clone()), tiny_plans(model));
         assert_eq!(warm.shapes(), [(4, 16)]);
@@ -270,7 +270,7 @@ fn sentence_transformers_layout_pools(modules: &str, pooling: &str) -> Result<Po
 #[test_case::test_case(PoolingMode::Mean, false => vec![2.0, 3.0]; "mean")]
 #[test_case::test_case(PoolingMode::Cls, true => vec![0.6, 0.8]; "cls normalized")]
 fn pool_reads_the_real_tokens(mode: PoolingMode, normalize: bool) -> Vec<f32> {
-    with_default_device(DeviceSpec::Cpu, || {
+    with_default_device(DeviceSpec::cpu(), || {
         // One row of three tokens, the last padding (which a mean must skip).
         let hidden = Tensor::from_slice([3.0f32, 4.0, 1.0, 2.0, 100.0, 100.0]).try_reshape([1, 3, 2]).unwrap();
         let mask = Tensor::from_slice([1i64, 1, 0]).try_reshape([1, 3]).unwrap();
@@ -284,15 +284,15 @@ fn pool_reads_the_real_tokens(mode: PoolingMode, normalize: bool) -> Vec<f32> {
 
 /// Options left unset resolve on the building thread: its default device, and
 /// that device's compute dtype. A set field wins.
-#[test_case::test_case(None, None => (DeviceSpec::Cpu, DType::BFloat16); "the building thread's device")]
-#[test_case::test_case(Some(DType::Float32), None => (DeviceSpec::Cpu, DType::Float32); "a set dtype")]
-#[test_case::test_case(None, Some(DeviceSpec::Amd { device_id: 3 }) => (DeviceSpec::Amd { device_id: 3 }, DType::BFloat16); "a set device")]
+#[test_case::test_case(None, None => (DeviceSpec::cpu(), DType::BFloat16); "the building thread's device")]
+#[test_case::test_case(Some(DType::Float32), None => (DeviceSpec::cpu(), DType::Float32); "a set dtype")]
+#[test_case::test_case(None, Some(DeviceSpec::amd(3)) => (DeviceSpec::amd(3), DType::BFloat16); "a set device")]
 fn head_options_resolve_on_the_building_thread(
     dtype: Option<DType>,
     device: Option<DeviceSpec>,
 ) -> (DeviceSpec, DType) {
     let opts = HeadOptions { dtype, device, ..HeadOptions::default() };
-    with_default_device(DeviceSpec::Cpu, || opts.build(|dtype| (default_device(), dtype)))
+    with_default_device(DeviceSpec::cpu(), || opts.build(|dtype| (default_device(), dtype)))
 }
 
 /// Pins the threading contract a serving pipeline relies on: each head moves
@@ -313,14 +313,14 @@ fn heads_are_send() {
 /// allocations would panic.
 #[test]
 fn a_head_compiles_for_the_device_it_was_built_on() {
-    let mut classifier = with_default_device(DeviceSpec::Cpu, || {
+    let mut classifier = with_default_device(DeviceSpec::cpu(), || {
         XlmRobertaTokenClassifier::new(XlmRobertaTokenClassificationModel::empty(tiny_cfg()), 1, 8)
     })
     .expect("classifier");
     let chunk = encoding(&[0, 10, 20, 2], 0);
     let run = std::thread::scope(|s| {
         s.spawn(|| {
-            set_default_device(DeviceSpec::Amd { device_id: 99 });
+            set_default_device(DeviceSpec::amd(99));
             classifier.run(&chunk, false)
         })
         .join()

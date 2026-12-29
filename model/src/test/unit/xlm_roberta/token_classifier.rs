@@ -122,7 +122,7 @@ fn sat_bf16_tracks_pytorch_bf16(golden: &str) {
     let mask = load_golden_vec::<i64>(&golden, "attention_mask");
     let run = std::thread::scope(|s| {
         s.spawn(|| {
-            set_default_device(DeviceSpec::Cpu);
+            set_default_device(DeviceSpec::cpu());
             classify(&mut classifier, &encodings)
         })
         .join()

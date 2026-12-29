@@ -56,7 +56,7 @@ pub fn is_static(shape: &Shape) -> bool {
 /// assert_eq!(to_static(&shape), Some(smallvec![3, 4]));
 /// ```
 pub fn to_static(shape: &Shape) -> Option<SmallVec<[usize; 4]>> {
-    is_static(shape).then_some(shape.iter().map(|dim| dim.as_const().unwrap()).collect())
+    shape.iter().map(|dim| dim.as_const()).collect()
 }
 
 // =========================================================================

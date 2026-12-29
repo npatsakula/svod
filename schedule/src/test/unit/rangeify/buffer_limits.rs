@@ -14,17 +14,20 @@ use test_case::test_case;
 use super::helpers::assert_same_ptr;
 use super::helpers::{count_stages, loop_range};
 use crate::rangeify::indexing::IndexingContext;
-use crate::rangeify::patterns::{buffer_limit_patterns, extract_device_from_graph, is_elementwise};
+use crate::rangeify::patterns::{
+    buffer_limit_patterns, extract_device_from_graph, extract_devices_from_graph, is_elementwise,
+    per_device_buffer_limit_patterns,
+};
 use crate::rewrite::graph_rewrite;
 
 /// A 40-element GLOBAL BUFFER with an explicit slot; the shape of every read.
 fn global_at(slot: usize) -> Arc<UOp> {
-    UOp::buffer(slot, 40, DType::Float32, AddrSpace::Global, Some(DeviceSpec::Cpu))
+    UOp::buffer(slot, 40, DType::Float32, AddrSpace::Global, Some(DeviceSpec::cpu()))
 }
 
 /// A codegen PARAM with an explicit slot.
 fn storage_param(slot: usize) -> Arc<UOp> {
-    UOp::param(slot, 40, DType::Float32, Some(DeviceSpec::Cpu))
+    UOp::param(slot, 40, DType::Float32, Some(DeviceSpec::cpu()))
 }
 
 fn read(storage: Arc<UOp>, address: &Arc<UOp>) -> Arc<UOp> {
@@ -177,21 +180,21 @@ fn alu_and_cast_nodes_are_elementwise() {
 /// target, or a STAGE's own options.
 #[test]
 fn the_device_comes_from_the_storage_or_the_collective() {
-    assert_eq!(extract_device_from_graph(&global_at(1)), Some(DeviceSpec::Cpu));
+    assert_eq!(extract_device_from_graph(&global_at(1)), Some(DeviceSpec::cpu()));
     assert_eq!(
-        extract_device_from_graph(&UOp::native_const(1.0f32).copy_to_device(DeviceSpec::Cpu)),
-        Some(DeviceSpec::Cpu)
+        extract_device_from_graph(&UOp::native_const(1.0f32).copy_to_device(DeviceSpec::cpu())),
+        Some(DeviceSpec::cpu())
     );
 
     let staged = UOp::stage(
         UOp::native_const(1.0f32),
         vec![loop_range(4, 0)],
-        BufferizeOpts { device: Some(DeviceSpec::Amd { device_id: 0 }), ..BufferizeOpts::local() },
+        BufferizeOpts { device: Some(DeviceSpec::amd(0)), ..BufferizeOpts::local() },
     );
-    assert_eq!(extract_device_from_graph(&staged), Some(DeviceSpec::Amd { device_id: 0 }));
+    assert_eq!(extract_device_from_graph(&staged), Some(DeviceSpec::amd(0)));
 
-    let reduced = UOp::allreduce(UOp::native_const(1.0f32), DeviceSpec::Cuda { device_id: 0 }, ReduceOp::Add);
-    assert_eq!(extract_device_from_graph(&reduced), Some(DeviceSpec::Cuda { device_id: 0 }));
+    let reduced = UOp::allreduce(UOp::native_const(1.0f32), DeviceSpec::cuda(0), ReduceOp::Add);
+    assert_eq!(extract_device_from_graph(&reduced), Some(DeviceSpec::cuda(0)));
 
     assert_eq!(extract_device_from_graph(&UOp::native_const(1.0f32)), None);
 }
@@ -260,4 +263,43 @@ fn a_closed_reduce_range_is_not_an_axis_of_the_new_stage() {
     assert!(stage_ranges.iter().all(|r| !Arc::ptr_eq(r, &inner)));
     // The REDUCE keeps the axis it closes: it was never substituted.
     assert!(result.toposort().iter().any(|u| Arc::ptr_eq(u, &inner)));
+}
+
+#[test]
+fn extract_device_handles_params_and_skips_deviceless_local_buffers() {
+    let param = UOp::param(0, 40, DType::Float32, Some(DeviceSpec::metal(0)));
+    assert_eq!(extract_device_from_graph(&param), Some(DeviceSpec::metal(0)));
+
+    // A LOCAL buffer has `device = None` and must not shadow a sibling/child global device.
+    let local = UOp::buffer(0, 40, DType::Float32, AddrSpace::Local, None);
+    let sink = UOp::sink(vec![local, param]);
+    assert_eq!(extract_device_from_graph(&sink), Some(DeviceSpec::metal(0)));
+
+    let multi = UOp::sink(vec![
+        UOp::param(0, 40, DType::Float32, Some(DeviceSpec::disk("weights.bin"))),
+        UOp::param(1, 40, DType::Float32, Some(DeviceSpec::metal(0))),
+        UOp::param(2, 40, DType::Float32, Some(DeviceSpec::cpu())),
+        UOp::param(3, 40, DType::Float32, Some(DeviceSpec::metal(0))),
+    ]);
+    assert_eq!(extract_devices_from_graph(&multi), vec![DeviceSpec::cpu(), DeviceSpec::metal(0)]);
+}
+
+#[test]
+fn per_device_buffer_limit_patterns_enforces_each_device_limit_independently() {
+    let mut ctx = IndexingContext::new();
+    let address = loop_10(&mut ctx);
+
+    // CPU has no buffer limit; Metal has a 31-buffer limit.
+    let cpu_chain = chain_over(35, &address, |slot| UOp::param(slot, 40, DType::Float32, Some(DeviceSpec::cpu())));
+    let metal_chain =
+        chain_over(35, &address, |slot| UOp::param(100 + slot, 40, DType::Float32, Some(DeviceSpec::metal(0))));
+
+    // Put CPU first so a naive "first device wins" check would skip Metal's limit.
+    let sink = UOp::sink(vec![cpu_chain.clone(), metal_chain.clone()]);
+    let rewritten = graph_rewrite(&per_device_buffer_limit_patterns(), sink, &mut ctx);
+    let Op::Sink(ops::Sink { sources, .. }) = rewritten.op() else { panic!("expected SINK") };
+
+    assert_eq!(count_stages(&sources[0]), 0, "unlimited CPU branch must not be materialized");
+    assert_same_ptr(&sources[0], &cpu_chain);
+    assert!(count_stages(&sources[1]) > 0, "Metal branch with 35 inputs must be materialized at its 31-buffer limit");
 }

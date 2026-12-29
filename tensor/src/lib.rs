@@ -78,7 +78,7 @@ pub mod transformer;
 pub mod variable;
 
 // Re-export for public API
-pub use config::{PrepareConfig, device_supports_storage_dtype};
+pub use config::{DeviceResolver, PrepareConfig, device_supports_storage_dtype};
 pub use index::{Idx, IndexSpec};
 pub use memory_planner::PlannerMode;
 pub use operand::Operand;
@@ -243,7 +243,7 @@ impl Tensor {
     pub fn from_path(path: &std::path::Path) -> Result<Self> {
         let file_size = std::fs::metadata(path).context(DiskSnafu { path: path.display().to_string() })?.len() as usize;
         let canonical = path.canonicalize().context(DiskSnafu { path: path.display().to_string() })?;
-        let device = svod_dtype::DeviceSpec::Disk { path: canonical };
+        let device = svod_dtype::DeviceSpec::disk(canonical);
         let buffer_uop = UOp::new_buffer(device, file_size, svod_dtype::DType::Scalar(svod_dtype::ScalarDType::UInt8));
         Ok(Self::new(buffer_uop))
     }
@@ -673,10 +673,10 @@ impl Tensor {
     /// # Examples
     /// ```ignore
     /// let cpu_tensor = Tensor::from_slice(&[1.0f32, 2.0, 3.0]);
-    /// assert_eq!(cpu_tensor.device(), DeviceSpec::Cpu);
+    /// assert_eq!(cpu_tensor.device(), DeviceSpec::cpu());
     /// ```
     pub fn device(&self) -> DeviceSpec {
-        self.uop().device_spec().unwrap_or(DeviceSpec::Cpu)
+        self.uop().device_spec().unwrap_or_else(DeviceSpec::cpu)
     }
 
     /// Move tensor to a different device.
@@ -687,7 +687,7 @@ impl Tensor {
     /// # Examples
     /// ```ignore
     /// let cpu_tensor = Tensor::from_slice(&[1.0f32, 2.0, 3.0]);
-    /// let gpu_tensor = cpu_tensor.to(DeviceSpec::Cuda { device_id: 0 });
+    /// let gpu_tensor = cpu_tensor.to(DeviceSpec::cuda(0));
     /// gpu_tensor.realize()?;  // Actually transfers data
     /// ```
     #[track_caller]

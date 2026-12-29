@@ -100,46 +100,79 @@ fn test_prepare_with_reuses_same_schedule_cache_entry() {
     );
 }
 
-fn batch_cache_key(tensors: &[&Tensor], cfg: &PrepareConfig) -> (u64, String) {
+fn batch_cache_key(tensors: &[&Tensor], _cfg: &PrepareConfig) -> crate::schedule_cache::ScheduleCacheKey {
     let sink = UOp::sink(tensors.iter().map(|t| t.uop().contiguous()).collect());
     let normalized = crate::realize::normalize_for_schedule_cache(&sink).expect("normalize cache key");
-    let codegen = crate::realize::resolve_codegen(&normalized.param_buffers, cfg).expect("batch codegen");
-    (crate::schedule_cache::content_hash(&normalized.normalized), codegen)
+    crate::schedule_cache::key_for_normalized(&normalized.normalized)
 }
 
 #[test]
-fn test_resolve_codegen_skips_disk_buffers() {
-    let config = cfg();
-    let registry = svod_device::registry::registry();
-    // A non-disk CPU buffer pins codegen to CPU; all-disk inputs fall back to
-    // the active default device (CPU, or AMD under SVOD_DEVICE=AMD:0).
-    let expected_cpu = config
-        .resolve_device(&svod_dtype::DeviceSpec::Cpu, registry)
-        .expect("CPU device should resolve")
-        .compiler
-        .cache_key()
-        .to_string();
-    let expected_default = config
-        .resolve_device(&svod_dtype::default_device::default_device(), registry)
-        .expect("default device should resolve")
-        .compiler
-        .cache_key()
-        .to_string();
+fn test_schedule_device_identities_skips_disk_buffers() {
+    let disk =
+        UOp::new_buffer(svod_dtype::DeviceSpec::disk(std::path::PathBuf::from("weights.bin")), 16, DType::Float32);
+    let cpu = UOp::new_buffer(svod_dtype::DeviceSpec::cpu(), 16, DType::Float32);
 
-    let disk = UOp::new_buffer(
-        svod_dtype::DeviceSpec::Disk { path: std::path::PathBuf::from("weights.bin") },
-        16,
-        DType::Float32,
+    let mixed_sink = UOp::sink(vec![disk.clone(), cpu]);
+    let mixed_norm = crate::realize::normalize_for_schedule_cache(&mixed_sink).expect("normalize mixed");
+    assert_eq!(
+        crate::schedule_cache::schedule_device_identities(&mixed_norm.normalized),
+        vec!["CPU#max_buf=none".to_string()]
     );
-    let cpu = UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 16, DType::Float32);
 
-    let mixed = crate::realize::resolve_codegen(&[(disk.id, disk.clone()), (cpu.id, cpu)], &config)
-        .expect("DISK buffers should not be selected for codegen");
-    assert_eq!(mixed, expected_cpu);
+    let disk_only_sink = UOp::sink(vec![disk]);
+    let disk_only_norm = crate::realize::normalize_for_schedule_cache(&disk_only_sink).expect("normalize disk-only");
+    let default = svod_dtype::default_device::default_device();
+    let expected_default = match default.max_buffers() {
+        Some(limit) => format!("{}#max_buf={limit}", default.canonical()),
+        None => format!("{}#max_buf=none", default.canonical()),
+    };
+    assert_eq!(crate::schedule_cache::schedule_device_identities(&disk_only_norm.normalized), vec![expected_default]);
+}
 
-    let fallback = crate::realize::resolve_codegen(&[(disk.id, disk)], &config)
-        .expect("all-DISK inputs should fall back to default-device codegen");
-    assert_eq!(fallback, expected_default);
+#[test]
+fn test_schedule_device_identities_deterministic_across_uop_id_order_and_bufferless_copy() {
+    // Allocate CPU before Metal in graph A, and Metal before CPU in graph B
+    // (reversing process-local uop.id ordering).
+    let a_cpu = UOp::new_buffer(svod_dtype::DeviceSpec::cpu(), 16, DType::Float32);
+    let a_metal = UOp::new_buffer(svod_dtype::DeviceSpec::metal(0), 16, DType::Float32);
+    let norm_a = crate::realize::normalize_for_schedule_cache(&UOp::sink(vec![a_cpu, a_metal])).unwrap();
+
+    let b_metal = UOp::new_buffer(svod_dtype::DeviceSpec::metal(0), 16, DType::Float32);
+    let b_cpu = UOp::new_buffer(svod_dtype::DeviceSpec::cpu(), 16, DType::Float32);
+    let norm_b = crate::realize::normalize_for_schedule_cache(&UOp::sink(vec![b_metal, b_cpu])).unwrap();
+
+    let ids_a = crate::schedule_cache::schedule_device_identities(&norm_a.normalized);
+    let ids_b = crate::schedule_cache::schedule_device_identities(&norm_b.normalized);
+    assert_eq!(ids_a, vec!["CPU#max_buf=none".to_string(), "Metal:0#max_buf=31".to_string()]);
+    assert_eq!(ids_a, ids_b, "multi-device schedule cache identity must not depend on uop.id order");
+
+    // Bufferless graph targeting Metal via Op::Copy must key on Metal, not default_device().
+    let copy_only = UOp::sink(vec![UOp::native_const(1.0f32).copy_to_device(svod_dtype::DeviceSpec::metal(0))]);
+    let norm_copy = crate::realize::normalize_for_schedule_cache(&copy_only).unwrap();
+    assert_eq!(
+        crate::schedule_cache::schedule_device_identities(&norm_copy.normalized),
+        vec!["Metal:0#max_buf=31".to_string()]
+    );
+}
+
+#[test]
+fn test_schedule_cache_keying_does_not_probe_device_resolver() {
+    struct PanickingResolver;
+
+    impl crate::DeviceResolver for PanickingResolver {
+        fn resolve(
+            &self,
+            spec: &svod_dtype::DeviceSpec,
+            _registry: &svod_device::registry::DeviceRegistry,
+        ) -> crate::Result<Arc<svod_device::device::Device>> {
+            panic!("schedule cache keying must not probe DeviceResolver for {spec}");
+        }
+    }
+
+    let cfg = PrepareConfig::default().with_resolver(Arc::new(PanickingResolver));
+    let t = (&Tensor::from_slice([1.0f32, 2.0]) + &Tensor::from_slice([3.0f32, 4.0])).unwrap();
+    let key = crate::schedule_cache::cache_key_for(&t, &cfg).expect("key should compute without probing resolver");
+    assert!(!key.1.is_empty());
 }
 
 #[test]
@@ -324,13 +357,13 @@ fn test_normalize_for_schedule_cache_normalizes_standalone_unique_identity() {
         crate::schedule_cache::content_hash(&normalized_b.normalized),
         "different runtime UNIQUE ids should normalize to identical cache-key structure"
     );
-    assert!(normalized_a.param_buffers.is_empty());
+    assert!(normalized_a.param_values.is_empty());
     assert!(normalized_a.var_vals.is_empty());
 }
 
 #[test]
 fn test_normalize_for_schedule_cache_preserves_internal_buffers() {
-    let global = UOp::buffer(101, 8, DType::Float32, svod_ir::AddrSpace::Global, Some(svod_dtype::DeviceSpec::Cpu));
+    let global = UOp::buffer(101, 8, DType::Float32, svod_ir::AddrSpace::Global, Some(svod_dtype::DeviceSpec::cpu()));
     let local = UOp::buffer(909, 8, DType::Float32, svod_ir::AddrSpace::Local, None);
     let reg = UOp::buffer(707, 1, DType::Float32, svod_ir::AddrSpace::Reg, None);
     let normalized = crate::realize::normalize_for_schedule_cache(&UOp::sink(vec![global, local, reg]))
@@ -368,7 +401,7 @@ fn test_post_sched_cache_restore_materializes_runtime_buffers() {
         usize::MAX,
         DType::Float32,
         svod_ir::AddrSpace::Global,
-        Some(svod_dtype::DeviceSpec::Cpu),
+        Some(svod_dtype::DeviceSpec::cpu()),
     );
     let placeholder = UOp::new(Op::Buffer(ops::Buffer { shape, arg: arg.into() }), DType::Float32)
         .with_tag(smallvec::smallvec![svod_ir::uop::canonical::TAG_SCHEDULE_LOCAL_BUFFER]);
@@ -377,7 +410,6 @@ fn test_post_sched_cache_restore_materializes_runtime_buffers() {
     let normalization = crate::realize::ScheduleCacheNormalization {
         normalized: root.clone(),
         param_values: vec![],
-        param_buffers: vec![],
         unique_values: vec![],
         var_vals: std::collections::HashMap::new(),
     };
@@ -464,9 +496,9 @@ fn test_function_symbolic_actuals_participate_in_schedule_cache_identity() {
 
 #[test]
 fn test_schedule_cache_normalization_preserves_opaque_call_body() {
-    let hidden = UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 8, DType::Float32);
+    let hidden = UOp::new_buffer(svod_dtype::DeviceSpec::cpu(), 8, DType::Float32);
     let body = UOp::sink(vec![hidden]);
-    let actual = UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 8, DType::Float32);
+    let actual = UOp::new_buffer(svod_dtype::DeviceSpec::cpu(), 8, DType::Float32);
     let call = body.call(smallvec::smallvec![actual], CallInfo::default());
     let normalized = crate::realize::normalize_for_schedule_cache(&UOp::sink(vec![call])).unwrap();
     let normalized_call = normalized

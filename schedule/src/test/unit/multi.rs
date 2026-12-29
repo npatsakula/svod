@@ -207,7 +207,7 @@ fn heterogeneous_shard_reduce() -> Arc<UOp> {
 #[test_case(sharded_reduce(ReduceOp::Mul), |e| matches!(e, Error::MultiReductionAcrossShardAxis { axis: 0 }); "product is not a supported collective")]
 #[test_case(heterogeneous_shard_reduce(), |e| matches!(e, Error::MultiUnsupported { operation: "MULTI", reason, .. } if reason.contains("identical dtype and shape")); "shards of different dtypes")]
 #[test_case(
-    UOp::allreduce(UOp::mstack(smallvec![buffer_of(4, ScalarDType::Bool), buffer_of(4, ScalarDType::Bool)]), DeviceSpec::Cpu, ReduceOp::Add),
+    UOp::allreduce(UOp::mstack(smallvec![buffer_of(4, ScalarDType::Bool), buffer_of(4, ScalarDType::Bool)]), DeviceSpec::cpu(), ReduceOp::Add),
     |e| matches!(e, Error::MultiUnsupported { operation: "ALLREDUCE", reason: "host collective dtype is not supported" }); "unsupported collective dtype")]
 fn rangeify_rejects_unsupported_multi_forms_with_typed_errors(node: Arc<UOp>, expected: fn(&Error) -> bool) {
     let err = rangeify_with_map(UOp::sink(vec![node])).err().expect("unsupported MULTI form");
@@ -263,8 +263,8 @@ fn shard_axis_reduce_emits_local_reduce_then_allreduce(axis: usize, reduce_op: R
 }
 #[test]
 fn reduced_precision_cast_is_restored_around_collective() {
-    let low0 = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float16);
-    let low1 = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float16);
+    let low0 = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float16);
+    let low1 = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float16);
     let reduced = UOp::multi(UOp::mstack(smallvec![low0.cast(DType::Float32), low1.cast(DType::Float32)]), 0)
         .try_reduce_axis(ReduceOp::Add, vec![0])
         .unwrap();
@@ -282,7 +282,7 @@ fn reduced_precision_cast_is_restored_around_collective() {
 fn allreduce_lowers_to_opaque_host_call_before_program_codegen() {
     let local0 = buffer(4).try_reduce_axis(ReduceOp::Add, vec![0]).unwrap();
     let local1 = buffer(4).try_reduce_axis(ReduceOp::Add, vec![0]).unwrap();
-    let allreduce = UOp::allreduce(UOp::mstack(smallvec![local0, local1]), DeviceSpec::Cpu, ReduceOp::Add);
+    let allreduce = UOp::allreduce(UOp::mstack(smallvec![local0, local1]), DeviceSpec::cpu(), ReduceOp::Add);
     let lowered = rewrite(&lower_allreduce_pm(), allreduce.clone());
     validate_no_unresolved_allreduce(&lowered).unwrap();
     let Op::After(ops::After { deps, .. }) = lowered.op() else { panic!("expected AFTER output") };

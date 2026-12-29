@@ -157,9 +157,9 @@ pub enum NativeDevice {
 
 impl NativeDevice {
     pub fn resolve(spec: &svod_dtype::DeviceSpec) -> Self {
-        match spec {
-            svod_dtype::DeviceSpec::Amd { device_id } => Self::Amd { device_id: *device_id, core: OnceLock::new() },
-            host => Self::Host(host.clone()),
+        match (spec.base_type(), spec.device_id()) {
+            ("AMD", Some(device_id)) => Self::Amd { device_id, core: OnceLock::new() },
+            _ => Self::Host(*spec),
         }
     }
 }

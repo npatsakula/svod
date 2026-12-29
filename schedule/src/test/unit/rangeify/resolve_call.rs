@@ -38,7 +38,7 @@ fn add_of_params() -> Arc<UOp> {
 }
 
 fn buffer8() -> Arc<UOp> {
-    UOp::new_buffer(DeviceSpec::Cpu, 8, DType::Float32)
+    UOp::new_buffer(DeviceSpec::cpu(), 8, DType::Float32)
 }
 
 /// The direct entry point and the pipeline that embeds it must consume a FUNCTION alike.
@@ -75,7 +75,7 @@ fn a_function_is_inlined_through_its_parameters(entry: fn(Arc<UOp>) -> Arc<UOp>,
 
 fn program_body_fixture() -> Arc<UOp> {
     let sink = UOp::sink(vec![]);
-    let info = svod_ir::ProgramInfo::from_sink(&sink, DeviceSpec::Cpu);
+    let info = svod_ir::ProgramInfo::from_sink(&sink, DeviceSpec::cpu());
     UOp::program(sink, info, None, None, None)
 }
 
@@ -208,8 +208,8 @@ fn a_non_contiguous_formal_slot_substitutes_only_the_slots_it_uses() {
 fn a_mismatched_actual_argument_is_a_typed_error() {
     let missing_slot = function_of(&add_of_params(), smallvec![buffer8()]);
     let sqrt = |buffer| function_of(&UOp::param(0, 8, DType::Float32, None).try_sqrt().unwrap(), smallvec![buffer]);
-    let wrong_shape = sqrt(UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32));
-    let wrong_dtype = sqrt(UOp::new_buffer(DeviceSpec::Cpu, 8, DType::Int32));
+    let wrong_shape = sqrt(UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32));
+    let wrong_dtype = sqrt(UOp::new_buffer(DeviceSpec::cpu(), 8, DType::Int32));
     let err = |f| match resolve_calls(f) {
         Err(err) => err,
         Ok(resolved) => panic!("expected a typed error, got {}", resolved.tree()),

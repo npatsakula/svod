@@ -79,7 +79,7 @@ fn contiguous() -> Arc<UOp> {
 }
 
 fn copy() -> Arc<UOp> {
-    UOp::native_const(1.0f32).copy_to_device(DeviceSpec::Cpu)
+    UOp::native_const(1.0f32).copy_to_device(DeviceSpec::cpu())
 }
 
 /// An always-run source has effects (or a transfer-sized destination) that

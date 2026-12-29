@@ -40,7 +40,7 @@ crate::codegen_tests! {
     fn rand_f16_in_unit_interval_and_finite(config) {
         let _g = RAND_TEST_LOCK.lock();
         manual_seed(0xC0DE);
-        let t = Tensor::rand_with(&[N], DType::Float16, DeviceSpec::Cpu).unwrap();
+        let t = Tensor::rand_with(&[N], DType::Float16, DeviceSpec::cpu()).unwrap();
         let v = realize_f32_via_cast(t, &config);
         assert_eq!(v.len(), N);
         for (i, &x) in v.iter().enumerate() {
@@ -56,7 +56,7 @@ crate::codegen_tests! {
     fn rand_bf16_in_unit_interval_and_finite(config) {
         let _g = RAND_TEST_LOCK.lock();
         manual_seed(0xBEAD);
-        let t = Tensor::rand_with(&[N], DType::BFloat16, DeviceSpec::Cpu).unwrap();
+        let t = Tensor::rand_with(&[N], DType::BFloat16, DeviceSpec::cpu()).unwrap();
         let v = realize_f32_via_cast(t, &config);
         assert_eq!(v.len(), N);
         for (i, &x) in v.iter().enumerate() {
@@ -72,7 +72,7 @@ crate::codegen_tests! {
     fn rand_f64_in_unit_interval_and_finite(config) {
         let _g = RAND_TEST_LOCK.lock();
         manual_seed(0xF064);
-        let mut t = Tensor::rand_with(&[N], DType::Float64, DeviceSpec::Cpu).unwrap();
+        let mut t = Tensor::rand_with(&[N], DType::Float64, DeviceSpec::cpu()).unwrap();
         let v = realize_f64(&mut t, &config);
         assert_eq!(v.len(), N);
         for (i, &x) in v.iter().enumerate() {
@@ -92,7 +92,7 @@ crate::codegen_tests! {
         // N >= 2048 the lower bound (0.0) is statistically guaranteed and the
         // upper bound (1.0) is structurally impossible (mantissa-fill construction
         // produces float ∈ [1.0, 2.0), shift gives [0.0, 1.0)).
-        let t = Tensor::rand_with(&[N], DType::Float16, DeviceSpec::Cpu).unwrap();
+        let t = Tensor::rand_with(&[N], DType::Float16, DeviceSpec::cpu()).unwrap();
         let v = realize_f32_via_cast(t, &config);
         assert!(v.iter().all(|&x| x < 1.0), "rand_f16 produced a value >= 1.0");
     }
@@ -125,7 +125,7 @@ crate::codegen_tests! {
         // the truncation path doesn't blow up.
         let _g = RAND_TEST_LOCK.lock();
         manual_seed(13);
-        let t = Tensor::rand_with(&[5], DType::Float16, DeviceSpec::Cpu).unwrap();
+        let t = Tensor::rand_with(&[5], DType::Float16, DeviceSpec::cpu()).unwrap();
         let v = realize_f32_via_cast(t, &config);
         assert_eq!(v.len(), 5);
         for &x in &v {
@@ -138,7 +138,7 @@ crate::codegen_tests! {
 #[test]
 fn rand_rejects_integer_dtype() {
     let _g = RAND_TEST_LOCK.lock();
-    let err = Tensor::rand_with(&[4], DType::Int32, DeviceSpec::Cpu);
+    let err = Tensor::rand_with(&[4], DType::Int32, DeviceSpec::cpu());
     assert!(err.is_err(), "rand on Int32 should error (callers should use randint)");
 }
 
@@ -147,6 +147,6 @@ fn rand_rejects_integer_dtype() {
 #[test]
 fn a_draw_past_i32_words_keeps_its_shape() {
     let n = 1usize << 33;
-    let t = Tensor::rand_with(&[n], DType::Float32, DeviceSpec::Cpu).expect("a lazy draw");
+    let t = Tensor::rand_with(&[n], DType::Float32, DeviceSpec::cpu()).expect("a lazy draw");
     assert_eq!(svod_ir::shape::to_vec_usize(&t.shape().unwrap()).unwrap(), [n]);
 }

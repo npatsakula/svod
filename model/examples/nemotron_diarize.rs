@@ -50,7 +50,7 @@ struct Args {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let dtype = match args.dtype.as_deref() {
-        None if svod_dtype::default_device::default_device() == svod_dtype::DeviceSpec::Cpu => DType::Float32,
+        None if svod_dtype::default_device::default_device() == svod_dtype::DeviceSpec::cpu() => DType::Float32,
         None => svod_model::default_compute_dtype(),
         Some("f32") => DType::Float32,
         Some("f16") => DType::Float16,

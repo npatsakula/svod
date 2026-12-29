@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use smallvec::smallvec;
 use snafu::{OptionExt, ResultExt};
-use svod_dtype::{DType, DeviceSpec, ScalarDType};
+use svod_dtype::{DType, ScalarDType};
 use svod_ir::{ConstValue, KernelInfo, UOp};
 use svod_tensor::Tensor;
 
@@ -61,7 +61,7 @@ pub fn scatter_add(target: Tensor, index: &Tensor, values: &Tensor) -> Result<Te
     let tensors = [&target, index, values];
     launch::aliasing(&prog, &tensors, &[]).context(LaunchSnafu { op: OP })?;
     let device = target.device();
-    if device == DeviceSpec::Cpu {
+    if device.is_cpu() {
         let body = move |ph: Vec<Arc<UOp>>| serial(&ph, rows as i64, d as i64, pairs as i64);
         return Tensor::graph_kernel(OP, target.clone(), &[index, values], body).context(GraphSnafu { op: OP });
     }

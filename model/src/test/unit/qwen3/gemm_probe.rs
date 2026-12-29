@@ -4,8 +4,8 @@
 //! mean of the same runs, so no harness's statistic is compared against
 //! another's.
 
+use svod_dtype::DType;
 use svod_dtype::default_device::default_device;
-use svod_dtype::{DType, DeviceSpec};
 use svod_tensor::Tensor;
 use svod_tk::atoms::{Core, Device, Target};
 use svod_tk::build::BF16;
@@ -45,7 +45,7 @@ const fn cfg(tile: [usize; 3], warps: [u32; 2], unroll: bool) -> GemmCfg {
 #[ignore = "perf probe: needs a GPU"]
 fn tk_gemm_tuned_vs_pinned() {
     let device = default_device();
-    if !matches!(device, DeviceSpec::Amd { .. } | DeviceSpec::Cuda { .. }) {
+    if !matches!(device.base_type(), "AMD" | "CUDA") {
         eprintln!("skipped: no GPU");
         return;
     }

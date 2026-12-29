@@ -13,7 +13,7 @@ use crate::test::support::prelude::*;
 
 /// A rank-1 buffer in `addrspace`; only global storage carries a device.
 fn buffer(slot: usize, addrspace: AddrSpace) -> Arc<UOp> {
-    let device = (addrspace == AddrSpace::Global).then_some(DeviceSpec::Cpu);
+    let device = (addrspace == AddrSpace::Global).then_some(DeviceSpec::cpu());
     UOp::buffer(slot, 8, DType::Float32, addrspace, device)
 }
 

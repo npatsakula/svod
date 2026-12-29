@@ -56,12 +56,12 @@ impl Allocator for Counting {
     }
 
     fn device_spec(&self) -> svod_dtype::DeviceSpec {
-        svod_dtype::DeviceSpec::Cpu
+        svod_dtype::DeviceSpec::cpu()
     }
 }
 
 fn pooled(backend: Arc<CountingBackend>, budget: usize) -> (Arc<BufferPool>, Arc<dyn Allocator>) {
-    let pool = Arc::new(BufferPool::with_budget(Box::new(Counting(backend.clone())), budget));
+    let pool = Arc::new(BufferPool::with_budget(Arc::new(Counting(backend.clone())), budget));
     let allocator: Arc<dyn Allocator> = pool.clone();
     (pool, allocator)
 }

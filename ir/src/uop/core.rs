@@ -373,7 +373,7 @@ impl UOp {
     /// ```rust
     /// # use svod_ir::UOp;
     /// # use svod_dtype::{DType, AddrSpace, DeviceSpec};
-    /// let buffer = UOp::new_buffer(DeviceSpec::Cpu, 10, DType::Float32);
+    /// let buffer = UOp::new_buffer(DeviceSpec::cpu(), 10, DType::Float32);
     /// if let Some((base, addrspace, size)) = buffer.ptrdtype() {
     ///     assert_eq!(*base, DType::Float32);
     ///     assert_eq!(addrspace, AddrSpace::Global);
@@ -601,18 +601,24 @@ impl UOp {
     /// ```rust
     /// # use svod_ir::UOp;
     /// # use svod_dtype::{DType, DeviceSpec};
-    /// let buffer = UOp::new_buffer(DeviceSpec::Cpu, 10, DType::Float32);
-    /// assert_eq!(buffer.device_spec(), Some(DeviceSpec::Cpu));
+    /// let buffer = UOp::new_buffer(DeviceSpec::cpu(), 10, DType::Float32);
+    /// assert_eq!(buffer.device_spec(), Some(DeviceSpec::cpu()));
     /// ```
     pub fn device_spec(self: &Arc<Self>) -> Option<svod_dtype::DeviceSpec> {
         use crate::uop::cached_property::CachedProperty;
-        crate::uop::properties::DeviceSpecProperty::get(self).clone()
+        *crate::uop::properties::DeviceSpecProperty::get(self)
     }
 
     pub(crate) fn compute_device_spec(self: &Arc<Self>) -> Option<svod_dtype::DeviceSpec> {
         match self.op() {
-            Op::Buffer(ops::Buffer { arg, .. }) | Op::Param(ops::Param { arg, .. }) => arg.device.clone(),
-            Op::Copy(ops::Copy { device, .. }) | Op::AllReduce(ops::AllReduce { device, .. }) => Some(device.clone()),
+            Op::Buffer(ops::Buffer { arg, .. }) | Op::Param(ops::Param { arg, .. }) if arg.device.is_some() => {
+                arg.device
+            }
+            Op::Copy(ops::Copy { device, .. })
+            | Op::AllReduce(ops::AllReduce { device, .. })
+            | Op::GetAddr(ops::GetAddr { device, .. }) => Some(*device),
+            Op::Stage(ops::Stage { opts, .. }) if opts.device.is_some() => opts.device,
+            Op::Program(ops::Program { info, .. }) => Some(info.target),
             // Children are memoised, so this is a single level, not a re-walk.
             _ => self.op().children().iter().find_map(|child| child.device_spec()),
         }
@@ -638,7 +644,7 @@ impl UOp {
     /// # use svod_ir::{UOp, SInt, shape::Shape};
     /// # use svod_dtype::DType;
     /// # use svod_dtype::DeviceSpec;
-    /// let buffer = UOp::new_buffer(DeviceSpec::Cpu, 10, DType::Float32);
+    /// let buffer = UOp::new_buffer(DeviceSpec::cpu(), 10, DType::Float32);
     /// let shape = Shape::from_iter([SInt::Const(2), SInt::Const(5)]);
     /// let reshaped = buffer.try_reshape(&shape).unwrap();
     ///
@@ -1245,7 +1251,7 @@ impl UOp {
             }
             Op::GetAddr(ops::GetAddr { device, .. }) => {
                 assert_eq!(new_srcs.len(), 1);
-                Op::GetAddr(ops::GetAddr { src: src(0), device: device.clone() })
+                Op::GetAddr(ops::GetAddr { src: src(0), device: *device })
             }
 
             // Special operations
@@ -1287,7 +1293,7 @@ impl UOp {
             }
             Op::Copy(ops::Copy { device, .. }) => {
                 assert_eq!(new_srcs.len(), 1);
-                Op::Copy(ops::Copy { src: src(0), device: device.clone() })
+                Op::Copy(ops::Copy { src: src(0), device: *device })
             }
             Op::MStack(..) => Op::MStack(ops::MStack { buffers: new_srcs.iter().cloned().collect() }),
 
@@ -1337,7 +1343,7 @@ impl UOp {
             }
             Op::AllReduce(ops::AllReduce { device, reduce_op, .. }) => {
                 assert_eq!(new_srcs.len(), 1);
-                Op::AllReduce(ops::AllReduce { src: src(0), device: device.clone(), reduce_op: *reduce_op })
+                Op::AllReduce(ops::AllReduce { src: src(0), device: *device, reduce_op: *reduce_op })
             }
 
             // Control flow operations

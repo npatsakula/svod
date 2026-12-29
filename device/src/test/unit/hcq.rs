@@ -491,7 +491,7 @@ fn timeline_rollover_switches_signal_and_requests_one_reset() {
 // ------------------------------------------------------------- lane scheduling
 
 fn gpu(id: usize) -> DeviceSpec {
-    DeviceSpec::Amd { device_id: id }
+    DeviceSpec::amd(id)
 }
 
 fn lane(device: usize, queue: QueueKind) -> DeviceQueue {
@@ -518,7 +518,7 @@ fn execute(
 fn copy_op(operation: usize, src: TopologyResource, dst: TopologyResource) -> TopologyOperation {
     TopologyOperation {
         operation,
-        lane: DeviceQueue { device: dst.owner.clone(), queue: QueueKind::Copy(0) },
+        lane: DeviceQueue { device: dst.owner, queue: QueueKind::Copy(0) },
         reads: vec![src.clone()],
         writes: vec![dst.clone()],
         kind: TopologyOperationKind::Copy { bytes: dst.end - dst.start, src, dst },
@@ -527,9 +527,9 @@ fn copy_op(operation: usize, src: TopologyResource, dst: TopologyResource) -> To
 
 /// Every lane gets its own pair of timeline signals, keyed by device and queue.
 fn lane_signals(lane: &DeviceQueue) -> [u64; 2] {
-    let device = match &lane.device {
-        DeviceSpec::Amd { device_id } => *device_id as u64 + 1,
-        DeviceSpec::Cpu => 0,
+    let device = match (lane.device.base_type(), lane.device.device_id()) {
+        ("AMD", Some(device_id)) => device_id as u64 + 1,
+        ("CPU", _) => 0,
         _ => 0x100,
     };
     let queue = match lane.queue {
@@ -562,7 +562,7 @@ fn direct_copy_runs_on_the_executor_that_declares_access() {
     let mut op = copy_op(0, resource(1, 0), resource(2, 1));
     op.lane.device = gpu(2);
     let scheduled = schedule_device_lanes(&[op], QueueMergeLimits::UNLIMITED, |executor, owner| {
-        executor == &gpu(2) && matches!(owner, DeviceSpec::Amd { .. })
+        executor == &gpu(2) && owner.base_type() == "AMD"
     });
     assert_eq!(scheduled.len(), 1);
     assert_eq!(scheduled[0].lane.device, gpu(2));

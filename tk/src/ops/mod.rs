@@ -177,7 +177,7 @@ pub fn planner(device: &DeviceSpec) -> Option<Arc<Planner>> {
     }
     let mut planners = PLANNERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     planners
-        .entry(device.clone())
+        .entry(*device)
         .or_insert_with(|| {
             // The compile-probe oracle gates the target's capabilities first:
             // its verdicts are asked of the device's own toolchain and cached

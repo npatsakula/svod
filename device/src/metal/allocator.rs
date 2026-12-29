@@ -124,6 +124,6 @@ impl Allocator for MetalAllocator {
     }
 
     fn device_spec(&self) -> DeviceSpec {
-        DeviceSpec::Metal { device_id: self.device_id }
+        DeviceSpec::metal(self.device_id)
     }
 }

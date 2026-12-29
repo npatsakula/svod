@@ -112,7 +112,7 @@ fn tensor_ok(node: Arc<UOp>) -> Arc<UOp> {
 fn spec_program_accepts(node: Arc<UOp>) {
     apply_spec_program(&UOp::sink(vec![node])).expect("spec_program should accept");
 }
-#[test_case(structured_buffer(AddrSpace::Global, Some(DeviceSpec::Cpu)), "structured REG/LOCAL allocation"; "global buffer")]
+#[test_case(structured_buffer(AddrSpace::Global, Some(DeviceSpec::cpu())), "structured REG/LOCAL allocation"; "global buffer")]
 #[test_case(UOp::native_const(1.0f32).reduce_with_num_axes(smallvec![], ReduceOp::Add, 1), "must be rangeified"; "tensor-form reduce")]
 #[test_case(UOp::const_(DType::Index, ConstValue::Int(1)), "legacy Index dtype must be lowered"; "legacy index dtype")]
 #[test_case(float_const(DType::Float32, 1.0 + 2f64.powi(-24)), "not canonical for its dtype"; "unrepresentable scalar")]
@@ -151,7 +151,7 @@ fn spec_tensor_accepts_what_spec_program_rejects(node: Arc<UOp>, expected: &str)
 // A canonical tensor BUFFER's shape is built from WeakInt constants, so `rule_no_weak_dtype` is
 // what turns it away and the buffer rule is never reached. The buffer rule itself is pinned by
 // `spec_program_rejects::global_buffer`, whose hand-built Int32 shape gets past the dtype rules.
-#[test_case(UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32),
+#[test_case(UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32),
     "weak dtype must be lowered"; "structured global buffer")]
 fn spec_tensor_accepts_tensor_only_forms(node: Arc<UOp>, expected: &str) {
     let err = program_err(&tensor_ok(node));
@@ -243,10 +243,11 @@ fn a_vector_uint32_shift_count_is_not_the_exception(op: BinaryOp) {
 }
 #[test]
 fn spec_hcq_accepts_exact_getaddr_and_rejects_non_storage_source() {
-    let address = UOp::new(Op::GetAddr(ops::GetAddr { src: global_param(0), device: DeviceSpec::Cpu }), DType::UInt64);
+    let address =
+        UOp::new(Op::GetAddr(ops::GetAddr { src: global_param(0), device: DeviceSpec::cpu() }), DType::UInt64);
     assert!(type_verify(&UOp::sink(vec![address]), &spec_hcq()).is_ok());
     let invalid =
-        UOp::new(Op::GetAddr(ops::GetAddr { src: UOp::native_const(1u32), device: DeviceSpec::Cpu }), DType::UInt64);
+        UOp::new(Op::GetAddr(ops::GetAddr { src: UOp::native_const(1u32), device: DeviceSpec::cpu() }), DType::UInt64);
     assert!(type_verify(&UOp::sink(vec![invalid]), &spec_hcq()).is_err());
 }
 fn kernel_param(slot: usize, dtype: DType) -> Arc<UOp> {
@@ -256,10 +257,10 @@ fn kernel_call(formals: Vec<Arc<UOp>>, args: Vec<Arc<UOp>>) -> Arc<UOp> {
     UOp::sink(formals).call(args.into(), CallInfo::default())
 }
 fn cpu_buffer(dtype: DType) -> Arc<UOp> {
-    UOp::new_buffer(DeviceSpec::Cpu, 4, dtype)
+    UOp::new_buffer(DeviceSpec::cpu(), 4, dtype)
 }
 fn device_mstack() -> Arc<UOp> {
-    let cuda = UOp::new_buffer(DeviceSpec::Cuda { device_id: 0 }, 4, DType::Float32);
+    let cuda = UOp::new_buffer(DeviceSpec::cuda(0), 4, DType::Float32);
     UOp::mstack(smallvec![cpu_buffer(DType::Float32), cuda])
 }
 /// One CALL feeding two buffers through AFTER.
@@ -280,7 +281,7 @@ fn scan_loop_graph() -> Arc<UOp> {
 }
 /// A cross-device COPY is the one non-SINK body a CALL may wrap.
 fn cross_device_copy_call() -> Arc<UOp> {
-    let copy = kernel_param(0, DType::Float32).copy_to_device(DeviceSpec::Cuda { device_id: 0 });
+    let copy = kernel_param(0, DType::Float32).copy_to_device(DeviceSpec::cuda(0));
     UOp::sink(vec![copy.call(smallvec![cpu_buffer(DType::Float32)], CallInfo::default())])
 }
 #[test_case(multi_output_call_graph(); "one call feeding two outputs")]
@@ -301,7 +302,7 @@ fn spec_kernel_graph_accepts(sink: Arc<UOp>) {
     UOp::sink(vec![UOp::mstack(smallvec![cpu_buffer(DType::Float32), kernel_param(0, DType::Float32)])]),
     "MSTACK"; "mstack mixing device and device-free sources")]
 #[test_case(
-    UOp::sink(vec![cpu_buffer(DType::Float32).copy_to_device(DeviceSpec::Cuda { device_id: 0 })]),
+    UOp::sink(vec![cpu_buffer(DType::Float32).copy_to_device(DeviceSpec::cuda(0))]),
     "no matching rule"; "bare copy in the outer graph")]
 #[test_case(
     UOp::sink(vec![UOp::native_const(1i32).end(smallvec![UOp::range_axis(UOp::index_const(4), svod_ir::AxisId::Renumbered(0), svod_ir::AxisType::Loop)])]),
@@ -334,12 +335,12 @@ fn verification_errors_locate_the_offending_node() {
 #[test_case(
     UOp::new(Op::Binary(BinaryOp::Add, UOp::native_const(1i32), UOp::const_(DType::Float32, ConstValue::Float(1.0))), DType::Int32),
     "binary operand/result dtype mismatch"; "mixed alu dtype")]
-#[test_case(structured_buffer(AddrSpace::Global, Some(DeviceSpec::Cpu)), "tensor BUFFER must be structured GLOBAL storage"; "global buffer with a non-weakint shape")]
+#[test_case(structured_buffer(AddrSpace::Global, Some(DeviceSpec::cpu())), "tensor BUFFER must be structured GLOBAL storage"; "global buffer with a non-weakint shape")]
 #[test_case(UOp::native_const(1i32).mselect(0), "MSELECT requires"; "mselect of a non-multi source")]
 #[test_case(
-    UOp::new(Op::ReduceAxis(ops::ReduceAxis { src: UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32), reduce_op: ReduceOp::Add, axes: vec![0] }), DType::Float32),
+    UOp::new(Op::ReduceAxis(ops::ReduceAxis { src: UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32), reduce_op: ReduceOp::Add, axes: vec![0] }), DType::Float32),
     "no matching rule"; "legacy reduce_axis")]
-#[test_case(UOp::multi(UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32), 1), "MULTI must"; "multi axis outside its source shape")]
+#[test_case(UOp::multi(UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32), 1), "MULTI must"; "multi axis outside its source shape")]
 fn preoptimization_rejects_at_the_tensor_boundary(node: Arc<UOp>, expected: &str) {
     let err = apply_pre_optimization(UOp::sink(vec![node])).expect_err("malformed tensor graph");
     assert!(err.to_string().contains(expected), "unexpected error: {err}");

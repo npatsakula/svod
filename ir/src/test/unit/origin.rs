@@ -358,7 +358,7 @@ fn identity_ops_never_carry_an_origin() {
     let _scope = OriginScope::module("identity");
 
     let shape = UOp::new(Op::Stack(ops::Stack { sources: smallvec::smallvec![UOp::index_const(4)] }), DType::Index);
-    let arg = ParamArg::buffer(0, DType::Float32, crate::AddrSpace::Global, Some(svod_dtype::DeviceSpec::Cpu));
+    let arg = ParamArg::buffer(0, DType::Float32, crate::AddrSpace::Global, Some(svod_dtype::DeviceSpec::cpu()));
     let buffer = UOp::new(Op::Buffer(ops::Buffer { shape: shape.clone(), arg: arg.clone().into() }), DType::Float32);
     let param = UOp::new(Op::Param(ops::Param { shape: shape.clone(), arg: arg.into() }), DType::Float32);
     let unique = UOp::new(Op::Unique(7), DType::Void);

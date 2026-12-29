@@ -385,13 +385,14 @@ impl svod_device::device::Renderer for FakeCudaRenderer {
         Ok(svod_device::device::ProgramSpec::new(
             name.unwrap_or("kernel").to_string(),
             String::new(),
-            svod_dtype::DeviceSpec::Cuda { device_id: 0 },
+            svod_dtype::DeviceSpec::cuda(0),
             ast.clone(),
         ))
     }
 
     fn device(&self) -> &svod_dtype::DeviceSpec {
-        static DEVICE: svod_dtype::DeviceSpec = svod_dtype::DeviceSpec::Cuda { device_id: 0 };
+        static DEVICE: std::sync::LazyLock<svod_dtype::DeviceSpec> =
+            std::sync::LazyLock::new(|| svod_dtype::DeviceSpec::cuda(0));
         &DEVICE
     }
 

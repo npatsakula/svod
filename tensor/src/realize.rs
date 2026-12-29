@@ -698,8 +698,7 @@ fn schedule_result_from_sink_with_cache(
     let normalization = normalize_for_schedule_cache(&sink)?;
     merge_var_vals_checked(&mut var_vals, &normalization.var_vals, "schedule cache normalization")?;
 
-    let codegen = resolve_codegen(&normalization.param_buffers, config)?;
-    let sched_key = (crate::schedule_cache::content_hash(&normalization.normalized), codegen);
+    let sched_key = crate::schedule_cache::key_for_normalized(&normalization.normalized);
 
     let cache = crate::schedule_cache::schedule_cache();
     // Winner-computes: N threads missing the same key run rangeify once;
@@ -784,7 +783,6 @@ pub(crate) fn wrap_scan_loops_verified(kernel_graph: Arc<UOp>) -> Result<Arc<UOp
 pub(crate) struct ScheduleCacheNormalization {
     pub normalized: Arc<UOp>,
     pub param_values: Vec<Arc<UOp>>,
-    pub param_buffers: Vec<(u64, Arc<UOp>)>,
     pub unique_values: Vec<Arc<UOp>>,
     pub var_vals: HashMap<String, i64>,
 }
@@ -793,7 +791,6 @@ pub(crate) struct ScheduleCacheNormalization {
 pub(crate) struct NormalizeScheduleCacheCtx {
     pub param_map: HashMap<u64, usize>,
     pub param_values: Vec<Arc<UOp>>,
-    pub param_buffers: Vec<(u64, Arc<UOp>)>,
     pub var_vals: HashMap<String, i64>,
     pub bind_mismatch: Option<String>,
 }
@@ -803,7 +800,6 @@ pub(crate) fn normalize_for_schedule_cache(sink: &Arc<UOp>) -> Result<ScheduleCa
     let mut ctx = NormalizeScheduleCacheCtx {
         param_map: HashMap::new(),
         param_values: Vec::new(),
-        param_buffers: Vec::new(),
         var_vals: HashMap::new(),
         bind_mismatch: None,
     };
@@ -829,9 +825,8 @@ pub(crate) fn normalize_for_schedule_cache(sink: &Arc<UOp>) -> Result<ScheduleCa
             ctx.param_values.push(node.clone());
             s
         });
-        ctx.param_buffers.push((node.id, node.clone()));
         RewriteResult::Rewritten(
-            UOp::param(slot, size, node.dtype(), arg.device.clone())
+            UOp::param(slot, size, node.dtype(), arg.device)
                 .with_tag(smallvec::smallvec![svod_ir::uop::canonical::TAG_SCHEDULE_CACHE_PARAM]),
         )
     });
@@ -898,13 +893,9 @@ pub(crate) fn normalize_for_schedule_cache(sink: &Arc<UOp>) -> Result<ScheduleCa
     let normalized = graph_rewrite_preserve_calls(&unique_matcher, normalized, &mut unique_ctx);
     let normalized = crate::scan::canonical_scan_names(&normalized);
 
-    ctx.param_buffers.sort_unstable_by_key(|(id, _)| *id);
-    ctx.param_buffers.dedup_by_key(|(id, _)| *id);
-
     Ok(ScheduleCacheNormalization {
         normalized,
         param_values: ctx.param_values,
-        param_buffers: ctx.param_buffers,
         unique_values: unique_ctx.unique_values,
         var_vals: ctx.var_vals,
     })
@@ -948,7 +939,7 @@ pub(crate) fn restore_post_schedule_cache(root: &Arc<UOp>, normalization: &Sched
                 let restored = if let Some(existing) = lunique_buffers.get(&slot) {
                     existing.clone()
                 } else {
-                    let Some(device) = arg.device.clone() else { continue };
+                    let Some(device) = arg.device else { continue };
                     let Some(size) = node.buffer_size() else { continue };
                     let fresh = UOp::new_buffer(device, size, arg.dtype.clone());
                     lunique_buffers.insert(slot, fresh.clone());
@@ -1179,7 +1170,7 @@ fn optimized_kernel_key(
     );
     (
         crate::schedule_cache::content_hash(ast),
-        device.clone(),
+        *device,
         compiler_identity.to_string(),
         renderer_fingerprint,
         optimizer_fingerprint,
@@ -1554,7 +1545,7 @@ fn prepare_execution_plan(
     let optimizer_fingerprint = optimizer_config_fingerprint(config);
 
     // Build the ExecutionPlan using the builder
-    let mut builder = ExecutionPlanBuilder::new(plan_device.device.clone());
+    let mut builder = ExecutionPlanBuilder::new(plan_device.device);
 
     // Step 1: Add all buffers to the plan
     // Buffers in each ScheduleItem are already in the correct order (from collect_callable_buffers).
@@ -1702,7 +1693,7 @@ fn prepare_execution_plan(
             id: item.kernel.id,
             ast: item.ast.clone(),
             kernel: cached,
-            device: site.device.device.clone(),
+            device: site.device.device,
             buffer_indices,
             output_indices,
             input_indices,
@@ -1853,39 +1844,17 @@ fn compile_with_program_pipeline_components(
     Ok((spec, compiled))
 }
 
-/// Resolve the device string for cache keying (includes compiler cache key).
-pub(crate) fn resolve_codegen(param_buffers: &[(u64, Arc<UOp>)], config: &PrepareConfig) -> Result<String> {
-    let alloc_registry = svod_device::registry::registry();
-    let spec = param_buffers
-        .iter()
-        .find_map(|(_, u)| {
-            let spec = crate::tensor_registry::storage_of(u)?.allocator().device_spec();
-            (!spec.is_disk()).then_some(spec)
-        })
-        .or_else(|| {
-            param_buffers.iter().find_map(|(_, u)| {
-                let Op::Buffer(ops::Buffer { arg, .. }) = u.op() else {
-                    return None;
-                };
-                arg.device.as_ref().filter(|spec| !spec.is_disk()).cloned()
-            })
-        })
-        .unwrap_or_else(svod_dtype::default_device::default_device);
-    let device = config.resolve_device(&spec, alloc_registry)?;
-    Ok(device.compiler.cache_key().to_string())
-}
-
 /// Get the optimizer renderer for a device.
 pub(crate) fn get_optimizer_renderer(device: &Device) -> svod_schedule::OptimizerRenderer {
-    let renderer = match device.device {
-        DeviceSpec::Cpu => svod_schedule::OptimizerRenderer::cpu(),
-        DeviceSpec::Cuda { .. } => device
+    let renderer = match device.device.base_type() {
+        "CPU" => svod_schedule::OptimizerRenderer::cpu(),
+        "CUDA" => device
             .renderer
             .gpu_arch()
             .and_then(svod_dtype::GpuArch::cuda)
             .map(svod_schedule::OptimizerRenderer::for_cuda_arch)
             .unwrap_or_else(svod_schedule::OptimizerRenderer::cuda),
-        DeviceSpec::Metal { .. } => device
+        "METAL" => device
             .renderer
             .gpu_arch()
             .and_then(svod_dtype::GpuArch::metal)
@@ -1894,7 +1863,7 @@ pub(crate) fn get_optimizer_renderer(device: &Device) -> svod_schedule::Optimize
         // AMD picks the profile (wave size, LDS, WMMA/MFMA tensor cores) from
         // the opened device's arch, exposed via the renderer. Falls back to
         // RDNA3 if the renderer can't report arch.
-        DeviceSpec::Amd { .. } => device
+        "AMD" => device
             .renderer
             .gpu_arch()
             .and_then(svod_dtype::GpuArch::amd)
@@ -1921,9 +1890,9 @@ fn beam_search_optimize(
     let mut resolved_beam_config = optimizer_config.beam.clone();
     // `PARALLEL` overrides for tinygrad parity; GPUs otherwise fan out over the
     // thread budget, CPU compiles in-process.
-    let default_workers = match device.device {
+    let default_workers = match device.device.base_type() {
         _ if resolved_beam_config.compile_workers > 0 => resolved_beam_config.compile_workers,
-        DeviceSpec::Cuda { .. } | DeviceSpec::Amd { .. } | DeviceSpec::Metal { .. } => config.threads,
+        "CUDA" | "AMD" | "METAL" => config.threads,
         _ => 0,
     };
     resolved_beam_config.compile_workers =
@@ -2000,7 +1969,7 @@ fn beam_search_optimize(
     let worker_init = crate::beam_worker::WorkerInit {
         protocol_version: crate::beam_worker::BEAM_WORKER_PROTOCOL_VERSION,
         graph: wire_graph,
-        device: device.device.clone(),
+        device: device.device,
         gpu_arch: device.renderer.gpu_arch(),
         compiler_key: dev_compiler.cache_key().to_string(),
         renderer_fingerprint: renderer.cache_fingerprint(),

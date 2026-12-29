@@ -67,7 +67,7 @@ fn device_target() -> Option<Target> {
     traced();
     let device = default_device();
     let Some(target) = Target::for_device(&device) else {
-        assert_eq!(device, DeviceSpec::Cpu, "the default device does not open");
+        assert_eq!(device, DeviceSpec::cpu(), "the default device does not open");
         if std::env::var_os("SVOD_DEVICE").is_some() {
             eprintln!("skipped: SVOD_DEVICE selects the CPU");
             return None;
@@ -95,13 +95,13 @@ fn device_target() -> Option<Target> {
 /// creates no context; reading the architecture opens device 0's).
 fn attached() -> Option<(String, Target)> {
     static ATTACHED: LazyLock<Option<(String, Target)>> = LazyLock::new(|| {
-        let amd = (0..svod_device::amd::topology::enumerate().len()).map(|device_id| DeviceSpec::Amd { device_id });
-        let cuda = svod_device::cuda::has_devices().then_some(DeviceSpec::Cuda { device_id: 0 });
+        let amd = (0..svod_device::amd::topology::enumerate().len()).map(DeviceSpec::amd);
+        let cuda = svod_device::cuda::has_devices().then_some(DeviceSpec::cuda(0));
         amd.chain(cuda).find_map(|spec| {
             let target = Target::for_device(&spec).filter(has_kernels)?;
-            let select = match spec {
-                DeviceSpec::Amd { device_id: 0 } => "AMD".to_string(),
-                DeviceSpec::Amd { device_id } => format!("AMD:{device_id}"),
+            let select = match (spec.base_type(), spec.device_id()) {
+                ("AMD", Some(0)) => "AMD".to_string(),
+                ("AMD", Some(device_id)) => format!("AMD:{device_id}"),
                 _ => "CUDA".to_string(),
             };
             Some((select, target))

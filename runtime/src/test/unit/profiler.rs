@@ -230,13 +230,13 @@ fn merge_sums_numeric_metadata_and_keeps_the_rest() {
 }
 
 fn resource(id: u64) -> TopologyResource {
-    TopologyResource { id, owner: DeviceSpec::Cpu, start: 0, end: 64 }
+    TopologyResource { id, owner: DeviceSpec::cpu(), start: 0, end: 64 }
 }
 
 fn topology_op(operation: usize, queue: QueueKind, reads: &[u64], writes: &[u64]) -> TopologyOperation {
     TopologyOperation {
         operation,
-        lane: DeviceQueue { device: DeviceSpec::Cpu, queue },
+        lane: DeviceQueue { device: DeviceSpec::cpu(), queue },
         reads: reads.iter().copied().map(resource).collect(),
         writes: writes.iter().copied().map(resource).collect(),
         kind: TopologyOperationKind::Execute,
@@ -343,7 +343,7 @@ fn cached_kernel(name: &'static str) -> Arc<CachedKernel> {
 fn dispatch(name: &'static str, micros: u64, origin: Option<OriginId>, origins: &[OriginId]) -> KernelProfile {
     KernelProfile {
         kernel: cached_kernel(name),
-        device: DeviceSpec::Cpu,
+        device: DeviceSpec::cpu(),
         origin,
         origins: origins.iter().copied().collect(),
         num_buffers: 1,

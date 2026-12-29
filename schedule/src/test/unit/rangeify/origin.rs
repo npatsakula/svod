@@ -86,7 +86,7 @@ fn graph(kind: usize) -> Arc<UOp> {
             .expect("reduce")
             .contiguous(),
         // A permuted view forces a CONTIGUOUS materialisation ahead of the transfer.
-        9 => graph(2).copy_to_device(DeviceSpec::Amd { device_id: 0 }),
+        9 => graph(2).copy_to_device(DeviceSpec::amd(0)),
         other => panic!("no graph shape {other}"),
     }
 }
@@ -215,7 +215,7 @@ fn a_nested_module_scope_is_attributed_to_the_innermost_module() {
 fn a_copy_only_kernel_is_attributed() {
     let _capture = origin::capture_for_thread(true);
     // Cross-device so the copy is not elided; nothing is executed here.
-    let (sink, id) = under_module("copy", || buffer(8).copy(DeviceSpec::Amd { device_id: 0 }));
+    let (sink, id) = under_module("copy", || buffer(8).copy(DeviceSpec::amd(0)));
     let graph = kernel_graph_of(sink);
     let kernels = kernels_of(&graph);
     assert!(!kernels.is_empty(), "a copy is still a kernel:\n{}", graph.tree());

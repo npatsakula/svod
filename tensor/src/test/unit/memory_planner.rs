@@ -204,9 +204,9 @@ fn test_compute_item_levels_errors_on_unresolved_dep() {
 
 #[test]
 fn test_buffer_pool_key_equality() {
-    let key1 = BufferPoolKey { device: DeviceSpec::Cpu, dtype: DType::Float32, size: 0x1000 };
-    let key2 = BufferPoolKey { device: DeviceSpec::Cpu, dtype: DType::Float32, size: 0x1000 };
-    let key3 = BufferPoolKey { device: DeviceSpec::Cpu, dtype: DType::Float32, size: 0x2000 };
+    let key1 = BufferPoolKey { device: DeviceSpec::cpu(), dtype: DType::Float32, size: 0x1000 };
+    let key2 = BufferPoolKey { device: DeviceSpec::cpu(), dtype: DType::Float32, size: 0x1000 };
+    let key3 = BufferPoolKey { device: DeviceSpec::cpu(), dtype: DType::Float32, size: 0x2000 };
 
     assert_eq!(key1, key2);
     assert_ne!(key1, key3);
@@ -247,7 +247,7 @@ fn test_event_timeline_ordering() {
         BufferLiveness {
             first_level: 0,
             last_level: 1,
-            pool_key: BufferPoolKey { device: DeviceSpec::Cpu, dtype: DType::Float32, size: 0x1000 },
+            pool_key: BufferPoolKey { device: DeviceSpec::cpu(), dtype: DType::Float32, size: 0x1000 },
             prototype: make_buffer(256),
         },
     );
@@ -256,7 +256,7 @@ fn test_event_timeline_ordering() {
         BufferLiveness {
             first_level: 2,
             last_level: 3,
-            pool_key: BufferPoolKey { device: DeviceSpec::Cpu, dtype: DType::Float32, size: 0x1000 },
+            pool_key: BufferPoolKey { device: DeviceSpec::cpu(), dtype: DType::Float32, size: 0x1000 },
             prototype: make_buffer(256),
         },
     );
@@ -330,7 +330,7 @@ fn test_memory_planner_no_reuse_within_a_level() {
 fn test_memory_planner_reuses_unmasked_store_outputs() {
     let b0 = make_buffer(256);
     let b1 = make_buffer(256);
-    let target = UOp::new_buffer(DeviceSpec::Cpu, 256, DType::Float32);
+    let target = UOp::new_buffer(DeviceSpec::cpu(), 256, DType::Float32);
     let index = UOp::index().buffer(target.clone()).indices(vec![UOp::index_const(0)]).call().unwrap();
 
     let mut schedule = vec![make_store_item(&target, b0.clone(), index, None), make_sink_item(61, b1)];
@@ -350,7 +350,7 @@ fn test_memory_planner_skips_gated_store_outputs(wrap_index: bool) {
     // part of b0, so arena mode must not pack a later tenant over it.
     let b0 = make_buffer(256);
     let b1 = make_buffer(256);
-    let target = UOp::new_buffer(DeviceSpec::Cpu, 256, DType::Float32);
+    let target = UOp::new_buffer(DeviceSpec::cpu(), 256, DType::Float32);
     let index = UOp::index().buffer(target.clone()).indices(vec![UOp::index_const(0)]).call().unwrap();
     let index = if wrap_index { index.cast(DType::Index) } else { index };
 
@@ -664,7 +664,7 @@ fn test_real_numeric_result_matches_with_planner_disabled_and_arena() {
 /// A PROGRAM schedule item over `buffers` (`ids` their buffer-uop ids).
 fn make_program_item(id: u64, buffers: Vec<Buffer>, ids: Vec<u64>) -> ScheduleItem {
     let ops = [UOp::native_const(id as f32)];
-    let ast = UOp::linear_program(Default::default(), ops, svod_dtype::DeviceSpec::Cpu).expect("a program");
+    let ast = UOp::linear_program(Default::default(), ops, svod_dtype::DeviceSpec::cpu()).expect("a program");
     ScheduleItem {
         kernel: ast.clone(),
         ast,

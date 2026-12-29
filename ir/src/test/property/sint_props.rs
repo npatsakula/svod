@@ -505,7 +505,7 @@ fn reshape_preserves_capacity_strides_handles_zero_concrete_runs() {
 fn realized_capacity_base_rejects_direct_invalid_reshape_on_after() {
     let b = UOp::define_var("rcb_b".to_string(), 1, 4);
     let l = UOp::define_var("rcb_l".to_string(), 1, 16);
-    let buf = UOp::new_buffer(DeviceSpec::Cpu, 4 * 16 * 96, DType::Float32)
+    let buf = UOp::new_buffer(DeviceSpec::cpu(), 4 * 16 * 96, DType::Float32)
         .try_reshape(&smallvec![SInt::Const(4), SInt::Const(16), SInt::Const(96)])
         .unwrap();
     let shrunk = buf

@@ -257,7 +257,7 @@ impl Allocator for AmdAllocator {
     }
 
     fn device_spec(&self) -> DeviceSpec {
-        DeviceSpec::Amd { device_id: self.device_id }
+        DeviceSpec::amd(self.device_id)
     }
 
     /// AMD keeps intermediates device-local: the SDMA copy queue provides the

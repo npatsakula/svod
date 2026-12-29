@@ -490,7 +490,7 @@ fn buffer_pattern(
     let buffer = UOp::new(
         Op::Buffer(ops::Buffer {
             shape: svod_ir::shape::shape_to_uop(&shape.iter().map(|&dim| dim.into()).collect()),
-            arg: ParamArg::buffer(0, dtype.clone(), AddrSpace::Global, Some(DeviceSpec::Cpu)).into(),
+            arg: ParamArg::buffer(0, dtype.clone(), AddrSpace::Global, Some(DeviceSpec::cpu())).into(),
         }),
         dtype,
     );

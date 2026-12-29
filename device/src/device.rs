@@ -499,7 +499,7 @@ fn source_stage_identity_from_parts(
     Ok(SourceStageIdentity {
         version: SOURCE_STAGE_IDENTITY_VERSION,
         abi: stage_abi(abi),
-        target: target.clone(),
+        target: *target,
         entry_name,
         linear_sha256: linear_sha256(linear)?,
         source_sha256: sha256(source.as_bytes()),
@@ -540,7 +540,7 @@ pub fn minted_source_stage_identity(
     let expected = SourceStageIdentity {
         version: SOURCE_STAGE_IDENTITY_VERSION,
         abi: stage_abi(abi),
-        target: info.target.clone(),
+        target: info.target,
         entry_name: info.function_name(),
         linear_sha256: minted.linear_sha256,
         source_sha256: sha256(code.as_bytes()),
@@ -867,7 +867,7 @@ impl CompiledSpec {
         let expected_source = SourceStageIdentity {
             version: SOURCE_STAGE_IDENTITY_VERSION,
             abi: stage_abi(&self.abi),
-            target: target.clone(),
+            target: *target,
             entry_name: self.name.clone(),
             linear_sha256: identity.source.linear_sha256,
             source_sha256: sha256(source.as_bytes()),
@@ -1310,7 +1310,7 @@ impl Device {
         runtime: RuntimeFactory,
     ) -> Self {
         let compilers = vec![(renderer.clone(), compiler.clone())];
-        let runtime_device = device.clone();
+        let runtime_device = device;
         let runtime_compiler_key = compiler.cache_key().to_string();
         let raw_runtime = runtime;
         let runtime: RuntimeFactory = Arc::new(move |spec| {
@@ -1331,10 +1331,10 @@ impl Device {
     ///
     /// Used for compiled byte cache sharing across device instances.
     /// Examples:
-    /// - DeviceSpec::Cpu -> "CPU"
-    /// - DeviceSpec::Cuda { device_id: 0 } -> "CUDA"
-    /// - DeviceSpec::Cuda { device_id: 1 } -> "CUDA"
-    /// - DeviceSpec::Metal { device_id: 0 } -> "Metal"
+    /// - DeviceSpec::cpu() -> "CPU"
+    /// - DeviceSpec::cuda(0) -> "CUDA"
+    /// - DeviceSpec::cuda(1) -> "CUDA"
+    /// - DeviceSpec::metal(0) -> "Metal"
     ///
     /// This allows compiled CUDA kernels to be reused across CUDA:0 and CUDA:1.
     pub fn base_device_key(&self) -> &'static str {
@@ -1469,7 +1469,7 @@ impl ProgramSpec {
         let vars = abi.iter().filter(|param| param.is_scalar()).cloned().collect::<Vec<_>>();
         let var_names = vars.iter().map(|param| param.name.clone().unwrap_or_default()).collect::<Vec<_>>();
         validate_abi_descriptors(&abi, globals.len(), &var_names)?;
-        let expected = svod_ir::ProgramInfo::from_sink(sink, info.target.clone());
+        let expected = svod_ir::ProgramInfo::from_sink(sink, info.target);
         if info.vars.len() != expected.vars.len()
             || !info
                 .vars
@@ -1648,7 +1648,7 @@ impl ProgramSpec {
             validate_binary_stage(binary, &expected_binary)?;
         }
 
-        let mut spec = Self::new(info.function_name(), source_code, info.target.clone(), sink.clone());
+        let mut spec = Self::new(info.function_name(), source_code, info.target, sink.clone());
         spec.vars = info
             .vars
             .iter()

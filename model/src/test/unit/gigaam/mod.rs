@@ -49,7 +49,7 @@ use super::{keys, max_abs_delta};
 /// svod's f16 to a multiple of PyTorch's own f16 drift, on whatever device
 /// computes it.
 pub(super) fn on_a_device() -> bool {
-    !matches!(svod_dtype::default_device::default_device(), svod_dtype::DeviceSpec::Cpu)
+    !svod_dtype::default_device::default_device().is_cpu()
 }
 
 /// Pins the threading contract a serving pipeline relies on: each built

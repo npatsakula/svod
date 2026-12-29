@@ -13,7 +13,7 @@ pub fn buffer(size: usize) -> Arc<UOp> {
 }
 
 pub fn buffer_of(size: usize, scalar: ScalarDType) -> Arc<UOp> {
-    buffer_on(size, scalar, DeviceSpec::Cpu)
+    buffer_on(size, scalar, DeviceSpec::cpu())
 }
 
 pub fn buffer_on(size: usize, scalar: ScalarDType, device: DeviceSpec) -> Arc<UOp> {
@@ -131,7 +131,7 @@ fn load_sum(
         .map(|(term, stride)| term.try_mul(&index_const(*stride)).expect("index should build"))
         .reduce(|acc, term| acc.try_add(&term).expect("index should build"))
         .expect("a load has at least one term");
-    let buffer = UOp::new_buffer(DeviceSpec::Cpu, numel as usize, stored.clone());
+    let buffer = UOp::new_buffer(DeviceSpec::cpu(), numel as usize, stored.clone());
     operand(UOp::index().buffer(buffer).indices(vec![index]).call().expect("load should build"))
 }
 

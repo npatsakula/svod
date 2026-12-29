@@ -89,9 +89,9 @@ fn parse_device(spec: &str) -> Result<DeviceSpec, Box<dyn std::error::Error>> {
         None => (lower.as_str(), None),
     };
     match name {
-        "cpu" => Ok(DeviceSpec::Cpu),
-        "cuda" | "gpu" => Ok(DeviceSpec::Cuda { device_id: index.unwrap_or(0) }),
-        "amd" => Ok(DeviceSpec::Amd { device_id: index.unwrap_or(0) }),
+        "cpu" => Ok(DeviceSpec::cpu()),
+        "cuda" | "gpu" => Ok(DeviceSpec::cuda(index.unwrap_or(0))),
+        "amd" => Ok(DeviceSpec::amd(index.unwrap_or(0))),
         _ => Err(format!("unsupported --device {spec:?}; expected cpu, cuda, cuda:N, amd or amd:N").into()),
     }
 }

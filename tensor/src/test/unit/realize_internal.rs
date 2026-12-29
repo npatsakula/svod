@@ -28,8 +28,8 @@ fn storage_weak(t: &Tensor) -> svod_device::StorageWeak {
 
 #[test]
 fn test_build_schedule_input_buffers_collects_nonzero_mselect_shard() {
-    let shard0 = UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 4, DType::Float32);
-    let shard1 = UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 4, DType::Float32);
+    let shard0 = UOp::new_buffer(svod_dtype::DeviceSpec::cpu(), 4, DType::Float32);
+    let shard1 = UOp::new_buffer(svod_dtype::DeviceSpec::cpu(), 4, DType::Float32);
     let buffer0 = cpu_buffer(4);
     let buffer1 = cpu_buffer(4);
     crate::tensor_registry::first_bind(&shard0, buffer0.clone());
@@ -215,14 +215,14 @@ impl svod_device::device::Renderer for TestRenderer {
         let spec = svod_device::device::ProgramSpec::new(
             name.unwrap_or("kernel").to_string(),
             "// test source".to_string(),
-            svod_dtype::DeviceSpec::Cpu,
+            svod_dtype::DeviceSpec::cpu(),
             ast.clone(),
         );
         Ok(spec)
     }
 
     fn device(&self) -> &svod_dtype::DeviceSpec {
-        static DEVICE: svod_dtype::DeviceSpec = svod_dtype::DeviceSpec::Cpu;
+        static DEVICE: svod_dtype::DeviceSpec = svod_dtype::DeviceSpec::cpu();
         &DEVICE
     }
 
@@ -256,7 +256,7 @@ impl svod_device::device::Compiler for TestCompiler {
 #[test]
 fn test_compile_with_program_pipeline_components_accepts_program_input() {
     let sink = UOp::sink(vec![UOp::native_const(1.0f32)]);
-    let program = svod_codegen::program_pipeline::program_from_sink(sink, svod_dtype::DeviceSpec::Cpu)
+    let program = svod_codegen::program_pipeline::program_from_sink(sink, svod_dtype::DeviceSpec::cpu())
         .expect("final target graph");
 
     let (spec, compiled) = compile_with_program_pipeline_components(program, &TestRenderer, &TestCompiler)
@@ -274,7 +274,7 @@ fn test_optimized_kernel_key_includes_exact_compiler_and_renderer_identity() {
     let mut changed_renderer = renderer.clone();
     changed_renderer.supports_float4 = false;
     let key = |compiler: &str, renderer: &svod_schedule::OptimizerRenderer| {
-        optimized_kernel_key(&ast, &svod_dtype::DeviceSpec::Cpu, compiler, renderer.cache_fingerprint(), 7)
+        optimized_kernel_key(&ast, &svod_dtype::DeviceSpec::cpu(), compiler, renderer.cache_fingerprint(), 7)
     };
 
     let base = key("cpu-clang:17:flags-a", &renderer);
@@ -299,7 +299,7 @@ fn test_compile_with_program_pipeline_components_rejects_non_program_input() {
 fn test_compile_with_program_pipeline_components_accepts_stage1_program_input() {
     let sink = UOp::sink(vec![UOp::native_const(1.0f32)]);
     let linear = UOp::linear(svod_schedule::linearize_with_cfg(sink.clone()).into());
-    let info = svod_ir::ProgramInfo::from_sink(&sink, svod_dtype::DeviceSpec::Cpu);
+    let info = svod_ir::ProgramInfo::from_sink(&sink, svod_dtype::DeviceSpec::cpu());
     let program = UOp::program(sink, info, Some(linear), None, None);
 
     let (spec, compiled) = compile_with_program_pipeline_components(program, &TestRenderer, &TestCompiler)
@@ -311,7 +311,7 @@ fn test_compile_with_program_pipeline_components_accepts_stage1_program_input() 
 #[test]
 fn test_compile_with_program_pipeline_components_accepts_stage2_program_input() {
     let sink = UOp::sink(vec![UOp::native_const(1.0f32)]);
-    let program = svod_codegen::program_pipeline::program_from_sink(sink, svod_dtype::DeviceSpec::Cpu).unwrap();
+    let program = svod_codegen::program_pipeline::program_from_sink(sink, svod_dtype::DeviceSpec::cpu()).unwrap();
     let (program, _) = svod_codegen::program_pipeline::do_render(&program, &TestRenderer).unwrap();
 
     let (spec, compiled) = compile_with_program_pipeline_components(program, &TestRenderer, &TestCompiler)
@@ -323,7 +323,7 @@ fn test_compile_with_program_pipeline_components_accepts_stage2_program_input() 
 #[test]
 fn test_compile_with_program_pipeline_components_rejects_malformed_program_state() {
     let sink = UOp::sink(vec![UOp::native_const(1.0f32)]);
-    let info = svod_ir::ProgramInfo::from_sink(&sink, svod_dtype::DeviceSpec::Cpu);
+    let info = svod_ir::ProgramInfo::from_sink(&sink, svod_dtype::DeviceSpec::cpu());
     let program = UOp::program(sink, info, None, Some(UOp::source("// malformed source".to_string())), None);
 
     let err = compile_with_program_pipeline_components(program, &TestRenderer, &TestCompiler)
@@ -369,8 +369,8 @@ fn test_collect_non_overridable_fixedvars_locks_loop_and_device_bindings() {
 fn test_cpu_plan_executes_device_bound_mstack_lanes() {
     crate::test::helpers::test_setup();
 
-    let output0 = UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 1, DType::Float32);
-    let output1 = UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 1, DType::Float32);
+    let output0 = UOp::new_buffer(svod_dtype::DeviceSpec::cpu(), 1, DType::Float32);
+    let output1 = UOp::new_buffer(svod_dtype::DeviceSpec::cpu(), 1, DType::Float32);
     let output_param = UOp::param(0, 1, DType::Float32, None);
     let output_index =
         UOp::index().buffer(output_param).indices(vec![UOp::index_const(0)]).call().expect("output index");
@@ -503,9 +503,9 @@ fn test_tensor_to_different_device_creates_copy() {
     let a = Tensor::from_slice([1.0f32, 2.0, 3.0]);
     let orig = a.device();
     // Cuda is never the active default here, so it is always a different device.
-    let b = a.to(DeviceSpec::Cuda { device_id: 0 });
+    let b = a.to(DeviceSpec::cuda(0));
     // b should report the new device
-    assert_eq!(b.device(), DeviceSpec::Cuda { device_id: 0 });
+    assert_eq!(b.device(), DeviceSpec::cuda(0));
     // a should be unchanged
     assert_eq!(a.device(), orig);
 }

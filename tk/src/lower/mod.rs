@@ -167,9 +167,9 @@ pub fn standalone(prog: Program, lowering: &Lowering) -> Result<Lowered> {
 /// is lowered for.
 pub(crate) fn standalone_device(lowering: &Lowering) -> DeviceSpec {
     match lowering.device.target.arch {
-        GpuArch::Cuda(_) => DeviceSpec::Cuda { device_id: 0 },
-        GpuArch::Amd(_) => DeviceSpec::Amd { device_id: 0 },
-        GpuArch::Metal(_) => DeviceSpec::Metal { device_id: 0 },
+        GpuArch::Cuda(_) => DeviceSpec::cuda(0),
+        GpuArch::Amd(_) => DeviceSpec::amd(0),
+        GpuArch::Metal(_) => DeviceSpec::metal(0),
     }
 }
 
@@ -238,7 +238,7 @@ impl Lowered {
     /// sweep over every tk kernel checks that (`a_line_table_leaves_every_kernel_alone`).
     pub fn source(&self, arch: AmdArch) -> Result<Arc<UOp>> {
         let Op::Program(ops::Program { info, .. }) = self.program.op() else { unreachable!("emit returns a PROGRAM") };
-        let renderer = svod_runtime::amd::LocatedAmd::new(info.target.clone(), arch, self.locations(), self.listing());
+        let renderer = svod_runtime::amd::LocatedAmd::new(info.target, arch, self.locations(), self.listing());
         let rendered = svod_codegen::program_pipeline::do_render(&self.program, &renderer);
         Ok(rendered.context(SourceSnafu { name: &self.tile.name })?.0)
     }

@@ -80,7 +80,7 @@ impl HcqLinkedPlan {
             .map(|operation| {
                 let resource = |access: &BufferAccess| svod_device::hcq::TopologyResource {
                     id: access.storage.0,
-                    owner: access.owner.clone(),
+                    owner: access.owner,
                     start: access.start,
                     end: access.end,
                 };
@@ -97,7 +97,7 @@ impl HcqLinkedPlan {
                 };
                 svod_device::hcq::TopologyOperation {
                     operation: operation.operation,
-                    lane: svod_device::hcq::DeviceQueue { device: operation.device.clone(), queue: operation.queue },
+                    lane: svod_device::hcq::DeviceQueue { device: operation.device, queue: operation.queue },
                     reads,
                     writes,
                     kind,
@@ -536,8 +536,8 @@ impl ExecutionPlan {
                 semantic.lanes().iter().map(|submission| &submission.lane.device).find(|d| d != &expected)
         {
             return Ok(NativeReplayOutcome::Declined(NativeReplayDecline::MixedComputeDevices {
-                expected: expected.clone(),
-                actual: actual.clone(),
+                expected: *expected,
+                actual: *actual,
             }));
         }
 
@@ -571,8 +571,8 @@ impl ExecutionPlan {
         // the first device's queue.
         if devices.len() > 1 {
             let mut devices = devices.into_iter();
-            let expected = devices.next().unwrap().clone();
-            let actual = devices.next().unwrap().clone();
+            let expected = *devices.next().unwrap();
+            let actual = *devices.next().unwrap();
             return Ok(NativeReplayOutcome::Declined(NativeReplayDecline::MixedComputeDevices { expected, actual }));
         }
         let Some(owner) = devices.into_iter().next() else {
@@ -612,13 +612,13 @@ impl ExecutionPlan {
                         Some(endpoint) => NativeReplayDecline::ForeignCopyEndpoint {
                             operation: id,
                             endpoint,
-                            expected: owner.clone(),
+                            expected: *owner,
                             actual,
                         },
                         None => NativeReplayDecline::ForeignProgramEndpoint {
                             operation: id,
                             argument,
-                            expected: owner.clone(),
+                            expected: *owner,
                             actual,
                         },
                     }));
@@ -631,12 +631,12 @@ impl ExecutionPlan {
                         Some(endpoint) => NativeReplayDecline::IncompatibleCopyAllocation {
                             operation: id,
                             endpoint,
-                            expected: owner.clone(),
+                            expected: *owner,
                         },
                         None => NativeReplayDecline::IncompatibleProgramAllocation {
                             operation: id,
                             argument,
-                            expected: owner.clone(),
+                            expected: *owner,
                         },
                     }));
                 }
@@ -734,7 +734,7 @@ impl ExecutionPlan {
         for op in &self.ops {
             let PreparedOp::CompiledProgram(kernel) = op else { continue };
             if resolved.as_ref().is_none_or(|(spec, _)| spec != &kernel.device) {
-                resolved = Some((kernel.device.clone(), svod_device::buffer::NativeDevice::resolve(&kernel.device)));
+                resolved = Some((kernel.device, svod_device::buffer::NativeDevice::resolve(&kernel.device)));
             }
             let native = &resolved.as_ref().expect("resolved above").1;
             for &index in &kernel.buffer_indices {
@@ -760,7 +760,7 @@ impl ExecutionPlan {
                     let reads = kernel.read_positions().map(|position| kernel.buffer_indices[position]).collect();
                     let writes =
                         kernel.output_indices.iter().map(|&position| kernel.buffer_indices[position]).collect();
-                    (kernel.device.clone(), QueueKind::Compute(0), reads, writes, false)
+                    (kernel.device, QueueKind::Compute(0), reads, writes, false)
                 }
                 PreparedOp::BufferCopy(copy) => {
                     let device = copy
@@ -768,7 +768,7 @@ impl ExecutionPlan {
                         .first()
                         .and_then(|&index| self.buffers.get(index))
                         .map(Buffer::device_spec)
-                        .unwrap_or_else(|| self.device.clone());
+                        .unwrap_or_else(|| self.device);
                     if copy.buffer_indices.len() < 2 {
                         (device, QueueKind::Copy(0), Vec::new(), Vec::new(), true)
                     } else {
@@ -779,7 +779,7 @@ impl ExecutionPlan {
                     // Custom functions do not expose an outs list. Conservatively
                     // model every argument as both read and written.
                     (
-                        self.device.clone(),
+                        self.device,
                         QueueKind::Compute(0),
                         custom.buffer_indices.clone(),
                         custom.buffer_indices.clone(),
@@ -792,7 +792,7 @@ impl ExecutionPlan {
                 // execution errors are still reported when the call runs.
                 Ok(self.buffer_access(index).unwrap_or(BufferAccess {
                     storage: BufferId(u64::MAX - index as u64),
-                    owner: self.device.clone(),
+                    owner: self.device,
                     start: 0,
                     end: 1,
                 }))
@@ -1502,7 +1502,7 @@ impl ExecutionPlan {
                         finalizer.push(
                             KernelProfile {
                                 kernel: Arc::clone(&kernel.kernel),
-                                device: kernel.device.clone(),
+                                device: kernel.device,
                                 origin: kernel.origin,
                                 origins: kernel.origins.clone(),
                                 num_buffers: kernel.buffer_ptrs.len(),
@@ -1542,7 +1542,7 @@ impl ExecutionPlan {
                                 let wall = start.elapsed();
                                 let profile = KernelProfile {
                                     kernel: Arc::clone(&kernel.kernel),
-                                    device: kernel.device.clone(),
+                                    device: kernel.device,
                                     origin: kernel.origin,
                                     origins: kernel.origins.clone(),
                                     num_buffers: kernel.buffer_ptrs.len(),
@@ -1590,7 +1590,7 @@ impl ExecutionPlan {
     /// adds one disarmed pass and reports its timing alongside the counters.
     pub fn profile(&self, opts: &ProfileOptions) -> Result<RunProfile> {
         // A GPU idles its clock between runs; timed cold, the passes measure the clock lifting.
-        if self.device != DeviceSpec::Cpu {
+        if !self.device.is_cpu() {
             let mut failed = None;
             crate::benchmark::warm_clock(crate::benchmark::CLOCK_WARMUP, || {
                 let kernels = self.execute_profiled_inner(false, false).map_err(|e| failed = Some(e)).ok()?;
@@ -1953,7 +1953,7 @@ impl ExecutionPlan {
             buffers,
             ast_to_buffer: self.ast_to_buffer.clone(),
             output_buffer_indices: self.output_buffer_indices.clone(),
-            device: self.device.clone(),
+            device: self.device,
         };
         let mut plan = builder.build()?;
         plan.runtime_var_vals = self.runtime_var_vals.clone();

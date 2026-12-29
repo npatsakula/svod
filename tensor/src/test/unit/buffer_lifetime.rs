@@ -57,7 +57,7 @@ fn a_weight_tensor_releases_its_storage_when_dropped() {
         name: "w_drop".into(),
         dtype: DType::Float32,
         shape: vec![4],
-        device: svod_dtype::DeviceSpec::Cpu,
+        device: svod_dtype::DeviceSpec::cpu(),
     };
     let t = Tensor::from_shared_weight(key, &[3u8; 16]).unwrap();
     let storage = storage_handle(&t);
@@ -136,7 +136,7 @@ proptest! {
 /// a concurrent reader of that node must never see it missing.
 #[test]
 fn rebinding_a_bound_node_never_hides_its_storage() {
-    let node = UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 4, DType::Float32);
+    let node = UOp::new_buffer(svod_dtype::DeviceSpec::cpu(), 4, DType::Float32);
     let buffer = cpu_buffer(4);
     first_bind(&node, buffer.clone());
     let done = AtomicBool::new(false);
@@ -167,7 +167,7 @@ fn rebinding_a_bound_node_never_hides_its_storage() {
 #[test_case::test_case(1; "a fresh node takes its first bind")]
 #[test_case::test_case(2; "the same storage again is the in-place re-registration")]
 fn binding_the_same_storage_again_is_a_no_op(times: usize) {
-    let node = UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 4, DType::Float32);
+    let node = UOp::new_buffer(svod_dtype::DeviceSpec::cpu(), 4, DType::Float32);
     let storage = cpu_buffer(4);
     for _ in 0..times {
         rebind_storage(&node, storage.clone()).unwrap();
@@ -179,7 +179,7 @@ fn binding_the_same_storage_again_is_a_no_op(times: usize) {
 /// bound, and the loser's allocation is released.
 #[test]
 fn a_racy_first_bind_loser_releases_its_allocation() {
-    let node = UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 4, DType::Float32);
+    let node = UOp::new_buffer(svod_dtype::DeviceSpec::cpu(), 4, DType::Float32);
     let (winner, loser) = (cpu_buffer(4), cpu_buffer(4));
     first_bind(&node, winner.clone());
     first_bind(&node, loser.clone());
@@ -192,7 +192,7 @@ fn a_racy_first_bind_loser_releases_its_allocation() {
 
 #[test]
 fn binding_a_different_storage_is_an_identity_bug() {
-    let node = UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 4, DType::Float32);
+    let node = UOp::new_buffer(svod_dtype::DeviceSpec::cpu(), 4, DType::Float32);
     let (first, second) = (cpu_buffer(4), cpu_buffer(4));
     rebind_storage(&node, first.clone()).unwrap();
 
@@ -227,7 +227,7 @@ impl Drop for ReleaseProbe {
 /// wait on the device.
 #[test]
 fn replacing_a_graph_releases_its_storage_outside_the_write_lock() {
-    let node = UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 4, DType::Float32);
+    let node = UOp::new_buffer(svod_dtype::DeviceSpec::cpu(), 4, DType::Float32);
     let storage = cpu_buffer(4);
     first_bind(&node, storage.clone());
     let released = storage.storage_weak();
@@ -314,7 +314,7 @@ fn a_replaced_graph_dies_outside_the_write_lock() {
 
     let probe = Arc::new(ReleaseProbe(OnceLock::new()));
     let shape = svod_ir::shape::Shape::from_iter([svod_ir::SInt::Const(4)]);
-    let shared = UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 4, DType::Float32).with_metadata_raw(probe.clone());
+    let shared = UOp::new_buffer(svod_dtype::DeviceSpec::cpu(), 4, DType::Float32).with_metadata_raw(probe.clone());
     let graph = shared.try_reshape(&shape).unwrap();
     drop(shared);
     let entries = [register_tensor(graph.clone()), register_tensor(graph.clone())];

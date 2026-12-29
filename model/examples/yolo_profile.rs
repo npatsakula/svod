@@ -191,9 +191,9 @@ fn parse_device(spec: &str) -> Result<DeviceSpec, Box<dyn std::error::Error>> {
         None => (lower.as_str(), None),
     };
     match name {
-        "cpu" => Ok(DeviceSpec::Cpu),
-        "cuda" | "gpu" => Ok(DeviceSpec::Cuda { device_id: index.unwrap_or(0) }),
-        "amd" => Ok(DeviceSpec::Amd { device_id: index.unwrap_or(0) }),
+        "cpu" => Ok(DeviceSpec::cpu()),
+        "cuda" | "gpu" => Ok(DeviceSpec::cuda(index.unwrap_or(0))),
+        "amd" => Ok(DeviceSpec::amd(index.unwrap_or(0))),
         _ => Err(format!("unsupported --device {spec:?}; expected cpu, cuda, cuda:N, amd or amd:N").into()),
     }
 }
@@ -267,10 +267,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::env::set_var("SVOD_ORIGIN", "1");
         }
     }
-    set_default_device(device.clone());
+    set_default_device(device);
     let threads = std::env::var("SVOD_THREADS").unwrap_or_else(|_| "default".into());
 
-    let tag = if device == DeviceSpec::Cpu { "PROVISIONAL (CPU)" } else { "PROVISIONAL" };
+    let tag = if device == DeviceSpec::cpu() { "PROVISIONAL (CPU)" } else { "PROVISIONAL" };
     println!(
         "=== YOLO26 profile: device {}, SVOD_THREADS {threads}, scale {}, nc {}, imgsz {}, batch {} ({}) — {tag} ===",
         device.canonicalize(),

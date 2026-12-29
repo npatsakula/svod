@@ -742,8 +742,8 @@ fn a_candidate_keeps_its_timed_runs(runs: &[Option<u64>]) -> Option<u64> {
 fn workers_see_the_callers_device() {
     use svod_dtype::DeviceSpec;
     use svod_dtype::default_device::{default_device, with_default_device};
-    let pinned = DeviceSpec::Amd { device_id: 3 };
-    let seen = with_default_device(pinned.clone(), || tune::in_parallel((0..64).collect(), |_: i32| default_device()));
+    let pinned = DeviceSpec::amd(3);
+    let seen = with_default_device(pinned, || tune::in_parallel((0..64).collect(), |_: i32| default_device()));
     assert!(seen.iter().all(|d| *d == pinned), "{seen:?}");
 }
 

@@ -12,7 +12,7 @@ fn binary(op: BinaryOp, lhs: Arc<UOp>, rhs: Arc<UOp>, dtype: DType) -> Arc<UOp> 
 }
 
 fn unknown_float(dtype: DType) -> Arc<UOp> {
-    let buffer = UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 1, dtype);
+    let buffer = UOp::new_buffer(svod_dtype::DeviceSpec::cpu(), 1, dtype);
     let index = UOp::index().buffer(buffer).indices(vec![UOp::index_const(0)]).call().unwrap();
     UOp::load().index(index).call()
 }
@@ -128,7 +128,7 @@ fn unknown_floats_stay_unbounded_through_stacking_casts_and_division() {
         assert_unbounded(&unknown_float(dtype.clone()), &format!("{dtype:?} load"));
         assert_unbounded(&unknown_float(DType::Float32).cast(dtype.clone()), &format!("cast to {dtype:?}"));
     }
-    assert_unbounded(&UOp::param(0, 1, DType::Float32, Some(svod_dtype::DeviceSpec::Cpu)), "param");
+    assert_unbounded(&UOp::param(0, 1, DType::Float32, Some(svod_dtype::DeviceSpec::cpu())), "param");
 
     let scalar = unknown_float(DType::Float32);
     let row = UOp::stack(vec![scalar.clone(); 4].into());

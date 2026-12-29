@@ -46,8 +46,7 @@ fn storage(slot: usize) -> AbiParamDescriptor {
 }
 
 fn vadd_spec() -> ProgramSpec {
-    let mut spec =
-        ProgramSpec::new("vadd".into(), VADD_IR.into(), DeviceSpec::Cuda { device_id: 0 }, UOp::sink(vec![]));
+    let mut spec = ProgramSpec::new("vadd".into(), VADD_IR.into(), DeviceSpec::cuda(0), UOp::sink(vec![]));
     spec.abi = vec![storage(0), storage(1), storage(2)];
     spec.buf_count = 3;
     spec
@@ -65,7 +64,7 @@ fn arch_or_skip() -> Option<CudaArch> {
 /// through the process-global registry to a CUDA device.
 #[test]
 fn factory_registered_iff_device_present() {
-    let spec = DeviceSpec::Cuda { device_id: 0 };
+    let spec = DeviceSpec::cuda(0);
     match crate::DEVICE_FACTORIES.device(&spec, svod_device::registry::registry()) {
         Ok(device) => {
             assert!(has_devices());
@@ -213,8 +212,8 @@ fn runtime_factory_rejects_empty_bytes_and_bad_abi() {
 #[test]
 fn cuda_spec_round_trips_through_registry_parse() {
     use svod_device::registry::DeviceSpecExt;
-    assert_eq!(DeviceSpec::parse("CUDA:1").unwrap(), DeviceSpec::Cuda { device_id: 1 });
-    assert_eq!(DeviceSpec::Cuda { device_id: 0 }.base_type(), "CUDA");
+    assert_eq!(DeviceSpec::parse("CUDA:1").unwrap(), DeviceSpec::cuda(1));
+    assert_eq!(DeviceSpec::cuda(0).base_type(), "CUDA");
 }
 
 /// A static chain of loaded kernels is captured by the device's graph

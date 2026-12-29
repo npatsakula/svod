@@ -72,7 +72,7 @@ fn add_one_ops(y: &Arc<UOp>, x: &Arc<UOp>, gpu: bool) -> Vec<Arc<UOp>> {
 }
 
 fn add_one_program(y: &Arc<UOp>, x: &Arc<UOp>, target: DeviceSpec) -> Arc<UOp> {
-    let gpu = !matches!(target, DeviceSpec::Cpu);
+    let gpu = !target.is_cpu();
     let info = KernelInfo { name: Some("linear_add_one".into()), ..Default::default() };
     UOp::linear_program(info, add_one_ops(y, x, gpu), target).expect("well-ordered list")
 }
@@ -84,10 +84,7 @@ fn linear_ops(program: &Arc<UOp>) -> Vec<Arc<UOp>> {
 }
 
 fn config_for(spec: &DeviceSpec) -> PrepareConfig {
-    match spec {
-        DeviceSpec::Cpu => PrepareConfig::for_cpu_backend(CpuBackend::Llvm),
-        _ => PrepareConfig::default(),
-    }
+    if spec.is_cpu() { PrepareConfig::for_cpu_backend(CpuBackend::Llvm) } else { PrepareConfig::default() }
 }
 
 fn input() -> (Tensor, Vec<f32>) {
@@ -159,7 +156,7 @@ fn identical_statements_are_one_node_listed_twice() {
     assert!(Arc::ptr_eq(&nop(), &nop()), "hash-consing merges identical statements");
     let y = UOp::param(0, N, DType::Float32, None);
     let x = UOp::param(1, N, DType::Float32, None);
-    let program = add_one_program(&y, &x, DeviceSpec::Cpu);
+    let program = add_one_program(&y, &x, DeviceSpec::cpu());
     let listed = linear_ops(&program).iter().filter(|op| Arc::ptr_eq(op, &nop())).count();
     assert_eq!(listed, 2);
 }
@@ -168,7 +165,7 @@ fn identical_statements_are_one_node_listed_twice() {
 fn derived_sink_reaches_every_param_and_store() {
     let y = UOp::param(0, N, DType::Float32, None);
     let x = UOp::param(1, N, DType::Float32, None);
-    let program = add_one_program(&y, &x, DeviceSpec::Cuda { device_id: 0 });
+    let program = add_one_program(&y, &x, DeviceSpec::cuda(0));
     let Op::Program(ops::Program { sink, info, .. }) = program.op() else { unreachable!() };
     assert!(Arc::ptr_eq(linear_ops(&program).last().unwrap(), sink), "the SINK closes the list");
     assert_eq!((info.globals.clone(), info.outs.clone(), info.ins.clone()), (vec![0, 1], vec![0], vec![1]));
@@ -184,15 +181,15 @@ fn typed_value_repeats_only_when_tagged() {
     let at = |v: &Arc<UOp>| UOp::index().buffer(y.clone()).indices(vec![i32c(0)]).call().unwrap().store(v.clone());
     let info = || KernelInfo { name: Some("repeat".into()), ..Default::default() };
 
-    let err = UOp::linear_program(info(), [seven.clone(), seven.clone()], DeviceSpec::Cpu).unwrap_err();
+    let err = UOp::linear_program(info(), [seven.clone(), seven.clone()], DeviceSpec::cpu()).unwrap_err();
     assert!(matches!(err, svod_ir::Error::LinearRepeat { .. }), "{err}");
 
     let again = seven.rtag(Some(smallvec![1]));
     assert!(!Arc::ptr_eq(&seven, &again));
     let sum = seven.try_add(&again).unwrap();
-    let program = UOp::linear_program(info(), [seven.clone(), again, at(&sum)], DeviceSpec::Cpu).unwrap();
+    let program = UOp::linear_program(info(), [seven.clone(), again, at(&sum)], DeviceSpec::cpu()).unwrap();
     let config = PrepareConfig::for_cpu_backend(CpuBackend::Llvm);
-    let device = config.resolve_device(&DeviceSpec::Cpu, svod_device::registry::registry()).unwrap();
+    let device = config.resolve_device(&DeviceSpec::cpu(), svod_device::registry::registry()).unwrap();
     let out = Tensor::from_slice([0i32]);
     out.realize().unwrap();
     let source = compile_and_run(&device, program, &[out.buffer().unwrap()]);
@@ -204,13 +201,13 @@ fn typed_value_repeats_only_when_tagged() {
 fn direct_launch_renders_authored_order() {
     let (x, expected) = input();
     let spec = x.buffer().unwrap().allocator().device_spec();
-    let gpu = !matches!(spec, DeviceSpec::Cpu);
+    let gpu = !spec.is_cpu();
     let device = config_for(&spec).resolve_device(&spec, svod_device::registry::registry()).unwrap();
     let y = Tensor::from_slice(vec![0f32; N]);
     y.realize().unwrap();
 
     let program =
-        add_one_program(&UOp::param(0, N, DType::Float32, None), &UOp::param(1, N, DType::Float32, None), spec.clone());
+        add_one_program(&UOp::param(0, N, DType::Float32, None), &UOp::param(1, N, DType::Float32, None), spec);
     let source = compile_and_run(&device, program, &[y.buffer().unwrap(), x.buffer().unwrap()]);
     assert_authored_order(&source, gpu);
     assert_eq!(y.as_vec::<f32>().unwrap(), expected);
@@ -221,13 +218,12 @@ fn graph_kernel_runs_a_linear_program() {
     let (x, expected) = input();
     let spec = x.buffer().unwrap().allocator().device_spec();
     let out = Tensor::empty(&[N], DType::Float32);
-    let y =
-        Tensor::graph_kernel("linear_add_one", out, &[&x], |ph| add_one_program(&ph[0], &ph[1], spec.clone())).unwrap();
+    let y = Tensor::graph_kernel("linear_add_one", out, &[&x], |ph| add_one_program(&ph[0], &ph[1], spec)).unwrap();
     let y = (&y * 2.0f32).unwrap();
 
     let plan = y.prepare_with(&config_for(&spec)).unwrap();
     let kernel = plan.kernels().find(|k| k.entry_point == "linear_add_one").expect("the PROGRAM compiles as is");
-    assert_authored_order(&kernel.code, !matches!(spec, DeviceSpec::Cpu));
+    assert_authored_order(&kernel.code, !spec.is_cpu());
     plan.execute().unwrap();
 
     let mut actual = vec![0f32; N];
@@ -271,7 +267,7 @@ fn graph_kernel_compiles_a_source_rendered_ahead() {
     let device = config_for(&spec).resolve_device(&spec, svod_device::registry::registry()).unwrap();
     let out = Tensor::empty(&[N], DType::Float32);
     let y = Tensor::graph_kernel("linear_add_one", out, &[&x], |ph| {
-        let program = add_one_program(&ph[0], &ph[1], spec.clone());
+        let program = add_one_program(&ph[0], &ph[1], spec);
         let (rendered, _) = program_pipeline::do_render(&program, &Marked(device.renderer.as_ref())).unwrap();
         rendered.without_origins()
     })
@@ -292,15 +288,14 @@ const MAX_ROWS: i64 = 4;
 fn rows_program(y: &Arc<UOp>, x: &Arc<UOp>, target: DeviceSpec) -> Arc<UOp> {
     // Slots 0 and 1 are the buffers; the variable binds by name.
     let rows = UOp::scalar_param(2, Some("rows".into()), DType::Int32, 1, MAX_ROWS);
-    let (row, col, gpu) = match target {
-        DeviceSpec::Cpu => {
-            (UOp::range_axis_dtype(rows, AxisId::Renumbered(0), AxisType::Loop, DType::Int32), range(ROW, 1), false)
-        }
-        _ => (
+    let (row, col, gpu) = if target.is_cpu() {
+        (UOp::range_axis_dtype(rows, AxisId::Renumbered(0), AxisType::Loop, DType::Int32), range(ROW, 1), false)
+    } else {
+        (
             UOp::special_dtype(rows, "gidx0".into(), DType::Int32),
             UOp::special_dtype(i32c(ROW), "lidx0".into(), DType::Int32),
             true,
-        ),
+        )
     };
     let store = plus_one_store(y, x, &row.try_mul(&i32c(ROW)).unwrap().try_add(&col).unwrap());
     let mut ops = vec![row.clone(), col.clone(), store.clone()];
@@ -325,8 +320,7 @@ fn graph_kernel_binds_a_variable_grid() {
 
     let out = Tensor::empty_dynamic(&shape, DType::Float32);
     let y =
-        Tensor::graph_kernel("linear_rows", out, &[&x], |ph| rows_program(&ph[0].base(), &ph[1].base(), spec.clone()))
-            .unwrap();
+        Tensor::graph_kernel("linear_rows", out, &[&x], |ph| rows_program(&ph[0].base(), &ph[1].base(), spec)).unwrap();
     let mut plan = Tensor::prepare_batch_with([&y], &config).unwrap();
     let kernel = plan.kernels().find(|k| k.entry_point == "linear_rows").expect("compiled once");
     assert_eq!(kernel.var_names, vec!["rows".to_string()]);
@@ -355,7 +349,7 @@ fn graph_kernel_uses_64k_dynamic_shared_memory() {
     const THREADS: i64 = 256;
     const SMEM: usize = 16 << 10;
     let spec = svod_dtype::default_device::default_device();
-    if !matches!(spec, DeviceSpec::Cuda { .. }) {
+    if spec.base_type() != "CUDA" {
         return;
     }
     let data: Vec<f32> = (0..THREADS).map(|i| i as f32 * 0.25 - 9.0).collect();
@@ -372,7 +366,7 @@ fn graph_kernel_uses_64k_dynamic_shared_memory() {
         let read = UOp::load().index(mirror.clone()).call();
         let store = UOp::index().buffer(y.clone()).indices(vec![t.clone()]).call().unwrap().store(read);
         let info = KernelInfo { name: Some("linear_dynamic_smem".into()), ..Default::default() };
-        UOp::linear_program(info, [t, smem.clone(), fill, barrier, mirror, store], spec.clone()).unwrap()
+        UOp::linear_program(info, [t, smem.clone(), fill, barrier, mirror, store], spec).unwrap()
     };
     let y =
         Tensor::graph_kernel("linear_dynamic_smem", Tensor::empty(&[THREADS as usize], DType::Float32), &[&x], |ph| {

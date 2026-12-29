@@ -175,7 +175,7 @@ fn cpu_worker_init() -> Option<WorkerInit> {
         found = Some(WorkerInit {
             protocol_version: BEAM_WORKER_PROTOCOL_VERSION,
             graph: svod_ir::OptimizerWireGraph::from_root(&svod_ir::UOp::sink(vec![])).ok()?,
-            device: DeviceSpec::Cpu,
+            device: DeviceSpec::cpu(),
             gpu_arch: None,
             compiler_key: compiler.cache_key().to_string(),
             renderer_fingerprint: profile.cache_fingerprint(),
@@ -321,7 +321,7 @@ fn cuda_worker_init(gpu_arch: Option<GpuArch>, compiler_key: &str) -> WorkerInit
     WorkerInit {
         protocol_version: BEAM_WORKER_PROTOCOL_VERSION,
         graph: svod_ir::OptimizerWireGraph::from_root(&svod_ir::UOp::sink(vec![])).unwrap(),
-        device: DeviceSpec::Cuda { device_id: 0 },
+        device: DeviceSpec::cuda(0),
         gpu_arch,
         compiler_key: compiler_key.to_string(),
         renderer_fingerprint: 0,

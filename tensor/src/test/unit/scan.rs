@@ -185,7 +185,7 @@ impl Loop {
     }
 
     fn buffer(&mut self) -> Arc<UOp> {
-        let buffer = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+        let buffer = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
         self.inputs.insert(buffer.id, cpu_buffer(4));
         buffer
     }

@@ -302,7 +302,7 @@ fn specified(program: &Arc<UOp>, renderer: &dyn Renderer) -> (Arc<UOp>, String) 
 fn the_pipeline_takes_the_source_as_rendered(arch: AmdArch, cus: u32) {
     for (name, prog, lowering) in representatives(arch, cus) {
         let low = standalone(prog, &lowering).expect("lowers");
-        let device = svod_dtype::DeviceSpec::Amd { device_id: 0 };
+        let device = svod_dtype::DeviceSpec::amd(0);
         let renderer = LocatedAmd::new(device, arch, low.locations(), low.listing());
         let source = low.source(arch).expect("renders").without_origins();
         let (taken, skipped) = specified(&source, &renderer);
@@ -485,7 +485,7 @@ fn launch_arch() -> (AmdArch, u32) {
 ///
 /// [`launch::graph_launch_once`]: crate::launch::graph_launch_once
 fn launched(prog: Program, lowering: &Lowering) -> Arc<UOp> {
-    let device = svod_dtype::DeviceSpec::Amd { device_id: 0 };
+    let device = svod_dtype::DeviceSpec::amd(0);
     let out = svod_dtype::default_device::with_default_device(device, || {
         let tensors: Vec<svod_tensor::Tensor> =
             prog.params.iter().map(|p| svod_tensor::Tensor::empty(&[p.elems], p.dtype.into())).collect();

@@ -81,7 +81,7 @@ fn thread_extent_maps_to_exact_core_id_cardinality() {
     .expect("lowered graph should contain core_id");
     assert_eq!(core_id.vmin(), &ConstValue::Int(0));
     assert_eq!(core_id.vmax(), &ConstValue::Int(1));
-    let info = svod_ir::ProgramInfo::from_sink(&lowered, svod_dtype::DeviceSpec::Cpu);
+    let info = svod_ir::ProgramInfo::from_sink(&lowered, svod_dtype::DeviceSpec::cpu());
     assert_eq!(info.global_size[0].vmin(), &ConstValue::Int(2));
     assert_eq!(info.global_size[0].vmax(), &ConstValue::Int(2));
     // One core_id cannot stand in for two THREAD axes: decline, don't panic.

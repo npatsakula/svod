@@ -45,7 +45,7 @@ fn the_backbone_loads_from_either_layout(prefix: &str) {
 #[test_case::test_case(PoolingMode::Cls; "cls")]
 #[test_case::test_case(PoolingMode::Mean; "mean")]
 fn embeds_a_batch_on_the_cpu(mode: PoolingMode) {
-    with_default_device(DeviceSpec::Cpu, || {
+    with_default_device(DeviceSpec::cpu(), || {
         let pooling = Pooling { mode, normalize: true };
         let mut embedder =
             XlmRobertaEmbedder::new(XlmRobertaModel::empty(tiny_cfg()), pooling, 2, 8).expect("embedder");

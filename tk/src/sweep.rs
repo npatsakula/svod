@@ -849,9 +849,9 @@ pub(crate) fn yolo_geom((cin, cout, k, hw, s): (usize, usize, usize, [usize; 2],
 #[cfg(test)]
 pub(crate) fn device(target: &Target) -> svod_dtype::DeviceSpec {
     match target.arch {
-        GpuArch::Cuda(_) => svod_dtype::DeviceSpec::Cuda { device_id: 0 },
-        GpuArch::Amd(_) => svod_dtype::DeviceSpec::Amd { device_id: 0 },
-        GpuArch::Metal(_) => svod_dtype::DeviceSpec::Metal { device_id: 0 },
+        GpuArch::Cuda(_) => svod_dtype::DeviceSpec::cuda(0),
+        GpuArch::Amd(_) => svod_dtype::DeviceSpec::amd(0),
+        GpuArch::Metal(_) => svod_dtype::DeviceSpec::metal(0),
     }
 }
 

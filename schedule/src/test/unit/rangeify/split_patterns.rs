@@ -29,7 +29,7 @@ fn buffers_are_numbered_into_dense_param_slots() {
 
         let svod_ir::ops::Param { arg, .. } = assert_op!(param, Op::Param(p) => p);
         assert_eq!(arg.slot, slot);
-        assert_eq!(arg.device, Some(svod_dtype::DeviceSpec::Cpu));
+        assert_eq!(arg.device, Some(svod_dtype::DeviceSpec::cpu()));
         assert_eq!(ctx.global_counter, slot + 1);
         assert_same!(ctx.get_buffer(&storage).expect("mapped"), param);
     }

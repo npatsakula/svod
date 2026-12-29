@@ -24,10 +24,10 @@ fn a_broadcast_source_ends_its_producer_ranges() {
     //
     // The frontend materialises size-1 broadcasts as an explicit `Op::Expand`,
     // so only a hand-built graph reaches this path today.
-    let big = UOp::new_buffer(svod_device::DeviceSpec::Cpu, 16, DType::Float32)
+    let big = UOp::new_buffer(svod_device::DeviceSpec::cpu(), 16, DType::Float32)
         .try_reshape(&smallvec![SInt::Const(4), SInt::Const(4)])
         .expect("reshape");
-    let small = UOp::new_buffer(svod_device::DeviceSpec::Cpu, 4, DType::Float32);
+    let small = UOp::new_buffer(svod_device::DeviceSpec::cpu(), 4, DType::Float32);
     let inner = UOp::new(Op::Unary(UnaryOp::Exp, Arc::clone(&small)), DType::Float32);
     let outer = UOp::new(Op::Unary(UnaryOp::Sqrt, Arc::clone(&inner)), DType::Float32);
     let sum = UOp::new(Op::Binary(BinaryOp::Add, big, Arc::clone(&outer)), DType::Float32);

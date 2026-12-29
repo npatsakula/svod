@@ -400,7 +400,7 @@ pub fn create_cpu_device(registry: &DeviceRegistry) -> Result<Device> {
 
 /// Create a CPU device with a specific backend.
 pub fn create_cpu_device_with_backend(registry: &DeviceRegistry, backend: CpuBackend) -> Result<Device> {
-    let device_spec = DeviceSpec::Cpu;
+    let device_spec = DeviceSpec::cpu();
     let allocator = registry.get(&device_spec)?;
     let (renderer, compiler) = create_cpu_codegen(backend)?;
     let runtime: RuntimeFactory = match backend {
@@ -441,7 +441,7 @@ pub fn cpu_device_with_backend(registry: &DeviceRegistry, backend: CpuBackend) -
 /// Construct CPU renderer/compiler components without creating an allocator or
 /// executable runtime. Clean BEAM workers use this device-disabled path.
 pub fn create_cpu_codegen(backend: CpuBackend) -> Result<(Arc<dyn Renderer>, Arc<dyn Compiler>)> {
-    let device_spec = DeviceSpec::Cpu;
+    let device_spec = DeviceSpec::cpu();
     match backend {
         CpuBackend::Clang => {
             let cache = ObjectCache::from_env().map_err(runtime_as_device)?.map(Arc::new);

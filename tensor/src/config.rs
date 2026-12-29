@@ -15,7 +15,7 @@ use crate::memory_planner::PlannerMode;
 /// Implementations control which codegen backend is used for each device type.
 /// This enables per-call backend selection instead of relying on the
 /// `DEVICE_FACTORIES` singleton (which bakes one backend per device spec).
-pub(crate) trait DeviceResolver: Send + Sync {
+pub trait DeviceResolver: Send + Sync {
     fn resolve(&self, spec: &DeviceSpec, registry: &DeviceRegistry) -> crate::Result<Arc<Device>>;
 }
 
@@ -35,11 +35,10 @@ struct CpuBackendResolver(CpuBackend);
 
 impl DeviceResolver for CpuBackendResolver {
     fn resolve(&self, spec: &DeviceSpec, registry: &DeviceRegistry) -> crate::Result<Arc<Device>> {
-        match spec {
-            DeviceSpec::Cpu => {
-                svod_runtime::cpu_device_with_backend(registry, self.0).context(DeviceSnafu).map_err(Into::into)
-            }
-            _ => svod_runtime::DEVICE_FACTORIES.device(spec, registry).context(DeviceFactorySnafu).map_err(Into::into),
+        if spec.is_cpu() {
+            svod_runtime::cpu_device_with_backend(registry, self.0).context(DeviceSnafu).map_err(Into::into)
+        } else {
+            svod_runtime::DEVICE_FACTORIES.device(spec, registry).context(DeviceFactorySnafu).map_err(Into::into)
         }
     }
 }
@@ -49,7 +48,6 @@ impl DeviceResolver for CpuBackendResolver {
 ///
 /// Instead of relying on the `SVOD_CPU_BACKEND` env var (global mutable state),
 /// the backend is selected per-call via a [`DeviceResolver`].
-#[allow(rustdoc::private_intra_doc_links)]
 #[derive(Clone)]
 pub struct PrepareConfig {
     pub optimizer: OptimizerConfig,
@@ -148,10 +146,17 @@ impl PrepareConfig {
         }
     }
 
+    /// Override the [`DeviceResolver`] used to resolve [`DeviceSpec`]s into [`Device`]s.
+    pub fn with_resolver(mut self, resolver: Arc<dyn DeviceResolver>) -> Self {
+        self.resolver = resolver;
+        self
+    }
+
     /// AMD variant for the `codegen_tests!` macro. The test runs only when the
     /// active default is a topology-supported AMD device; otherwise it skips.
     pub fn for_amd_if_available() -> Option<Self> {
-        let DeviceSpec::Amd { device_id } = svod_dtype::default_device::default_device() else { return None };
+        let dev = svod_dtype::default_device::default_device();
+        let ("AMD", Some(device_id)) = (dev.base_type(), dev.device_id()) else { return None };
         svod_device::registry::resolve_amd_arch_from_topology(device_id).ok()?;
         Some(Self::from_env())
     }
@@ -159,14 +164,18 @@ impl PrepareConfig {
     /// Metal variant for the `codegen_tests!` macro. The test runs only when the
     /// active default is a Metal device and an Apple GPU is present.
     pub fn for_metal_if_available() -> Option<Self> {
-        let DeviceSpec::Metal { .. } = svod_dtype::default_device::default_device() else { return None };
+        let dev = svod_dtype::default_device::default_device();
+        if dev.base_type() != "METAL" {
+            return None;
+        }
         svod_device::metal::has_devices().then(Self::from_env)
     }
 
     /// CUDA variant for the `codegen_tests!` macro. The test runs only when the
     /// active default is a CUDA device the driver can open.
     pub fn for_cuda_if_available() -> Option<Self> {
-        let DeviceSpec::Cuda { device_id } = svod_dtype::default_device::default_device() else { return None };
+        let dev = svod_dtype::default_device::default_device();
+        let ("CUDA", Some(device_id)) = (dev.base_type(), dev.device_id()) else { return None };
         svod_device::registry::resolve_cuda_arch(device_id).ok()?;
         Some(Self::from_env())
     }
@@ -179,16 +188,17 @@ impl PrepareConfig {
 /// profile when it cannot be.
 pub fn device_supports_storage_dtype(spec: &DeviceSpec, dtype: svod_dtype::ScalarDType) -> bool {
     use svod_schedule::OptimizerRenderer;
-    let profile = match spec {
-        DeviceSpec::Cpu | DeviceSpec::Disk { .. } => OptimizerRenderer::cpu(),
-        DeviceSpec::Cuda { device_id } => svod_device::registry::resolve_cuda_arch(*device_id)
+    let profile = match (spec.base_type(), spec.device_id()) {
+        ("CPU" | "DISK", _) => OptimizerRenderer::cpu(),
+        ("CUDA", Some(device_id)) => svod_device::registry::resolve_cuda_arch(device_id)
             .map(OptimizerRenderer::for_cuda_arch)
             .unwrap_or_else(|_| OptimizerRenderer::cuda()),
-        DeviceSpec::Amd { device_id } => svod_device::registry::resolve_amd_arch_from_topology(*device_id)
+        ("AMD", Some(device_id)) => svod_device::registry::resolve_amd_arch_from_topology(device_id)
             .map(OptimizerRenderer::for_amd_arch)
             .unwrap_or_else(|_| OptimizerRenderer::amd_rdna3()),
-        DeviceSpec::Metal { .. } => OptimizerRenderer::metal(),
-        DeviceSpec::WebGpu => OptimizerRenderer::webgpu(),
+        ("METAL", _) => OptimizerRenderer::metal(),
+        ("WEBGPU", _) => OptimizerRenderer::webgpu(),
+        _ => OptimizerRenderer::cpu(),
     };
     profile.supports_storage_dtype(dtype)
 }
@@ -205,23 +215,24 @@ pub fn amd_test_arch() -> Option<svod_dtype::AmdArch> {
 /// The CUDA device the tests run on: the default device when it is CUDA,
 /// else device 0 when the driver reports one.
 pub fn cuda_test_device() -> Option<DeviceSpec> {
-    let device_id = match svod_dtype::default_device::default_device() {
-        DeviceSpec::Cuda { device_id } => device_id,
+    let default = svod_dtype::default_device::default_device();
+    let device_id = match (default.base_type(), default.device_id()) {
+        ("CUDA", Some(device_id)) => device_id,
         _ if svod_device::cuda::has_devices() => 0,
         _ => return None,
     };
-    Some(DeviceSpec::Cuda { device_id })
+    Some(DeviceSpec::cuda(device_id))
 }
 
 /// The compute capability of [`cuda_test_device`], when the driver opens it.
 pub fn cuda_test_arch() -> Option<svod_dtype::CudaArch> {
-    let DeviceSpec::Cuda { device_id } = cuda_test_device()? else { return None };
+    let device_id = cuda_test_device()?.device_id()?;
     svod_device::registry::resolve_cuda_arch(device_id).ok()
 }
 
 impl PrepareConfig {
     /// Resolve a `DeviceSpec` into a `Device` using this config's resolver.
-    pub(crate) fn resolve_device(&self, spec: &DeviceSpec, registry: &DeviceRegistry) -> crate::Result<Arc<Device>> {
+    pub fn resolve_device(&self, spec: &DeviceSpec, registry: &DeviceRegistry) -> crate::Result<Arc<Device>> {
         self.resolver.resolve(spec, registry)
     }
 }

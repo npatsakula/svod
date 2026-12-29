@@ -59,4 +59,7 @@ mod test;
 
 // Re-export commonly used types
 pub use allocator::{Allocator, BufferSpec, CpuAllocator};
-pub use registry::{DeviceSpec, cpu, get_device};
+pub use registry::{
+    AllocatorFactory, DeviceClass, DeviceSpec, DeviceSpecExt, InstanceParser, cpu, device_class, get_device,
+    register_allocator, register_device_class,
+};

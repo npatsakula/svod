@@ -387,12 +387,17 @@ pub fn rangeify_with_map(sink: Arc<UOp>) -> svod_ir::Result<RangeifyResult> {
         }
     }
 
-    // Buffer limit enforcement
-    if let Some(device) = super::patterns::extract_device_from_graph(&sink)
-        && let Some(limit) = device.max_buffers()
-    {
+    // Buffer limit enforcement (per-device when a graph spans devices with different limits)
+    let devices = super::patterns::extract_devices_from_graph(&sink);
+    if devices.iter().any(|d| d.max_buffers().is_some()) {
         let t_stage = std::time::Instant::now();
-        let limit_matcher = super::patterns::buffer_limit_patterns(limit);
+        let limit_matcher = if devices.len() == 1
+            && let Some(limit) = devices[0].max_buffers()
+        {
+            super::patterns::buffer_limit_patterns(limit)
+        } else {
+            super::patterns::per_device_buffer_limit_patterns()
+        };
         sink = crate::rewrite::graph_rewrite_preserve_calls(&limit_matcher, sink, &mut indexing_ctx);
         tracing::debug!(
             uop.tree = sink.tree(),
@@ -998,7 +1003,7 @@ pub fn bufferize_to_store(bufferize_op: &Arc<UOp>, ctx: &mut RangeifyBufferConte
         existing_buffer.clone()
     } else {
         // Create BUFFER node — BUFFER → PARAM conversion happens later in split_store.
-        let device = opts.device.clone().unwrap_or_else(svod_dtype::default_device::default_device);
+        let device = opts.device.unwrap_or_else(svod_dtype::default_device::default_device);
         new_lunique_buffer(ctx, device, size, base_dtype.clone())
     };
 

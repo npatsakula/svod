@@ -94,12 +94,12 @@ impl Facts {
     /// reports no architecture for it.
     pub fn for_device(spec: &DeviceSpec) -> Option<Self> {
         use svod_device::registry as reg;
-        match spec {
-            DeviceSpec::Cuda { device_id } => {
-                let limits = reg::resolve_cuda_limits(*device_id).ok()?;
-                let arch = GpuArch::Cuda(reg::resolve_cuda_arch(*device_id).ok()?);
+        match (spec.base_type(), spec.device_id()) {
+            ("CUDA", Some(device_id)) => {
+                let limits = reg::resolve_cuda_limits(device_id).ok()?;
+                let arch = GpuArch::Cuda(reg::resolve_cuda_arch(device_id).ok()?);
                 Some(Self {
-                    name: reg::resolve_cuda_name(*device_id).ok()?,
+                    name: reg::resolve_cuda_name(device_id).ok()?,
                     arch,
                     sms: limits.sm_count,
                     wave: limits.warp_size,
@@ -119,12 +119,12 @@ impl Facts {
                     bus_bits: Some(limits.bus_width_bits),
                     copy_engines: Some(limits.async_engine_count),
                     xcds: 1,
-                    memory_bytes: reg::resolve_cuda_memory(*device_id).ok().map(|b| b as u64),
+                    memory_bytes: reg::resolve_cuda_memory(device_id).ok().map(|b| b as u64),
                     caches: vec![],
                     table: false,
                 })
             }
-            DeviceSpec::Amd { device_id } => amd_of(*device_id),
+            ("AMD", Some(device_id)) => amd_of(device_id),
             _ => None,
         }
     }
@@ -230,5 +230,5 @@ pub(crate) fn facts_of(spec: &DeviceSpec) -> Option<Arc<Facts>> {
     static FACTS: std::sync::LazyLock<Mutex<HashMap<DeviceSpec, Option<Arc<Facts>>>>> =
         std::sync::LazyLock::new(Mutex::default);
     let mut all = FACTS.lock().expect("facts cache");
-    all.entry(spec.clone()).or_insert_with(|| Facts::for_device(spec).map(Arc::new)).clone()
+    all.entry(*spec).or_insert_with(|| Facts::for_device(spec).map(Arc::new)).clone()
 }

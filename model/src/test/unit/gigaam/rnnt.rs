@@ -201,7 +201,7 @@ fn the_block_plan_reduces_over_padded_classes_only() {
     // literal and the narrow to 17 stays a view, a GPU splits the padded width
     // into factors and materializes the narrow. The property the names stand
     // in for is the tape check below, which runs everywhere.
-    if Tensor::empty(&[1], DType::Float32).device() == svod_dtype::DeviceSpec::Cpu {
+    if Tensor::empty(&[1], DType::Float32).device() == svod_dtype::DeviceSpec::cpu() {
         assert!(with_dim(CLASSES).is_empty(), "kernels over the raw class axis {CLASSES}: {:?}", with_dim(CLASSES));
         assert!(!with_dim(PADDED).is_empty(), "no kernel over the padded class axis {PADDED}: {names:?}");
     }
