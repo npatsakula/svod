@@ -25,6 +25,9 @@ pub type IoSurfaceRef = *mut c_void;
 /// `e5rt_e5_compiler_options_set_compute_device_types_mask` bit for ANE only.
 pub const E5RT_COMPUTE_DEVICE_ANE_ONLY: u64 = 0x4;
 
+/// macOS `QOS_CLASS_USER_INTERACTIVE` (`0x21`) for low-latency ANE execution streams.
+const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+
 /// `kIOSurfaceLockReadOnly`.
 pub const IOSURFACE_LOCK_READ_ONLY: u32 = 1;
 
@@ -52,6 +55,11 @@ unsafe fn load_sym<T: Copy>(lib: &Library, name: &[u8]) -> Result<T> {
         unavailable(format!("missing symbol {sym_name}: {e}"))
     })?;
     Ok(*sym)
+}
+
+unsafe fn load_opt_sym<T: Copy>(lib: &Library, name: &[u8]) -> Option<T> {
+    // SAFETY: caller matches `T` to the exported C ABI signature.
+    unsafe { lib.get::<T>(name) }.ok().map(|s| *s)
 }
 
 /// Return the raw address of an exported global symbol (exact `dlsym` pointer).
@@ -158,6 +166,14 @@ pub(crate) struct AneLibs {
     e5rt_execution_stream_execute_sync: unsafe extern "C" fn(E5Obj) -> E5Error,
     e5rt_execution_stream_reset: unsafe extern "C" fn(E5Obj) -> E5Error,
     e5rt_execution_stream_release: unsafe extern "C" fn(*mut E5Obj) -> E5Error,
+
+    // Optional e5rt performance & warm-start symbols (gracefully skipped if absent)
+    e5rt_e5_compiler_options_set_enable_reshape_with_minimal_allocations:
+        Option<unsafe extern "C" fn(E5Obj, u8) -> E5Error>,
+    e5rt_execution_stream_set_quality_of_service: Option<unsafe extern "C" fn(E5Obj, u32) -> E5Error>,
+    e5rt_execution_stream_prewire_in_use_allocations: Option<unsafe extern "C" fn(E5Obj) -> E5Error>,
+    e5rt_program_library_get_e5_bundle_path: Option<unsafe extern "C" fn(E5Obj, *mut *const c_char) -> E5Error>,
+    e5rt_program_library_create: Option<unsafe extern "C" fn(*const c_char, *mut E5Obj) -> E5Error>,
 }
 
 // SAFETY: `AneLibs` stores only immutable function pointers and static
@@ -348,6 +364,24 @@ impl AneLibs {
                 e5rt_execution_stream_execute_sync: load_sym(&espresso, b"e5rt_execution_stream_execute_sync\0")?,
                 e5rt_execution_stream_reset: load_sym(&espresso, b"e5rt_execution_stream_reset\0")?,
                 e5rt_execution_stream_release: load_sym(&espresso, b"e5rt_execution_stream_release\0")?,
+
+                e5rt_e5_compiler_options_set_enable_reshape_with_minimal_allocations: load_opt_sym(
+                    &espresso,
+                    b"e5rt_e5_compiler_options_set_enable_reshape_with_minimal_allocations\0",
+                ),
+                e5rt_execution_stream_set_quality_of_service: load_opt_sym(
+                    &espresso,
+                    b"e5rt_execution_stream_set_quality_of_service\0",
+                ),
+                e5rt_execution_stream_prewire_in_use_allocations: load_opt_sym(
+                    &espresso,
+                    b"e5rt_execution_stream_prewire_in_use_allocations\0",
+                ),
+                e5rt_program_library_get_e5_bundle_path: load_opt_sym(
+                    &espresso,
+                    b"e5rt_program_library_get_e5_bundle_path\0",
+                ),
+                e5rt_program_library_create: load_opt_sym(&espresso, b"e5rt_program_library_create\0"),
 
                 _cf: cf,
                 _iosurface: iosurface,
@@ -657,6 +691,24 @@ pub struct E5ProgramFunction {
 unsafe impl Send for E5ProgramFunction {}
 unsafe impl Sync for E5ProgramFunction {}
 
+impl E5ProgramFunction {
+    /// Query the on-disk compiled `e5` bundle path if the runtime exports
+    /// `e5rt_program_library_get_e5_bundle_path`.
+    pub fn bundle_path(&self) -> Option<std::path::PathBuf> {
+        let libs = libs().ok()?;
+        let getter = libs.e5rt_program_library_get_e5_bundle_path?;
+        let mut raw_path: *const c_char = ptr::null();
+        // SAFETY: `self._library.raw` is a live `e5rt_program_library`.
+        let rc = unsafe { getter(self._library.raw, &mut raw_path) };
+        if rc != 0 || raw_path.is_null() {
+            return None;
+        }
+        // SAFETY: `e5rt` returns a borrowed NUL-terminated path string while library is live.
+        let s = unsafe { CStr::from_ptr(raw_path) }.to_str().ok()?;
+        if s.is_empty() { None } else { Some(std::path::PathBuf::from(s)) }
+    }
+}
+
 impl Drop for E5ProgramFunction {
     fn drop(&mut self) {
         if !self.raw.is_null()
@@ -897,7 +949,20 @@ impl E5ExecutionStream {
         if raw.is_null() {
             return Err(Error::GraphOffload { reason: "e5rt execution_stream_create returned null handle".into() });
         }
+        if let Some(set_qos) = libs.e5rt_execution_stream_set_quality_of_service {
+            // SAFETY: `raw` is a valid `e5rt_execution_stream`; ignore non-zero return if unsupported.
+            let _ = unsafe { set_qos(raw, QOS_CLASS_USER_INTERACTIVE) };
+        }
         Ok(Self { raw })
+    }
+
+    pub fn prewire_in_use_allocations(&mut self) {
+        if let Ok(libs) = libs()
+            && let Some(prewire) = libs.e5rt_execution_stream_prewire_in_use_allocations
+        {
+            // SAFETY: `self.raw` is a valid `e5rt_execution_stream`.
+            let _ = unsafe { prewire(self.raw) };
+        }
     }
 
     pub fn reset(&mut self) -> Result<()> {
@@ -982,6 +1047,9 @@ pub fn compile_mil_ane_only(
             "set_compute_device_types_mask(ANE)",
             (libs.e5rt_e5_compiler_options_set_compute_device_types_mask)(opts.as_ptr(), E5RT_COMPUTE_DEVICE_ANE_ONLY),
         )?;
+        if let Some(set_min_alloc) = libs.e5rt_e5_compiler_options_set_enable_reshape_with_minimal_allocations {
+            let _ = set_min_alloc(opts.as_ptr(), 1);
+        }
         if force_recompile {
             libs.check(
                 "set_force_recompilation",
@@ -1014,6 +1082,40 @@ pub fn compile_mil_ane_only(
             });
         }
 
+        Ok(E5ProgramFunction { raw: fn_raw, _library: library })
+    }
+}
+
+/// Load a previously compiled `e5` bundle directly via `e5rt_program_library_create`
+/// without invoking the MIL frontend compiler.
+pub fn load_precompiled_e5_bundle(bundle_path: &Path) -> Result<E5ProgramFunction> {
+    let libs = libs()?;
+    let create_lib = libs.e5rt_program_library_create.ok_or_else(|| Error::GraphOffload {
+        reason: "e5rt_program_library_create symbol is unavailable on this host".into(),
+    })?;
+    let c_bundle = CString::new(bundle_path.to_string_lossy().as_bytes())
+        .map_err(|_| Error::GraphOffload { reason: "e5 bundle path contains NUL byte".into() })?;
+    let c_main = CString::new("main").expect("valid C string");
+
+    unsafe {
+        let mut lib_raw: E5Obj = ptr::null_mut();
+        libs.check("program_library_create", create_lib(c_bundle.as_ptr(), &mut lib_raw))?;
+        if lib_raw.is_null() {
+            return Err(Error::GraphOffload {
+                reason: "e5rt program_library_create returned null library handle".into(),
+            });
+        }
+        let library = std::sync::Arc::new(E5ProgramLibrary { raw: lib_raw });
+        let mut fn_raw: E5Obj = ptr::null_mut();
+        libs.check(
+            "program_library_retain_program_function(main)",
+            (libs.e5rt_program_library_retain_program_function)(library.raw, c_main.as_ptr(), &mut fn_raw),
+        )?;
+        if fn_raw.is_null() {
+            return Err(Error::GraphOffload {
+                reason: "e5rt program_library_retain_program_function(main) returned null handle".into(),
+            });
+        }
         Ok(E5ProgramFunction { raw: fn_raw, _library: library })
     }
 }

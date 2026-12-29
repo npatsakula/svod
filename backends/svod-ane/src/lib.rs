@@ -28,7 +28,10 @@ use svod_runtime::DEVICE_FACTORIES;
 
 pub use compiler::{AneCompiledGraph, AneCompilerConfig, AneGraphCompiler, AneReplayState};
 pub use ffi::has_ane_runtime;
-pub use mil::{EmittedMil, MilPortSpec, WeightBlobBuilder, emit_mil, f16_bits_to_f32, f32_to_f16_bits};
+pub use mil::{
+    EmittedMil, MilPortSpec, WeightBlobBuilder, convert_f16_bytes_to_f32_slice, convert_f32_slice_to_f16_bytes,
+    emit_mil, f16_bits_to_f32, f32_to_f16_bits,
+};
 pub use planner::{AneGraphPlanner, AnePlannerConfig};
 pub use storage::{AneAllocator, AneMetrics, AneSurfaceStorage};
 
