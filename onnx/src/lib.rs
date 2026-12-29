@@ -19,10 +19,12 @@
 //! }
 //! ```
 
+pub mod conformance;
 pub mod error;
 pub mod importer;
 pub mod parser;
 pub mod registry;
+mod skip_lists;
 
 pub use error::{Error, Result};
 pub use importer::{OnnxImporter, OnnxModel};

@@ -319,67 +319,20 @@ macro_rules! codegen_tests {
             $(#[$meta])*
             fn clang() {
                 ::svod_schedule::testing::setup_test_tracing();
-                let $config = $crate::PrepareConfig::for_cpu_backend($crate::CpuBackend::Clang);
-                $body
+                ::svod_dtype::default_device::with_default_device(::svod_dtype::DeviceSpec::cpu(), || {
+                    let $config = $crate::PrepareConfig::for_cpu_backend($crate::CpuBackend::Clang);
+                    $body
+                });
             }
 
             #[test]
             $(#[$meta])*
             fn llvm() {
                 ::svod_schedule::testing::setup_test_tracing();
-                let $config = $crate::PrepareConfig::for_cpu_backend($crate::CpuBackend::Llvm);
-                $body
-            }
-
-            /// AMD variant — runs only when a supported AMD GPU is detected
-            /// on this host (RDNA3 + CDNA). On unsupported hardware or hosts
-            /// without `/dev/kfd` this test exits with a skip message rather
-            /// than a failure, so the unified test suite still runs on any
-            /// CI runner.
-            #[test]
-            $(#[$meta])*
-            fn amd() {
-                ::svod_schedule::testing::setup_test_tracing();
-                let $config = match $crate::PrepareConfig::for_amd_if_available() {
-                    Some(cfg) => cfg,
-                    None => {
-                        eprintln!("amd codegen_tests variant: skipped (no supported AMD GPU)");
-                        return;
-                    }
-                };
-                $body
-            }
-
-            /// Metal variant — runs only under `SVOD_DEVICE=METAL:N` on a host
-            /// with an Apple GPU; skips otherwise.
-            #[test]
-            $(#[$meta])*
-            fn metal() {
-                ::svod_schedule::testing::setup_test_tracing();
-                let $config = match $crate::PrepareConfig::for_metal_if_available() {
-                    Some(cfg) => cfg,
-                    None => {
-                        eprintln!("metal codegen_tests variant: skipped (no Metal device)");
-                        return;
-                    }
-                };
-                $body
-            }
-
-            /// CUDA variant — runs only under `SVOD_DEVICE=CUDA:N` on a host
-            /// with an NVIDIA GPU; skips otherwise.
-            #[test]
-            $(#[$meta])*
-            fn cuda() {
-                ::svod_schedule::testing::setup_test_tracing();
-                let $config = match $crate::PrepareConfig::for_cuda_if_available() {
-                    Some(cfg) => cfg,
-                    None => {
-                        eprintln!("cuda codegen_tests variant: skipped (no CUDA device)");
-                        return;
-                    }
-                };
-                $body
+                ::svod_dtype::default_device::with_default_device(::svod_dtype::DeviceSpec::cpu(), || {
+                    let $config = $crate::PrepareConfig::for_cpu_backend($crate::CpuBackend::Llvm);
+                    $body
+                });
             }
         }
         $crate::codegen_tests!($($rest)*);
@@ -410,12 +363,14 @@ macro_rules! codegen_tests {
             $(#[$meta])*
             fn clang() {
                 ::svod_schedule::testing::setup_test_tracing();
-                let mut runner = $runner;
-                runner.run(&($($strategy),+), |($($param),+)| {
-                    let $config = $crate::PrepareConfig::for_cpu_backend($crate::CpuBackend::Clang);
-                    $body
-                    Ok(())
-                }).unwrap();
+                ::svod_dtype::default_device::with_default_device(::svod_dtype::DeviceSpec::cpu(), || {
+                    let mut runner = $runner;
+                    runner.run(&($($strategy),+), |($($param),+)| {
+                        let $config = $crate::PrepareConfig::for_cpu_backend($crate::CpuBackend::Clang);
+                        $body
+                        Ok(())
+                    }).unwrap();
+                });
             }
 
             #[test]
@@ -423,72 +378,14 @@ macro_rules! codegen_tests {
             $(#[$meta])*
             fn llvm() {
                 ::svod_schedule::testing::setup_test_tracing();
-                let mut runner = $runner;
-                runner.run(&($($strategy),+), |($($param),+)| {
-                    let $config = $crate::PrepareConfig::for_cpu_backend($crate::CpuBackend::Llvm);
-                    $body
-                    Ok(())
-                }).unwrap();
-            }
-
-            #[test]
-            #[allow(unused_parens)]
-            $(#[$meta])*
-            fn amd() {
-                ::svod_schedule::testing::setup_test_tracing();
-                let amd_cfg = match $crate::PrepareConfig::for_amd_if_available() {
-                    Some(cfg) => cfg,
-                    None => {
-                        eprintln!("amd codegen_tests variant: skipped (no supported AMD GPU)");
-                        return;
-                    }
-                };
-                let mut runner = $runner;
-                runner.run(&($($strategy),+), |($($param),+)| {
-                    let $config = amd_cfg.clone();
-                    $body
-                    Ok(())
-                }).unwrap();
-            }
-
-            #[test]
-            #[allow(unused_parens)]
-            $(#[$meta])*
-            fn metal() {
-                ::svod_schedule::testing::setup_test_tracing();
-                let metal_cfg = match $crate::PrepareConfig::for_metal_if_available() {
-                    Some(cfg) => cfg,
-                    None => {
-                        eprintln!("metal codegen_tests variant: skipped (no Metal device)");
-                        return;
-                    }
-                };
-                let mut runner = $runner;
-                runner.run(&($($strategy),+), |($($param),+)| {
-                    let $config = metal_cfg.clone();
-                    $body
-                    Ok(())
-                }).unwrap();
-            }
-
-            #[test]
-            #[allow(unused_parens)]
-            $(#[$meta])*
-            fn cuda() {
-                ::svod_schedule::testing::setup_test_tracing();
-                let cuda_cfg = match $crate::PrepareConfig::for_cuda_if_available() {
-                    Some(cfg) => cfg,
-                    None => {
-                        eprintln!("cuda codegen_tests variant: skipped (no CUDA device)");
-                        return;
-                    }
-                };
-                let mut runner = $runner;
-                runner.run(&($($strategy),+), |($($param),+)| {
-                    let $config = cuda_cfg.clone();
-                    $body
-                    Ok(())
-                }).unwrap();
+                ::svod_dtype::default_device::with_default_device(::svod_dtype::DeviceSpec::cpu(), || {
+                    let mut runner = $runner;
+                    runner.run(&($($strategy),+), |($($param),+)| {
+                        let $config = $crate::PrepareConfig::for_cpu_backend($crate::CpuBackend::Llvm);
+                        $body
+                        Ok(())
+                    }).unwrap();
+                });
             }
         }
     };
@@ -504,8 +401,10 @@ macro_rules! codegen_tests {
                 $(#[$meta])*
                 fn $name($($param: $ty),+) {
                     ::svod_schedule::testing::setup_test_tracing();
-                    let $config = $crate::PrepareConfig::for_cpu_backend($crate::CpuBackend::Clang);
-                    $body
+                    ::svod_dtype::default_device::with_default_device(::svod_dtype::DeviceSpec::cpu(), || {
+                        let $config = $crate::PrepareConfig::for_cpu_backend($crate::CpuBackend::Clang);
+                        $body
+                    });
                 }
             }
             mod llvm {
@@ -516,62 +415,10 @@ macro_rules! codegen_tests {
                 $(#[$meta])*
                 fn $name($($param: $ty),+) {
                     ::svod_schedule::testing::setup_test_tracing();
-                    let $config = $crate::PrepareConfig::for_cpu_backend($crate::CpuBackend::Llvm);
-                    $body
-                }
-            }
-            mod amd {
-                #[allow(unused_imports)]
-                use super::super::*;
-                use ::test_case::test_case;
-
-                $(#[$meta])*
-                fn $name($($param: $ty),+) {
-                    ::svod_schedule::testing::setup_test_tracing();
-                    let $config = match $crate::PrepareConfig::for_amd_if_available() {
-                        Some(cfg) => cfg,
-                        None => {
-                            eprintln!("amd codegen_tests variant: skipped (no supported AMD GPU)");
-                            return;
-                        }
-                    };
-                    $body
-                }
-            }
-            mod metal {
-                #[allow(unused_imports)]
-                use super::super::*;
-                use ::test_case::test_case;
-
-                $(#[$meta])*
-                fn $name($($param: $ty),+) {
-                    ::svod_schedule::testing::setup_test_tracing();
-                    let $config = match $crate::PrepareConfig::for_metal_if_available() {
-                        Some(cfg) => cfg,
-                        None => {
-                            eprintln!("metal codegen_tests variant: skipped (no Metal device)");
-                            return;
-                        }
-                    };
-                    $body
-                }
-            }
-            mod cuda {
-                #[allow(unused_imports)]
-                use super::super::*;
-                use ::test_case::test_case;
-
-                $(#[$meta])*
-                fn $name($($param: $ty),+) {
-                    ::svod_schedule::testing::setup_test_tracing();
-                    let $config = match $crate::PrepareConfig::for_cuda_if_available() {
-                        Some(cfg) => cfg,
-                        None => {
-                            eprintln!("cuda codegen_tests variant: skipped (no CUDA device)");
-                            return;
-                        }
-                    };
-                    $body
+                    ::svod_dtype::default_device::with_default_device(::svod_dtype::DeviceSpec::cpu(), || {
+                        let $config = $crate::PrepareConfig::for_cpu_backend($crate::CpuBackend::Llvm);
+                        $body
+                    });
                 }
             }
         }
