@@ -14,7 +14,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use svod_dtype::AmdArch;
 use svod_ir::ops;
 use svod_ir::pattern::TypedPatternMatcher;
 use svod_ir::{Op, prelude::*};
@@ -57,11 +56,6 @@ impl LlvmTextRenderer {
     /// Renderer for the host CPU target (default for backwards compatibility).
     pub fn new() -> Self {
         Self::with_target(LlvmTarget::Cpu)
-    }
-
-    /// Renderer for an AMD GPU at the named `gfx{family}` target.
-    pub fn amd(arch: AmdArch) -> Self {
-        Self::with_target(LlvmTarget::Amd(arch))
     }
 
     /// The loops whose ranges `ids` name, kept rolled by the schedule that

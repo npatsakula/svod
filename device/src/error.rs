@@ -137,61 +137,9 @@ pub enum Error {
     #[snafu(display("PROGRAM target {actual:?} does not match renderer target {expected:?}"))]
     ProgramTargetMismatch { expected: svod_dtype::DeviceSpec, actual: svod_dtype::DeviceSpec },
 
-    /// AMD GPU memory fault decoded from a KFD event. `class` is a short
-    /// VA-classification hint (owning / stale / nearest allocation).
-    #[snafu(display(
-        "AMD GPU memory fault on gpu_id={gpu_id} va={va:#x} \
-         (NotPresent={not_present} ReadOnly={read_only} NoExecute={no_execute} \
-         Imprecise={imprecise} ErrorType={error_type}) — {class}"
-    ))]
-    GpuFault {
-        gpu_id: u32,
-        va: u64,
-        not_present: bool,
-        read_only: bool,
-        no_execute: bool,
-        imprecise: bool,
-        error_type: u32,
-        class: String,
-    },
-
     /// A timeline signal did not reach its target value before the deadline.
     #[snafu(display("{what} timed out after {waited_ms} ms (target {target}, current {current})"))]
     TimelineTimeout { what: &'static str, target: u64, current: u64, waited_ms: u64 },
-
-    /// An AMD infrastructure buffer (kernarg / ring / GART / signal / code
-    /// object / graph IB) was allocated without a host-visible mapping.
-    #[snafu(display("{what} requires a host-visible AMD buffer"))]
-    NotHostVisible { what: &'static str },
-
-    /// AMD GPU not present (no `/dev/kfd`, empty topology, permission denied,
-    /// or selected device index out of range).
-    #[snafu(display("no AMD GPU available: {reason}"))]
-    NoAmdGpu { reason: String },
-
-    /// AMD KFD ioctl failure.
-    #[snafu(display("AMD ioctl {ioctl} failed (errno {errno})"))]
-    AmdIoctl { ioctl: &'static str, errno: i32 },
-
-    /// Queue creation reached an active KFD queue, then doorbell mapping and
-    /// rollback destruction both failed. Backing allocations must be
-    /// quarantined because the kernel may still reference them.
-    #[snafu(display("AMD queue {queue_id} remained active after setup rollback failed: {cause}"))]
-    AmdQueueStillActive { queue_id: u32, cause: String },
-
-    /// An AMD compute queue reported an error: the code the CP wrote into the
-    /// AQL `queue_inactive_signal` as it halted the queue, or the exception
-    /// bits KFD set in the `ErrorReason` word its CWSR header names.
-    #[snafu(display("AMD compute queue {queue_id} stopped: {cause} ({report} {code:#x})"))]
-    AmdQueueError { queue_id: u32, report: &'static str, code: u64, cause: &'static str },
-
-    /// AMD allocation failure (VRAM exhaustion, BAR-resize required, etc.).
-    #[snafu(display("AMD allocation failed: {reason}"))]
-    AmdAllocFailed { reason: String },
-
-    /// Kernel requests more LDS/group-segment than the device exposes.
-    #[snafu(display("group_segment too large: {requested} > device limit {limit} (lds_size_in_kb {lds_kb})"))]
-    GroupSegmentTooLarge { requested: u32, limit: u32, lds_kb: u32 },
 
     /// Device requested but unavailable on this host (wrong OS, missing libs).
     #[snafu(display("device unavailable: {reason}"))]
@@ -283,6 +231,6 @@ impl Error {
     /// as is — releasing the pool for a poisoned context would only quarantine
     /// every block it held.
     pub fn is_out_of_memory(&self) -> bool {
-        matches!(self, Error::OutOfMemory { .. } | Error::AmdAllocFailed { .. })
+        matches!(self, Error::OutOfMemory { .. })
     }
 }

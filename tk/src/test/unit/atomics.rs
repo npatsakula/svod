@@ -208,7 +208,7 @@ fn an_add_compiles_to_the_instruction(on: &str) {
     ] {
         let (asm, want) = match t.arch {
             GpuArch::Cuda(arch) => (svod_cuda::compile_ir_to_ptx(&ir, arch), want[0]),
-            GpuArch::Amd(arch) => (svod_runtime::amd::compile_ir_to_amd_asm(&ir, arch), want[1]),
+            GpuArch::Amd(arch) => (svod_amd::compile_ir_to_amd_asm(&ir, arch), want[1]),
             GpuArch::Metal(_) => unreachable!("a swept target"),
         };
         let asm = match asm {

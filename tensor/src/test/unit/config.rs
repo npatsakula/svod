@@ -35,9 +35,8 @@ fn resolve_device_separates_backends() {
 #[test]
 fn storage_dtype_support_follows_the_device_family() {
     use svod_dtype::{DeviceSpec, ScalarDType};
-    for spec in [DeviceSpec::cpu(), DeviceSpec::amd(0)] {
-        assert!(device_supports_storage_dtype(&spec, ScalarDType::Float64), "{spec:?}");
-    }
+    let cpu = DeviceSpec::cpu();
+    assert!(device_supports_storage_dtype(&cpu, ScalarDType::Float64), "{cpu:?}");
     let webgpu = DeviceSpec::webgpu();
     assert!(!device_supports_storage_dtype(&webgpu, ScalarDType::Float64), "{webgpu:?}");
     assert!(device_supports_storage_dtype(&webgpu, ScalarDType::Float32), "{webgpu:?}");

@@ -119,7 +119,7 @@
             commonArgs
             // {
               inherit cargoArtifacts;
-              cargoClippyExtraArgs = "-p svod-metal -p svod-cuda --all-targets --features hw-tests -- --deny warnings";
+              cargoClippyExtraArgs = "-p svod-metal -p svod-cuda -p svod-amd --all-targets --features hw-tests -- --deny warnings";
             }
           );
 
@@ -127,7 +127,7 @@
             commonArgs
             // {
               inherit cargoArtifacts;
-              cargoClippyExtraArgs = "-p svod-metal -p svod-cuda --all-targets --features onnx-conformance -- --deny warnings";
+              cargoClippyExtraArgs = "-p svod-metal -p svod-cuda -p svod-amd --all-targets --features onnx-conformance -- --deny warnings";
             }
           );
 

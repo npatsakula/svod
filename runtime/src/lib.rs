@@ -21,7 +21,6 @@
 //! The `benchmark` module provides timing utilities for measuring kernel
 //! execution performance, used by beam search auto-tuning.
 
-pub mod amd;
 pub mod benchmark;
 pub mod clang;
 pub mod custom_function;
@@ -49,12 +48,9 @@ pub use custom_function::{
     CustomFunctionRunner, output_indices_for, run_custom_function,
 };
 pub use device_registry::{CodegenFactory, CodegenPair, DEVICE_FACTORIES, DeviceFactory, DeviceFactoryRegistry};
-pub use devices::{
-    cpu::{
-        CpuBackend, cpu_device_with_backend, create_cpu_codegen, create_cpu_device, create_cpu_device_with_backend,
-        ensure_thread_pool,
-    },
-    create_amd_codegen,
+pub use devices::cpu::{
+    CpuBackend, cpu_device_with_backend, create_cpu_codegen, create_cpu_device, create_cpu_device_with_backend,
+    ensure_thread_pool,
 };
 pub use error::*;
 pub use execution_plan::{

@@ -515,7 +515,7 @@ fn cuda(out: &Path, ir: &str, arch: CudaArch) -> Result<Option<String>> {
 
 /// AMDGCN assembly and its resource comments.
 fn amd(out: &Path, ir: &str, arch: AmdArch) -> Result<Option<String>> {
-    let asm = match svod_runtime::amd::compile_ir_to_amd_asm(ir, arch) {
+    let asm = match svod_amd::compile_ir_to_amd_asm(ir, arch) {
         Ok(asm) => String::from_utf8_lossy(&asm).into_owned(),
         Err(e) => return skip("AMDGCN assembly", &e.to_string()),
     };

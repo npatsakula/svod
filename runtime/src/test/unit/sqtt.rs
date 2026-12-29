@@ -10,7 +10,7 @@ use svod_device::sqtt::stitch::objdump_lines;
 use svod_dtype::AmdArch;
 use test_case::test_case;
 
-use svod_device::amd::occupancy::Limiter;
+use svod_device::sqtt::occupancy::Limiter;
 
 use super::compare::align;
 use super::partition::Buckets;
@@ -394,7 +394,7 @@ fn svod_capture(name: &str, grid: [u32; 3]) -> Capture {
     assert_eq!((capture.resources, capture.workgroup, capture.grid), (None, None, None), "older captures load");
     assert_eq!(capture.trace.mclk_mhz, None);
     let elf = &capture.trace.code.elf;
-    capture.resources = Some(svod_device::amd::program::kernel_resources(elf, "gemm", capture.trace.arch).unwrap());
+    capture.resources = Some(svod_device::sqtt::occupancy::kernel_resources(elf, "gemm", capture.trace.arch).unwrap());
     (capture.workgroup, capture.grid) = (Some([256, 1, 1]), Some(grid));
     capture
 }

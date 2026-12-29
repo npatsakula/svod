@@ -219,7 +219,7 @@ fn transposing_loads_land_as_their_layout() {
     use crate::index::{access, add, c32, mul, store_at};
     use crate::layout::Dim::{Lane, Reg};
     use crate::layout::{global_tr_b128, global_tr_rows};
-    use svod_codegen::llvm::amd::tr::global_load_tr_b128;
+    use svod_amd::codegen::tr::global_load_tr_b128;
     use svod_ir::{CallInfo, KernelInfo, UOp};
     if !super::device_target().is_some_and(|t| t.tr_load) {
         eprintln!("skipped: no transposing loads");

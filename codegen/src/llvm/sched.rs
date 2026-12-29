@@ -31,10 +31,7 @@ use std::sync::Arc;
 
 use smallvec::smallvec;
 use svod_dtype::DType;
-use svod_ir::{Op, UOp};
-
-use crate::llvm::common::LlvmTarget;
-use svod_ir::ops;
+use svod_ir::{Op, UOp, ops};
 
 /// Sentinel prefix identifying a [`pipeline`] marker in an `Op::Custom` body. It is
 /// a valid LLVM line comment, so an un-lowered marker (non-CDNA target, or the pass
@@ -125,12 +122,9 @@ fn marker_kind(node: &Arc<UOp>) -> Option<SchedKind> {
 }
 
 /// Lower [`pipeline`] markers in a linearized instruction stream into gfx9 machine
-/// scheduling controls. A no-op unless the target is a CDNA (MFMA-class) AMD GPU
-/// *and* the stream carries a marker, so it is safe to run over every kernel.
-pub fn apply_pipeline_scheduling(nodes: Vec<Arc<UOp>>, target: LlvmTarget) -> Vec<Arc<UOp>> {
-    if !target.amd_arch().is_some_and(|a| a.is_cdna()) {
-        return nodes;
-    }
+/// scheduling controls. Called by the CDNA (MFMA-class) AMD target hook; a no-op
+/// when the stream carries no marker.
+pub fn apply_cdna_pipeline_scheduling(nodes: Vec<Arc<UOp>>) -> Vec<Arc<UOp>> {
     if !nodes.iter().any(|n| marker_kind(n).is_some()) {
         return nodes;
     }

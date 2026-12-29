@@ -82,9 +82,6 @@ fn device_spec_parses_aliases_and_round_trips_through_canonicalize() {
     let cases = [
         ("CPU", DeviceSpec::cpu(), "CPU"),
         ("cpu", DeviceSpec::cpu(), "CPU"),
-        ("AMD", DeviceSpec::amd(0), "AMD:0"),
-        ("AMD:1", DeviceSpec::amd(1), "AMD:1"),
-        ("hip:2", DeviceSpec::amd(2), "AMD:2"),
         ("webgpu", DeviceSpec::webgpu(), "WebGPU"),
     ];
     for (text, spec, canonical) in cases {
@@ -115,23 +112,6 @@ fn device_spec_parse_keeps_the_disk_path_as_written() {
     assert!(DeviceSpec::parse("DISK").is_err());
     let empty_disk = DeviceSpec::parse("DISK:").unwrap();
     assert_eq!(empty_disk.disk_path(), None);
-}
-
-/// Opening AMD must never panic: without a GPU, on an unsupported arch (e.g.
-/// RDNA2/gfx1036), or without permissions it returns a typed error instead.
-#[test]
-fn amd_device_open_returns_a_clean_result_on_every_host() {
-    use crate::error::Error;
-    match crate::registry::get_device("AMD:0") {
-        Ok(_)
-        | Err(
-            Error::NoAmdGpu { .. }
-            | Error::AmdAllocFailed { .. }
-            | Error::AmdIoctl { .. }
-            | Error::DeviceUnavailable { .. },
-        ) => {}
-        Err(other) => panic!("unexpected error variant: {other:?}"),
-    }
 }
 
 /// Every field of a rebuilt spec comes from the PROGRAM's own stages; stale

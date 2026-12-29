@@ -210,7 +210,7 @@ fn runs_on(name: &str, lowering: &Lowering, device: &DeviceSpec) -> Result<()> {
         .lock()
         .expect("device archs")
         .entry(device_id)
-        .or_insert_with(|| svod_device::registry::resolve_amd_arch_from_topology(device_id).ok());
+        .or_insert_with(|| svod_amd::resolve_amd_arch_from_topology(device_id).ok());
     let Some(arch) = arch else { return Ok(()) };
     let lowered = lowering.device.target.arch;
     snafu::ensure!(lowered == GpuArch::Amd(arch), ArchSnafu { name, lowered, device: arch });

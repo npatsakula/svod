@@ -28,17 +28,6 @@ memmap2 = "0.9"
 object = { version = "0.40", default-features = false, features = ["elf", "read"] }
 libloading = "0.9"
 
-# AMD GPU provider — always compiled on Unix (Linux + macOS); the KFD path is
-# selected at runtime (the device registry registers the AMD factory only when
-# a supported GPU is present). `nix` is unix-only, so these match the
-# `cfg(unix)` gate on the `amd` module; Windows is out of scope.
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-nix = { version = "0.31", features = ["ioctl", "fs"] }
-
-[target.'cfg(unix)'.build-dependencies]
-bindgen = "0.73"
-
 [dev-dependencies]
 svod-dtype = { path = "../dtype", version = "=0.6.0", features = ["proptest"] }
 proptest = "1.9"

@@ -12,13 +12,13 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use rayon::prelude::*;
+use svod_amd::{LocatedAmd, compile_ir_to_amd_object, compile_ir_to_amd_object_as};
 use svod_codegen::Renderer as _;
 use svod_device::device::{ProgramSpec, Renderer};
 use svod_device::profile::{CodeImage, SqttTrace};
 use svod_device::sqtt::stitch::{branch, objdump_lines};
 use svod_dtype::AmdArch;
 use svod_ir::{Op, UOp, ops};
-use svod_runtime::amd::{LocatedAmd, compile_ir_to_amd_object, compile_ir_to_amd_object_as};
 use svod_runtime::sqtt::{Capture, Class, Lines, Statements, disassemble, line_table, locate};
 use test_case::test_case;
 
@@ -132,7 +132,7 @@ fn code(program: &Arc<UOp>) -> String {
 /// over the LINEAR stage, under the PROGRAM's function name.
 fn bare(low: &Lowered, arch: AmdArch) -> String {
     let Op::Program(ops::Program { linear: Some(linear), info, .. }) = low.program.op() else { panic!("no LINEAR") };
-    svod_runtime::amd::renderer(arch).render(linear, Some(&info.function_name())).expect("renders").code
+    svod_amd::amd_renderer(arch).render(linear, Some(&info.function_name())).expect("renders").code
 }
 
 /// A code object's `.text`.
@@ -343,7 +343,7 @@ fn a_located_object_loads_as_the_bare_one(arch: AmdArch, cus: u32) {
         let Op::Program(ops::Program { info, .. }) = low.program.op() else { unreachable!("a PROGRAM") };
         let [located, plain] = [code(&low.source(arch).unwrap()), bare(&low, arch)].map(|ir| {
             let object = compile_ir_to_amd_object(&ir, arch).expect("compiles");
-            svod_device::amd::program::parse_kernel(&object, &info.function_name()).expect("loads")
+            svod_amd::program::parse_kernel(&object, &info.function_name()).expect("loads")
         });
         assert!(located.image == plain.image && located.kd_offset == plain.kd_offset, "{name}");
     });
@@ -476,7 +476,7 @@ fn unlocated(located: &str) -> String {
 /// (with no device attached a launch is not checked against one), with its
 /// CUs.
 fn launch_arch() -> (AmdArch, u32) {
-    let arch = svod_device::registry::resolve_amd_arch_from_topology(0).unwrap_or(AmdArch::Gfx1201);
+    let arch = svod_amd::resolve_amd_arch_from_topology(0).unwrap_or(AmdArch::Gfx1201);
     (arch, ARCHES.iter().find(|a| a.0 == arch).map_or(64, |a| a.1))
 }
 
@@ -506,7 +506,7 @@ fn launched(prog: Program, lowering: &Lowering) -> Arc<UOp> {
 fn launched_text(arch: AmdArch, prog: Program, lowering: &Lowering) -> String {
     let program = launched(prog, lowering);
     let Op::Program(ops::Program { linear: Some(linear), info, .. }) = program.op() else { panic!("no LINEAR") };
-    svod_runtime::amd::renderer(arch).render(linear, Some(&info.function_name())).expect("renders").code
+    svod_amd::amd_renderer(arch).render(linear, Some(&info.function_name())).expect("renders").code
 }
 
 /// A launch on an AMD device hands the graph its kernel's SOURCE, origins

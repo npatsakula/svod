@@ -155,10 +155,10 @@ fn assemble(target: &Target, module: &str) -> Option<bool> {
             Some(svod_cuda::assemble_ptx(module, c).is_ok())
         }
         GpuArch::Amd(a) => {
-            if !svod_runtime::amd::has_amdgpu_target() {
+            if !svod_amd::has_amdgpu_target() {
                 return None;
             }
-            Some(svod_runtime::amd::assemble_gcn(module, a).is_ok())
+            Some(svod_amd::assemble_gcn(module, a).is_ok())
         }
         GpuArch::Metal(_) => None,
     }

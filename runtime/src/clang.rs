@@ -51,7 +51,7 @@ impl ClangToolchain {
     }
 
     /// The LLVM major version this clang reports, when its banner names one.
-    pub(crate) fn llvm_major(&self) -> Option<u32> {
+    pub fn llvm_major(&self) -> Option<u32> {
         self.llvm_major
     }
 
@@ -267,7 +267,7 @@ pub fn dump_ir(env_var: &str, tag: &str, ir: &str) {
 }
 
 /// When `env_var` names a directory, write `bytes` there as `name`.
-pub(crate) fn dump(env_var: &str, name: &str, bytes: &[u8]) {
+pub fn dump(env_var: &str, name: &str, bytes: &[u8]) {
     let Ok(dir) = std::env::var(env_var) else { return };
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::write(Path::new(&dir).join(name), bytes);
@@ -280,7 +280,7 @@ pub(crate) fn dump(env_var: &str, name: &str, bytes: &[u8]) {
 /// digest, the first four bytes of the IR's SHA-256 in hex, keeps apart two
 /// programs of one name (the configs of a tile kernel) and gives an IR and
 /// its assembly one stem.
-pub(crate) fn dump_name(tag: &str, ir: &str, ext: &str) -> String {
+pub fn dump_name(tag: &str, ir: &str, ext: &str) -> String {
     let module = ir
         .lines()
         .find_map(|l| l.strip_prefix("; ModuleID = '").and_then(|s| s.strip_suffix("'")))
@@ -485,7 +485,7 @@ pub fn resolve_executable(name: &str) -> Result<PathBuf> {
 
 /// The LLVM major version `clang --version` names (`clang version 22.1.8`,
 /// `Ubuntu clang version 22.1.0 (…)`); `None` when it names none.
-pub(crate) fn clang_major_version(version: &str) -> Option<u32> {
+pub fn clang_major_version(version: &str) -> Option<u32> {
     let (_, rest) = version.split_once("clang version ")?;
     rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
 }

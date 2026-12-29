@@ -584,7 +584,6 @@ impl Target {
 
     /// The target behind a device, when the backend reports its architecture.
     pub fn for_device(spec: &svod_dtype::DeviceSpec) -> Option<Self> {
-        use svod_device::registry as reg;
         let mut limits = None;
         let arch = match (spec.base_type(), spec.device_id()) {
             ("CUDA", Some(device_id)) => {
@@ -592,8 +591,8 @@ impl Target {
                 GpuArch::Cuda(svod_cuda::resolve_cuda_arch(device_id).ok()?)
             }
             ("AMD", Some(device_id)) => {
-                let arch = reg::resolve_amd_arch_from_topology(device_id).ok()?;
-                let node = svod_device::amd::topology::enumerate().into_iter().nth(device_id);
+                let arch = svod_amd::resolve_amd_arch_from_topology(device_id).ok()?;
+                let node = svod_amd::topology::enumerate().into_iter().nth(device_id);
                 let mut target = Self::for_arch(GpuArch::Amd(arch));
                 if let Some(node) = node {
                     if node.lds_size_in_kb > 0 {
