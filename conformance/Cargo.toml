@@ -10,7 +10,6 @@ description = "Pluggable capability-driven backend conformance test suite for Sv
 [features]
 default = []
 onnx = ["dep:svod-onnx"]
-hw-amd = []
 
 [dependencies]
 enumset = "1.1"
@@ -29,8 +28,3 @@ harness = false
 [[test]]
 name = "cpu_llvm"
 harness = false
-
-[[test]]
-name = "amd"
-harness = false
-required-features = ["hw-amd"]

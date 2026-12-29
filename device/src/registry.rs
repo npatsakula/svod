@@ -261,12 +261,6 @@ fn common_storage_dtypes() -> HashSet<ScalarDType> {
         .collect()
 }
 
-fn fp8_storage_dtypes() -> HashSet<ScalarDType> {
-    let mut ret = common_storage_dtypes();
-    ret.extend([ScalarDType::FP8E4M3, ScalarDType::FP8E5M2]);
-    ret
-}
-
 fn webgpu_storage_dtypes() -> HashSet<ScalarDType> {
     use ScalarDType::*;
     [Bool, Int8, UInt8, Int16, UInt16, Int32, UInt32, Float32].into_iter().collect()
@@ -284,30 +278,6 @@ fn register_builtin_classes(reg: &DeviceRegistry) {
         use_buffer_pool: true,
         has_kernel_backend: true,
         supported_storage_dtypes: Some(Arc::new(|_| common_storage_dtypes())),
-        preferred_compute_dtype: Some(Arc::clone(&bf16_compute)),
-    });
-
-    reg.register_class(DeviceClass {
-        name: "AMD",
-        aliases: &["HIP"],
-        max_buffers: Some(128),
-        parse_instance: None,
-        create_allocator: Arc::new(|spec| {
-            let device_id = spec.device_id().with_context(|| InvalidDeviceSnafu { device: spec.canonicalize() })?;
-            Ok(Arc::new(crate::amd::AmdAllocator::new(device_id)?))
-        }),
-        use_buffer_pool: true,
-        has_kernel_backend: true,
-        supported_storage_dtypes: Some(Arc::new(|spec| {
-            if let Some(device_id) = spec.device_id()
-                && let Ok(arch) = resolve_amd_arch_from_topology(device_id)
-                && (matches!(arch, svod_dtype::AmdArch::Gfx942 | svod_dtype::AmdArch::Gfx950) || arch.is_rdna4())
-            {
-                fp8_storage_dtypes()
-            } else {
-                common_storage_dtypes()
-            }
-        })),
         preferred_compute_dtype: Some(Arc::clone(&bf16_compute)),
     });
 
@@ -406,17 +376,4 @@ pub fn get_device(device: &str) -> Result<Arc<dyn Allocator>> {
 /// Convenience function to get CPU allocator.
 pub fn cpu() -> Result<Arc<dyn Allocator>> {
     registry().get(&DeviceSpec::cpu())
-}
-
-/// Read the gfx arch of AMD device `device_id` from KFD topology.
-pub fn resolve_amd_arch_from_topology(device_id: usize) -> Result<svod_dtype::AmdArch> {
-    let nodes = crate::amd::topology::enumerate();
-    let node = nodes.get(device_id).ok_or_else(|| crate::error::Error::NoAmdGpu {
-        reason: format!("device_id {device_id} out of range; {} GPU node(s) present", nodes.len()),
-    })?;
-    svod_dtype::AmdArch::from_gfx_target_version(node.gfx_target_version).ok_or_else(|| {
-        crate::error::Error::DeviceUnavailable {
-            reason: format!("unsupported gfx_target_version {} on AMD device {device_id}", node.gfx_target_version),
-        }
-    })
 }

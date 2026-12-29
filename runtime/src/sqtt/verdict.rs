@@ -6,8 +6,8 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 use strum::IntoStaticStr;
-use svod_device::amd::occupancy::Limit;
 use svod_device::sqtt::asm::{Counter, Kind, Memory, Space, classify};
+use svod_device::sqtt::occupancy::Limit;
 use svod_device::sqtt::report::Spread;
 
 use super::{Analysis, BarrierSite, Class, PerTrip, Row, Stmt, WaitOn};

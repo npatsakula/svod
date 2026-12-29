@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use snafu::{ResultExt, Snafu, ensure};
 use svod_codegen::Renderer;
-use svod_codegen::llvm::{LlvmTextRenderer, Location};
+use svod_codegen::llvm::Location;
 use svod_dtype::{AmdArch, DType, DeviceSpec, GpuArch};
 use svod_ir::{Op, UOp, ops};
 
@@ -190,7 +190,7 @@ impl Lowered {
     pub fn text(&self, target: &Target) -> Result<String> {
         let renderer = match target.arch {
             GpuArch::Cuda(arch) => svod_cuda::nvptx_renderer(arch),
-            GpuArch::Amd(arch) => LlvmTextRenderer::amd(arch),
+            GpuArch::Amd(arch) => svod_amd::amd_renderer(arch),
             GpuArch::Metal(_) => return UnsupportedSnafu { what: "Metal's LLVM text" }.fail(),
         }
         .rolled(self.marks.rolled.iter().copied());
@@ -231,14 +231,14 @@ impl Lowered {
     /// The PROGRAM an AMD device of `arch` compiles: its SOURCE stage
     /// rendered here, by the device's renderer with a line table over
     /// [`Self::listing`] and the listing itself as `kernel.tk`'s DWARF 5
-    /// source ([`svod_runtime::amd::LocatedAmd`]). The pipeline mints the
+    /// source ([`svod_amd::LocatedAmd`]). The pipeline mints the
     /// stage ([`do_render`](svod_codegen::program_pipeline::do_render)), with
     /// the checks a device's render runs, and a device handed the PROGRAM
     /// renders nothing. The line table is not meant to change the code; a
     /// sweep over every tk kernel checks that (`a_line_table_leaves_every_kernel_alone`).
     pub fn source(&self, arch: AmdArch) -> Result<Arc<UOp>> {
         let Op::Program(ops::Program { info, .. }) = self.program.op() else { unreachable!("emit returns a PROGRAM") };
-        let renderer = svod_runtime::amd::LocatedAmd::new(info.target, arch, self.locations(), self.listing());
+        let renderer = svod_amd::LocatedAmd::new(info.target, arch, self.locations(), self.listing());
         let rendered = svod_codegen::program_pipeline::do_render(&self.program, &renderer);
         Ok(rendered.context(SourceSnafu { name: &self.tile.name })?.0)
     }

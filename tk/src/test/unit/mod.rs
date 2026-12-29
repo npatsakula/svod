@@ -95,7 +95,7 @@ fn device_target() -> Option<Target> {
 /// creates no context; reading the architecture opens device 0's).
 fn attached() -> Option<(String, Target)> {
     static ATTACHED: LazyLock<Option<(String, Target)>> = LazyLock::new(|| {
-        let amd = (0..svod_device::amd::topology::enumerate().len()).map(DeviceSpec::amd);
+        let amd = (0..svod_amd::topology::enumerate().len()).map(DeviceSpec::amd);
         let cuda = svod_cuda::has_devices().then_some(DeviceSpec::cuda(0));
         amd.chain(cuda).find_map(|spec| {
             let target = Target::for_device(&spec).filter(has_kernels)?;

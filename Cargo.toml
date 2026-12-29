@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
   "arch",
+  "backends/svod-amd",
   "backends/svod-cuda",
   "backends/svod-metal",
   "codegen",

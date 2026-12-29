@@ -30,7 +30,7 @@ use serde_json::Value;
 use tiktoken_rs::CoreBPE;
 use unicode_normalization::UnicodeNormalization;
 
-use svod_device::registry::{self, DeviceSpecExt};
+use svod_device::registry::DeviceSpecExt;
 use svod_dtype::default_device::{default_device, set_default_device};
 use svod_dtype::{DType, DeviceSpec, ScalarDType};
 use svod_model::qwen3::{Qwen3Config, Qwen3Embedder, Qwen3Embedding, qwen3_embedding_0_6b};
@@ -179,6 +179,7 @@ fn main() -> Result<(), Error> {
 fn select_device(spec: Option<&str>) -> Result<DeviceSpec, Error> {
     svod_metal::register();
     svod_cuda::register();
+    svod_amd::register();
     let Some(spec) = spec else { return Ok(default_device()) };
     let device = DeviceSpec::parse(spec)?;
     // Safety: single-threaded prologue, before any runtime threads spawn.
@@ -209,7 +210,10 @@ fn describe(device: &DeviceSpec) -> Result<String, Error> {
                 svod_cuda::resolve_cuda_arch(device_id)?
             )
         }
-        ("AMD", Some(device_id)) => format!("{spec} ({:?})", registry::resolve_amd_arch_from_topology(device_id)?),
+        ("AMD", Some(device_id)) => {
+            svod_amd::register();
+            format!("{spec} ({:?})", svod_amd::resolve_amd_arch_from_topology(device_id)?)
+        }
         _ => spec,
     })
 }

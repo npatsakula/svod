@@ -287,61 +287,6 @@ fn test_custom_kernel_input_shared_with_a_graph_kernel() {
     });
 }
 
-/// Hardware-gated: `SVOD_DEVICE=AMD:0 cargo test -p svod-tensor custom_kernel::test_custom_kernel_hand_ranged_loop_amd -- --ignored --nocapture`.
-#[test]
-#[ignore]
-fn test_custom_kernel_hand_ranged_loop_amd() {
-    test_setup();
-    let n = 8usize;
-    let src = Tensor::from_slice([0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
-    let dst = Tensor::empty(&[n], DType::Float32);
-
-    let mut outputs = dst.custom_kernel(&[&src], hand_ranged_add1_body(n)).expect("custom kernel should build");
-
-    let out = outputs.remove(0);
-    out.realize_with(&PrepareConfig::from_env()).unwrap();
-
-    let result = out.as_vec::<f32>().unwrap();
-    let expected: Vec<f32> = (0..n).map(|x| x as f32 + 1.0).collect();
-    assert_close_f32(&result, &expected, 1e-6);
-}
-
-/// Hardware-gated end-to-end raw-CUSTOM on the AMD/LLVM renderer:
-/// `SVOD_DEVICE=AMD:0 cargo test -p svod-tensor custom_kernel::test_tensor_custom_op_amd_end_to_end -- --ignored --nocapture`.
-#[test]
-#[ignore]
-fn test_tensor_custom_op_amd_end_to_end() {
-    test_setup();
-
-    // Tensors land on the default device (AMD under SVOD_DEVICE=AMD:0); the
-    // kernel is rendered by the AMD LLVM renderer, compiled to an amdgcn ELF,
-    // and dispatched on the GPU — exercising the CUSTOM path end to end.
-    let src = Tensor::from_slice([3.5f32]);
-    let dst = Tensor::empty(&[1], DType::Float32);
-
-    let mut outputs = dst
-        .custom_kernel(&[&src], |placeholders| {
-            let out_buf = placeholders[0].clone();
-            let in_buf = placeholders[1].clone();
-
-            let idx = UOp::index_const(0);
-            let load_idx = UOp::index().buffer(in_buf.clone()).indices(vec![idx.clone()]).call().unwrap();
-            let store_idx = UOp::index().buffer(out_buf.clone()).indices(vec![idx]).call().unwrap();
-
-            let loaded = UOp::load().index(load_idx).call();
-            let custom = UOp::custom(smallvec![loaded], "fmul float {0}, 2.0".to_string(), DType::Float32);
-            let store = store_idx.store(custom);
-            UOp::sink(vec![store])
-        })
-        .expect("custom kernel should build");
-
-    let out = outputs.remove(0);
-    out.realize_with(&PrepareConfig::from_env()).unwrap();
-
-    let result = out.as_vec::<f32>().unwrap();
-    assert_close_f32(&result, &[7.0], 1e-6);
-}
-
 /// `empty_dynamic_spec` binds storage of the requested class up front, sized
 /// to every symbolic dim's maximum; a custom kernel writes it and the host
 /// reads it back through `copyout`.

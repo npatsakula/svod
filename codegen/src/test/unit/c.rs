@@ -524,7 +524,7 @@ fn c_renderer_supports_custom_open_dialect_hooks_and_optimizer_specs() {
     assert_eq!(CRenderer::new().target_arch(), None);
     assert!(!CRenderer::new().optimizer_spec().unwrap().parallel_beam_compile);
 
-    let amd = LlvmTextRenderer::amd(svod_dtype::AmdArch::Gfx1201);
-    assert_eq!(amd.target_arch().as_deref(), Some("gfx1201"));
-    assert!(amd.optimizer_spec().unwrap().parallel_beam_compile);
+    let cpu_llvm = LlvmTextRenderer::new();
+    assert_eq!(cpu_llvm.target_arch(), None);
+    assert!(!cpu_llvm.optimizer_spec().unwrap().parallel_beam_compile);
 }

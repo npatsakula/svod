@@ -9,7 +9,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use strum::IntoStaticStr;
-use svod_device::amd::occupancy::Limit;
+use svod_device::sqtt::occupancy::Limit;
 
 use super::verdict::{observed, slowdown};
 use super::{Analysis, Bucket, Class, FindingKind, Pstate, Reduction, Result, Row, Trips};

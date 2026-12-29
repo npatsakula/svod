@@ -625,7 +625,7 @@ fn trip_baselines_load_as_the_fill_loads(target: Target, l2_only: bool) {
 #[test_case(amd(AmdArch::Gfx1201, 64); "gfx1201")]
 #[test_case(amd(AmdArch::Gfx1151, 40); "gfx1151")]
 fn trip_pairs_load_inside_their_loops(target: Target) {
-    if !svod_runtime::amd::has_amdgpu_target() {
+    if !svod_amd::has_amdgpu_target() {
         eprintln!("skipped: clang has no AMDGPU target");
         return;
     }

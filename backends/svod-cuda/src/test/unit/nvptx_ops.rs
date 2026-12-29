@@ -115,10 +115,8 @@ fn llvm_targets_without_tma_reject_a_tensor_map_param() {
         DType::Void,
     );
     let linear = UOp::linear(svod_schedule::linearize_with_cfg(UOp::sink(vec![read])).into());
-    for renderer in [LlvmTextRenderer::new(), LlvmTextRenderer::amd(svod_dtype::AmdArch::Gfx1100)] {
-        let error = renderer.render(&linear, Some("k")).unwrap_err();
-        assert!(matches!(error, svod_codegen::Error::UnsupportedTensorMapParam { slot: 1, .. }), "{error:?}");
-    }
+    let error = LlvmTextRenderer::new().render(&linear, Some("k")).unwrap_err();
+    assert!(matches!(error, svod_codegen::Error::UnsupportedTensorMapParam { slot: 1, .. }), "{error:?}");
 }
 
 #[test]
@@ -473,7 +471,6 @@ fn nvptx_shfl_rejects_wide_values() {
 }
 
 #[test_case::test_case(LlvmTextRenderer::new(), "cpu"; "cpu")]
-#[test_case::test_case(LlvmTextRenderer::amd(svod_dtype::AmdArch::Gfx942), "gfx942"; "amd")]
 fn nvvm_builders_are_rejected_on_other_targets(renderer: LlvmTextRenderer, target: &str) {
     let value = load(0, DType::Float32);
     let out = indexed(1, DType::Float32, UOp::native_const(0i32)).store(shfl_idx(&value, &UOp::native_const(0i32)));

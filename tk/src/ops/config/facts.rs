@@ -179,7 +179,7 @@ impl Facts {
 /// no bus width (the KFD topology offers none). `None` where the node maps to
 /// no supported architecture.
 fn amd_of(device_id: usize) -> Option<Facts> {
-    use svod_device::amd::topology;
+    use svod_amd::topology;
     let node = topology::enumerate().into_iter().nth(device_id)?;
     let arch = svod_dtype::AmdArch::from_gfx_target_version(node.gfx_target_version)?;
     let caches = node

@@ -186,33 +186,9 @@ impl DeviceFactoryRegistry {
     }
 }
 
-fn require_indexed(spec: &DeviceSpec, expected: &str) -> DeviceResult<usize> {
-    if spec.base_type() != expected {
-        return Err(svod_device::Error::DeviceUnavailable {
-            reason: format!("{expected} factory called with non-{expected} spec: {spec}"),
-        });
-    }
-    spec.device_id().ok_or_else(|| svod_device::Error::DeviceUnavailable {
-        reason: format!("{expected} factory requires numeric device id: {spec}"),
-    })
-}
-
 fn register_builtin_factories(registry: &DeviceFactoryRegistry) {
     // Built-in CPU factory
     registry.register_factory("CPU", Arc::new(|_spec, alloc_reg| crate::devices::cpu::create_cpu_device(alloc_reg)));
-
-    // AMD factory (KFD-direct). Always compiled; registered as an execution
-    // provider only when a supported GPU is actually present.
-    if svod_device::amd::has_devices() {
-        registry.register_factory(
-            "AMD",
-            Arc::new(|spec, alloc_reg| {
-                let device_id = require_indexed(spec, "AMD")?;
-                let arch = svod_device::registry::resolve_amd_arch_from_topology(device_id)?;
-                crate::devices::amd::create_amd_device(alloc_reg, device_id, arch)
-            }),
-        );
-    }
 }
 
 fn register_builtin_codegen_factories(registry: &DeviceFactoryRegistry) {
@@ -228,22 +204,6 @@ fn register_builtin_codegen_factories(registry: &DeviceFactoryRegistry) {
             Err(svod_device::Error::DeviceUnavailable {
                 reason: format!("no CPU backend matches compiler identity {compiler_key}"),
             })
-        }),
-    );
-
-    registry.register_codegen_factory(
-        "AMD",
-        Arc::new(|spec, target_arch, _compiler_key| {
-            let device_id = require_indexed(spec, "AMD")?;
-            let arch = target_arch.and_then(svod_dtype::AmdArch::parse).ok_or_else(|| {
-                svod_device::Error::DeviceUnavailable {
-                    reason: match target_arch {
-                        Some(raw) => format!("unrecognized AMD target architecture: {raw:?}"),
-                        None => "AMD codegen initialization has no target architecture".into(),
-                    },
-                }
-            })?;
-            crate::create_amd_codegen(device_id, arch)
         }),
     );
 }

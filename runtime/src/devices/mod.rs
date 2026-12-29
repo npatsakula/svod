@@ -1,9 +1,6 @@
 //! Device implementations for different backends.
 
-pub mod amd;
 pub mod cpu;
-
-pub use amd::{LocatedAmd, create_amd_codegen, create_amd_device};
 
 /// The [`ProgramSpec`] of a rendered kernel: source, ABI and var names carried
 /// over, `buf_count` from its buffer arguments.

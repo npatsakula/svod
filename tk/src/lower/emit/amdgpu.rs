@@ -2,7 +2,7 @@
 //! product, lane moves on the vector unit and through the LDS crossbar,
 //! the hardware `exp2`, and the scheduling and priority barriers.
 
-use svod_codegen::llvm::amd::tr::{global_load_tr_b128, global_load_tr_b128_or_zeros};
+use svod_amd::codegen::tr::{global_load_tr_b128, global_load_tr_b128_or_zeros};
 
 use crate::layout as frag;
 

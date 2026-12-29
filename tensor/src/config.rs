@@ -158,15 +158,6 @@ impl PrepareConfig {
         self.resolver = resolver;
         self
     }
-
-    /// AMD variant for the `codegen_tests!` macro. The test runs only when the
-    /// active default is a topology-supported AMD device; otherwise it skips.
-    pub fn for_amd_if_available() -> Option<Self> {
-        let dev = svod_dtype::default_device::default_device();
-        let ("AMD", Some(device_id)) = (dev.base_type(), dev.device_id()) else { return None };
-        svod_device::registry::resolve_amd_arch_from_topology(device_id).ok()?;
-        Some(Self::from_env())
-    }
 }
 
 /// Whether a device can hold buffers of `dtype`, queried from its registered
@@ -177,15 +168,6 @@ pub fn device_supports_storage_dtype(spec: &DeviceSpec, dtype: svod_dtype::Scala
         return dtypes.contains(&dtype);
     }
     svod_schedule::OptimizerRenderer::cpu().supports_storage_dtype(dtype)
-}
-
-/// Detect a supported AMD GPU on this host. Returns the gfx-family arch of
-/// device 0 when (a) `/dev/kfd` exists, (b) KFD topology has a GPU node, and
-/// (c) the gfx target maps to one of `AmdArch`'s supported families
-/// (RDNA3 + CDNA).
-pub fn amd_test_arch() -> Option<svod_dtype::AmdArch> {
-    let nodes = svod_device::amd::topology::enumerate();
-    nodes.into_iter().find_map(|n| svod_dtype::AmdArch::from_gfx_target_version(n.gfx_target_version))
 }
 
 impl PrepareConfig {

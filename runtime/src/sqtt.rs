@@ -12,10 +12,10 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ResultExt, Snafu, ensure};
 use strum::IntoStaticStr;
-use svod_device::amd::occupancy::{Cu, Limit, limits};
 use svod_device::profile::{CodeImage, KernelResources, SeTrace, SqttTrace, StablePstate};
 use svod_device::sqtt::asm::{self, Access, Counter, Kind, Memory, Space};
 use svod_device::sqtt::hidden::{self, Hidden, Hiding};
+use svod_device::sqtt::occupancy::{Cu, Limit, limits};
 pub use svod_device::sqtt::report::Spread;
 use svod_device::sqtt::report::{Report, Stats};
 use svod_device::sqtt::simd::{PipeBusy, Residency, Simd};
@@ -601,16 +601,14 @@ fn label(line: &str) -> Option<(u64, &str)> {
     Some((u64::from_str_radix(at, 16).ok()?, name))
 }
 
-/// The capture's resources' wave size, else (where the device crate reads AMD code objects) its code
-/// image's kernel descriptor's.
-#[cfg_attr(not(unix), allow(unused_variables))]
+/// The capture's resources' wave size, else its code image's kernel descriptor's.
 fn wave_size(capture: &Capture, kernel: &str) -> Option<u32> {
-    let resources = capture.resources;
-    #[cfg(unix)]
-    let resources = resources.or_else(|| {
-        svod_device::amd::program::kernel_resources(&capture.trace.code.elf, kernel, capture.trace.arch).ok()
-    });
-    resources.map(|r| r.wave_size)
+    capture
+        .resources
+        .or_else(|| {
+            svod_device::sqtt::occupancy::kernel_resources(&capture.trace.code.elf, kernel, capture.trace.arch).ok()
+        })
+        .map(|r| r.wave_size)
 }
 
 fn asm(line: &str) -> String {

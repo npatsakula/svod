@@ -328,13 +328,13 @@ pub(super) fn unreached_reads(ir: &str) -> Vec<String> {
 
 /// The AMDGPU assembly of `ir`, `None` where clang cannot target `arch`.
 pub(super) fn amd_asm(ir: &str, arch: AmdArch) -> Option<String> {
-    let asm = built(svod_runtime::amd::compile_ir_to_amd_asm(ir, arch), NO_AMDGPU).unwrap_or_else(|e| panic!("{e}"));
+    let asm = built(svod_amd::compile_ir_to_amd_asm(ir, arch), NO_AMDGPU).unwrap_or_else(|e| panic!("{e}"));
     asm.map(|asm| String::from_utf8(asm).unwrap())
 }
 
 /// The AMDGPU code object of `ir`, `None` where clang cannot target `arch`.
 fn amd_object(ir: &str, arch: AmdArch) -> Option<Vec<u8>> {
-    built(svod_runtime::amd::compile_ir_to_amd_object(ir, arch), NO_AMDGPU).unwrap_or_else(|e| panic!("{e}"))
+    built(svod_amd::compile_ir_to_amd_object(ir, arch), NO_AMDGPU).unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// Every warpgroup attention lowers for sm_90a and assembles: the scores
@@ -825,7 +825,7 @@ fn every_family_lowers_keeps_its_numbers_and_compiles(target: Target, facts: Fac
         }
 
         match target.arch {
-            GpuArch::Amd(arch) => match built(svod_runtime::amd::compile_ir_to_amd_object(&ir, arch), NO_AMDGPU) {
+            GpuArch::Amd(arch) => match built(svod_amd::compile_ir_to_amd_object(&ir, arch), NO_AMDGPU) {
                 Ok(Some(object)) => {
                     let descriptor = format!("{}.kd", prog.name);
                     check(object.starts_with(b"\x7fELF"), "an ELF code object");

@@ -17,6 +17,7 @@
 pub mod asm;
 mod decode;
 pub mod hidden;
+pub mod occupancy;
 pub mod report;
 pub mod simd;
 pub mod stitch;
