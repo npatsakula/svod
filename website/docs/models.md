@@ -261,7 +261,7 @@ let utterances: Vec<_> = requests.iter().map(|r| model.utterance(r)).collect::<R
 let capacity = model.generation.required_capacity(&utterances)?;
 let mut generator = model.generator(requests.len(), capacity)?;
 let frames = generator.generate(&utterances, 0)?;              // sampling seed
-let mut decoder = model.decoder()?;                            // one prepared chunk graph for every decode
+let mut decoder = model.decoder()?;                           // reuse chunk graphs across decodes
 let wavs: Vec<Vec<f32>> = frames.frames.iter().map(|f| decoder.decode(f)).collect::<Result<_, _>>()?;
 ```
 
@@ -269,7 +269,9 @@ For greedy generation set both `generation.do_sample` and `generation.subtalker_
 to `false` before preparing the generator. `synthesize` prepares a generator per
 call and uses the eager `Qwen3Tts::decode`. Pass unpadded rows of 16 codes per
 frame. The causal decoder mirrors the reference's 300-frame chunks with 25
-frames of left context.
+frames of left context. The reusable decoder prepares graphs on first use for
+32, 64, 96 or 325 frames. Each chunk, including its context, uses the smallest
+capacity that fits.
 
 ---
 

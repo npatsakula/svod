@@ -106,6 +106,41 @@ fn prefill_eos_is_never_an_audio_frame() {
     assert_eq!(result.steps, 0);
 }
 
+/// Rebind the shared prefill stack to different lengths and both prompt
+/// variants. The next step checks that each row received its own live K/V.
+#[test]
+fn mixed_prompt_prefills_and_cached_steps_match_eager() {
+    use crate::qwen3_tts::prompt::{Prompt, embeds, ids_row};
+
+    let talker = tiny_talker();
+    let g = GenerationConfig { max_new_tokens: 2, do_sample: false, subtalker_dosample: false, ..Default::default() };
+    let mut generator = Generator::new(&talker, g, 2, 1024).unwrap();
+    let mut rows = [Utterance { lead: vec![8, 9, 10, 1, 6, 2], language: Some(27), ..utterance(12) }, utterance(1)];
+    for _ in 0..2 {
+        let generated = generator.generate(&rows, 0).unwrap();
+        for (r, u) in rows.iter().enumerate() {
+            let language = u.language.map(|id| ids_row(&[id]));
+            let prompt = Prompt {
+                lead_ids: &ids_row(&u.lead),
+                body_ids: &ids_row(&u.body),
+                speaker: &ids_row(&[u.speaker]),
+                language: language.as_ref(),
+            };
+            let (first, _, k, v) = talker.prefill(&embeds(&talker, &prompt).unwrap()).unwrap();
+            let frame = generated.frames[r][0].map(|id| id as i32);
+            let lens = Tensor::from_slice([u.prompt_len() as i32]);
+            let (next, _, _, _) = talker.step(&ids_row(&frame[..1]), &ids_row(&frame[1..]), &k, &v, &lens).unwrap();
+            for (step, logits) in [first, next].iter().enumerate() {
+                let err = super::relative_error(&generator.trace()[step][r], &vec_of(logits));
+                assert!(err < 1e-4, "row {r}, step {step}: relative error {err}");
+            }
+        }
+        rows.swap(0, 1);
+        rows[0].body = vec![11; 9];
+        rows[1].body.truncate(2);
+    }
+}
+
 #[test]
 fn host_defaults_to_float32() {
     svod_dtype::default_device::with_default_device(svod_dtype::DeviceSpec::Cpu, || {
@@ -444,20 +479,25 @@ fn bf16_prefill_and_greedy_prefix_match_reference() {
         t.as_vec::<f32>().unwrap()
     };
     let vocab = model.config.talker_config.vocab_size;
-    let f32_reference: Vec<f32> = realized(&sd, "logits");
-    let bf16_reference: Vec<f32> = realized(&bf16, "logits");
-    let (vs_f32, vs_bf16) = (
-        max_abs(&logits, &f32_reference[f32_reference.len() - vocab..]),
-        max_abs(&logits, &bf16_reference[bf16_reference.len() - vocab..]),
-    );
-    println!("bf16 prefill logits: max |Δ| {vs_f32:.3} from the f32 reference, {vs_bf16:.3} from the reference's bf16");
-    // The reference's own bf16 prefill sits 0.36 from its f32 one.
-    assert!(vs_f32 < 0.6 && vs_bf16 < 0.6, "bf16 prefill logits beyond the reference's own bf16 drift");
+    let check = |key: &str, logits: &[f32]| {
+        let f32_reference: Vec<f32> = realized(&sd, key);
+        let bf16_reference: Vec<f32> = realized(&bf16, key);
+        let vs_f32 = max_abs(logits, &f32_reference[f32_reference.len() - vocab..]);
+        let vs_bf16 = max_abs(logits, &bf16_reference[bf16_reference.len() - vocab..]);
+        println!("bf16 prefill {key}: max |Δ| {vs_f32:.3} from the f32 reference, {vs_bf16:.3} from its bf16");
+        // The reference's own bf16 prefill sits 0.36 from its f32 one.
+        assert!(vs_f32 < 0.6 && vs_bf16 < 0.6, "bf16 prefill {key} beyond the reference's own bf16 drift");
+    };
+    check("logits", &logits);
 
     let generation = greedy_generation(&bf16);
     let capacity = generation.required_capacity(std::slice::from_ref(&utterance)).unwrap();
     let mut generator = Generator::new(&model.talker, generation, 1, capacity).expect("generator");
+    let named =
+        model.utterance(&Request::new("晚安，好梦。", "Ryan").language("Chinese").instruct("用温柔的语气说")).unwrap();
+    check("b_logits", &generator.debug_prefill(&named).unwrap());
     let generated = generator.generate(&[utterance], 0).expect("generate");
+    check("logits", &generator.trace()[0][0]);
     let got: Vec<i64> = generated.frames[0].iter().flat_map(|f| f.iter().copied()).collect();
     let frames_agreeing = |want: &[i64]| got.iter().zip(want).take_while(|(a, b)| a == b).count() / 16;
     let (f32_chain, bf16_chain) =

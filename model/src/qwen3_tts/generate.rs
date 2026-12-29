@@ -19,8 +19,8 @@ use svod_tensor::jit::InputSpec;
 use super::config::GenerationConfig;
 use super::error::{ConfigSnafu, DecodeSnafu, Result};
 use super::jit::{
-    BODY_CAP, CODE_PREDICTOR_CAPACITY, CodePredictorPrefillJit, CodePredictorStepJit, LEAD_CAP, TalkerPrefillJit,
-    TalkerPrefillLangJit, TalkerStepJit,
+    BODY_CAP, CODE_PREDICTOR_CAPACITY, CodePredictorPrefillJit, CodePredictorStepJit, LEAD_CAP, PROMPT_CAP,
+    TalkerPrefillEmbedsJit, TalkerPrefillLangEmbedsJit, TalkerStackJit, TalkerStepJit, prepare_once,
 };
 use super::talker::Talker;
 
@@ -165,17 +165,14 @@ pub struct Generator {
     /// and cache lengths written into the graphs.
     #[cfg(test)]
     timing: [std::time::Duration; 5],
-    /// Prepared on first use of their variant.
-    prefill: Option<TalkerPrefillJit>,
-    prefill_lang: Option<TalkerPrefillLangJit>,
+    /// Prompt assembly by language variant, then one shared prefill stack.
+    embeds: Option<TalkerPrefillEmbedsJit>,
+    embeds_lang: Option<TalkerPrefillLangEmbedsJit>,
+    prefill: Option<TalkerStackJit>,
     step: TalkerStepJit,
     code_prefill: CodePredictorPrefillJit,
     code_step: CodePredictorStepJit,
 }
-
-/// The prompt capacity a cache is sized for: the lead and body caps and the
-/// prompt's fixed tokens. A cache holds it and the frame budget.
-pub const PROMPT_CAP: usize = LEAD_CAP + BODY_CAP + 8;
 
 /// The cache capacity is rounded up to a multiple of this many positions, so
 /// that runs with different prompts and budgets share the step graph's shapes
@@ -262,15 +259,16 @@ impl Generator {
             #[cfg(test)]
             timing: [std::time::Duration::ZERO; 5],
             code_vocab: cp.vocab_size,
+            embeds: None,
+            embeds_lang: None,
             prefill: None,
-            prefill_lang: None,
             step,
             code_prefill,
             code_step,
         })
     }
 
-    /// Row 0's prompt through its prefill graph alone — the last token's
+    /// Row 0's prompt through the prefill graphs alone — the last token's
     /// logits —, for a test against the eager prefill.
     #[cfg(test)]
     pub(crate) fn debug_prefill(&mut self, utterance: &Utterance) -> Result<Vec<f32>> {
@@ -401,54 +399,52 @@ impl Generator {
         )?)
     }
 
-    /// Row `r`'s prompt through its prefill graph: the prompt's K/V into the
+    /// Row `r`'s prompt through the prefill graphs: the prompt's K/V into the
     /// row's talker cache, its last hidden state into the code predictor's
     /// prefill. → the last token's logits.
     fn prefill(&mut self, r: usize, u: &Utterance) -> Result<Vec<f32>> {
         let len = u.prompt_len();
-        let (logits, past_hidden, k, v) = match u.language {
+        let ids = |n| InputSpec::i32(&[1, n]);
+        let talker = &self.talker;
+        let embeds = match u.language {
             Some(language) => {
-                if self.prefill_lang.is_none() {
-                    self.prefill_lang = Some(TalkerPrefillLangJit::prepare(
-                        self.talker.clone(),
-                        InputSpec::i32(&[1, LEAD_CAP]),
-                        InputSpec::i32(&[1, BODY_CAP]),
-                        InputSpec::i32(&[1, 1]),
-                        InputSpec::i32(&[1, 1]),
-                    )?);
-                }
-                let jit = self.prefill_lang.as_mut().expect("prepared");
+                let jit = prepare_once(&mut self.embeds_lang, || {
+                    TalkerPrefillLangEmbedsJit::prepare(talker.clone(), ids(LEAD_CAP), ids(BODY_CAP), ids(1), ids(1))
+                })?;
                 write_prefix(jit.lead_ids_host_write::<i32>()?, &u.lead)?;
                 write_prefix(jit.body_ids_host_write::<i32>()?, &u.body)?;
                 jit.speaker_host_write::<i32>()?.copy_from(&[u.speaker])?;
                 jit.language_host_write::<i32>()?.copy_from(&[language])?;
                 jit.execute_bound(u.lead.len() as i64, u.body.len() as i64)?;
-                (jit.logits_to_vec::<f32>()?, jit.past_hidden(), jit.k(), jit.v())
+                jit.embeds()
             }
             None => {
-                if self.prefill.is_none() {
-                    self.prefill = Some(TalkerPrefillJit::prepare(
-                        self.talker.clone(),
-                        InputSpec::i32(&[1, LEAD_CAP]),
-                        InputSpec::i32(&[1, BODY_CAP]),
-                        InputSpec::i32(&[1, 1]),
-                    )?);
-                }
-                let jit = self.prefill.as_mut().expect("prepared");
+                let jit = prepare_once(&mut self.embeds, || {
+                    TalkerPrefillEmbedsJit::prepare(talker.clone(), ids(LEAD_CAP), ids(BODY_CAP), ids(1))
+                })?;
                 write_prefix(jit.lead_ids_host_write::<i32>()?, &u.lead)?;
                 write_prefix(jit.body_ids_host_write::<i32>()?, &u.body)?;
                 jit.speaker_host_write::<i32>()?.copy_from(&[u.speaker])?;
                 jit.execute_bound(u.lead.len() as i64, u.body.len() as i64)?;
-                (jit.logits_to_vec::<f32>()?, jit.past_hidden(), jit.k(), jit.v())
+                jit.embeds()
             }
         };
+
+        // One row: the live [1, len, D] embeddings form a contiguous prefix.
+        let width = talker.config.hidden_size;
+        let hidden = width * self.bytes;
+        let stack = prepare_once(&mut self.prefill, || {
+            let input = InputSpec::new(&[1, PROMPT_CAP, width], talker.dtype()).device_local();
+            TalkerStackJit::prepare(talker.clone(), input)
+        })?;
+        stack.embeds_mut().copy_region_from(0, embeds, 0, len * hidden)?;
+        stack.execute_bound(len as i64)?;
         let per = self.per_position * self.bytes;
         let row = r * self.cache_capacity * per;
-        self.step.k_cache_mut().copy_region_from(row, k, 0, len * per)?;
-        self.step.v_cache_mut().copy_region_from(row, v, 0, len * per)?;
-        let hidden = self.talker.config.hidden_size * self.bytes;
-        self.code_prefill.past_hidden_mut().copy_region_from(r * hidden, past_hidden, 0, hidden)?;
-        Ok(logits)
+        self.step.k_cache_mut().copy_region_from(row, stack.k(), 0, len * per)?;
+        self.step.v_cache_mut().copy_region_from(row, stack.v(), 0, len * per)?;
+        self.code_prefill.past_hidden_mut().copy_region_from(r * hidden, stack.past_hidden(), 0, hidden)?;
+        Ok(stack.logits_to_vec::<f32>()?)
     }
 
     /// The frame after every row's codebook 0: the code predictor's prefill

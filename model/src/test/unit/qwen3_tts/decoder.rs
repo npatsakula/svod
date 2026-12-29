@@ -372,6 +372,33 @@ fn prepared_decoder_rejects_empty_padded_and_out_of_range_frames() {
     }
 }
 
+/// Check the actual graphs used at the bucket boundaries. A tail of 8
+/// frames, for instance, needs the 64-frame graph once it takes 25 of context.
+#[test]
+fn prepared_decoder_buckets_include_context_and_trim_padding() {
+    let config = DecoderConfig { num_quantizers: 16, ..tiny_config() };
+    let decoder = SpeechDecoder::empty(&config, DType::Float32).unwrap();
+    let mut prepared = Decoder::new(&decoder).unwrap();
+    assert!(prepared.prepared_capacities().is_empty());
+
+    let frames: Vec<[i64; 16]> = (0..372).map(|t| std::array::from_fn(|k| ((t * 3 + k * 5) % 7) as i64)).collect();
+    let codes: Vec<_> = (0..16).flat_map(|k| frames.iter().map(move |f| f[k])).collect();
+    let reference = samples(&decoder.chunked_decode(&frames_of(&codes, frames.len())).unwrap());
+    // The chunk boundaries are the same for every prefix, and the decoder is causal.
+    let mut check = |n: usize, capacities: &[usize]| {
+        let got = prepared.decode(&frames[..n]).unwrap();
+        assert_eq!(prepared.prepared_capacities(), capacities, "{n} frames");
+        let err = relative_error(&got, &reference[..n * TINY_UPSAMPLE]);
+        assert!(err < 1e-5, "{n} frames: relative error {err}");
+    };
+    check(97, &[325]);
+    check(340, &[96, 325]);
+    check(308, &[64, 96, 325]);
+    for n in [307, 301, 1, 32, 33, 64, 65, 96, 300, 339, 371, 372] {
+        check(n, &[32, 64, 96, 325]);
+    }
+}
+
 #[test]
 fn a_written_state_dict_loads_to_the_same_decoder() {
     let decoder = SpeechDecoder::empty(&tiny_config(), DType::Float32).expect("the decoder");
@@ -468,16 +495,21 @@ fn bf16_chunked_decode_stays_within_reference_rounding() {
     let codes = realized::<i64>(&goldens, "codes");
     let frames = codes.len() / 16;
     let frames: Vec<_> = (0..frames).map(|t| std::array::from_fn(|k| codes[k * frames + t])).collect();
-    let got = Decoder::new(&decoder).unwrap().decode(&frames).expect("the waveform");
-    assert_eq!(got.len(), 700 * UPSAMPLE);
+    let mut prepared = Decoder::new(&decoder).unwrap();
     let f32_ref = realized::<f32>(&goldens, "wav_long_chunked");
     let bf16_ref = realized::<f32>(&goldens, "wav_long_chunked_bf16");
-    // Allow some headroom for different reduction orders across devices.
-    let drift = relative_rms(&f32_ref, &bf16_ref);
-    for (name, reference) in [("f32", &f32_ref), ("bf16", &bf16_ref)] {
-        let error = relative_rms(reference, &got);
-        println!("bf16 decoder vs {name}: relative RMS {error:e}, reference drift {drift:e}");
-        assert!(error <= 1.25 * drift, "vs {name}: relative RMS {error:e}, reference drift {drift:e}");
+    // The same reference covers the full utterance and a prefix in each smaller bucket.
+    for n in [700, 23, 45, 80] {
+        let got = prepared.decode(&frames[..n]).expect("the waveform");
+        assert_eq!(got.len(), n * UPSAMPLE);
+        let (f32_ref, bf16_ref) = (&f32_ref[..got.len()], &bf16_ref[..got.len()]);
+        // Allow some headroom for different reduction orders across devices.
+        let drift = relative_rms(f32_ref, bf16_ref);
+        for (name, reference) in [("f32", f32_ref), ("bf16", bf16_ref)] {
+            let error = relative_rms(reference, &got);
+            println!("{n} frames, bf16 decoder vs {name}: relative RMS {error:e}, reference drift {drift:e}");
+            assert!(error <= 1.25 * drift, "{n} frames vs {name}: relative RMS {error:e}, reference drift {drift:e}");
+        }
     }
 }
 

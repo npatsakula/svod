@@ -42,12 +42,11 @@ pub use config::{
 pub use decode::Decoder;
 pub use decoder::{CHUNK_SIZE, Chunk, LEFT_CONTEXT, SpeechDecoder, chunks};
 pub use error::{Error, Result};
-pub use generate::{Generated, Generator, PROMPT_CAP, Utterance};
-#[cfg(test)]
-pub(crate) use jit::TalkerPrefillEmbedsJit;
+pub use generate::{Generated, Generator, Utterance};
 pub use jit::{
     BODY_CAP, CODE_PREDICTOR_CAPACITY, CodePredictorPrefillJit, CodePredictorStepJit, DECODER_CHUNK, DecoderChunkJit,
-    LEAD_CAP, TalkerPrefillJit, TalkerPrefillLangJit, TalkerStepJit,
+    LEAD_CAP, PROMPT_CAP, TalkerPrefillEmbedsJit, TalkerPrefillJit, TalkerPrefillLangEmbedsJit, TalkerPrefillLangJit,
+    TalkerStackJit, TalkerStepJit,
 };
 pub use talker::{CodePredictor, Talker};
 pub use tokenizer::TextTokenizer;
@@ -194,8 +193,8 @@ impl Qwen3Tts {
         Ok(Utterance { lead, body, speaker: c.speaker_id(request.speaker)? as i32, language })
     }
 
-    /// The speech decoder behind one prepared chunk graph, for decoding more
-    /// than once; [`Qwen3Tts::decode`] runs it eagerly instead.
+    /// A speech decoder that reuses prepared chunk graphs across calls;
+    /// [`Qwen3Tts::decode`] runs it eagerly instead.
     pub fn decoder(&self) -> Result<Decoder> {
         Decoder::new(&self.decoder)
     }
