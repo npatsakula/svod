@@ -1,11 +1,14 @@
 arch/src/test/
 codegen/src/test/
+conformance/
 device/src/test/
 device/src/testing.rs
 dtype/src/test/
 ir/src/test/
 model/src/test/
 model/scripts/
+onnx/src/conformance.rs
+onnx/src/skip_lists.rs
 onnx/src/test/
 runtime/src/test/
 schedule/src/test/

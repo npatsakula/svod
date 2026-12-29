@@ -3,6 +3,7 @@ resolver = "3"
 members = [
   "arch",
   "codegen",
+  "conformance",
   "device",
   "dtype",
   "ir",
