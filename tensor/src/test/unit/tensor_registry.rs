@@ -151,3 +151,29 @@ fn the_registry_sweeps_its_dead_tensors() {
     assert!(len < 10_000, "ten thousand dead tensors survived the sweep: {len} entries, {alive} alive");
     assert!(alive > 0, "the live tensors stay");
 }
+
+#[test]
+fn realize_broadcast_never_mutates_inside_semantic_function_body() {
+    use crate::Tensor;
+    use svod_ir::{Op, ops};
+
+    let q = Tensor::from_slice([0.1f32; 16]).try_reshape([1, 1, 4, 4]).unwrap();
+    let k = Tensor::from_slice([0.2f32; 16]).try_reshape([1, 1, 4, 4]).unwrap();
+    let v = Tensor::from_slice([0.3f32; 16]).try_reshape([1, 1, 4, 4]).unwrap();
+    let sdpa = q.scaled_dot_product_attention().key(&k).value(&v).is_causal(true).call().unwrap();
+
+    // Realize an unrelated `arange(0, 4)` that shares hash-consed subexpressions
+    // with the causal mask inside `sdpa`'s `Op::Function.body`.
+    let unrelated = Tensor::arange(0, Some(4), None).unwrap();
+    unrelated.realize().unwrap();
+
+    let uop = sdpa.uop();
+    let Op::GetTuple(ops::GetTuple { src, .. }) = uop.op() else {
+        panic!("expected GetTuple for sdpa, got {:?}", uop.op());
+    };
+    let Op::Function(ops::Function { body, .. }) = src.op() else {
+        panic!("expected Function for sdpa, got {:?}", src.op());
+    };
+    let has_buffer = body.toposort().iter().any(|n| matches!(n.op(), Op::Buffer(..)));
+    assert!(!has_buffer, "realize broadcast must not inject Op::Buffer into Op::Function.body");
+}

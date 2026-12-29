@@ -245,6 +245,24 @@ pub fn run_rangeify_with_device(
     // are not dataflow consumers and must not influence range assignment.
     let consumer_map = consumer_map_for_data_sources(&sink);
 
+    // Whole-buffer ungated `Store(dst, Copy(src, dev))` where the `Copy` has no
+    // other consumers needs no intermediate temp buffer of its own: clearing
+    // realization on the `Copy` lets `split_store` emit a single direct
+    // `BufferCopy` straight into `dst` (matching the `Op::Slice` fast path and
+    // avoiding a same-device elementwise copy kernel on graph-only devices).
+    for node in sink.toposort_call_aware(false) {
+        if let Op::Store(ops::Store { index, value, gate: None }) = node.op()
+            && let Op::Copy(ops::Copy { src, .. }) = value.op()
+            && ctx.should_realize(value)
+            && !index
+                .any_in_subtree(|n| matches!(n.op(), Op::Shrink(..) | Op::Permute(..) | Op::Flip(..) | Op::Pad(..)))
+            && (src.device_spec() != index.device_spec() || self_read_misses_store(index, value, index.base().id))
+            && consumer_map.get(&UOpKey(Arc::clone(value))).is_some_and(|cs| cs.len() == 1)
+        {
+            ctx.clear_realize(value);
+        }
+    }
+
     // Use forward toposort (root first) for range propagation
     let forward_topo: Vec<_> = sink.toposort_call_aware(false).into_iter().rev().collect();
 

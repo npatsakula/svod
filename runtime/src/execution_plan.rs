@@ -997,9 +997,13 @@ impl ExecutionPlan {
             let (Some(dst), Some(src)) = (self.buffers.get(dst_idx), self.buffers.get(src_idx)) else {
                 continue;
             };
+            let dst_dev = dst.device_spec();
             let src_dev = src.device_spec();
-            if dst.allocator().supports_foreign_copy_from(&src_dev) {
-                pairs.insert((dst.device_spec(), src_dev));
+            if dst.allocator().supports_foreign_copy_from(&src_dev)
+                || src.allocator().supports_foreign_copy_to(&dst_dev)
+                || (!dst_dev.is_disk() && dst.with_allocated_storage(|s| s.host_mapped().is_some()).unwrap_or(false))
+            {
+                pairs.insert((dst_dev, src_dev));
             }
         }
         pairs

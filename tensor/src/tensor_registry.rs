@@ -38,7 +38,6 @@ use papaya::HashMap as PapayaMap;
 use parking_lot::RwLock;
 use svod_device::Buffer;
 use svod_ir::ops;
-use svod_ir::uop::SubtreeMemo;
 use svod_ir::{Op, UOp, UOpKey};
 
 /// Atomic counter for unique tensor IDs.
@@ -232,7 +231,7 @@ fn apply_map_to_tensors_inner(
     // node" for the same shared nodes on every realize (the dominant
     // multi-model prepare cost).
     let replaced: HashSet<u64> = becomes_map.keys().map(|key| key.0.id).collect();
-    let mut touches_replaced = SubtreeMemo::new(|node: &Arc<UOp>| replaced.contains(&node.id));
+    let mut touches_memo: HashMap<u64, bool> = HashMap::new();
     let affected: Vec<Arc<TensorEntry>> = map
         .iter(&guard)
         .filter_map(|(_, weak)| {
@@ -246,7 +245,7 @@ fn apply_map_to_tensors_inner(
                 {
                     return None;
                 }
-                touches_replaced.contains(&uop)
+                touches_replaced_call_aware(&uop, &replaced, &mut touches_memo)
             }; // uop lock dropped here
             if is_affected { Some(entry) } else { None }
         })
@@ -260,8 +259,14 @@ fn apply_map_to_tensors_inner(
     let sources: Vec<Arc<UOp>> = affected.iter().map(|e| e.uop.read().clone()).collect();
     let sink = UOp::sink(sources.clone());
 
-    // Phase 3: Atomic substitution across all affected UOps
-    let new_sink = if walk { sink.substitute_walk(becomes_map) } else { sink.substitute(becomes_map) };
+    // Phase 3: Atomic substitution across all affected UOps (preserving
+    // `Op::Function`/`Op::Call` formal bodies so unrelated realizations never
+    // inject `Op::Buffer` nodes into semantic function templates).
+    let new_sink = if walk {
+        sink.substitute_walk_preserve_calls(becomes_map)
+    } else {
+        sink.substitute_preserve_calls(becomes_map)
+    };
 
     // Phase 4: Update each tensor's UOp (acquires write locks). An entry may
     // have been concurrently finalized (`set_uop` from another realize)
@@ -294,13 +299,70 @@ fn apply_map_to_tensors_inner(
                 "apply_map: entry changed concurrently; re-substituting its current value"
             );
             let current = slot.clone();
-            let updated = if walk { current.substitute_walk(becomes_map) } else { current.substitute(becomes_map) };
+            let updated = if walk {
+                current.substitute_walk_preserve_calls(becomes_map)
+            } else {
+                current.substitute_preserve_calls(becomes_map)
+            };
             if !Arc::ptr_eq(&updated, &current) {
                 replaced.push(std::mem::replace(&mut *slot, updated));
             }
         }
     }
     drop(replaced);
+}
+
+fn touches_replaced_call_aware(root: &Arc<UOp>, replaced: &HashSet<u64>, memo: &mut HashMap<u64, bool>) -> bool {
+    if let Some(&hit) = memo.get(&root.id) {
+        return hit;
+    }
+    let mut stack: Vec<(Arc<UOp>, bool)> = vec![(Arc::clone(root), false)];
+    while let Some((node, expanded)) = stack.pop() {
+        if memo.contains_key(&node.id) {
+            continue;
+        }
+        if replaced.contains(&node.id) {
+            memo.insert(node.id, true);
+            continue;
+        }
+        if !expanded {
+            stack.push((Arc::clone(&node), true));
+            match node.op() {
+                Op::Call(ops::Call { args, .. }) | Op::Function(ops::Function { args, .. }) => {
+                    for arg in args {
+                        if !memo.contains_key(&arg.id) {
+                            stack.push((Arc::clone(arg), false));
+                        }
+                    }
+                }
+                Op::Program(..) | Op::OpaqueGraph(..) => {}
+                _ => {
+                    node.op().map_child(|child| {
+                        if !memo.contains_key(&child.id) {
+                            stack.push((Arc::clone(child), false));
+                        }
+                    });
+                }
+            }
+        } else {
+            let mut any = false;
+            match node.op() {
+                Op::Call(ops::Call { args, .. }) | Op::Function(ops::Function { args, .. }) => {
+                    for arg in args {
+                        any |= memo.get(&arg.id).copied().unwrap_or(false);
+                    }
+                }
+                Op::Program(..) | Op::OpaqueGraph(..) => {}
+                _ => {
+                    node.op().map_child(|child| {
+                        any |= memo.get(&child.id).copied().unwrap_or(false);
+                    });
+                }
+            }
+            memo.insert(node.id, any);
+        }
+    }
+    memo.get(&root.id).copied().unwrap_or(false)
 }
 
 #[cfg(all(test, feature = "cpu"))]

@@ -159,6 +159,12 @@ pub struct UOp {
     /// Cached O(1) lookup used by the value-sensitive symbolic guard.
     #[debug(skip)]
     pub(crate) has_weak_float_cache: std::sync::OnceLock<bool>,
+    /// Whether this node or any non-call-body ancestor carries sharding
+    /// (`Op::Multi`, `Op::MStack`, `Op::MSelect`, or a sharded `Param`/`Buffer`
+    /// with `axis.is_some()`). Cached O(1) amortized lookup used by semantic
+    /// `Op::Function` wrapping.
+    #[debug(skip)]
+    pub(crate) has_sharding_cache: std::sync::OnceLock<bool>,
     /// Cached device specification carried by this node's backward slice.
     /// Without the memo the recursive walk is exponential on shared (diamond) DAGs.
     #[debug(skip)]
@@ -620,6 +626,7 @@ impl UOp {
             Op::Stage(ops::Stage { opts, .. }) if opts.device.is_some() => opts.device,
             Op::Program(ops::Program { info, .. }) => Some(info.target),
             Op::OpaqueGraph(ops::OpaqueGraph { info, .. }) => Some(info.target),
+            Op::Function(ops::Function { args, .. }) => args.iter().find_map(|a| a.device_spec()),
             // Children are memoised, so this is a single level, not a re-walk.
             _ => self.op().children().iter().find_map(|child| child.device_spec()),
         }
@@ -1045,6 +1052,15 @@ impl UOp {
         use crate::uop::cached_property::CachedProperty;
         use crate::uop::properties::InScopeRangesProperty;
         InScopeRangesProperty::get(self)
+    }
+
+    /// Whether this node or any non-call-body ancestor carries multi-device
+    /// sharding (`Op::Multi`, `Op::MStack`, `Op::MSelect`, or a sharded
+    /// `Op::Param`/`Op::Buffer` with `arg.axis.is_some()`).
+    pub fn has_sharding(self: &Arc<Self>) -> bool {
+        use crate::uop::cached_property::CachedProperty;
+        use crate::uop::properties::HasShardingProperty;
+        *HasShardingProperty::get(self)
     }
 
     /// Build a consumer map for this UOp's computation graph.
@@ -1610,6 +1626,7 @@ impl UOp {
             sound_vmin_vmax_cache: std::sync::OnceLock::new(),
             has_index_in_sources_cache: std::sync::OnceLock::new(),
             has_weak_float_cache: std::sync::OnceLock::new(),
+            has_sharding_cache: std::sync::OnceLock::new(),
             device_spec_cache: std::sync::OnceLock::new(),
             addrspace_cache: std::sync::OnceLock::new(),
             storage: std::sync::OnceLock::new(),

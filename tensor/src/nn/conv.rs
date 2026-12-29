@@ -1,13 +1,15 @@
 //! Convolution operations: conv1d, conv2d, conv_transpose2d.
 
 use bon::bon;
+use smallvec::{SmallVec, smallvec};
 use snafu::OptionExt;
 
-use svod_ir::SInt;
+use svod_ir::{CallAttr, SInt};
 
 use crate::Tensor;
 use crate::error::{KindResult, NdimExactSnafu, SymbolicShapeUnsupportedSnafu};
 use crate::reduce::AxisSpec;
+use crate::semantic::wrap_function;
 
 type Result<T> = crate::Result<T>;
 
@@ -80,14 +82,35 @@ impl Tensor {
             let ndim = t.ndim()?;
             snafu::ensure!(ndim == 3, NdimExactSnafu { op: "conv1d", expected: 3_usize, actual: ndim });
         }
-        self.conv2d()
-            .weight(weight)
-            .maybe_bias(bias)
-            .groups(groups)
-            .stride(&[stride])
-            .dilation(&[dilation])
-            .padding(&[(padding.left, padding.right)])
-            .call()
+        let strides = [stride];
+        let dilations = [dilation];
+        let pads = [(padding.left, padding.right)];
+        if padding.left >= 0 && padding.right >= 0 {
+            let has_bias = bias.is_some();
+            let mut args: SmallVec<[&Tensor; 3]> = smallvec::smallvec![self, weight];
+            if let Some(b) = bias {
+                args.push(b);
+            }
+            let attrs = smallvec![
+                ("strides".into(), CallAttr::Ints(smallvec![stride as i64])),
+                ("dilations".into(), CallAttr::Ints(smallvec![dilation as i64])),
+                ("padding".into(), CallAttr::Ints(smallvec![padding.left as i64, padding.right as i64])),
+                ("groups".into(), CallAttr::Int(groups as i64)),
+                ("has_bias".into(), CallAttr::Bool(has_bias)),
+            ];
+            return wrap_function("svod.conv", attrs, &args, |a| {
+                a[0].conv_nd_body(
+                    &a[1],
+                    has_bias.then(|| &a[2]),
+                    groups,
+                    Some(&strides),
+                    Some(&dilations),
+                    Some(&pads),
+                    None,
+                )
+            });
+        }
+        self.conv_nd_body(weight, bias, groups, Some(&strides), Some(&dilations), Some(&pads), None)
     }
 
     /// N-d convolution. Input `(N, Cin, *spatial)`, Weight `(Cout, Cin/groups, *kernel)`.
@@ -177,6 +200,57 @@ impl Tensor {
         acc_dtype: Option<svod_dtype::DType>,
     ) -> Result<Tensor> {
         origin_call!("conv2d");
+        let x_shape = self.shape()?;
+        let w_shape = weight.shape()?;
+        let n_spatial = w_shape.len().saturating_sub(2);
+        let default_ones: Vec<usize> = vec![1; n_spatial];
+        let default_pads: Vec<(isize, isize)> = vec![(0, 0); n_spatial];
+        let stride_s = stride.unwrap_or(&default_ones);
+        let dilation_s = dilation.unwrap_or(&default_ones);
+        let padding_s = padding.unwrap_or(&default_pads);
+
+        let can_wrap = x_shape.len() == w_shape.len()
+            && (n_spatial == 1 || n_spatial == 2)
+            && stride_s.len() == n_spatial
+            && dilation_s.len() == n_spatial
+            && padding_s.len() == n_spatial
+            && padding_s.iter().all(|&(b, e)| b >= 0 && e >= 0)
+            && acc_dtype.as_ref().is_none_or(|dt| dt == &self.uop().dtype());
+
+        if can_wrap {
+            let has_bias = bias.is_some();
+            let mut args: SmallVec<[&Tensor; 3]> = smallvec::smallvec![self, weight];
+            if let Some(b) = bias {
+                args.push(b);
+            }
+            let flat_padding: SmallVec<[i64; 4]> = padding_s.iter().flat_map(|&(b, e)| [b as i64, e as i64]).collect();
+            let attrs = smallvec![
+                ("strides".into(), CallAttr::Ints(stride_s.iter().map(|&v| v as i64).collect())),
+                ("dilations".into(), CallAttr::Ints(dilation_s.iter().map(|&v| v as i64).collect())),
+                ("padding".into(), CallAttr::Ints(flat_padding)),
+                ("groups".into(), CallAttr::Int(groups as i64)),
+                ("has_bias".into(), CallAttr::Bool(has_bias)),
+            ];
+            return wrap_function("svod.conv", attrs, &args, |a| {
+                a[0].conv_nd_body(&a[1], has_bias.then(|| &a[2]), groups, stride, dilation, padding, acc_dtype.clone())
+            });
+        }
+
+        self.conv_nd_body(weight, bias, groups, stride, dilation, padding, acc_dtype)
+    }
+
+    #[track_caller]
+    #[allow(clippy::too_many_arguments)]
+    fn conv_nd_body(
+        &self,
+        weight: &Tensor,
+        bias: Option<&Tensor>,
+        groups: usize,
+        stride: Option<&[usize]>,
+        dilation: Option<&[usize]>,
+        padding: Option<&[(isize, isize)]>,
+        acc_dtype: Option<svod_dtype::DType>,
+    ) -> Result<Tensor> {
         let x_shape = self.shape()?;
         let w_shape = weight.shape()?;
 

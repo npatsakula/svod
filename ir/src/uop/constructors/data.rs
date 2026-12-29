@@ -236,6 +236,32 @@ impl UOp {
         Self::new(Op::Param(ops::Param { shape, arg: arg.into() }), dtype)
     }
 
+    /// Create a positional formal value PARAM for a semantic `Op::Function` body.
+    ///
+    /// Unlike storage `param`/`param_with_shape`, formal function value params
+    /// carry `addrspace: None` and `device: None`, keeping them disjoint from
+    /// global storage parameters inside `OpaqueGraph` subgraphs and device-spec
+    /// inference.
+    pub fn function_param(slot: usize, shape: &crate::shape::Shape, dtype: DType) -> Arc<Self> {
+        assert!(!dtype.is_weak(), "PARAM dtype cannot be weak");
+        assert!(!matches!(dtype, DType::Ptr { .. }), "PARAM dtype is the element dtype, not a pointer");
+        let shape_uop = crate::shape::shape_to_uop(shape);
+        let arg = crate::ParamArg {
+            slot,
+            dtype: dtype.clone(),
+            vmin_vmax: None,
+            multiple_of: None,
+            name: None,
+            addrspace: None,
+            axis: None,
+            device: None,
+            volatile: false,
+            readonly: false,
+            tensor_map: None,
+        };
+        Self::new(Op::Param(ops::Param { shape: shape_uop, arg: arg.into() }), dtype)
+    }
+
     /// Create a tensor-map PARAM: the descriptor of `map` over the storage PARAM
     /// in slot `map.buffer`, passed by value and usable as a `ptr` operand. The
     /// program must keep that storage PARAM (e.g. as a source of the op that

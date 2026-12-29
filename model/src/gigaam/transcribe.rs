@@ -778,6 +778,25 @@ impl HeadDecoder {
     }
 }
 
+fn write_lengths_buffer(buf: &mut Buffer, chunk_lengths: &[usize]) -> Result<(), svod_device::Error> {
+    let needs_copyin = match buf.host_write::<i32>() {
+        Ok(lengths) => {
+            pack_lengths_buffer(lengths, chunk_lengths);
+            false
+        }
+        Err(svod_device::Error::NotCpuAccessible) => true,
+        Err(err) => return Err(err),
+    };
+    if needs_copyin {
+        let mut host = vec![0i32; buf.size() / std::mem::size_of::<i32>()];
+        for (dst, &len) in host.iter_mut().zip(chunk_lengths) {
+            *dst = len as i32;
+        }
+        buf.copyin(bytemuck::cast_slice(&host))?;
+    }
+    Ok(())
+}
+
 /// The mel, lengths, and optional language embedding into the encoder plan.
 fn feed(
     plan: &mut impl JitPlan,
@@ -787,10 +806,20 @@ fn feed(
     language_vec: Option<&[f32]>,
 ) -> Result<(), TranscribeError> {
     plan.input_mut("mel")?.copy_region_from(0, mel, 0, active_mel_bytes)?;
-    pack_lengths_buffer(plan.input_host_write("lengths")?, lens);
+    write_lengths_buffer(plan.input_mut("lengths")?, lens)?;
     if let Some(vec) = language_vec {
-        let mut lang = plan.input_host_write::<f32>("language")?;
-        lang.as_mut_slice().copy_from_slice(vec);
+        let lang_buf = plan.input_mut("language")?;
+        let needs_copyin = match lang_buf.host_write::<f32>() {
+            Ok(mut lang) => {
+                lang.as_mut_slice().copy_from_slice(vec);
+                false
+            }
+            Err(svod_device::Error::NotCpuAccessible) => true,
+            Err(err) => return Err(err.into()),
+        };
+        if needs_copyin {
+            lang_buf.copyin(bytemuck::cast_slice(vec))?;
+        }
     }
     Ok(())
 }
@@ -834,7 +863,7 @@ fn log_mel<'a>(
         mel.try_frame_into(window, row)?;
     }
     mel_jit.framed_mut().copyin_at(0, bytemuck::cast_slice(&framed[..windows.len() * framed_len]))?;
-    pack_lengths_buffer(mel_jit.frames_host_write::<i32>()?, lens);
+    write_lengths_buffer(mel_jit.frames_mut(), lens)?;
     mel_jit.execute_bound(windows.len() as i64)?;
     Ok(mel_jit.output())
 }

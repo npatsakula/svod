@@ -1,12 +1,15 @@
 //! Normalization: layernorm, rms_norm, group_norm.
 
 use bon::bon;
+use smallvec::smallvec;
 use snafu::{OptionExt, ResultExt};
 use svod_dtype::DType;
+use svod_ir::CallAttr;
 
 use crate::Tensor;
 use crate::error::{NdimMinimumSnafu, ParamRangeSnafu, SymbolicShapeUnsupportedSnafu, UOpSnafu};
 use crate::reduce::AxisSpec;
+use crate::semantic::wrap_function;
 
 type Result<T> = crate::Result<T>;
 
@@ -73,8 +76,30 @@ impl Tensor {
         bias: Option<&Tensor>,
     ) -> Result<Tensor> {
         origin_call!("layernorm_with");
-        let (normed, _, _) = self.layernorm_f32(axis, eps)?;
-        normed.affine_f32(weight, bias, self.uop().dtype())
+        let ndim = self.ndim()?;
+        let norm_axis = Tensor::normalize_axis(axis, ndim)?;
+        let has_weight = weight.is_some();
+        let has_bias = bias.is_some();
+        let mut args: smallvec::SmallVec<[&Tensor; 3]> = smallvec::smallvec![self];
+        if let Some(w) = weight {
+            args.push(w);
+        }
+        if let Some(b) = bias {
+            args.push(b);
+        }
+        let attrs = smallvec![
+            ("axis".into(), CallAttr::Int(norm_axis as i64)),
+            ("eps".into(), CallAttr::FloatBits(eps.to_bits())),
+            ("has_weight".into(), CallAttr::Bool(has_weight)),
+            ("has_bias".into(), CallAttr::Bool(has_bias)),
+        ];
+        wrap_function("svod.layernorm", attrs, &args, |a| {
+            let x = &a[0];
+            let w = has_weight.then(|| &a[1]);
+            let b = has_bias.then(|| &a[if has_weight { 2 } else { 1 }]);
+            let (normed, _, _) = x.layernorm_f32(norm_axis as isize, eps)?;
+            normed.affine_f32(w, b, x.uop().dtype())
+        })
     }
 
     /// Layer normalization returning `(normalized, mean, inv_std_dev)`.
@@ -162,19 +187,33 @@ impl Tensor {
         origin_call!("rms_norm_with");
         let ndim = self.ndim()?;
         let norm_axis = Tensor::normalize_axis(axis, ndim)?;
-        let axes_spec = AxisSpec::Multiple((norm_axis..ndim).map(|a| a as isize).collect());
+        let has_weight = weight.is_some();
+        let mut args: smallvec::SmallVec<[&Tensor; 2]> = smallvec::smallvec![self];
+        if let Some(w) = weight {
+            args.push(w);
+        }
+        let attrs = smallvec![
+            ("axis".into(), CallAttr::Int(norm_axis as i64)),
+            ("eps".into(), CallAttr::FloatBits(eps.to_bits())),
+            ("has_weight".into(), CallAttr::Bool(has_weight)),
+        ];
+        wrap_function("svod.rmsnorm", attrs, &args, |a| {
+            let x = &a[0];
+            let w = has_weight.then(|| &a[1]);
+            let axes_spec = AxisSpec::Multiple((norm_axis..ndim).map(|i| i as isize).collect());
 
-        let x32 = self.cast_f32();
-        let inv_rms = x32
-            .square()
-            .mean_with()
-            .axes(axes_spec)
-            .keepdim(true)
-            .call()?
-            .try_add(Tensor::const_(eps, DType::Float32))?
-            .try_rsqrt()?;
+            let x32 = x.cast_f32();
+            let inv_rms = x32
+                .square()
+                .mean_with()
+                .axes(axes_spec)
+                .keepdim(true)
+                .call()?
+                .try_add(Tensor::const_(eps, DType::Float32))?
+                .try_rsqrt()?;
 
-        x32.try_mul(&inv_rms)?.affine_f32(weight, None, self.uop().dtype())
+            x32.try_mul(&inv_rms)?.affine_f32(w, None, x.uop().dtype())
+        })
     }
 
     /// Lp normalization along an axis.

@@ -25,6 +25,16 @@ pub struct MockHandleStorage {
     drops: Arc<AtomicUsize>,
 }
 
+impl MockHandleStorage {
+    pub fn new(data: Vec<u8>, shape: Vec<usize>, dtype: DType, layout_tag: u64, drops: Arc<AtomicUsize>) -> Self {
+        Self { data: Mutex::new(data), shape, dtype, layout_tag, supports_views: false, drops }
+    }
+
+    pub fn data(&self) -> &Mutex<Vec<u8>> {
+        &self.data
+    }
+}
+
 impl Drop for MockHandleStorage {
     fn drop(&mut self) {
         self.drops.fetch_add(1, Ordering::SeqCst);
@@ -137,7 +147,12 @@ impl Allocator for MockHandleAllocator {
         let Some(src_surface) = src.as_any().downcast_ref::<MockHandleStorage>() else {
             return UnsupportedSnafu { op: "replicate_storage" }.fail();
         };
-        let bytes = if copy_contents { src_surface.data.lock().clone() } else { vec![0u8; req.size] };
+        let bytes = if copy_contents {
+            let guard = src_surface.data.lock();
+            guard[..req.size.min(guard.len())].to_vec()
+        } else {
+            vec![0u8; req.size]
+        };
         Ok(Box::new(MockHandleStorage {
             data: Mutex::new(bytes),
             shape: src_surface.shape.clone(),

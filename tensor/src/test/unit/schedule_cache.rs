@@ -412,6 +412,8 @@ fn test_post_sched_cache_restore_materializes_runtime_buffers() {
         param_values: vec![],
         unique_values: vec![],
         var_vals: std::collections::HashMap::new(),
+        immutable_param_slots: vec![],
+        immutable_uop_ids: std::collections::HashSet::new(),
     };
 
     let restored = crate::realize::restore_post_schedule_cache(&root, &normalization);

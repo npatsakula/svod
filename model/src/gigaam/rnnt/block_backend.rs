@@ -166,11 +166,25 @@ impl<const W: usize> RnntBlockBackend<W> {
     /// How many frames each lane of the next decode holds; 0 for a lane
     /// without one, which that lane's decode then skips.
     pub fn set_valid(&mut self, valid: &[usize]) -> crate::jit::Result<()> {
-        let mut lanes = self.jit.valid_host_write::<i32>()?;
-        let slice = lanes.as_mut_slice();
-        slice.fill(0);
-        for (dst, &n) in slice.iter_mut().zip(valid) {
-            *dst = n as i32;
+        let buf = self.jit.valid_mut();
+        let needs_copyin = match buf.host_write::<i32>() {
+            Ok(mut lanes) => {
+                let slice = lanes.as_mut_slice();
+                slice.fill(0);
+                for (dst, &n) in slice.iter_mut().zip(valid) {
+                    *dst = n as i32;
+                }
+                false
+            }
+            Err(svod_device::Error::NotCpuAccessible) => true,
+            Err(err) => return Err(err.into()),
+        };
+        if needs_copyin {
+            let mut host = vec![0i32; buf.size() / std::mem::size_of::<i32>()];
+            for (dst, &n) in host.iter_mut().zip(valid) {
+                *dst = n as i32;
+            }
+            buf.copyin(bytemuck::cast_slice(&host))?;
         }
         Ok(())
     }

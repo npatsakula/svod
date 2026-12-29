@@ -172,6 +172,8 @@ pub enum CanonicalArg {
         name: Option<String>,
         precompile: bool,
         precompile_backward: bool,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        attrs: Vec<(String, crate::CallAttr)>,
     },
     Wmma {
         dims: (usize, usize, usize),
@@ -691,6 +693,7 @@ fn canonical_arg(node: &Arc<UOp>, ids: &FxHashMap<u64, usize>, verbose: bool) ->
                 name: info.name.clone(),
                 precompile: info.precompile,
                 precompile_backward: info.precompile_backward,
+                attrs: info.attrs.to_vec(),
             }
         }
         Op::GetTuple(ops::GetTuple { index, .. }) => CanonicalArg::Index { value: *index },

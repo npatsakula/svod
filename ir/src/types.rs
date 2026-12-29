@@ -552,6 +552,22 @@ pub struct ContiguousHint {
     pub arg: Option<i64>,
 }
 
+/// Generic typed attribute carried on [`CallInfo::attrs`] for high-level
+/// `Op::Function` / `Op::Call` annotations.
+///
+/// Keeps `svod-ir` domain-agnostic: higher layers (such as `svod-tensor` and
+/// accelerator graph planners) attach named string keys and typed values here
+/// while the enclosing `Op::Function` still carries the exact decomposed
+/// primitive UOp graph in its `body`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum CallAttr {
+    Int(i64),
+    FloatBits(u64),
+    Bool(bool),
+    Ints(SmallVec<[i64; 4]>),
+    Str(String),
+}
+
 /// Metadata payload carried by CALL operations.
 ///
 /// `grad_tag` is a placeholder for future gradient callback identity; the origin
@@ -570,6 +586,55 @@ pub struct CallInfo {
     pub name: Option<String>,
     pub precompile: bool,
     pub precompile_backward: bool,
+    /// Optional generic key-value attributes for callable annotations.
+    pub attrs: SmallVec<[(String, CallAttr); 4]>,
+}
+
+impl CallInfo {
+    /// Look up an attribute by key.
+    pub fn attr(&self, key: &str) -> Option<&CallAttr> {
+        self.attrs.iter().find_map(|(k, v)| (k == key).then_some(v))
+    }
+
+    /// Look up an integer attribute by key.
+    pub fn attr_int(&self, key: &str) -> Option<i64> {
+        match self.attr(key)? {
+            CallAttr::Int(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Look up a boolean attribute by key.
+    pub fn attr_bool(&self, key: &str) -> Option<bool> {
+        match self.attr(key)? {
+            CallAttr::Bool(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Look up a floating-point attribute (stored as `f64::to_bits`) by key.
+    pub fn attr_f64(&self, key: &str) -> Option<f64> {
+        match self.attr(key)? {
+            CallAttr::FloatBits(bits) => Some(f64::from_bits(*bits)),
+            _ => None,
+        }
+    }
+
+    /// Look up an integer-list attribute by key.
+    pub fn attr_ints(&self, key: &str) -> Option<&[i64]> {
+        match self.attr(key)? {
+            CallAttr::Ints(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Look up a string attribute by key.
+    pub fn attr_str(&self, key: &str) -> Option<&str> {
+        match self.attr(key)? {
+            CallAttr::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
 }
 
 /// Explicit runtime custom-function kinds.

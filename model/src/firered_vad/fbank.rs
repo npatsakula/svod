@@ -156,11 +156,23 @@ impl FireRedFbank {
             "both >= 1",
         )?;
         let row = KaldiFbank::samples(capacity);
-        let jit = KaldiFbankJit::prepare_with_config(
-            KaldiFbank::new(),
-            InputSpec::f32(&[batch, row]).device_local(),
-            &PrepareConfig::device_local(),
-        )?;
+        // Kaldi fbank scales audio by INT16_SCALE (32768) before STFT power
+        // spectrum (~1e10) and ln(clamp(..., f32::EPSILON, +inf)), requiring
+        // full FP32 dynamic range. Keep it on CPU when the default device is
+        // a graph-only FP16 accelerator so it never overflows or splits.
+        let default_dev = svod_dtype::default_device::default_device();
+        let prepare = || {
+            KaldiFbankJit::prepare_with_config(
+                KaldiFbank::new(),
+                InputSpec::f32(&[batch, row]).device_local(),
+                &PrepareConfig::device_local(),
+            )
+        };
+        let jit = if !default_dev.is_disk() && !svod_device::has_kernel_backend(&default_dev) {
+            svod_dtype::default_device::with_default_device(svod_dtype::DeviceSpec::cpu(), prepare)?
+        } else {
+            prepare()?
+        };
         Ok(Self { jit, staging: vec![0.0; batch * row], row, capacity })
     }
 
