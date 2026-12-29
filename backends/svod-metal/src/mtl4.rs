@@ -9,14 +9,14 @@
 use std::ptr::null_mut;
 
 use parking_lot::Mutex;
+use svod_device::{Error, Result};
 
-use super::device::MetalDevice;
-use super::objc::{
+use crate::device::MetalDevice;
+use crate::objc::{
     AutoreleasePool, Id, MTL_STAGE_DISPATCH, MTL4_COUNTER_HEAP_TYPE_TIMESTAMP, MTL4_TIMESTAMP_GRANULARITY_PRECISE,
     MTL4_VISIBILITY_OPTION_DEVICE, MTLSize, NSInteger, NSRange, NSUInteger, ObjcBool, ObjcId, ns_data_to_vec,
     ns_error_message,
 };
-use crate::{Error, Result};
 
 const WAIT_TIMEOUT_MS: u64 = 60_000;
 

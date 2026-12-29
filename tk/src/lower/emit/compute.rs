@@ -350,7 +350,7 @@ impl Emit<'_> {
     pub(super) fn shuffle_xor(&mut self, value: &Arc<UOp>, mask: u32) -> Arc<UOp> {
         match self.low.device.target.lane_move {
             LaneMove::Shuffle => shfl_bfly(value, &c32(mask as i64)),
-            LaneMove::SimdShuffle => svod_codegen::c::metal::simd_shuffle_xor(value, &c32(mask as i64)),
+            LaneMove::SimdShuffle => svod_metal::simd_shuffle_xor(value, &c32(mask as i64)),
             LaneMove::Dpp if mask < 32 => super::amdgpu::dpp_xor(value, mask),
             LaneMove::Permute | LaneMove::Dpp => self.bpermute_xor(value, mask),
         }

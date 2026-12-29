@@ -3,7 +3,7 @@
 //! Compiled on every host: the driver is bound at runtime with `libloading`,
 //! so where it is absent [`has_devices`] is `false` and the runtime never
 //! registers the `CUDA` factory — the same "always compiled, hardware
-//! detected at runtime" contract as [`crate::amd`] and [`crate::metal`].
+//! detected at runtime" contract as [`crate::amd`] and `svod-metal`.
 //!
 //! Model: one primary context per device; device-local allocations with
 //! managed memory where a host mapping is requested; kernels loaded from a

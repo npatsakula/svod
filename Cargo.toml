@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
   "arch",
+  "backends/svod-metal",
   "codegen",
   "conformance",
   "device",

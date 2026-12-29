@@ -3,7 +3,7 @@
 //! Nothing here links against Apple frameworks: `libobjc`, `libSystem`,
 //! `CoreGraphics`, `Metal.framework` and the private `MTLCompiler.framework`
 //! are `dlopen`ed on first use, so the module compiles on every host and
-//! simply reports [`crate::Error::DeviceUnavailable`] where they are absent.
+//! simply reports [`svod_device::Error::DeviceUnavailable`] where they are absent.
 //!
 //! Message sends go through `objc_msgSend` cast to the concrete C signature of
 //! each selector (`send0..send4`); rustc then emits the platform C ABI,
@@ -16,9 +16,8 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::OnceLock;
 
 use libloading::Library;
-
-use crate::error::describe;
-use crate::{Error, Result};
+use svod_device::error::{describe, dlsym};
+use svod_device::{Error, Result};
 
 pub(crate) type Id = *mut c_void;
 pub(crate) type Sel = *mut c_void;
@@ -91,7 +90,7 @@ fn load(path: &str) -> Result<Library> {
 
 /// Resolve `name` as a function pointer of type `T`.
 fn sym<T: Copy>(lib: &Library, path: &str, name: &CStr) -> Result<T> {
-    crate::error::dlsym(lib, path, name.to_bytes_with_nul()).map_err(unavailable)
+    dlsym(lib, path, name.to_bytes_with_nul()).map_err(unavailable)
 }
 
 /// Address of a data symbol (the symbol itself, not the value stored there).
@@ -384,7 +383,7 @@ pub(crate) fn mtl_compiler() -> Option<&'static MtlCompilerApi> {
             // MTLCompiler.framework loads its own libLLVM RTLD_GLOBAL, which
             // collides with the CPU backend's in-process libLLVM. Load it only
             // if this process's in-process LLVM slot is free (or already ours).
-            if !crate::claim_inprocess_llvm("metal") {
+            if !svod_device::claim_inprocess_llvm("metal") {
                 return None;
             }
             let library = load(MTL_COMPILER).ok()?;

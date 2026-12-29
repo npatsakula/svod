@@ -1,6 +1,8 @@
 use proptest::prelude::*;
+use svod_device::DeviceSpecExt;
+use svod_dtype::{DType, DeviceSpec, ScalarDType};
 
-use crate::metal::device::PointerRegistry;
+use crate::device::PointerRegistry;
 
 fn registry() -> PointerRegistry<&'static str> {
     let mut registry = PointerRegistry::default();
@@ -27,7 +29,7 @@ fn resolves_addresses_inside_live_ranges(address: usize) -> (&'static str, usize
 fn rejects_addresses_outside_live_ranges(address: usize, below: &str, above: &str) {
     let error = registry().resolve(address).expect_err("outside every range");
     let message = format!("{error}");
-    assert!(matches!(error, crate::Error::Runtime { .. }));
+    assert!(matches!(error, svod_device::Error::Runtime { .. }));
     assert!(message.contains(below) && message.contains(above), "{message}");
 }
 
@@ -38,6 +40,29 @@ fn remove_is_idempotent_and_unregisters() {
     assert_eq!(registry.remove(0x4000), None);
     assert!(registry.resolve(0x4000).is_err());
     assert!(registry.resolve(0x1000).is_ok());
+}
+
+#[test]
+fn register_installs_metal_device_class_and_hooks_idempotently() {
+    crate::register();
+    crate::register();
+
+    let spec0 = DeviceSpec::parse("metal").expect("metal parses after register");
+    assert_eq!(spec0, DeviceSpec::metal(0));
+    assert_eq!(spec0.canonicalize(), "Metal:0");
+    assert_eq!(DeviceSpec::parse("Metal:1").unwrap(), DeviceSpec::metal(1));
+    assert_eq!(spec0.max_buffers(), Some(31));
+
+    let dtypes = svod_device::supported_storage_dtypes(&spec0).expect("Metal storage dtypes registered");
+    assert!(!dtypes.contains(&ScalarDType::Float64));
+    assert!(dtypes.contains(&ScalarDType::Float32));
+    assert!(dtypes.contains(&ScalarDType::Float16));
+    assert!(dtypes.contains(&ScalarDType::BFloat16));
+    assert_eq!(svod_device::preferred_compute_dtype(&spec0), Some(DType::BFloat16));
+    assert!(!svod_tensor::device_supports_storage_dtype(&spec0, ScalarDType::Float64));
+    assert!(svod_tensor::device_supports_storage_dtype(&spec0, ScalarDType::Float32));
+
+    assert_eq!(svod_runtime::DEVICE_FACTORIES.has_factory(crate::DEVICE_NAME), crate::has_devices());
 }
 
 proptest! {

@@ -181,11 +181,8 @@ fn device_class_storage_and_compute_dtype_hooks_work_for_builtins_and_custom_cla
 
     // Built-in storage dtypes match per-family hardware support.
     assert!(reg.supported_storage_dtypes(&DeviceSpec::cpu()).unwrap().contains(&ScalarDType::Float64));
-    assert!(!reg.supported_storage_dtypes(&DeviceSpec::metal(0)).unwrap().contains(&ScalarDType::Float64));
-    assert!(reg.supported_storage_dtypes(&DeviceSpec::metal(0)).unwrap().contains(&ScalarDType::Float32));
     assert!(!reg.supported_storage_dtypes(&DeviceSpec::webgpu()).unwrap().contains(&ScalarDType::Float16));
     assert_eq!(reg.preferred_compute_dtype(&DeviceSpec::cpu()), Some(DType::BFloat16));
-    assert_eq!(reg.preferred_compute_dtype(&DeviceSpec::metal(0)), Some(DType::BFloat16));
 
     // Custom class hooks override both storage dtypes and preferred compute dtype.
     reg.register_class(DeviceClass {

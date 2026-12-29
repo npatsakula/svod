@@ -611,7 +611,7 @@ impl Target {
                 }
                 return Some(target);
             }
-            ("METAL", Some(device_id)) => GpuArch::Metal(reg::resolve_metal_family(device_id).ok()?),
+            ("METAL", Some(device_id)) => GpuArch::Metal(svod_metal::resolve_metal_family(device_id).ok()?),
             _ => return None,
         };
         let mut target = Self::for_arch(arch);

@@ -214,18 +214,6 @@ fn register_builtin_factories(registry: &DeviceFactoryRegistry) {
         );
     }
 
-    // Metal factory. Always compiled; registered only when Apple frameworks load
-    // and a default GPU exists.
-    if svod_device::metal::has_devices() {
-        registry.register_factory(
-            "METAL",
-            Arc::new(|spec, alloc_reg| {
-                let device_id = require_indexed(spec, "METAL")?;
-                crate::devices::metal::create_metal_device(alloc_reg, device_id)
-            }),
-        );
-    }
-
     // CUDA factory. Always compiled; registered only when `libcuda.so.1` loads
     // and reports a device.
     if svod_device::cuda::has_devices() {
@@ -269,21 +257,6 @@ fn register_builtin_codegen_factories(registry: &DeviceFactoryRegistry) {
                 }
             })?;
             crate::create_amd_codegen(device_id, arch)
-        }),
-    );
-
-    registry.register_codegen_factory(
-        "METAL",
-        Arc::new(|spec, target_arch, _compiler_key| {
-            let device_id = require_indexed(spec, "METAL")?;
-            if let Some(raw) = target_arch
-                && svod_dtype::MetalFamily::parse(raw).is_none()
-            {
-                return Err(svod_device::Error::DeviceUnavailable {
-                    reason: format!("unrecognized Metal target architecture: {raw:?}"),
-                });
-            }
-            crate::create_metal_codegen(device_id)
         }),
     );
 

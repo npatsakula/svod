@@ -1,6 +1,6 @@
 use std::mem::{offset_of, size_of};
 
-use crate::metal::objc::{BlockDescriptor, BlockLiteral, MTLSize, NSRange, ObjcBool, objc};
+use crate::objc::{BlockDescriptor, BlockLiteral, MTLSize, NSRange, ObjcBool, objc};
 
 /// clang's Block-ABI-Apple layout, which `MTLCodeGenServiceBuildRequest`
 /// dereferences to reach `invoke` (tinygrad's `&fn - 0x10` hack pins offset 16).
@@ -48,9 +48,9 @@ fn runtime_availability_is_consistent() {
     match objc() {
         Ok(_) => {}
         Err(error) => {
-            assert!(matches!(error, crate::Error::DeviceUnavailable { .. }), "{error:?}");
+            assert!(matches!(error, svod_device::Error::DeviceUnavailable { .. }), "{error:?}");
             assert!(format!("{error}").contains("cannot load"), "{error}");
-            assert!(!crate::metal::has_devices());
+            assert!(!crate::has_devices());
         }
     }
 }

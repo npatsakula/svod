@@ -9,7 +9,6 @@ use std::sync::Arc;
 use svod_dtype::{AddrSpace, DType, ScalarDType, cast::committed_float_bits};
 
 use super::dialect::{CDialect, CDialectHooks, ClangDialect};
-pub use super::metal::reject_unsupported_metal_dtypes;
 use crate::common::value_width;
 use svod_ir::{ConstValue, UOp};
 

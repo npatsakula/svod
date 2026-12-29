@@ -93,7 +93,6 @@ fn spawn_with_default_device_propagates_callers_device() {
 }
 
 #[test]
-fn platform_default_is_metal_only_on_macos() {
-    let expected = if cfg!(target_os = "macos") { DeviceSpec::metal(0) } else { DeviceSpec::cpu() };
-    assert_eq!(platform_default(), expected);
+fn platform_default_is_cpu_without_provider() {
+    assert_eq!(platform_default(), DeviceSpec::cpu());
 }

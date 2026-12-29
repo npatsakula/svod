@@ -1,31 +1,33 @@
-//! Metal (Apple GPU) device factory.
+//! Metal (Apple GPU) runtime device factory.
 //!
 //! Wires together:
-//! - `svod_codegen::c::CRenderer::metal()` for MSL emission.
-//! - `svod_device::metal::compile` for MSL → metallib (private
-//!   `MTLCodeGenService`, or the public `newLibraryWithSource:` fallback).
-//! - `svod_device::metal::MetalProgram` for pipeline load + dispatch.
+//! - [`crate::dialect::metal_renderer`] for MSL emission.
+//! - [`crate::compile`] for MSL → metallib (private `MTLCodeGenService`, or
+//!   the public `newLibraryWithSource:` fallback).
+//! - [`crate::MetalProgram`] for pipeline load + dispatch.
+//! - [`crate::MetalGraph`] for indirect-command-buffer graph replay.
 //!
 //! Construction fails cleanly (`DeviceUnavailable`) on hosts without Metal.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use svod_codegen::c::CRenderer;
 use svod_device::Result;
 use svod_device::device::{
     CompiledSpec, Compiler, Device, GraphFactory, Program, ProgramSpec, Renderer, RuntimeFactory,
 };
-use svod_device::metal::compile::{
-    codegen_service_available, compile_msl, compile_msl_public, macos_product_version, metal_std_flag,
-    validate_metallib,
-};
-use svod_device::metal::{MetalDevice, MetalGraph, MetalProgram};
 use svod_device::registry::DeviceRegistry;
 use svod_dtype::{DeviceSpec, GpuArch, MetalFamily};
 use svod_ir::UOp;
+use svod_runtime::devices::{gpu_supported_ops, program_spec};
+use svod_runtime::object_cache::{CompilerIdentity, OBJECT_CACHE_SCHEMA, ObjectCache, ObjectCacheKey};
 
-use crate::object_cache::{CompilerIdentity, OBJECT_CACHE_SCHEMA, ObjectCache, ObjectCacheKey};
+use crate::compile::{
+    codegen_service_available, compile_msl, compile_msl_public, macos_product_version, metal_std_flag,
+    validate_metallib,
+};
+use crate::dialect::{metal_renderer, metal_renderer_for_family};
+use crate::{MetalDevice, MetalGraph, MetalProgram};
 
 /// Create a `METAL:N` device end-to-end (allocator + renderer + compiler +
 /// runtime + indirect-command-buffer graph replay).
@@ -116,9 +118,9 @@ struct MetalRendererWrapper {
 
 impl Renderer for MetalRendererWrapper {
     fn render(&self, ast: &Arc<UOp>, name: Option<&str>) -> Result<ProgramSpec> {
-        let rendered = svod_codegen::Renderer::render(&CRenderer::metal(), ast, name.or(Some("kernel")))
+        let rendered = svod_codegen::Renderer::render(&metal_renderer(), ast, name.or(Some("kernel")))
             .map_err(|e| svod_device::Error::Runtime { message: format!("MSL rendering failed: {e}") })?;
-        Ok(super::program_spec(&rendered, &self.device, ast))
+        Ok(program_spec(&rendered, &self.device, ast))
     }
 
     fn device(&self) -> &DeviceSpec {
@@ -134,13 +136,13 @@ impl Renderer for MetalRendererWrapper {
     }
 
     fn optimizer_spec(&self) -> Option<svod_device::OptimizerSpec> {
-        svod_codegen::Renderer::optimizer_spec(&CRenderer::metal_for_family(self.family))
+        svod_codegen::Renderer::optimizer_spec(&metal_renderer_for_family(self.family))
     }
 
     fn supported_ops(&self) -> svod_ir::RendererOps {
         // `sqrt/exp2/log2` are native and `sin` renders as `precise::sin`
         // (tinygrad's Metal choice); MSL has no erf().
-        super::gpu_supported_ops(&[
+        gpu_supported_ops(&[
             svod_ir::UnaryOp::Exp,
             svod_ir::UnaryOp::Log,
             svod_ir::UnaryOp::Cos,
@@ -171,7 +173,7 @@ struct MetalCompiler {
 }
 
 impl MetalCompiler {
-    fn produce(&self, source: &str) -> crate::Result<Vec<u8>> {
+    fn produce(&self, source: &str) -> svod_runtime::Result<Vec<u8>> {
         if codegen_service_available() {
             compile_msl(source, &self.params)
         } else {
@@ -202,10 +204,10 @@ impl Compiler for MetalCompiler {
     }
 }
 
-fn runtime_as_device(error: crate::Error) -> svod_device::Error {
+fn runtime_as_device(error: svod_runtime::Error) -> svod_device::Error {
     svod_device::Error::Runtime { message: error.to_string() }
 }
 
-fn device_as_runtime(error: svod_device::Error) -> crate::Error {
-    crate::Error::JitCompilation { reason: error.to_string() }
+fn device_as_runtime(error: svod_device::Error) -> svod_runtime::Error {
+    svod_runtime::Error::JitCompilation { reason: error.to_string() }
 }

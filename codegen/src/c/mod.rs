@@ -1,5 +1,5 @@
-//! C-family source code generation backend: clang C for the CPU and Metal
-//! Shading Language for Apple GPUs, selected by [`CDialect`].
+//! C-family source code generation backend: clang C for the CPU, plus open
+//! [`CDialectHooks`] for external C-like backends (such as `svod-metal`).
 //!
 //! # Kernel Signature
 //!
@@ -9,19 +9,8 @@
 //! ```c
 //! void kernel(float* restrict data0, const int N) { /* body */ }
 //! ```
-//!
-//! Metal emits a compute kernel whose buffer bindings are positional (argument
-//! index = declaration order = PARAM slot) and whose launch ids are the two
-//! trailing attributed parameters:
-//!
-//! ```c
-//! kernel void kernel(device float* data0, constant int& N,
-//!                    uint3 gid [[threadgroup_position_in_grid]],
-//!                    uint3 lid [[thread_position_in_threadgroup]]) { /* body */ }
-//! ```
 
 pub mod dialect;
-pub mod metal;
 pub mod ops;
 pub mod types;
 
@@ -35,7 +24,6 @@ use crate::common::{collect_abi_params, is_output_buffer, validate_custom_templa
 use crate::{BufferArg, Error, RenderedKernel, Result};
 
 pub use self::dialect::{CDialect, CDialectHooks, ClangDialect};
-pub use self::metal::MetalDialect;
 use self::ops::{CContext, count_references, render_uop};
 use self::types::{c_const_with, c_dtype_with, c_reduce_identity_with, c_vconst_with};
 
@@ -61,16 +49,6 @@ impl CRenderer {
     /// Clang C for CPU execution.
     pub fn new() -> Self {
         Self::with_hooks(Arc::new(ClangDialect))
-    }
-
-    /// Metal Shading Language for Apple GPUs (family-agnostic).
-    pub fn metal() -> Self {
-        Self::with_hooks(Arc::new(MetalDialect::new()))
-    }
-
-    /// Metal Shading Language for a concrete Apple GPU family.
-    pub fn metal_for_family(family: svod_dtype::MetalFamily) -> Self {
-        Self::with_hooks(Arc::new(MetalDialect::for_family(family)))
     }
 
     /// Construct with a built-in [`CDialect`].
@@ -353,9 +331,4 @@ fn find_scope_escaping_vars(nodes: &[Arc<UOp>], ref_counts: &HashMap<u64, usize>
 /// Render clang C.
 pub fn render(uop: &Arc<UOp>, name: Option<&str>) -> Result<RenderedKernel> {
     crate::Renderer::render(&CRenderer::new(), uop, name)
-}
-
-/// Render Metal Shading Language.
-pub fn render_metal(uop: &Arc<UOp>, name: Option<&str>) -> Result<RenderedKernel> {
-    crate::Renderer::render(&CRenderer::metal(), uop, name)
 }

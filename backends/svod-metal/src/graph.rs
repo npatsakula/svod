@@ -11,17 +11,18 @@
 use std::sync::Arc;
 
 use parking_lot::Mutex;
+use svod_device::device::{Graph, GraphKernel, Program};
+use svod_device::sync::DispatchTimestamps;
+use svod_device::{Error, Result};
 use svod_dtype::MetalFamily;
 
-use super::device::MetalDevice;
-use super::objc::{
+use crate::allocator::MetalStorage;
+use crate::device::MetalDevice;
+use crate::objc::{
     AutoreleasePool, Id, MTL_INDIRECT_COMMAND_TYPE_CONCURRENT_DISPATCH, MTL_RESOURCE_OPTIONS_DEFAULT,
     MTL_RESOURCE_USAGE_READ_WRITE, MTLSize, NSRange, NSUInteger, ObjcBool, ObjcId, ns_string,
 };
-use super::program::{MAX_BUFFER_BINDINGS, MetalDispatchTimestamps, MetalProgram};
-use crate::device::{Graph, GraphKernel, Program};
-use crate::sync::DispatchTimestamps;
-use crate::{Error, Result};
+use crate::program::{MAX_BUFFER_BINDINGS, MetalDispatchTimestamps, MetalProgram};
 
 /// Indirect command buffers encode buffer offsets as 32-bit values.
 const MAX_ICB_OFFSET: NSUInteger = u32::MAX as NSUInteger;
@@ -339,11 +340,8 @@ impl Graph for MetalGraph {
         Ok(())
     }
 
-    fn owns_storage(&self, storage: &dyn crate::allocator::Storage) -> bool {
-        storage
-            .as_any()
-            .downcast_ref::<super::allocator::MetalStorage>()
-            .is_some_and(|metal| Arc::ptr_eq(metal.device(), &self.dev))
+    fn owns_storage(&self, storage: &dyn svod_device::allocator::Storage) -> bool {
+        storage.as_any().downcast_ref::<MetalStorage>().is_some_and(|metal| Arc::ptr_eq(metal.device(), &self.dev))
     }
 
     /// Per-kernel GPU stamps. With Metal 4 the indirect commands run one at a

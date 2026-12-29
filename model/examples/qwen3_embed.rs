@@ -177,6 +177,7 @@ fn main() -> Result<(), Error> {
 /// Pin `--device` before anything opens a runtime: exported for the worker
 /// threads and the BEAM workers, and set on this thread.
 fn select_device(spec: Option<&str>) -> Result<DeviceSpec, Error> {
+    svod_metal::register();
     let Some(spec) = spec else { return Ok(default_device()) };
     let device = DeviceSpec::parse(spec)?;
     // Safety: single-threaded prologue, before any runtime threads spawn.
