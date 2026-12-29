@@ -55,8 +55,7 @@ pub use devices::{
         CpuBackend, cpu_device_with_backend, create_cpu_codegen, create_cpu_device, create_cpu_device_with_backend,
         ensure_thread_pool,
     },
-    create_amd_codegen, create_cuda_codegen, create_cuda_device, create_cuda_program, create_metal_codegen,
-    create_metal_device,
+    create_amd_codegen, create_cuda_codegen, create_cuda_device, create_cuda_program,
 };
 pub use error::*;
 pub use execution_plan::{

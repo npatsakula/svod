@@ -1,22 +1,24 @@
-//! Metal Shading Language dialect tests for the C-family renderer.
+//! Pure unit tests for the Metal Shading Language dialect and renderer.
+//!
+//! Runs on every host without `xcrun metal` or a live GPU (ZERO skips); live
+//! Metal compilation of rendered MSL is verified in `tests/metal_hardware.rs`.
 
 use smallvec::SmallVec;
-use svod_dtype::{AddrSpace, DType, ScalarDType};
-use svod_ir::{AxisId, AxisType, ConstValue, Op, ParamArg, ReduceOp, RendererDevice, UOp, WmmaMetadata};
+use svod_codegen::Renderer;
+use svod_codegen::c::render;
+use svod_codegen::c::types::c_const_with;
+use svod_dtype::{AddrSpace, DType, MetalFamily, ScalarDType};
+use svod_ir::{AxisId, AxisType, ConstValue, Op, ParamArg, ReduceOp, RendererDevice, UOp, WmmaMetadata, ops};
 
-use crate::c::types::c_const;
-use crate::c::{CDialect, render, render_metal};
-use svod_ir::ops;
+use crate::{MetalDialect, metal_renderer_for_family, render_metal, simd_shuffle, simd_shuffle_xor};
 
-fn render_linearized(root: &std::sync::Arc<UOp>, name: &str) -> crate::Result<crate::RenderedKernel> {
+fn render_linearized(root: &std::sync::Arc<UOp>, name: &str) -> svod_codegen::Result<svod_codegen::RenderedKernel> {
     let linear = UOp::linear(svod_schedule::linearize_with_cfg(root.clone()).into());
     render_metal(&linear, Some(name))
 }
 
 fn render_ok(root: &std::sync::Arc<UOp>, name: &str) -> String {
-    let rendered = render_linearized(root, name).expect("render MSL");
-    assert_msl_compiles(&rendered.code);
-    rendered.code
+    render_linearized(root, name).expect("render MSL").code
 }
 
 fn concrete_range(end: i64, axis_type: AxisType) -> std::sync::Arc<UOp> {
@@ -68,6 +70,28 @@ fn unary_sink(dtype: DType, f: impl FnOnce(&std::sync::Arc<UOp>) -> std::sync::A
 }
 
 #[test]
+fn metal_renderer_for_family_exposes_target_arch_and_optimizer_spec() {
+    let metal = metal_renderer_for_family(MetalFamily::Apple(9));
+    assert_eq!(metal.backend_name(), "metal");
+    assert_eq!(metal.target_arch().as_deref(), Some("Apple9"));
+    assert!(metal.optimizer_spec().unwrap().parallel_beam_compile);
+}
+
+#[test]
+fn metal_rejects_tensor_map_param() {
+    let map =
+        svod_ir::TensorMap::new(0, ScalarDType::Float32, [64, 32], [16, 8], svod_ir::TensorMapSwizzle::None).unwrap();
+    let read = UOp::custom(
+        smallvec::smallvec![UOp::tensor_map_param(1, map), UOp::param(0, 64 * 32, DType::Float32, None)],
+        "/* {0} {1} */".to_string(),
+        DType::Void,
+    );
+    let linear = UOp::linear(svod_schedule::linearize_with_cfg(UOp::sink(vec![read])).into());
+    let error = render_metal(&linear, Some("k")).unwrap_err();
+    assert!(matches!(error, svod_codegen::Error::UnsupportedTensorMapParam { slot: 1, .. }), "{error:?}");
+}
+
+#[test]
 fn metal_signature_uses_device_and_constant_qualifiers() {
     let sink = UOp::sink(vec![
         slotted_var("high", 3),
@@ -87,7 +111,6 @@ fn metal_signature_uses_device_and_constant_qualifiers() {
         "{}",
         rendered.code
     );
-    assert_msl_compiles(&rendered.code);
 }
 
 #[test]
@@ -159,7 +182,7 @@ fn metal_vector_types_are_native(dtype: DType, lanes: i64, name: &str) {
 #[test_case::test_case(ConstValue::UInt(5), DType::UInt32 => "5u")]
 #[test_case::test_case(ConstValue::Int(5), DType::Int32 => "5")]
 fn metal_constants(value: ConstValue, dtype: DType) -> String {
-    c_const(&value, &dtype, CDialect::Metal)
+    c_const_with(&value, &dtype, &MetalDialect::new())
 }
 
 #[test_case::test_case("gidx0", "int gidx0 = gid.x;")]
@@ -186,7 +209,7 @@ fn metal_special_with_malformed_name_is_invalid_graph() {
     let store = element(UOp::param(0, 8, DType::Int32, None), 0).store(axis);
     let err = render_linearized(&UOp::sink(vec![store]), "bad_special").expect_err("malformed SPECIAL must fail");
     assert!(
-        matches!(&err, crate::Error::InvalidGraph { reason } if reason.contains("malformed SPECIAL")),
+        matches!(&err, svod_codegen::Error::InvalidGraph { reason } if reason.contains("malformed SPECIAL")),
         "unexpected error: {err:?}"
     );
 }
@@ -274,7 +297,6 @@ fn metal_hoists_addresses_with_their_address_space() {
 
     let rendered = render_metal(&linear, Some("escaping_address")).expect("render escaping address");
     assert!(rendered.code.contains("  device float* bidx0;"), "{}", rendered.code);
-    assert_msl_compiles(&rendered.code);
 }
 
 #[test_case::test_case(DType::Float32, |x: &std::sync::Arc<UOp>| x.try_sqrt().unwrap(), "= sqrt(val0);"; "sqrt f32")]
@@ -384,7 +406,7 @@ fn metal_wmma_rejects_non_simdgroup_shapes() {
     let err = render_linearized(&wmma_sink(metal_wmma_meta((16, 16, 16), DType::Float16, DType::Float32), 2), "wmma16")
         .expect_err("16x16x16 has no Metal lowering");
     assert!(
-        matches!(&err, crate::Error::InvalidGraph { reason } if reason.contains("8x8x8")),
+        matches!(&err, svod_codegen::Error::InvalidGraph { reason } if reason.contains("8x8x8")),
         "unexpected error: {err:?}"
     );
 }
@@ -396,7 +418,7 @@ fn metal_wmma_rejects_non_simdgroup_shapes() {
 fn metal_rejects_unsupported_dtypes(node: std::sync::Arc<UOp>, reason: &str) {
     let err = render_metal(&UOp::linear(vec![node].into()), Some("bad_dtype")).expect_err("must be rejected");
     assert!(
-        matches!(&err, crate::Error::TypeError { reason: actual } if actual.contains(reason)),
+        matches!(&err, svod_codegen::Error::TypeError { reason: actual } if actual.contains(reason)),
         "unexpected error: {err:?}"
     );
 }
@@ -408,7 +430,7 @@ fn metal_rejects_unsupported_dtypes(node: std::sync::Arc<UOp>, reason: &str) {
 #[test_case::test_case(DType::Float16, "simd_shuffle"; "f16 shuffle")]
 fn metal_simd_shuffle_renders(dt: DType, call: &str) {
     let v = load_scalar(1, dt);
-    let sh = crate::c::metal::simd_shuffle(&v, &UOp::const_(DType::Int32, ConstValue::Int(3)));
+    let sh = simd_shuffle(&v, &UOp::const_(DType::Int32, ConstValue::Int(3)));
     let code = render_ok(&UOp::sink(vec![element(UOp::param(0, 4, sh.dtype(), None), 0).store(sh)]), "shuffle");
     assert!(code.contains(&format!("{call}(")) && code.contains("(ushort)"), "{code}");
 }
@@ -416,7 +438,7 @@ fn metal_simd_shuffle_renders(dt: DType, call: &str) {
 #[test]
 fn metal_simd_shuffle_xor_renders() {
     let v = load_scalar(1, DType::Float32);
-    let sh = crate::c::metal::simd_shuffle_xor(&v, &UOp::const_(DType::Int32, ConstValue::Int(8)));
+    let sh = simd_shuffle_xor(&v, &UOp::const_(DType::Int32, ConstValue::Int(8)));
     let code = render_ok(&UOp::sink(vec![element(UOp::param(0, 4, sh.dtype(), None), 0).store(sh)]), "shuffle_xor");
     assert!(code.contains("simd_shuffle_xor(") && code.contains("(ushort)"), "{code}");
 }
@@ -427,14 +449,14 @@ fn metal_simd_shuffle_xor_renders() {
 #[test_case::test_case(DType::UInt64; "u64")]
 #[should_panic(expected = "no 64-bit cross-lane overload")]
 fn metal_simd_shuffle_rejects_64_bit(dt: DType) {
-    let _ = crate::c::metal::simd_shuffle(&load_scalar(1, dt), &UOp::const_(DType::Int32, ConstValue::Int(1)));
+    let _ = simd_shuffle(&load_scalar(1, dt), &UOp::const_(DType::Int32, ConstValue::Int(1)));
 }
 
 #[test]
 #[should_panic(expected = "no 64-bit cross-lane overload")]
 fn metal_simd_shuffle_xor_rejects_64_bit() {
     let v = load_scalar(1, DType::Int64);
-    let _ = crate::c::metal::simd_shuffle_xor(&v, &UOp::const_(DType::Int32, ConstValue::Int(1)));
+    let _ = simd_shuffle_xor(&v, &UOp::const_(DType::Int32, ConstValue::Int(1)));
 }
 
 /// `out[i] = a[i] + b[i]` over 1024 floats as the optimizer lays it out for
@@ -526,36 +548,4 @@ fn clang_dialect_output_is_unchanged() {
         assert!(!clang.contains(needle), "unexpected {needle}:\n{clang}");
         assert!(metal.contains(needle), "missing {needle}:\n{metal}");
     }
-}
-
-/// Pipe `src` through `xcrun metal -fsyntax-only` and assert it parses.
-/// Returns without asserting when the Metal toolchain is unusable: `xcrun --find
-/// metal` resolves even when the Metal Toolchain component is not installed
-/// ("cannot execute tool 'metal' due to missing Metal Toolchain"), so presence
-/// is not a usable signal — only a probe compile is. The probe also skips
-/// hosts without `xcrun` and toolchains older than MSL 3.1 (needed for the
-/// `bfloat` simdgroup helpers). Mirrors `assert_c_compiles` in `c.rs`.
-fn assert_msl_compiles(src: &str) {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
-    let run = |src: &str| -> Option<(bool, String)> {
-        let mut child = Command::new("xcrun")
-            .args(["-sdk", "macosx", "metal", "-x", "metal", "-std=metal3.1", "-fno-fast-math", "-fsyntax-only", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .ok()?;
-        child.stdin.take()?.write_all(src.as_bytes()).ok()?;
-        let output = child.wait_with_output().ok()?;
-        Some((output.status.success(), String::from_utf8_lossy(&output.stderr).into_owned()))
-    };
-
-    let probe = "#include <metal_stdlib>\nusing namespace metal;\n\
-                 kernel void p(device float* a, uint3 gid [[threadgroup_position_in_grid]]) { a[gid.x] = 1.0f; }\n";
-    let Some((true, _)) = run(probe) else { return };
-
-    let (ok, stderr) = run(src).expect("metal probe already succeeded");
-    assert!(ok, "metal rejected the emitted MSL:\n{src}\n--- metal stderr ---\n{stderr}");
 }

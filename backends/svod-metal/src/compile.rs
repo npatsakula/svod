@@ -8,13 +8,13 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
+use svod_device::{Error, Result};
 
-use super::device::MetalDevice;
-use super::objc::{
+use crate::device::MetalDevice;
+use crate::objc::{
     AutoreleasePool, BlockLiteral, Id, MTL_MATH_MODE_SAFE, NSInteger, Objc, ObjcBool, ObjcId, mtl_compiler,
     ns_error_message, ns_string, objc,
 };
-use crate::{Error, Result};
 
 /// Undocumented request type for "compile MSL source to a metallib".
 const REQUEST_TYPE_COMPILE: c_int = 13;

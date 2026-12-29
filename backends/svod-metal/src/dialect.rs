@@ -1,17 +1,18 @@
-//! Metal-only pieces of the C-family renderer: SPECIAL launch axes and the
-//! simdgroup-matrix lowering of WMMA.
+//! Metal Shading Language dialect for `svod_codegen::c::CRenderer`:
+//! `CDialectHooks` implementation, SPECIAL launch axes, simdgroup-matrix WMMA
+//! lowering, and MSL cross-lane intrinsics.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use svod_codegen::c::CRenderer;
+use svod_codegen::c::dialect::CDialectHooks;
+use svod_codegen::c::ops::CContext;
+use svod_codegen::c::types::MathFn;
+use svod_codegen::common::{reject_unsupported_fnuz, shaped_dtype, value_width};
+use svod_codegen::{Error, RenderedKernel, Renderer, Result};
 use svod_dtype::{AddrSpace, DType, MetalFamily, ScalarDType};
 use svod_ir::{Op, UOp, WmmaMetadata, ops};
-
-use super::dialect::CDialectHooks;
-use super::ops::CContext;
-use super::types::MathFn;
-use crate::common::{shaped_dtype, value_width};
-use crate::{Error, Result};
 
 /// Metal Shading Language dialect implementing [`CDialectHooks`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -27,6 +28,21 @@ impl MetalDialect {
     pub const fn for_family(family: MetalFamily) -> Self {
         Self { family: Some(family) }
     }
+}
+
+/// Construct a [`CRenderer`] configured for family-agnostic Metal Shading Language.
+pub fn metal_renderer() -> CRenderer {
+    CRenderer::with_hooks(Arc::new(MetalDialect::new()))
+}
+
+/// Construct a [`CRenderer`] configured for a concrete Apple GPU family.
+pub fn metal_renderer_for_family(family: MetalFamily) -> CRenderer {
+    CRenderer::with_hooks(Arc::new(MetalDialect::for_family(family)))
+}
+
+/// Render a linearized UOp graph as Metal Shading Language.
+pub fn render_metal(uop: &Arc<UOp>, name: Option<&str>) -> Result<RenderedKernel> {
+    metal_renderer().render(uop, name)
 }
 
 /// MSL has no `double` and no fp8 storage type, and only 2/3/4-lane vectors.
@@ -147,7 +163,7 @@ impl CDialectHooks for MetalDialect {
     }
 
     fn validate_nodes(&self, nodes: &[Arc<UOp>]) -> Result<()> {
-        crate::common::reject_unsupported_fnuz(nodes, "Metal")?;
+        reject_unsupported_fnuz(nodes, "Metal")?;
         reject_unsupported_metal_dtypes(nodes)
     }
 
@@ -219,8 +235,7 @@ impl CDialectHooks for MetalDialect {
     }
 }
 
-/// Parse a SPECIAL axis name: `'g'/'l'/'i'` prefix + 0/1/2 axis suffix. Same
-/// grammar as `crate::llvm::amd`; the producer is `ProgramSpec::special_launch_axis`.
+/// Parse a SPECIAL axis name: `'g'/'l'/'i'` prefix + 0/1/2 axis suffix.
 fn parse_special_axis(name: &str) -> Option<(char, u8)> {
     let prefix = name.chars().next()?;
     if !matches!(prefix, 'g' | 'l' | 'i') {
@@ -242,7 +257,7 @@ const AXIS_LETTERS: [char; 3] = ['x', 'y', 'z'];
 /// runtime dispatches one thread per threadgroup, so the group index is the
 /// flat global index (same lowering as AMD). The value is declared with the IR
 /// dtype so index arithmetic stays signed — `gid`/`lid` are `uint3`.
-pub(super) fn render_special(uop: &Arc<UOp>, name: &str, ctx: &mut CContext, kernel: &mut Vec<String>) -> Option<()> {
+fn render_special(uop: &Arc<UOp>, name: &str, ctx: &mut CContext, kernel: &mut Vec<String>) -> Option<()> {
     let Some((kind, axis)) = parse_special_axis(name) else {
         ctx.set_invalid_graph(format!("Metal renderer: malformed SPECIAL axis name {name:?}"));
         return None;
@@ -259,7 +274,7 @@ const SIMDGROUP_THREADS: usize = 32;
 /// `D = __WMMA_8_8_8_<in>_<out>(a, b, c)` over the helper from
 /// [`wmma_helper_prefix`]; every operand is the 2-element per-thread fragment
 /// of an 8x8 simdgroup matrix.
-pub(super) fn render_wmma(
+fn render_wmma(
     uop: &Arc<UOp>,
     a: &Arc<UOp>,
     b: &Arc<UOp>,
@@ -292,7 +307,7 @@ pub(super) fn render_wmma(
 }
 
 /// One helper per distinct WMMA shape/dtype pair, in name order.
-pub(super) fn wmma_helper_prefix(nodes: &[Arc<UOp>]) -> Vec<String> {
+fn wmma_helper_prefix(nodes: &[Arc<UOp>]) -> Vec<String> {
     let mut helpers = BTreeMap::new();
     for node in nodes {
         if let Op::Wmma(ops::Wmma { metadata, .. }) = node.op() {
@@ -330,13 +345,8 @@ fn wmma_helper(metadata: &WmmaMetadata) -> String {
 
 /// MSL's `simd_*` overload set covers the 32-bit-and-narrower scalars and their
 /// vectors; there is **no 64-bit overload** (`long`/`ulong` fail to compile,
-/// verified on Apple9). NVPTX's `shfl` has the same width limit and splits a 64-bit
-/// value through two 32-bit exchanges; nothing in tk shuffles 64 bits (reduces carry
-/// f32 values and Int32 indices), so rather than carry an unexercised split this
-/// rejects the width at the builder, turning an opaque MSL compile failure into a
-/// precise one. A caller that needs it splits at the call site — the same place
-/// NVPTX's would have to.
-fn reject_64_bit(op: &str, dtype: &svod_dtype::DType) {
+/// verified on Apple9).
+fn reject_64_bit(op: &str, dtype: &DType) {
     assert!(
         dtype.bytes() <= 4,
         "Metal `{op}`: MSL has no 64-bit cross-lane overload, got {dtype:?} — split through two 32-bit halves"
@@ -370,5 +380,5 @@ pub fn simd_shuffle_xor(value: &Arc<UOp>, mask: &Arc<UOp>) -> Arc<UOp> {
 /// `simdgroup_barrier(mem_flags::mem_threadgroup)` — the SIMD-group-scoped fence,
 /// cheaper than the threadgroup barrier `Op::Barrier` lowers to.
 pub fn simdgroup_barrier(deps: smallvec::SmallVec<[Arc<UOp>; 4]>) -> Arc<UOp> {
-    UOp::custom(deps, "simdgroup_barrier(mem_flags::mem_threadgroup)".to_string(), svod_dtype::DType::Void)
+    UOp::custom(deps, "simdgroup_barrier(mem_flags::mem_threadgroup)".to_string(), DType::Void)
 }

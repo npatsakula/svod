@@ -1,4 +1,4 @@
-use crate::metal::compile::{extract_metallib, pack_request, std_for_major, validate_metallib};
+use crate::compile::{extract_metallib, pack_request, std_for_major, validate_metallib};
 
 #[test]
 fn request_frame_layout() {
@@ -62,46 +62,4 @@ fn metallib_validation(bytes: &[u8], name: &str) -> bool {
 #[test_case::test_case(0 => "macos-metal2.0")]
 fn msl_standard_by_macos_major(major: u32) -> &'static str {
     std_for_major(major)
-}
-
-// ── hardware ─────────────────────────────────────────────────────────────
-
-#[test]
-fn compiles_hand_written_msl() {
-    let Some(dev) = super::metal_device_or_skip() else { return };
-    let bytes = super::compile_for_test(&dev, super::VADD_MSL).expect("compile vadd");
-    validate_metallib(&bytes, "vadd").expect("valid payload");
-    assert!(validate_metallib(&bytes, "not_there").is_err());
-    if crate::metal::compile::codegen_service_available() {
-        assert!(bytes.starts_with(b"MTLB") && bytes.ends_with(b"ENDT"), "private service must return a metallib");
-    }
-}
-
-#[test]
-fn compile_error_surfaces_a_diagnostic() {
-    let Some(dev) = super::metal_device_or_skip() else { return };
-    let error = super::compile_for_test(&dev, "kernel void k() { this is not msl }").expect_err("invalid MSL");
-    let message = format!("{error}");
-    assert!(message.contains("Metal compile failed"), "{message}");
-    assert!(message.contains("error"), "diagnostic expected: {message}");
-}
-
-#[test]
-fn both_compile_paths_load_and_agree() {
-    use crate::metal::MetalProgram;
-    use crate::metal::compile::{codegen_service_available, compile_msl, compile_msl_public, metal_std_flag};
-    let Some(dev) = super::metal_device_or_skip() else { return };
-    if !codegen_service_available() {
-        return;
-    }
-    let params =
-        format!("-fno-fast-math -std={} --driver-mode=metal -x metal -fno-caret-diagnostics", metal_std_flag());
-    let private = compile_msl(super::VADD_MSL, &params).expect("private compile");
-    let public = compile_msl_public(&dev, super::VADD_MSL).expect("public compile");
-    assert!(private.starts_with(b"MTLB"));
-    assert_eq!(public, super::VADD_MSL.as_bytes());
-    let abi = super::program::vadd_abi();
-    let a = MetalProgram::load(dev.clone(), &private, "vadd", &abi).expect("load metallib");
-    let b = MetalProgram::load(dev, &public, "vadd", &abi).expect("load source");
-    assert_eq!(a.max_total_threads_per_threadgroup(), b.max_total_threads_per_threadgroup());
 }

@@ -10,7 +10,6 @@ description = "Pluggable capability-driven backend conformance test suite for Sv
 [features]
 default = []
 onnx = ["dep:svod-onnx"]
-hw-metal = []
 hw-cuda = []
 hw-amd = []
 
@@ -31,11 +30,6 @@ harness = false
 [[test]]
 name = "cpu_llvm"
 harness = false
-
-[[test]]
-name = "metal"
-harness = false
-required-features = ["hw-metal"]
 
 [[test]]
 name = "cuda"

@@ -451,10 +451,8 @@ fn c_dialects_reject_a_tensor_map_param() {
         DType::Void,
     );
     let linear = UOp::linear(svod_schedule::linearize_with_cfg(UOp::sink(vec![read])).into());
-    for rendered in [render(&linear, Some("k")), crate::c::render_metal(&linear, Some("k"))] {
-        let error = rendered.unwrap_err();
-        assert!(matches!(error, crate::Error::UnsupportedTensorMapParam { slot: 1, .. }), "{error:?}");
-    }
+    let error = render(&linear, Some("k")).unwrap_err();
+    assert!(matches!(error, crate::Error::UnsupportedTensorMapParam { slot: 1, .. }), "{error:?}");
 }
 
 #[test]
@@ -525,10 +523,6 @@ fn c_renderer_supports_custom_open_dialect_hooks_and_optimizer_specs() {
     // Built-in C and LLVM renderers expose target_arch and optimizer_spec.
     assert_eq!(CRenderer::new().target_arch(), None);
     assert!(!CRenderer::new().optimizer_spec().unwrap().parallel_beam_compile);
-
-    let metal = CRenderer::metal_for_family(svod_dtype::MetalFamily::Apple(9));
-    assert_eq!(metal.target_arch().as_deref(), Some("Apple9"));
-    assert!(metal.optimizer_spec().unwrap().parallel_beam_compile);
 
     let amd = LlvmTextRenderer::amd(svod_dtype::AmdArch::Gfx1201);
     assert_eq!(amd.target_arch().as_deref(), Some("gfx1201"));

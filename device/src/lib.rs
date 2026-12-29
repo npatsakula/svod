@@ -39,7 +39,6 @@ pub mod graph_offload;
 pub mod hcq;
 pub mod inprocess;
 pub mod isa;
-pub mod metal;
 pub mod profile;
 pub mod registry;
 pub mod sqtt;

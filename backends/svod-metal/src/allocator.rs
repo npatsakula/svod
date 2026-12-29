@@ -6,13 +6,13 @@ use std::mem::ManuallyDrop;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
+use svod_device::allocator::{AllocSpec, Allocator, HostMapped, Storage};
+use svod_device::error::UnsupportedSnafu;
+use svod_device::{Error, Result};
 use svod_dtype::DeviceSpec;
 
-use super::device::MetalDevice;
-use super::objc::{AutoreleasePool, Id, MTL_RESOURCE_STORAGE_MODE_SHARED, NSUInteger, ObjcId};
-use crate::allocator::{AllocSpec, Allocator, HostMapped, Storage};
-use crate::error::UnsupportedSnafu;
-use crate::{Error, Result};
+use crate::device::MetalDevice;
+use crate::objc::{AutoreleasePool, Id, MTL_RESOURCE_STORAGE_MODE_SHARED, NSUInteger, ObjcId};
 
 /// Metal shared-memory storage backed by an `MTLBuffer`.
 ///

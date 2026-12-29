@@ -273,12 +273,6 @@ fn pre_bf16_storage_dtypes() -> HashSet<ScalarDType> {
     ret
 }
 
-fn metal_storage_dtypes() -> HashSet<ScalarDType> {
-    let mut ret = common_storage_dtypes();
-    ret.remove(&ScalarDType::Float64);
-    ret
-}
-
 fn webgpu_storage_dtypes() -> HashSet<ScalarDType> {
     use ScalarDType::*;
     [Bool, Int8, UInt8, Int16, UInt16, Int32, UInt32, Float32].into_iter().collect()
@@ -353,21 +347,6 @@ fn register_builtin_classes(reg: &DeviceRegistry) {
                 common_storage_dtypes()
             }
         })),
-        preferred_compute_dtype: Some(Arc::clone(&bf16_compute)),
-    });
-
-    reg.register_class(DeviceClass {
-        name: "METAL",
-        aliases: &[],
-        max_buffers: Some(31),
-        parse_instance: None,
-        create_allocator: Arc::new(|spec| {
-            let device_id = spec.device_id().with_context(|| InvalidDeviceSnafu { device: spec.canonicalize() })?;
-            Ok(Arc::new(crate::metal::MetalAllocator::new(device_id)?))
-        }),
-        use_buffer_pool: true,
-        has_kernel_backend: true,
-        supported_storage_dtypes: Some(Arc::new(|_| metal_storage_dtypes())),
         preferred_compute_dtype: Some(Arc::clone(&bf16_compute)),
     });
 
@@ -485,12 +464,6 @@ pub fn resolve_amd_arch_from_topology(device_id: usize) -> Result<svod_dtype::Am
 /// (cached) device; the CUDA counterpart of [`resolve_amd_arch_from_topology`].
 pub fn resolve_cuda_arch(device_id: usize) -> Result<svod_dtype::CudaArch> {
     Ok(crate::cuda::CudaDevice::open(device_id)?.arch())
-}
-
-/// The Apple GPU family of Metal device `device_id`, read from the opened
-/// (cached) device; the Metal counterpart of [`resolve_amd_arch_from_topology`].
-pub fn resolve_metal_family(device_id: usize) -> Result<svod_dtype::MetalFamily> {
-    Ok(crate::metal::MetalDevice::open(device_id)?.family())
 }
 
 /// The bytes of memory CUDA device `device_id` holds in all, read from the

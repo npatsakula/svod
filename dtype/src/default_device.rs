@@ -9,8 +9,7 @@
 //!   2. `set_default_device(spec)` thread-local override.
 //!   3. `SVOD_DEVICE` env var (parsed once at first access; never falls back silently
 //!      on unknown or malformed values).
-//!   4. [`platform_default`]: `Metal:0` on macOS, `CPU` elsewhere (or a registered
-//!      platform-default provider).
+//!   4. [`platform_default`]: `CPU` (or a registered platform-default provider).
 
 use std::cell::RefCell;
 use std::sync::{OnceLock, RwLock};
@@ -96,8 +95,7 @@ pub fn default_device() -> DeviceSpec {
 }
 
 /// The device used when nothing selects one: the registered platform-default
-/// provider if set, otherwise the Apple GPU on macOS and the CPU elsewhere.
-/// `SVOD_DEVICE=CPU` opts out.
+/// provider if set, otherwise `CPU`.
 pub fn platform_default() -> DeviceSpec {
     if let Some(provider) = *PLATFORM_DEFAULT_PROVIDER.read().expect("platform default lock poisoned") {
         return provider();
@@ -106,7 +104,7 @@ pub fn platform_default() -> DeviceSpec {
 }
 
 fn builtin_platform_default() -> DeviceSpec {
-    if cfg!(target_os = "macos") { DeviceSpec::metal(0) } else { DeviceSpec::cpu() }
+    DeviceSpec::cpu()
 }
 
 /// Scoped override: runs `f` with `spec` as the default device, restoring

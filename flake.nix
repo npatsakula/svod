@@ -115,6 +115,22 @@
             }
           );
 
+          clippy-hw-tests = crane'.cargoClippy (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              cargoClippyExtraArgs = "-p svod-metal --all-targets --features hw-tests -- --deny warnings";
+            }
+          );
+
+          clippy-onnx-conformance = crane'.cargoClippy (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              cargoClippyExtraArgs = "-p svod-metal --all-targets --features onnx-conformance -- --deny warnings";
+            }
+          );
+
           test = crane'.cargoNextest (
             commonArgs
             // {

@@ -15,9 +15,9 @@ use crate::Result;
 
 /// Open dialect hooks for [`super::CRenderer`].
 ///
-/// Built-in [`ClangDialect`] and [`super::metal::MetalDialect`] implement this
-/// trait, and external backend crates (e.g. an extracted `svod-metal` crate)
-/// can supply their own C-family dialect via [`super::CRenderer::with_hooks`].
+/// Built-in [`ClangDialect`] implements this trait, and external backend crates
+/// (such as `svod-metal`) supply their own C-family dialects via
+/// [`super::CRenderer::with_hooks`].
 pub trait CDialectHooks: Send + Sync {
     /// Short backend name (e.g. `"clang"`, `"metal"`).
     fn backend_name(&self) -> &str;
@@ -265,28 +265,20 @@ impl CDialectHooks for ClangDialect {
 pub enum CDialect {
     #[default]
     Clang,
-    Metal,
 }
 
 impl CDialect {
-    pub fn is_metal(self) -> bool {
-        matches!(self, Self::Metal)
-    }
-
     /// Convert this built-in dialect into an open [`CDialectHooks`] object.
     pub fn into_hooks(self) -> Arc<dyn CDialectHooks> {
         match self {
             Self::Clang => Arc::new(ClangDialect),
-            Self::Metal => Arc::new(super::metal::MetalDialect::new()),
         }
     }
 
     fn as_hooks(&self) -> &dyn CDialectHooks {
         static CLANG: ClangDialect = ClangDialect;
-        static METAL: super::metal::MetalDialect = super::metal::MetalDialect::new();
         match self {
             Self::Clang => &CLANG,
-            Self::Metal => &METAL,
         }
     }
 }

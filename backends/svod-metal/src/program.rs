@@ -1,20 +1,22 @@
 //! A compute pipeline loaded from a metallib (or MSL source in fallback mode)
-//! and dispatched one command buffer per launch; see [`super::graph`] for the
+//! and dispatched one command buffer per launch; see [`crate::graph`] for the
 //! batched replay path.
 
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::Arc;
 
-use super::compile::{new_library_from_source, validate_metallib};
-use super::device::MetalDevice;
-use super::objc::{
+use svod_device::device::{AbiParamDescriptor, Program};
+use svod_device::profile::KernelResources;
+use svod_device::sync::DispatchTimestamps;
+use svod_device::{Error, Result};
+
+use crate::allocator::MetalStorage;
+use crate::compile::{new_library_from_source, validate_metallib};
+use crate::device::MetalDevice;
+use crate::objc::{
     AutoreleasePool, Id, MTL_PIPELINE_OPTION_NONE, MTLSize, NSUInteger, ObjcBool, ObjcId, ns_error_message, ns_string,
 };
-use crate::device::{AbiParamDescriptor, Program};
-use crate::profile::KernelResources;
-use crate::sync::DispatchTimestamps;
-use crate::{Error, Result};
 
 /// `[[buffer(n)]]` indices are positional in MSL, so the ABI slot is the bind
 /// index; Metal exposes 31 of them.
@@ -68,7 +70,7 @@ impl MetalProgram {
     /// the caller stacks its buffers, so a list that is not ascending would pair a
     /// buffer with the wrong parameter.
     pub fn load(dev: Arc<MetalDevice>, bytes: &[u8], name: &str, abi: &[AbiParamDescriptor]) -> Result<Self> {
-        crate::device::reject_tensor_maps(abi, "Metal")?;
+        svod_device::device::reject_tensor_maps(abi, "Metal")?;
         let ascending = abi.windows(2).all(|pair| pair[0].slot < pair[1].slot);
         if !ascending || abi.len() > MAX_BUFFER_BINDINGS {
             return Err(Error::ProgramAbiMismatch {
@@ -338,11 +340,8 @@ impl Program for MetalProgram {
         self
     }
 
-    fn owns_storage(&self, storage: &dyn crate::allocator::Storage) -> bool {
-        storage
-            .as_any()
-            .downcast_ref::<super::allocator::MetalStorage>()
-            .is_some_and(|metal| Arc::ptr_eq(metal.device(), &self.dev))
+    fn owns_storage(&self, storage: &dyn svod_device::allocator::Storage) -> bool {
+        storage.as_any().downcast_ref::<MetalStorage>().is_some_and(|metal| Arc::ptr_eq(metal.device(), &self.dev))
     }
 
     /// The pipeline's static limits; Metal exposes no register counts, so the

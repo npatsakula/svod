@@ -290,7 +290,7 @@ pub fn describe(error: &dyn std::error::Error) -> String {
 
 /// Resolve `symbol` (NUL-terminated or not) in `library` as a function pointer
 /// of type `T`, naming `library_name` in the failure message.
-pub(crate) fn dlsym<T: Copy>(
+pub fn dlsym<T: Copy>(
     library: &libloading::Library,
     library_name: &str,
     symbol: &[u8],

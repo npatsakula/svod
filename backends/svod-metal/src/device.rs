@@ -6,14 +6,13 @@ use std::ops::Bound;
 use std::sync::{Arc, LazyLock, OnceLock};
 
 use parking_lot::Mutex;
-
+use svod_device::{Error, Result};
 use svod_dtype::MetalFamily;
 
-use super::objc::{
+use crate::objc::{
     AutoreleasePool, Id, MTL_COMMAND_BUFFER_STATUS_COMPLETED, MTL_GPU_FAMILY_APPLE_BASE, MTL_GPU_FAMILY_MAC2,
     NSInteger, NSUInteger, Objc, ObjcBool, ObjcId, ns_error_message, ns_string_to_string, objc,
 };
-use crate::{Error, Result};
 
 const COMMAND_QUEUE_DEPTH: NSUInteger = 1024;
 /// Newest Apple GPU generation probed with `supportsFamily:`; unknown values
@@ -89,7 +88,7 @@ pub struct MetalDevice {
     /// `contents` base → (MTLBuffer, allocated length).
     registry: Mutex<PointerRegistry<ObjcId>>,
     /// Metal 4 timestamp queue, opened on first profiled replay; `None` below macOS 26.
-    mtl4: OnceLock<Option<super::mtl4::Mtl4Profiler>>,
+    mtl4: OnceLock<Option<crate::mtl4::Mtl4Profiler>>,
 }
 
 impl std::fmt::Debug for MetalDevice {
@@ -178,8 +177,15 @@ impl MetalDevice {
     }
 
     /// Per-dispatch GPU timestamps, when the OS offers Metal 4.
-    pub fn mtl4(&self) -> Option<&super::mtl4::Mtl4Profiler> {
-        self.mtl4.get_or_init(|| super::mtl4::Mtl4Profiler::open(self)).as_ref()
+    pub fn mtl4(&self) -> Option<&crate::mtl4::Mtl4Profiler> {
+        self.mtl4.get_or_init(|| crate::mtl4::Mtl4Profiler::open(self)).as_ref()
+    }
+
+    /// Resolve a registered host buffer address to its byte offset within the
+    /// owning `MTLBuffer`, or return an error if unregistered.
+    pub fn resolve_buffer_offset(&self, address: u64) -> Result<usize> {
+        let (_, offset) = self.resolve(address)?;
+        Ok(offset as usize)
     }
 
     pub(crate) fn objc(&self) -> &'static Objc {

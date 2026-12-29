@@ -168,16 +168,6 @@ impl PrepareConfig {
         Some(Self::from_env())
     }
 
-    /// Metal variant for the `codegen_tests!` macro. The test runs only when the
-    /// active default is a Metal device and an Apple GPU is present.
-    pub fn for_metal_if_available() -> Option<Self> {
-        let dev = svod_dtype::default_device::default_device();
-        if dev.base_type() != "METAL" {
-            return None;
-        }
-        svod_device::metal::has_devices().then(Self::from_env)
-    }
-
     /// CUDA variant for the `codegen_tests!` macro. The test runs only when the
     /// active default is a CUDA device the driver can open.
     pub fn for_cuda_if_available() -> Option<Self> {

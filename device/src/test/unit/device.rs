@@ -88,8 +88,6 @@ fn device_spec_parses_aliases_and_round_trips_through_canonicalize() {
         ("cuda", DeviceSpec::cuda(0), "CUDA:0"),
         ("CUDA:1", DeviceSpec::cuda(1), "CUDA:1"),
         ("GPU:2", DeviceSpec::cuda(2), "CUDA:2"),
-        ("metal", DeviceSpec::metal(0), "Metal:0"),
-        ("Metal:1", DeviceSpec::metal(1), "Metal:1"),
         ("webgpu", DeviceSpec::webgpu(), "WebGPU"),
     ];
     for (text, spec, canonical) in cases {

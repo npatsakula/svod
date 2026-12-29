@@ -1,10 +1,8 @@
-use std::process::ExitCode;
-
 use svod_conformance::{BackendCapabilities, ConformanceTarget, DTypeSet, FeatureFlags, default_atol, default_rtol};
 use svod_dtype::DeviceSpec;
 use svod_tensor::PrepareConfig;
 
-struct MetalTarget;
+pub struct MetalTarget;
 
 impl ConformanceTarget for MetalTarget {
     fn name(&self) -> &str {
@@ -12,22 +10,20 @@ impl ConformanceTarget for MetalTarget {
     }
 
     fn init(&self) -> Result<BackendCapabilities, String> {
-        if !svod_device::metal::has_devices() {
+        svod_metal::register();
+        if !svod_metal::has_devices() {
             return Err("no Metal GPU detected on this host".to_string());
         }
+        let device = DeviceSpec::metal(0);
         Ok(BackendCapabilities {
-            device: DeviceSpec::metal(0),
+            device,
             prepare_config: PrepareConfig::from_env(),
             reference_config: None,
-            dtypes: DTypeSet::METAL_ALL,
+            dtypes: DTypeSet::from_registry(&device).unwrap_or(DTypeSet::METAL_ALL),
             features: FeatureFlags::KERNEL_BACKEND_ALL,
             atol: default_atol,
             rtol: default_rtol,
             unsupported_cases: &[],
         })
     }
-}
-
-fn main() -> ExitCode {
-    svod_conformance::run(MetalTarget)
 }

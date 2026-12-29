@@ -38,10 +38,9 @@ fn storage_dtype_support_follows_the_device_family() {
     for spec in [DeviceSpec::cpu(), DeviceSpec::amd(0), DeviceSpec::cuda(0)] {
         assert!(device_supports_storage_dtype(&spec, ScalarDType::Float64), "{spec:?}");
     }
-    for spec in [DeviceSpec::metal(0), DeviceSpec::webgpu()] {
-        assert!(!device_supports_storage_dtype(&spec, ScalarDType::Float64), "{spec:?}");
-        assert!(device_supports_storage_dtype(&spec, ScalarDType::Float32), "{spec:?}");
-    }
+    let webgpu = DeviceSpec::webgpu();
+    assert!(!device_supports_storage_dtype(&webgpu, ScalarDType::Float64), "{webgpu:?}");
+    assert!(device_supports_storage_dtype(&webgpu, ScalarDType::Float32), "{webgpu:?}");
 }
 
 #[test]
