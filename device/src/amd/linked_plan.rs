@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::allocator::{AmdBufferGuard, RawBuffer};
+use crate::amd::allocator::AmdAllocation;
 use crate::amd::connector::{OwnerCtx, PoolQueue, SubmissionFinalizer};
 use crate::amd::program::AmdProgram;
 use crate::amd::queue::{
@@ -56,7 +56,7 @@ struct NativeControlProgram {
     linked: Arc<LinkedCommandBuffer>,
     replay: ReplayCommandBuffer,
     host: *mut u8,
-    buffer: RawBuffer,
+    _buffer: AmdAllocation,
 }
 
 struct PreparedPublication {
@@ -90,19 +90,13 @@ impl Drop for PreparedPublication {
     }
 }
 
-impl Drop for NativeControlProgram {
-    fn drop(&mut self) {
-        self.buffer.free_amd_device_in_place();
-    }
-}
-
 pub(crate) struct AmdLinkedPlan {
     pm4: bool,
     submissions: Vec<NativeSubmission>,
     slots: Vec<KernargSlot>,
     _signals: Vec<Arc<crate::amd::signal::AmdSignal>>,
     timelines: SubmissionTimelines,
-    kernargs: RawBuffer,
+    _kernargs: AmdAllocation,
     operation_count: usize,
     max_private: u32,
     programs: Vec<(usize, u64, u64)>,
@@ -112,12 +106,6 @@ pub(crate) struct AmdLinkedPlan {
 // SAFETY: pointers target `kernargs`; OwnerCtx's linked-plan mutex serializes
 // writes and queue publication, and replay waits before reusing the storage.
 unsafe impl Send for AmdLinkedPlan {}
-
-impl Drop for AmdLinkedPlan {
-    fn drop(&mut self) {
-        self.kernargs.free_amd_device_in_place();
-    }
-}
 
 impl AmdLinkedPlan {
     pub(crate) fn capture(
@@ -164,13 +152,9 @@ impl AmdLinkedPlan {
         for (&(operation, _), offset) in records.iter().zip(packed) {
             offsets[operation] = Some(offset);
         }
-        let kernargs = AmdBufferGuard::new(
-            allocator.alloc_submission_tagged(bytes.max(16), crate::amd::va_registry::AllocTag::Kernarg)?,
-        );
-        let (kernargs_gpu, kernargs_host) = match kernargs.buffer() {
-            RawBuffer::AmdDevice { gpu_addr, host_ptr: Some(host), .. } => (*gpu_addr, host.as_ptr()),
-            _ => return Err(Error::NotHostVisible { what: "linked plan kernargs" }),
-        };
+        let kernargs = allocator.alloc_submission_tagged(bytes.max(16), crate::amd::va_registry::AllocTag::Kernarg)?;
+        let (kernargs_gpu, kernargs_host) = kernargs.require_host_ptr("linked plan kernargs")?;
+        let kernargs_host = kernargs_host.as_ptr();
 
         let semantic_submissions = semantic.native_submissions()?;
         let mut slots = Vec::new();
@@ -328,21 +312,19 @@ impl AmdLinkedPlan {
                         },
                         PatchSource::LinkAddress(control_link),
                     )?;
-                    let control_buffer = AmdBufferGuard::new(allocator.alloc_submission_tagged(
+                    let control_buffer = allocator.alloc_submission_tagged(
                         program.control.bytes.len().max(16),
                         crate::amd::va_registry::AllocTag::CommandBuffer,
-                    )?);
-                    let (gpu, host) = match control_buffer.buffer() {
-                        RawBuffer::AmdDevice { gpu_addr, host_ptr: Some(host), .. } => (*gpu_addr, host.as_ptr()),
-                        _ => return Err(Error::NotHostVisible { what: "AQL HCQ submission program" }),
-                    };
+                    )?;
+                    let (gpu, host) = control_buffer.require_host_ptr("AQL HCQ submission program")?;
+                    let host = host.as_ptr();
                     links.push(gpu);
                     let linked_control = lane.link(&program.control, &LinkPatchValues(links.clone()))?;
                     control = Some(NativeControlProgram {
                         replay: linked_control.replay_buffer(),
                         linked: linked_control,
                         host,
-                        buffer: control_buffer.into_inner(),
+                        _buffer: control_buffer,
                     });
                     program.aql
                 }
@@ -392,7 +374,7 @@ impl AmdLinkedPlan {
             slots,
             _signals: signals,
             timelines,
-            kernargs: kernargs.into_inner(),
+            _kernargs: kernargs,
             operation_count,
             max_private,
             programs: calls

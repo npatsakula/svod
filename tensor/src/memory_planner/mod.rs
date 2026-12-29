@@ -203,6 +203,9 @@ pub enum PlannerExclusionReason {
     /// A kernel's output no other item reads: kept as its run's storage for
     /// a tensor realized later.
     SiblingOutput,
+    /// Storage or allocator does not support sub-buffer views (e.g. handle-only
+    /// NPU surfaces); excluded from arena packing and size-based remapping.
+    ViewsUnsupported,
 }
 
 /// Unique allocation count and logical bytes excluded for one reason.
@@ -334,6 +337,8 @@ fn exclusion_reason(
     let id = buffer.id().0;
     if buffer.allocator().device_spec().is_disk() {
         Some(PlannerExclusionReason::Disk)
+    } else if !buffer.supports_views() {
+        Some(PlannerExclusionReason::ViewsUnsupported)
     } else if buffer.offset() != 0 {
         Some(PlannerExclusionReason::ViewOrOffset)
     } else if buffer.is_allocated() {

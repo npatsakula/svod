@@ -8,8 +8,8 @@
 
 use std::sync::Arc;
 
-use crate::allocator::{AmdBufferGuard, RawBuffer};
 use crate::amd::AmdAllocator;
+use crate::amd::allocator::{AmdAllocation, AmdStorage};
 use crate::amd::connector::OwnerCtx;
 use crate::amd::program::AmdProgram;
 use crate::amd::queue::{
@@ -64,13 +64,7 @@ struct GraphControl {
     linked: Arc<LinkedCommandBuffer>,
     host: *mut u8,
     gpu: u64,
-    buffer: RawBuffer,
-}
-
-impl Drop for GraphControl {
-    fn drop(&mut self) {
-        self.buffer.free_amd_device_in_place();
-    }
+    buffer: AmdAllocation,
 }
 
 /// A linked AMD command buffer and graph-owned canonical kernarg storage.
@@ -84,7 +78,7 @@ pub struct AmdGraph {
     profile: Option<ProfileGraph>,
     state: parking_lot::Mutex<ReplayState>,
     slots: Vec<KernargSlot>,
-    kernargs_buf: RawBuffer,
+    kernargs_buf: AmdAllocation,
 }
 
 // SAFETY: raw pointers refer to the graph-owned host mapping. Replay writes are
@@ -104,52 +98,54 @@ fn lower_graph_submission(
         let lowered = lower_hcq_pm4_command_buffer(submission, state)?;
         build_pm4_indirect_buffer(0, lowered.bytes.len() / 4)?;
         let linked = lane.link(&lowered, &LinkPatchValues(links.to_vec()))?;
-        let buffer =
-            AmdBufferGuard::new(allocator.alloc_submission_tagged(
-                lowered.bytes.len().max(16),
-                crate::amd::va_registry::AllocTag::CommandBuffer,
-            )?);
-        let (gpu, host) = match buffer.buffer() {
-            RawBuffer::AmdDevice { gpu_addr, host_ptr: Some(host), .. } => (*gpu_addr, host.as_ptr()),
-            _ => return Err(Error::NotHostVisible { what: "PM4 graph command buffer" }),
-        };
-        return Ok((Arc::clone(&linked), Some(GraphControl { linked, host, gpu, buffer: buffer.into_inner() })));
+        let buffer = allocator
+            .alloc_submission_tagged(lowered.bytes.len().max(16), crate::amd::va_registry::AllocTag::CommandBuffer)?;
+        let (gpu, host) = buffer.require_host_ptr("PM4 graph command buffer")?;
+        return Ok((Arc::clone(&linked), Some(GraphControl { linked, host: host.as_ptr(), gpu, buffer })));
     }
 
     let control_link = links.len();
     let program = lower_hcq_aql_submission_program(submission, state, PatchSource::LinkAddress(control_link))?;
     validate_aql_packet_count(program.aql.bytes.len() / AQL_PACKET_BYTES)?;
-    let buffer = AmdBufferGuard::new(allocator.alloc_submission_tagged(
+    let buffer = allocator.alloc_submission_tagged(
         program.control.bytes.len().max(16),
         crate::amd::va_registry::AllocTag::CommandBuffer,
-    )?);
-    let (gpu, host) = match buffer.buffer() {
-        RawBuffer::AmdDevice { gpu_addr, host_ptr: Some(host), .. } => (*gpu_addr, host.as_ptr()),
-        _ => return Err(Error::NotHostVisible { what: "AQL graph control program" }),
-    };
+    )?;
+    let (gpu, host) = buffer.require_host_ptr("AQL graph control program")?;
     let mut native_links = links.to_vec();
     native_links.push(gpu);
     let values = LinkPatchValues(native_links);
     let control = lane.link(&program.control, &values)?;
     let linked = lane.link(&program.aql, &values)?;
-    Ok((linked, Some(GraphControl { linked: control, host, gpu, buffer: buffer.into_inner() })))
+    Ok((linked, Some(GraphControl { linked: control, host: host.as_ptr(), gpu, buffer })))
 }
 
 impl Drop for AmdGraph {
     fn drop(&mut self) {
         if std::thread::panicking() {
             tracing::warn!("AmdGraph drop during panic unwind: in-flight replay abandoned");
+            self.quarantine_allocations();
             return;
         }
         if let Err(error) = self.owner.synchronize() {
             tracing::warn!(?error, "AmdGraph drop: synchronize failed; storage quarantined");
-            return;
+            self.quarantine_allocations();
         }
-        self.kernargs_buf.free_amd_device_in_place();
     }
 }
 
 impl AmdGraph {
+    fn quarantine_allocations(&mut self) {
+        self.kernargs_buf.quarantine();
+        if let Some(control) = self.control.as_mut() {
+            control.buffer.quarantine();
+        }
+        if let Some(profile) = self.profile.as_mut()
+            && let Some(control) = profile.control.as_mut()
+        {
+            control.buffer.quarantine();
+        }
+    }
     pub fn capture(allocator: &AmdAllocator, kernels: &[GraphKernel]) -> Result<Option<Box<dyn Graph>>> {
         Ok(Self::capture_amd(allocator, kernels)?.map(|graph| graph as Box<dyn Graph>))
     }
@@ -201,13 +197,10 @@ impl AmdGraph {
         }
         let (offsets, bytes) =
             kernarg_offsets(programs.iter().map(|program| program.kernarg_record_size()), KERNARG_ALIGN);
-        let kernargs_buf = AmdBufferGuard::new(
-            allocator.alloc_submission_tagged(bytes.max(16), crate::amd::va_registry::AllocTag::Kernarg)?,
-        );
-        let (kernargs_gpu, kernargs_host) = match kernargs_buf.buffer() {
-            RawBuffer::AmdDevice { gpu_addr, host_ptr: Some(host), .. } => (*gpu_addr, host.as_ptr()),
-            _ => return Err(Error::NotHostVisible { what: "graph kernargs" }),
-        };
+        let kernargs_buf =
+            allocator.alloc_submission_tagged(bytes.max(16), crate::amd::va_registry::AllocTag::Kernarg)?;
+        let (kernargs_gpu, kernargs_host) = kernargs_buf.require_host_ptr("graph kernargs")?;
+        let kernargs_host = kernargs_host.as_ptr();
 
         let mut submission = Submission::new(QueueKind::Compute(0));
         let wait = submission.commands.len();
@@ -231,7 +224,7 @@ impl AmdGraph {
             slots.push(KernargSlot {
                 // SAFETY: offsets were packed within the graph allocation.
                 host: unsafe { kernargs_host.add(offset) },
-                buffers: kernel.buffers.iter().map(|p| *p as u64).collect(),
+                buffers: kernel.buffers.clone(),
                 vals: kernel.vals.clone(),
                 buffer_count,
                 var_count,
@@ -366,7 +359,7 @@ impl AmdGraph {
                 packs: 0,
             }),
             slots,
-            kernargs_buf: kernargs_buf.into_inner(),
+            kernargs_buf,
         })))
     }
 
@@ -475,6 +468,13 @@ impl Graph for AmdGraph {
             }
         }
         Ok(())
+    }
+
+    fn owns_storage(&self, storage: &dyn crate::allocator::Storage) -> bool {
+        storage
+            .as_any()
+            .downcast_ref::<AmdStorage>()
+            .is_some_and(|amd| Arc::ptr_eq(amd.device().core(), self.owner.core()))
     }
 
     fn replay_profiled(

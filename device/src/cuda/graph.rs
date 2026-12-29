@@ -147,9 +147,8 @@ impl CudaGraph {
                     ),
                 });
             }
-            let addresses: Vec<u64> = kernel.buffers.iter().map(|pointer| *pointer as u64).collect();
-            blobs.push(program.pack(&addresses, &kernel.vals)?);
-            buffers.extend_from_slice(&addresses);
+            blobs.push(program.pack(&kernel.buffers, &kernel.vals)?);
+            buffers.extend_from_slice(&kernel.buffers);
             vals.extend_from_slice(&kernel.vals);
             nodes.push(Node {
                 name: program.name().to_string(),
@@ -394,6 +393,13 @@ impl Graph for CudaGraph {
 
     fn completion_token(&self) -> Option<Arc<dyn CompletionToken>> {
         Some(Arc::new(self.state.lock().last.clone()?))
+    }
+
+    fn owns_storage(&self, storage: &dyn crate::allocator::Storage) -> bool {
+        storage
+            .as_any()
+            .downcast_ref::<super::allocator::CudaStorage>()
+            .is_some_and(|cuda| Arc::ptr_eq(cuda.device(), &self.dev))
     }
 
     fn replay_profiled(&self, buffers: &[u64], vals: &[i64]) -> Result<Option<Vec<Arc<dyn DispatchTimestamps>>>> {

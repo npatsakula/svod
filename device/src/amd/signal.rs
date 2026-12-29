@@ -14,8 +14,8 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use parking_lot::Mutex;
 
-use crate::allocator::{AmdBufferGuard, RawBuffer};
 use crate::amd::AmdAllocator;
+use crate::amd::allocator::AmdAllocation;
 use crate::amd::device::AmdDeviceCore;
 use crate::error::{Error, Result};
 use crate::sync::TimelineSignal;
@@ -483,7 +483,7 @@ impl TimelineSignal for AmdSignal {
 
 /// One GTT-backed run of `chunk_slots` consecutive signal slots.
 struct SignalChunk {
-    buffer: RawBuffer,
+    buffer: AmdAllocation,
     base_gpu: u64,
     base_host: NonNull<u8>,
 }
@@ -526,10 +526,9 @@ impl Drop for SignalPool {
         }
         if let Err(error) = self.device.synchronize_all() {
             tracing::warn!(?error, "SignalPool drop: backing allocations quarantined");
-            return;
-        }
-        for chunk in &self.state.get_mut().chunks {
-            chunk.buffer.free_amd_device_in_place();
+            for chunk in &mut self.state.get_mut().chunks {
+                chunk.buffer.quarantine();
+            }
         }
     }
 }
@@ -556,16 +555,12 @@ impl SignalPool {
 
     /// Append one more chunk's worth of slots. The caller holds `state`.
     fn grow(&self, state: &mut PoolState) -> Result<()> {
-        let buffer = AmdBufferGuard::new(
-            self.allocator
-                .alloc_uncached_tagged(SLOT_BYTES * self.chunk_slots, crate::amd::va_registry::AllocTag::SignalPool)?,
-        );
-        let (base_gpu, base_host) = match buffer.buffer() {
-            RawBuffer::AmdDevice { gpu_addr, host_ptr: Some(h), .. } => (*gpu_addr, *h),
-            _ => return Err(Error::NotHostVisible { what: "SignalPool" }),
-        };
+        let buffer = self
+            .allocator
+            .alloc_uncached_tagged(SLOT_BYTES * self.chunk_slots, crate::amd::va_registry::AllocTag::SignalPool)?;
+        let (base_gpu, base_host) = buffer.require_host_ptr("SignalPool")?;
         let first = (state.chunks.len() * self.chunk_slots) as u32;
-        state.chunks.push(SignalChunk { buffer: buffer.into_inner(), base_gpu, base_host });
+        state.chunks.push(SignalChunk { buffer, base_gpu, base_host });
         // Pop low slots first.
         state.free_slots.extend((first..first + self.chunk_slots as u32).rev());
         Ok(())

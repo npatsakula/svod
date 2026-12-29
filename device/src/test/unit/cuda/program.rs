@@ -62,7 +62,7 @@ fn vector_add_executes_on_the_gpu() {
     let (out, a_buf, b_buf) = (upload(&alloc, &vec![0.0; N]), upload(&alloc, &a), upload(&alloc, &b));
     unsafe {
         program.execute(
-            &[device_ptr(&out), device_ptr(&a_buf), device_ptr(&b_buf)],
+            &[device_ptr(out.as_ref()), device_ptr(a_buf.as_ref()), device_ptr(b_buf.as_ref())],
             &[],
             Some([N / 32, 1, 1]),
             Some([32, 1, 1]),
@@ -71,12 +71,12 @@ fn vector_add_executes_on_the_gpu() {
     }
     .expect("dispatch");
     let expected: Vec<f32> = (0..N).map(|i| (3 * i) as f32).collect();
-    assert_eq!(download(&alloc, &out, N), expected);
+    assert_eq!(download(&alloc, out.as_ref(), N), expected);
     // Sub-buffer views bind through their device offset.
-    let shifted = unsafe { device_ptr(&out).add(64 * 4) };
+    let shifted = device_ptr(out.as_ref()) + (64 * 4) as u64;
     unsafe {
         program.execute(
-            &[shifted, device_ptr(&a_buf), device_ptr(&b_buf)],
+            &[shifted, device_ptr(a_buf.as_ref()), device_ptr(b_buf.as_ref())],
             &[],
             Some([1, 1, 1]),
             Some([64, 1, 1]),
@@ -84,7 +84,7 @@ fn vector_add_executes_on_the_gpu() {
         )
     }
     .unwrap();
-    let result = download(&alloc, &out, N);
+    let result = download(&alloc, out.as_ref(), N);
     assert_eq!(&result[64..128], &expected[..64]);
     assert_eq!(&result[..64], &expected[..64]);
 }
@@ -95,17 +95,34 @@ fn scalar_argument_is_packed_as_i32() {
     let program = load(&alloc.dev, "scale", &scale_abi());
     let a: Vec<f32> = (0..64).map(|i| i as f32).collect();
     let (out, a_buf) = (upload(&alloc, &vec![0.0; 64]), upload(&alloc, &a));
-    unsafe { program.execute(&[device_ptr(&out), device_ptr(&a_buf)], &[5], Some([2, 1, 1]), Some([32, 1, 1]), true) }
-        .unwrap();
-    assert_eq!(download(&alloc, &out, 64), a.iter().map(|x| x * 5.0).collect::<Vec<_>>());
-    unsafe { program.execute(&[device_ptr(&out), device_ptr(&a_buf)], &[-3], Some([2, 1, 1]), Some([32, 1, 1]), true) }
-        .unwrap();
-    assert_eq!(download(&alloc, &out, 64), a.iter().map(|x| x * -3.0).collect::<Vec<_>>());
-    let error = unsafe { program.execute(&[device_ptr(&out)], &[5], Some([2, 1, 1]), Some([32, 1, 1]), true) }
+    unsafe {
+        program.execute(
+            &[device_ptr(out.as_ref()), device_ptr(a_buf.as_ref())],
+            &[5],
+            Some([2, 1, 1]),
+            Some([32, 1, 1]),
+            true,
+        )
+    }
+    .unwrap();
+    assert_eq!(download(&alloc, out.as_ref(), 64), a.iter().map(|x| x * 5.0).collect::<Vec<_>>());
+    unsafe {
+        program.execute(
+            &[device_ptr(out.as_ref()), device_ptr(a_buf.as_ref())],
+            &[-3],
+            Some([2, 1, 1]),
+            Some([32, 1, 1]),
+            true,
+        )
+    }
+    .unwrap();
+    assert_eq!(download(&alloc, out.as_ref(), 64), a.iter().map(|x| x * -3.0).collect::<Vec<_>>());
+    let error = unsafe { program.execute(&[device_ptr(out.as_ref())], &[5], Some([2, 1, 1]), Some([32, 1, 1]), true) }
         .expect_err("arity is checked");
     assert!(matches!(error, crate::Error::ProgramAbiMismatch { .. }), "{error:?}");
-    let error = unsafe { program.execute(&[device_ptr(&out), device_ptr(&a_buf)], &[], None, None, true) }
-        .expect_err("scalar arity is checked");
+    let error =
+        unsafe { program.execute(&[device_ptr(out.as_ref()), device_ptr(a_buf.as_ref())], &[], None, None, true) }
+            .expect_err("scalar arity is checked");
     assert!(matches!(error, crate::Error::ProgramAbiMismatch { .. }), "{error:?}");
 }
 
@@ -145,7 +162,7 @@ fn async_dispatches_are_drained_by_copyout() {
         unsafe {
             program
                 .execute(
-                    &[device_ptr(&mid), device_ptr(&a), device_ptr(&b)],
+                    &[device_ptr(mid.as_ref()), device_ptr(a.as_ref()), device_ptr(b.as_ref())],
                     &[],
                     Some([N / 32, 1, 1]),
                     Some([32, 1, 1]),
@@ -154,7 +171,7 @@ fn async_dispatches_are_drained_by_copyout() {
                 .unwrap();
             program
                 .execute(
-                    &[device_ptr(&out), device_ptr(&mid), device_ptr(&b)],
+                    &[device_ptr(out.as_ref()), device_ptr(mid.as_ref()), device_ptr(b.as_ref())],
                     &[],
                     Some([N / 32, 1, 1]),
                     Some([32, 1, 1]),
@@ -163,7 +180,7 @@ fn async_dispatches_are_drained_by_copyout() {
                 .unwrap();
         }
     }
-    assert!(download(&alloc, &out, N).iter().all(|value| *value == 3.0));
+    assert!(download(&alloc, out.as_ref(), N).iter().all(|value| *value == 3.0));
 }
 
 #[test]
@@ -171,9 +188,9 @@ fn shared_memory_kernel_runs_and_reports_lds() {
     let Some(alloc) = cuda_alloc_or_skip() else { return };
     let program = load(&alloc.dev, "tile", &vadd_abi()[..1]);
     let out = upload(&alloc, &vec![0.0; 256]);
-    unsafe { program.execute(&[device_ptr(&out)], &[], Some([2, 1, 1]), Some([128, 1, 1]), true) }.unwrap();
+    unsafe { program.execute(&[device_ptr(out.as_ref())], &[], Some([2, 1, 1]), Some([128, 1, 1]), true) }.unwrap();
     let expected: Vec<f32> = (0..256).map(|i| (127 - i % 128) as f32).collect();
-    assert_eq!(download(&alloc, &out, 256), expected);
+    assert_eq!(download(&alloc, out.as_ref(), 256), expected);
     assert_eq!(program.resource_usage().unwrap().lds_bytes, 4096);
 }
 
@@ -268,7 +285,7 @@ fn timed_execution_reports_gpu_duration() {
     let wall = Instant::now();
     let gpu = unsafe {
         program.execute_timed(
-            &[device_ptr(&out), device_ptr(&a), device_ptr(&b)],
+            &[device_ptr(out.as_ref()), device_ptr(a.as_ref()), device_ptr(b.as_ref())],
             &[],
             Some([N / 256, 1, 1]),
             Some([256, 1, 1]),
@@ -278,7 +295,7 @@ fn timed_execution_reports_gpu_duration() {
     .expect("CUDA stamps every timed launch");
     let wall = wall.elapsed();
     assert!(gpu.as_nanos() > 0 && gpu <= wall, "gpu {gpu:?} wall {wall:?}");
-    assert_eq!(download(&alloc, &out, N)[N - 1], 3.0);
+    assert_eq!(download(&alloc, out.as_ref(), N)[N - 1], 3.0);
 }
 
 /// Static function attributes plus the driver's occupancy for the latest
@@ -296,7 +313,7 @@ fn resource_usage_reports_function_attributes() {
     let (out, a, b) = (upload(&alloc, &[0.0; 32]), upload(&alloc, &[0.0; 32]), upload(&alloc, &[0.0; 32]));
     unsafe {
         program.execute(
-            &[device_ptr(&out), device_ptr(&a), device_ptr(&b)],
+            &[device_ptr(out.as_ref()), device_ptr(a.as_ref()), device_ptr(b.as_ref())],
             &[],
             Some([1, 1, 1]),
             Some([32, 1, 1]),
@@ -446,14 +463,16 @@ fn dynamic_shared_memory_above_48k_launches() {
     assert!(program.resource_usage().unwrap().lds_bytes >= BYTES);
     let input: Vec<f32> = (0..256).map(|i| i as f32 * 0.5 - 7.0).collect();
     let (out, in_buf) = (upload(&alloc, &[0.0; 256]), upload(&alloc, &input));
-    unsafe { program.execute(&[device_ptr(&out), device_ptr(&in_buf)], &[], None, Some([256, 1, 1]), true) }
-        .expect("dispatch");
-    assert_eq!(download(&alloc, &out, 256), input);
+    unsafe {
+        program.execute(&[device_ptr(out.as_ref()), device_ptr(in_buf.as_ref())], &[], None, Some([256, 1, 1]), true)
+    }
+    .expect("dispatch");
+    assert_eq!(download(&alloc, out.as_ref(), 256), input);
 
     let out = upload(&alloc, &[0.0; 256]);
     let kernel = crate::device::GraphKernel {
         program: &program as &dyn Program,
-        buffers: vec![device_ptr(&out), device_ptr(&in_buf)],
+        buffers: vec![device_ptr(out.as_ref()), device_ptr(in_buf.as_ref())],
         vals: vec![],
         global_size: None,
         local_size: Some([256, 1, 1]),
@@ -461,7 +480,7 @@ fn dynamic_shared_memory_above_48k_launches() {
     };
     let graph = crate::cuda::CudaGraph::capture(Arc::clone(&alloc.dev), &[kernel]).unwrap().expect("graphable");
     graph.replay(&[], &[]).unwrap();
-    assert_eq!(download(&alloc, &out, 256), input);
+    assert_eq!(download(&alloc, out.as_ref(), 256), input);
 }
 
 /// A module asking for more than the device's opt-in limit fails at load.

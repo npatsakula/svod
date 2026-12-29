@@ -148,6 +148,52 @@ fn a_failed_acquire_leaves_the_storage_free() {
     misaligned.host_write_bytes().unwrap().fill(1);
 }
 
+#[test]
+fn host_write_drop_invokes_finish_host_write_before_releasing_lock() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::testing::{HostHookCounts, TrackingHostAllocator};
+
+    let counts = HostHookCounts::new();
+    let mut buf = Buffer::allocate(
+        Arc::new(TrackingHostAllocator::new(Arc::clone(&counts))),
+        DType::Int32,
+        vec![4],
+        BufferSpec::default(),
+    )
+    .unwrap();
+
+    let buf_probe = buf.clone();
+    let held_during_finish = Arc::new(AtomicBool::new(false));
+    let held_ref = Arc::clone(&held_during_finish);
+    counts.set_on_finish(move || {
+        assert!(buf_probe.is_host_writing(), "is_host_writing() must still be held during finish_host_write");
+        held_ref.store(true, Ordering::SeqCst);
+    });
+
+    // Reads invoke host_read_ptr, not finish_host_write.
+    assert_eq!(buf.as_slice::<i32>().unwrap(), &[0, 0, 0, 0]);
+    assert_eq!(counts.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(counts.finishes.load(Ordering::SeqCst), 0);
+
+    // Acquiring HostWrite invokes host_write_ptr; dropping invokes finish_host_write
+    // while `is_host_writing()` is still held.
+    let mut guard = buf.host_write::<i32>().unwrap();
+    guard.copy_from(&[10, 20, 30, 40]).unwrap();
+    assert_eq!(counts.writes.load(Ordering::SeqCst), 1);
+    assert_eq!(counts.finishes.load(Ordering::SeqCst), 0);
+    drop(guard);
+    assert_eq!(counts.finishes.load(Ordering::SeqCst), 1);
+    assert!(held_during_finish.load(Ordering::SeqCst));
+    assert!(!buf.is_host_writing());
+    assert_eq!(buf.as_slice::<i32>().unwrap(), &[10, 20, 30, 40]);
+
+    // A failed acquire (misaligned view) must not invoke finish_host_write.
+    let mut misaligned = buf.view(1, 4).unwrap();
+    assert!(matches!(misaligned.host_write::<i32>(), Err(Error::MisalignedHostWrite { .. })));
+    assert_eq!(counts.finishes.load(Ordering::SeqCst), 1);
+}
+
 proptest! {
     #[test]
     fn copies_match_a_host_splice_anywhere(

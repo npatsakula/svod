@@ -10,7 +10,7 @@
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-use crate::allocator::RawBuffer;
+use crate::amd::allocator::AmdAllocation;
 use crate::amd::connector::SubmissionFinalizer;
 use crate::amd::regwrite::RegWriter;
 use crate::amd::signal::AmdSignal;
@@ -149,13 +149,13 @@ pub fn build_streams(arch: AmdArch, counters: &[AmdCounter], grid: &PmcGrid, buf
 pub struct PmcHandle {
     ts: Arc<AmdSignal>,
     finalizer: Arc<SubmissionFinalizer>,
-    _buf: RawBuffer,
+    buf: AmdAllocation,
     host: NonNull<u8>,
     counters: Vec<AmdCounter>,
     instances: u32,
 }
 
-// SAFETY: `host` points into a GTT allocation owned by `_buf` (kept alive for the
+// SAFETY: `host` points into a GTT allocation owned by `buf` (kept alive for the
 // handle's lifetime); reads happen only after the owning plan synchronizes.
 unsafe impl Send for PmcHandle {}
 unsafe impl Sync for PmcHandle {}
@@ -164,12 +164,12 @@ impl PmcHandle {
     pub(crate) fn new(
         ts: Arc<AmdSignal>,
         finalizer: Arc<SubmissionFinalizer>,
-        buf: RawBuffer,
+        buf: AmdAllocation,
         host: NonNull<u8>,
         counters: Vec<AmdCounter>,
         instances: u32,
     ) -> Self {
-        Self { ts, finalizer, _buf: buf, host, counters, instances }
+        Self { ts, finalizer, buf, host, counters, instances }
     }
 }
 
@@ -179,13 +179,10 @@ impl Drop for PmcHandle {
             return;
         }
         if let Err(error) = self.finalizer.wait(30_000) {
-            if let RawBuffer::AmdDevice { device, .. } = &self._buf {
-                device.core().poison(&error.to_string());
-            }
+            self.buf.device().core().poison(&error.to_string());
+            self.buf.quarantine();
             tracing::warn!(?error, "PmcHandle drop: readback allocation quarantined");
-            return;
         }
-        self._buf.free_amd_device_in_place();
     }
 }
 

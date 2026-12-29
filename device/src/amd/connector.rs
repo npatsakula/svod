@@ -854,7 +854,7 @@ impl crate::device::PlanContext for OwnerCtx {
     unsafe fn dispatch(
         &self,
         program: &dyn crate::device::Program,
-        buffers: &[*mut u8],
+        buffers: &[u64],
         vals: &[i64],
         global_size: Option<[usize; 3]>,
         local_size: Option<[usize; 3]>,
@@ -903,6 +903,13 @@ impl crate::device::PlanContext for OwnerCtx {
 
     fn completion_token(&self) -> Option<Arc<dyn crate::sync::CompletionToken>> {
         OwnerCtx::completion_token(self)
+    }
+
+    fn owns_storage(&self, storage: &dyn crate::allocator::Storage) -> bool {
+        storage
+            .as_any()
+            .downcast_ref::<crate::amd::allocator::AmdStorage>()
+            .is_some_and(|amd| Arc::ptr_eq(amd.device().core(), &self.core))
     }
 
     fn replay_linked_plan(

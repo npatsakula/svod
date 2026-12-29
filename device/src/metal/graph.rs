@@ -121,7 +121,7 @@ impl MetalGraph {
                 pipelines.push(pipeline.clone());
             }
             slots.extend((0..kernel.buffers.len()).map(|bind| (index, bind)));
-            addresses.extend(kernel.buffers.iter().map(|pointer| *pointer as usize as u64));
+            addresses.extend_from_slice(&kernel.buffers);
             captured.push(CapturedKernel {
                 name: program.name().to_string(),
                 label: ns_string(objc, program.name())?,
@@ -244,7 +244,7 @@ impl MetalGraph {
             if *address == state.addresses[slot] {
                 continue;
             }
-            let (buffer, offset) = self.dev.resolve_retained(*address as usize as *mut u8)?;
+            let (buffer, offset) = self.dev.resolve_retained(*address)?;
             if offset > MAX_ICB_OFFSET {
                 return Err(Error::Runtime {
                     message: format!(
@@ -337,6 +337,13 @@ impl Graph for MetalGraph {
         state.last = Some(command_buffer.clone());
         self.dev.push_in_flight(command_buffer);
         Ok(())
+    }
+
+    fn owns_storage(&self, storage: &dyn crate::allocator::Storage) -> bool {
+        storage
+            .as_any()
+            .downcast_ref::<super::allocator::MetalStorage>()
+            .is_some_and(|metal| Arc::ptr_eq(metal.device(), &self.dev))
     }
 
     /// Per-kernel GPU stamps. With Metal 4 the indirect commands run one at a

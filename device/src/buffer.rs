@@ -2,15 +2,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use smallvec::{SmallVec, smallvec};
-use svod_dtype::DType;
-
 use snafu::ResultExt;
+use svod_dtype::DType;
 use svod_dtype::ext::HasDType;
 
-use crate::allocator::{Allocator, BufferSpec, RawBuffer};
+use crate::allocator::{AllocSpec, Allocator, BufferSpec, Storage};
 use crate::error::{
-    HostWriteLiveSnafu, ImmutableBufferSnafu, InvalidViewSnafu, NdarrayShapeSnafu, NotCpuAccessibleSnafu, Result,
-    SizeMismatchSnafu, TypeMismatchSnafu, UnsupportedSnafu,
+    HostWriteLiveSnafu, ImmutableBufferSnafu, InvalidBoolBufferSnafu, InvalidViewSnafu, MisalignedHostWriteSnafu,
+    NdarrayShapeSnafu, Result, SizeMismatchSnafu, TypeMismatchSnafu, UnsupportedSnafu,
 };
 
 mod host_write;
@@ -47,13 +46,17 @@ struct BufferData {
     /// that needs storage identity (e.g. alias detection in the memory
     /// planner) without falling into the `Arc::as_ptr` aliasing trap.
     storage_id: BufferId,
-    /// Lazily-initialized raw buffer (lock-free after first allocation).
-    raw: OnceLock<RawBuffer>,
+    /// Lazily-initialized backing storage (lock-free after first allocation).
+    raw: OnceLock<Box<dyn Storage>>,
     allocator: Arc<dyn Allocator>,
     /// Total size of the underlying allocation in bytes.
     total_size: usize,
     /// Allocation spec (the pool key alongside `total_size`).
     options: BufferSpec,
+    /// Tensor shape hint of the base allocation (for non-linear allocators).
+    shape: SmallVec<[usize; 4]>,
+    /// Tensor dtype hint of the base allocation (for non-linear allocators).
+    dtype: DType,
     /// Whether to zero-initialize on allocation. Threaded into `alloc` as a
     /// side argument rather than a `BufferSpec` field so it does not split the
     /// cache (see [`BufferSpec`]).
@@ -67,17 +70,30 @@ struct BufferData {
 }
 
 impl BufferData {
-    fn new(allocator: Arc<dyn Allocator>, size: usize, options: BufferSpec, zero_init: bool) -> Self {
+    fn new(
+        allocator: Arc<dyn Allocator>,
+        size: usize,
+        options: BufferSpec,
+        shape: SmallVec<[usize; 4]>,
+        dtype: DType,
+        zero_init: bool,
+    ) -> Self {
         Self {
             storage_id: BufferId(next_buffer_id()),
             raw: OnceLock::new(),
             allocator,
             total_size: size,
             options,
+            shape,
+            dtype,
             zero_init,
             immutable: AtomicBool::new(false),
             host_writer: AtomicBool::new(false),
         }
+    }
+
+    fn alloc_spec(&self) -> AllocSpec<'_> {
+        AllocSpec::new(self.total_size, self.options, &self.shape, &self.dtype)
     }
 
     /// Ensure the buffer is allocated, allocating if necessary.
@@ -88,12 +104,12 @@ impl BufferData {
         }
 
         // Allocate - if another thread beat us, that's fine
-        let raw = self.allocator.alloc(self.total_size, &self.options, self.zero_init)?;
+        let req = self.alloc_spec();
+        let storage = self.allocator.alloc(&req, self.zero_init)?;
 
         // Try to set - if another thread beat us, free this allocation
-        if let Err(raw) = self.raw.set(raw) {
-            // Another thread won the race - free our allocation
-            self.allocator.free(raw, self.total_size, &self.options);
+        if let Err(storage) = self.raw.set(storage) {
+            self.allocator.free(storage, self.total_size, &self.options);
         }
 
         Ok(())
@@ -104,17 +120,17 @@ impl BufferData {
         self.raw.get().is_some()
     }
 
-    /// Get raw buffer reference (buffer must be allocated).
-    fn raw(&self) -> &RawBuffer {
-        self.raw.get().expect("buffer not allocated")
+    /// Get backing storage reference (buffer must be allocated).
+    fn storage(&self) -> &dyn Storage {
+        self.raw.get().expect("buffer not allocated").as_ref()
     }
 }
 
 impl Drop for BufferData {
     fn drop(&mut self) {
-        // Free the buffer if it was allocated
-        if let Some(raw) = self.raw.take() {
-            self.allocator.free(raw, self.total_size, &self.options);
+        // Return storage to the allocator if it was allocated.
+        if let Some(storage) = self.raw.take() {
+            self.allocator.free(storage, self.total_size, &self.options);
         }
     }
 }
@@ -142,28 +158,6 @@ pub struct Buffer {
     shape: SmallVec<[usize; 4]>,
 }
 
-/// A [`DeviceSpec`](svod_dtype::DeviceSpec) resolved to the backend identity
-/// that [`Buffer::matches_native`] compares against.
-///
-/// `AmdDevice::open` takes a process-global cache mutex, so a caller checking
-/// many buffers against one device resolves this once. The AMD core is opened
-/// lazily, on the first buffer that is actually AMD-backed: a host-backed
-/// buffer merely *tagged* AMD is a mismatch, not a reason to demand that the
-/// GPU be openable.
-pub enum NativeDevice {
-    Host(svod_dtype::DeviceSpec),
-    Amd { device_id: usize, core: OnceLock<Arc<crate::amd::AmdDeviceCore>> },
-}
-
-impl NativeDevice {
-    pub fn resolve(spec: &svod_dtype::DeviceSpec) -> Self {
-        match (spec.base_type(), spec.device_id()) {
-            ("AMD", Some(device_id)) => Self::Amd { device_id, core: OnceLock::new() },
-            _ => Self::Host(*spec),
-        }
-    }
-}
-
 impl Buffer {
     /// A weak handle on this buffer's storage: alive while any handle — a
     /// tensor's node, a plan, a view — still holds it. What it observes is
@@ -178,36 +172,21 @@ impl Buffer {
         self.data.allocator.device_spec()
     }
 
-    /// Verify that an AMD-tagged buffer is backed by the exact physical KFD
-    /// device, not merely by an allocator reporting the same display spec.
-    ///
-    /// Resolving the spec costs a lock on the process-global AMD device cache,
-    /// so a caller validating many buffers against one device should resolve a
-    /// [`NativeDevice`] once and use [`Buffer::matches_native`].
-    pub fn matches_native_device(&self, expected: &svod_dtype::DeviceSpec) -> Result<bool> {
-        self.matches_native(&NativeDevice::resolve(expected))
+    /// Inspect the backing [`Storage`], allocating it lazily if needed.
+    pub fn with_storage<R>(&self, f: impl FnOnce(&dyn Storage) -> R) -> Result<R> {
+        self.ensure_allocated()?;
+        Ok(f(self.data.storage()))
     }
 
-    /// [`matches_native_device`](Self::matches_native_device) against an
-    /// already-resolved device.
-    pub fn matches_native(&self, expected: &NativeDevice) -> Result<bool> {
-        match expected {
-            NativeDevice::Host(spec) => Ok(self.device_spec() == *spec),
-            NativeDevice::Amd { device_id, core } => {
-                self.data.ensure_allocated()?;
-                let RawBuffer::AmdDevice { device, .. } = self.data.raw() else {
-                    return Ok(false);
-                };
-                let expected = match core.get() {
-                    Some(core) => core,
-                    None => {
-                        let opened = Arc::clone(crate::amd::AmdDevice::open(*device_id)?.core());
-                        core.get_or_init(|| opened)
-                    }
-                };
-                Ok(Arc::ptr_eq(device.core(), expected))
-            }
-        }
+    /// Inspect the backing [`Storage`] if it has already been allocated.
+    pub fn with_allocated_storage<R>(&self, f: impl FnOnce(&dyn Storage) -> R) -> Option<R> {
+        self.data.raw.get().map(|storage| f(storage.as_ref()))
+    }
+
+    /// Whether sub-buffer views (and TLSF arena packing) are legal on this
+    /// buffer's allocator and storage.
+    pub fn supports_views(&self) -> bool {
+        self.data.allocator.supports_views() && self.data.raw.get().is_none_or(|storage| storage.supports_views())
     }
 
     /// Create a new buffer with lazy allocation (not zero-initialized).
@@ -224,13 +203,14 @@ impl Buffer {
         zero_init: bool,
     ) -> Self {
         let size = dtype.bytes() * shape.iter().product::<usize>();
+        let shape = SmallVec::from_vec(shape);
         Self {
             id: BufferId(next_buffer_id()),
-            data: Arc::new(BufferData::new(allocator, size, options, zero_init)),
+            data: Arc::new(BufferData::new(allocator, size, options, shape.clone(), dtype.clone(), zero_init)),
             offset: 0,
             size,
             dtype,
-            shape: SmallVec::from_vec(shape),
+            shape,
         }
     }
 
@@ -259,6 +239,41 @@ impl Buffer {
         Ok(buffer)
     }
 
+    /// Create a view into this buffer with an explicit logical `dtype` and `shape`.
+    ///
+    /// Like [`Self::view`], shares storage with `self` (`storage_id`) while minting
+    /// a fresh handle [`BufferId`], and validates `supports_views()`, byte bounds,
+    /// and that `shape.product() * dtype.bytes() == size`.
+    pub fn view_as(
+        &self,
+        offset: usize,
+        size: usize,
+        dtype: DType,
+        shape: impl Into<SmallVec<[usize; 4]>>,
+    ) -> Result<Self> {
+        snafu::ensure!(self.supports_views(), UnsupportedSnafu { op: "view" });
+        snafu::ensure!(dtype.bytes() > 0, UnsupportedSnafu { op: "view_as with zero-sized dtype" });
+        if offset.checked_add(size).is_none_or(|end| end > self.size) {
+            return InvalidViewSnafu { offset, size, buffer_size: self.size }.fail();
+        }
+        let shape: SmallVec<[usize; 4]> = shape.into();
+        let actual = shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .and_then(|numel| numel.checked_mul(dtype.bytes()))
+            .ok_or(crate::error::Error::SizeMismatch { expected: size, actual: usize::MAX })?;
+        snafu::ensure!(actual == size, SizeMismatchSnafu { expected: size, actual });
+
+        Ok(Self {
+            id: BufferId(next_buffer_id()),
+            data: Arc::clone(&self.data),
+            offset: self.offset + offset,
+            size,
+            dtype,
+            shape,
+        })
+    }
+
     /// Create a view into this buffer.
     ///
     /// The view shares storage with `self` (same `Arc<BufferData>`) but gets
@@ -266,9 +281,15 @@ impl Buffer {
     /// disjoint views of one arena as independent (each view is a distinct
     /// identity). Use [`Buffer::storage_id`] to compare storage identity
     /// instead.
+    ///
+    /// Returns `Err(Error::Unsupported { op: "view" })` when the underlying
+    /// allocator or storage does not support sub-views (e.g. handle-only NPU
+    /// surfaces).
     pub fn view(&self, offset: usize, size: usize) -> Result<Self> {
-        // Validate view parameters
-        if offset + size > self.size {
+        snafu::ensure!(self.supports_views(), UnsupportedSnafu { op: "view" });
+        let elem_bytes = self.dtype.bytes();
+        snafu::ensure!(elem_bytes > 0, UnsupportedSnafu { op: "view with zero-sized dtype" });
+        if offset.checked_add(size).is_none_or(|end| end > self.size) {
             return InvalidViewSnafu { offset, size, buffer_size: self.size }.fail();
         }
 
@@ -279,16 +300,16 @@ impl Buffer {
             size,
             dtype: self.dtype.clone(),
             // For views, shape is not well-defined without reshaping logic
-            shape: smallvec![size / self.dtype.bytes()],
+            shape: smallvec![size / elem_bytes],
         })
     }
 
     /// Fork the single storage shared by `views` into a fresh, unshared
-    /// allocation (same allocator, total size, [`BufferSpec`] and zero-init
-    /// flag) and re-mint every view onto it at its original
-    /// offset/size/dtype/shape, with fresh handle ids. When `copy_contents`
-    /// is set and the source storage is allocated, the entire allocation is
-    /// copied over first (on-device when possible).
+    /// allocation (same allocator, total size, [`BufferSpec`], shape/dtype hint,
+    /// and zero-init flag) and re-mint every view onto it at its original
+    /// offset/size/dtype/shape, with fresh handle ids. When the source storage
+    /// is allocated (and either `copy_contents` is set or `zero_init` is false),
+    /// allocation/copy goes through [`Allocator::replicate_storage`].
     pub fn fork_views(views: &[&Buffer], copy_contents: bool) -> Result<Vec<Buffer>> {
         let Some(first) = views.first() else { return Ok(Vec::new()) };
         let storage = first.storage_id();
@@ -296,23 +317,24 @@ impl Buffer {
             snafu::ensure!(view.storage_id() == storage, UnsupportedSnafu { op: "fork_views across storages" });
         }
         let total_size = first.data.total_size;
-        let whole = |data: &Arc<BufferData>| Self {
-            id: BufferId(next_buffer_id()),
-            data: Arc::clone(data),
-            offset: 0,
-            size: total_size,
-            dtype: DType::UInt8,
-            shape: smallvec![total_size],
-        };
-        let fresh = Arc::new(BufferData::new(
+        let has_sub_views = views.len() > 1 || first.offset != 0 || first.size != total_size;
+        if has_sub_views {
+            snafu::ensure!(first.supports_views(), UnsupportedSnafu { op: "view" });
+        }
+        let fresh = BufferData::new(
             Arc::clone(&first.data.allocator),
             total_size,
             first.data.options,
+            first.data.shape.clone(),
+            first.data.dtype.clone(),
             first.data.zero_init,
-        ));
-        if copy_contents && first.data.is_allocated() {
-            whole(&fresh).copy_from(&whole(&first.data))?;
+        );
+        if first.data.is_allocated() && (copy_contents || !first.data.zero_init) {
+            let req = first.data.alloc_spec();
+            let replicated = first.data.allocator.replicate_storage(first.data.storage(), &req, copy_contents)?;
+            let _ = fresh.raw.set(replicated);
         }
+        let fresh = Arc::new(fresh);
         Ok(views
             .iter()
             .map(|view| Self {
@@ -392,22 +414,8 @@ impl Buffer {
     /// The host address of this view for a [`HostWrite`], once the GPU work
     /// on its storage has finished.
     fn host_write_ptr(&self) -> Result<*mut u8> {
-        match self.data.raw() {
-            // SAFETY: the guard holds the storage's writer flag; the offset is
-            // bounded by the allocation (`Buffer::view`).
-            RawBuffer::Cpu { data, .. } => Ok(unsafe { (&mut *data.get()).as_mut_ptr().add(self.offset) }),
-            RawBuffer::Mmap { .. } | RawBuffer::AmdDevice { host_ptr: None, .. } => NotCpuAccessibleSnafu.fail(),
-            RawBuffer::Metal { contents, device, .. } => metal_host_ptr(device, *contents, self.offset),
-            RawBuffer::Cuda { device_ptr, host_ptr, device, .. } => {
-                cuda_host_ptr(device, *device_ptr, *host_ptr, self.offset)
-            }
-            RawBuffer::AmdDevice { host_ptr: Some(ptr), gpu_addr, device, .. } => {
-                // Host stores aren't ordered on the GPU timeline: wait the
-                // storage's in-flight readers and writers first.
-                device.core().wait_storage(*gpu_addr)?;
-                Ok(unsafe { ptr.as_ptr().add(self.offset) })
-            }
-        }
+        let mapped = self.data.storage().host_mapped().ok_or(crate::error::Error::NotCpuAccessible)?;
+        mapped.host_write_ptr(self.offset)
     }
 
     /// Ensure the underlying buffer is allocated.
@@ -446,58 +454,46 @@ impl Buffer {
     /// the scheduler guarantees no concurrent kernel writes.
     ///
     /// # Errors
-    /// - `NotAllocated` if buffer hasn't been allocated
-    /// - `NotCpuAccessible` for device-only buffers (use `copyout` instead)
+    /// - `NotCpuAccessible` for device-only or handle-only buffers (use `copyout` instead)
     pub fn as_host_bytes(&self) -> Result<&[u8]> {
         self.ensure_no_host_write("as_host_bytes")?;
         self.ensure_allocated()?;
-        let raw = self.data.raw();
-        match raw {
-            RawBuffer::Cpu { data, .. } => {
-                // SAFETY: After realize(), no kernels are executing.
-                // The scheduler guarantees exclusive access during kernel execution;
-                // user code only accesses buffers between kernel runs.
-                let bytes = unsafe { &(&(*data.get()))[self.offset..self.offset + self.size] };
-                Ok(bytes)
-            }
-            RawBuffer::Mmap { data, .. } => Ok(&data[self.offset..self.offset + self.size]),
-            RawBuffer::Metal { contents, device, .. } => {
-                let base = metal_host_ptr(device, *contents, self.offset)?;
-                Ok(unsafe { std::slice::from_raw_parts(base, self.size) })
-            }
-            RawBuffer::Cuda { device_ptr, host_ptr, device, .. } => {
-                let base = cuda_host_ptr(device, *device_ptr, *host_ptr, self.offset)?;
-                Ok(unsafe { std::slice::from_raw_parts(base, self.size) })
-            }
-            RawBuffer::AmdDevice { host_ptr: Some(ptr), gpu_addr, device, .. } => {
-                // Async dispatch: drain before raw host access — host-pointer
-                // reads/writes aren't ordered on the GPU timeline.
-                device.core().wait_storage(*gpu_addr)?;
-                // SAFETY: same invariants as the CPU arm — scheduler ensures
-                // exclusivity, and the BAR-backed VRAM mapping is valid for
-                // the lifetime of the RawBuffer.
-                let base = unsafe { ptr.as_ptr().add(self.offset) };
-                Ok(unsafe { std::slice::from_raw_parts(base, self.size) })
-            }
-            RawBuffer::AmdDevice { host_ptr: None, gpu_addr, size, .. } => {
-                // Diagnostic: this is the path that fires when a buffer was
-                // alloc'd with `cpu_access: false` (no host mmap). The
-                // public Tensor / runtime path always uses
-                // `BufferSpec::default()` (cpu_access: true), so any
-                // hit here is a regression in some downstream allocation path.
-                tracing::warn!(
-                    buffer_id = self.id.0,
-                    storage_id = self.data.storage_id.0,
-                    gpu_addr = *gpu_addr,
-                    full_size = *size,
-                    view_offset = self.offset,
-                    view_size = self.size,
-                    allocator = self.data.allocator.name(),
-                    "AMD buffer alloc'd without cpu_accessible=true; CPU read will fail"
-                );
-                NotCpuAccessibleSnafu.fail()
+        let mapped = self.data.storage().host_mapped().ok_or(crate::error::Error::NotCpuAccessible)?;
+        let base = mapped.host_read_ptr(self.offset)?;
+        if self.size == 0 {
+            return Ok(&[]);
+        }
+        // SAFETY: scheduler guarantees exclusivity after backend fence; view
+        // offset + size is bounded by the allocation.
+        Ok(unsafe { std::slice::from_raw_parts(base, self.size) })
+    }
+
+    fn typed_slice<T: HasDType>(&self, op: &'static str) -> Result<&[T]> {
+        self.ensure_no_host_write(op)?;
+        self.ensure_allocated()?;
+        if self.dtype != T::DTYPE {
+            return TypeMismatchSnafu { expected: T::DTYPE, actual: self.dtype.clone() }.fail();
+        }
+        let mapped = self.data.storage().host_mapped().ok_or(crate::error::Error::NotCpuAccessible)?;
+        let base = mapped.host_read_ptr(self.offset)?;
+        let count = self.size / T::DTYPE.bytes();
+        if count == 0 {
+            return Ok(&[]);
+        }
+        let align = align_of::<T>();
+        snafu::ensure!((base as usize).is_multiple_of(align), MisalignedHostWriteSnafu { offset: self.offset, align });
+        if T::DTYPE == DType::Bool {
+            // SAFETY: `count > 0` and `T::DTYPE == DType::Bool` (1 byte per element),
+            // so `base..base + count` lies within the allocated view and `host_read_ptr`
+            // already ran the backend read-fence.
+            let raw = unsafe { std::slice::from_raw_parts(base, count) };
+            if let Some((idx, &byte)) = raw.iter().enumerate().find(|&(_, &b)| b > 1) {
+                return InvalidBoolBufferSnafu { offset: self.offset + idx, value: byte }.fail();
             }
         }
+        // SAFETY: dtype, alignment, and bool bit-pattern validity checked above;
+        // count > 0 and backend read-fence ran in `host_read_ptr`.
+        Ok(unsafe { std::slice::from_raw_parts(base as *const T, count) })
     }
 
     /// Typed immutable view over CPU-accessible buffer memory.
@@ -508,106 +504,15 @@ impl Buffer {
     /// # Errors
     /// - `TypeMismatch` if `T::DTYPE` doesn't match buffer dtype
     /// - `NotCpuAccessible` for non-CPU-accessible buffers
-    /// - `NotAllocated` if buffer hasn't been allocated
+    /// - `MisalignedHostWrite` if the view address is not aligned to `T`
     pub fn as_array<T: HasDType>(&self) -> Result<ndarray::ArrayViewD<'_, T>> {
-        self.ensure_no_host_write("as_array")?;
-        self.ensure_allocated()?;
-        if self.dtype != T::DTYPE {
-            return TypeMismatchSnafu { expected: T::DTYPE, actual: self.dtype.clone() }.fail();
-        }
-        let raw = self.data.raw();
-        match raw {
-            RawBuffer::Cpu { data, .. } => {
-                let bytes = unsafe { &(&(*data.get()))[self.offset..self.offset + self.size] };
-                let count = bytes.len() / T::DTYPE.bytes();
-                let typed = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const T, count) };
-                ndarray::ArrayViewD::from_shape(ndarray::IxDyn(&self.shape), typed).context(NdarrayShapeSnafu)
-            }
-            RawBuffer::Mmap { data, .. } => {
-                let bytes = &data[self.offset..self.offset + self.size];
-                let count = bytes.len() / T::DTYPE.bytes();
-                let typed = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const T, count) };
-                ndarray::ArrayViewD::from_shape(ndarray::IxDyn(&self.shape), typed).context(NdarrayShapeSnafu)
-            }
-            RawBuffer::Metal { contents, device, .. } => {
-                let bytes_ptr = metal_host_ptr(device, *contents, self.offset)? as *const T;
-                let count = self.size / T::DTYPE.bytes();
-                let typed = unsafe { std::slice::from_raw_parts(bytes_ptr, count) };
-                ndarray::ArrayViewD::from_shape(ndarray::IxDyn(&self.shape), typed).context(NdarrayShapeSnafu)
-            }
-            RawBuffer::Cuda { device_ptr, host_ptr, device, .. } => {
-                let bytes_ptr = cuda_host_ptr(device, *device_ptr, *host_ptr, self.offset)? as *const T;
-                let count = self.size / T::DTYPE.bytes();
-                let typed = unsafe { std::slice::from_raw_parts(bytes_ptr, count) };
-                ndarray::ArrayViewD::from_shape(ndarray::IxDyn(&self.shape), typed).context(NdarrayShapeSnafu)
-            }
-            RawBuffer::AmdDevice { host_ptr: Some(ptr), gpu_addr, device, .. } => {
-                // Async dispatch: drain before raw host access — host-pointer
-                // reads/writes aren't ordered on the GPU timeline.
-                device.core().wait_storage(*gpu_addr)?;
-                let bytes_ptr = unsafe { ptr.as_ptr().add(self.offset) } as *const T;
-                let count = self.size / T::DTYPE.bytes();
-                let typed = unsafe { std::slice::from_raw_parts(bytes_ptr, count) };
-                ndarray::ArrayViewD::from_shape(ndarray::IxDyn(&self.shape), typed).context(NdarrayShapeSnafu)
-            }
-            RawBuffer::AmdDevice { host_ptr: None, gpu_addr, size, .. } => {
-                tracing::warn!(
-                    buffer_id = self.id.0,
-                    storage_id = self.data.storage_id.0,
-                    gpu_addr = *gpu_addr,
-                    full_size = *size,
-                    view_offset = self.offset,
-                    view_size = self.size,
-                    requested_dtype = ?T::DTYPE,
-                    allocator = self.data.allocator.name(),
-                    "AMD buffer alloc'd without cpu_accessible=true; as_array() will fail"
-                );
-                NotCpuAccessibleSnafu.fail()
-            }
-        }
+        let typed = self.typed_slice::<T>("as_array")?;
+        ndarray::ArrayViewD::from_shape(ndarray::IxDyn(&self.shape), typed).context(NdarrayShapeSnafu)
     }
 
     /// Zero-copy typed slice view (CPU-accessible only).
     pub fn as_slice<T: HasDType>(&self) -> Result<&[T]> {
-        self.ensure_no_host_write("as_slice")?;
-        self.ensure_allocated()?;
-        if self.dtype != T::DTYPE {
-            return TypeMismatchSnafu { expected: T::DTYPE, actual: self.dtype.clone() }.fail();
-        }
-        let raw = self.data.raw();
-        match raw {
-            RawBuffer::Cpu { data, cpu_accessible } if *cpu_accessible => {
-                let bytes = unsafe { &(&(*data.get()))[self.offset..self.offset + self.size] };
-                let count = bytes.len() / T::DTYPE.bytes();
-                Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const T, count) })
-            }
-            // A read-only mapping is host-accessible for reads, as `as_array` has
-            // always held: the two must agree on what a view may touch.
-            RawBuffer::Mmap { data, .. } => {
-                let bytes = &data[self.offset..self.offset + self.size];
-                let count = bytes.len() / T::DTYPE.bytes();
-                Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const T, count) })
-            }
-            RawBuffer::Metal { contents, device, .. } => {
-                let bytes_ptr = metal_host_ptr(device, *contents, self.offset)? as *const T;
-                let count = self.size / T::DTYPE.bytes();
-                Ok(unsafe { std::slice::from_raw_parts(bytes_ptr, count) })
-            }
-            RawBuffer::Cuda { device_ptr, host_ptr: host_ptr @ Some(_), device, .. } => {
-                let bytes_ptr = cuda_host_ptr(device, *device_ptr, *host_ptr, self.offset)? as *const T;
-                let count = self.size / T::DTYPE.bytes();
-                Ok(unsafe { std::slice::from_raw_parts(bytes_ptr, count) })
-            }
-            RawBuffer::AmdDevice { host_ptr: Some(ptr), gpu_addr, device, .. } => {
-                // Async dispatch: drain before raw host access — host-pointer
-                // reads/writes aren't ordered on the GPU timeline.
-                device.core().wait_storage(*gpu_addr)?;
-                let bytes_ptr = unsafe { ptr.as_ptr().add(self.offset) } as *const T;
-                let count = self.size / T::DTYPE.bytes();
-                Ok(unsafe { std::slice::from_raw_parts(bytes_ptr, count) })
-            }
-            _ => NotCpuAccessibleSnafu.fail(),
-        }
+        self.typed_slice::<T>("as_slice")
     }
 
     /// Read a single scalar value from the buffer (CPU-accessible only).
@@ -679,7 +584,7 @@ impl Buffer {
         let actual = src.len();
         snafu::ensure!(expected == actual, SizeMismatchSnafu { expected, actual });
 
-        self.data.allocator._copyin(self.data.raw(), self.offset, src)
+        self.data.allocator._copyin(self.data.storage(), self.offset, src)
     }
 
     /// Copy `src` into this buffer starting at byte `dst_off`. Partial-write
@@ -693,7 +598,7 @@ impl Buffer {
             .checked_add(src.len())
             .ok_or(crate::error::Error::SizeMismatch { expected: self.size, actual: usize::MAX })?;
         snafu::ensure!(end <= self.size, SizeMismatchSnafu { expected: self.size, actual: end });
-        self.data.allocator._copyin(self.data.raw(), self.offset + dst_off, src)
+        self.data.allocator._copyin(self.data.storage(), self.offset + dst_off, src)
     }
 
     /// Copy data from this buffer to host memory.
@@ -708,7 +613,7 @@ impl Buffer {
         let actual = dst.len();
         snafu::ensure!(expected == actual, SizeMismatchSnafu { expected, actual });
 
-        self.data.allocator._copyout(dst, self.data.raw(), self.offset)
+        self.data.allocator._copyout(dst, self.data.storage(), self.offset)
     }
 
     /// Copy the buffer's first `dst.len()` bytes to host memory — a prefix
@@ -720,16 +625,15 @@ impl Buffer {
 
         snafu::ensure!(dst.len() <= self.size, SizeMismatchSnafu { expected: self.size, actual: dst.len() });
 
-        self.data.allocator._copyout(dst, self.data.raw(), self.offset)
+        self.data.allocator._copyout(dst, self.data.storage(), self.offset)
     }
 
     /// Copy data from another buffer to this buffer.
     ///
     /// Same allocator instance (same device) → on-device `_transfer`.
-    /// Cross-backend → bounce through host via `_copyout` then `_copyin`
-    /// (there is no CPU↔GPU `_transfer`; cross-backend COPY goes through
-    /// host). The source device is synchronized before the host read so async
-    /// dispatch never races a still-running writer.
+    /// Cross-allocator → first attempts [`Allocator::try_copy_from_foreign`]
+    /// (for direct/peer transfers on unified-memory SoCs), then falls back to
+    /// host staging (`_copyout` → `_copyin`) after synchronizing the source.
     pub fn copy_from(&mut self, src: &Buffer) -> Result<()> {
         self.ensure_mutable("copy_from")?;
         src.ensure_no_host_write("copy_from")?;
@@ -739,14 +643,28 @@ impl Buffer {
         let expected = self.size;
         let actual = src.size;
         snafu::ensure!(expected == actual, SizeMismatchSnafu { expected, actual });
+        if self.size == 0 {
+            return Ok(());
+        }
 
         if Arc::ptr_eq(&self.data.allocator, &src.data.allocator) {
-            self.data.allocator._transfer(self.data.raw(), self.offset, src.data.raw(), src.offset, self.size)
+            self.data.allocator._transfer(self.data.storage(), self.offset, src.data.storage(), src.offset, self.size)
         } else {
+            // Synchronize any async producer on `src` before reading its storage
+            // via either direct foreign transfer or host staging.
             src.synchronize()?;
+            if self.data.allocator.try_copy_from_foreign(
+                self.data.storage(),
+                self.offset,
+                src.data.storage(),
+                src.offset,
+                self.size,
+            )? {
+                return Ok(());
+            }
             let mut staging = vec![0u8; self.size];
-            src.data.allocator._copyout(&mut staging, src.data.raw(), src.offset)?;
-            self.data.allocator._copyin(self.data.raw(), self.offset, &staging)
+            src.data.allocator._copyout(&mut staging, src.data.storage(), src.offset)?;
+            self.data.allocator._copyin(self.data.storage(), self.offset, &staging)
         }
     }
 
@@ -771,7 +689,13 @@ impl Buffer {
             Arc::ptr_eq(&self.data.allocator, &src.data.allocator),
             UnsupportedSnafu { op: "copy_region_from across allocators" }
         );
-        self.data.allocator._transfer(self.data.raw(), self.offset + dst_off, src.data.raw(), src.offset + src_off, len)
+        self.data.allocator._transfer(
+            self.data.storage(),
+            self.offset + dst_off,
+            src.data.storage(),
+            src.offset + src_off,
+            len,
+        )
     }
 
     /// Copy a region within this buffer to another region in the same buffer
@@ -793,10 +717,8 @@ impl Buffer {
             len == 0 || dst_end <= src_off || src_end <= dst_off,
             crate::error::RuntimeSnafu { message: "copy_within regions must not overlap" }
         );
-        // No borrow conflict: .raw() returns an owned RawBuffer handle, so we
-        // can capture it twice without aliasing &mut self.
-        let src_raw = self.data.raw();
-        self.data.allocator._transfer(self.data.raw(), self.offset + dst_off, src_raw, self.offset + src_off, len)
+        let storage = self.data.storage();
+        self.data.allocator._transfer(storage, self.offset + dst_off, storage, self.offset + src_off, len)
     }
 
     /// Synchronize the device (wait for all operations to complete).
@@ -805,96 +727,27 @@ impl Buffer {
     }
 
     /// Record `token` as an in-flight reader of this buffer's storage, and
-    /// its writer when `writes`, for scoped synchronization (the AMD and
-    /// CUDA `wait_storage`, the CUDA cross-lane ordering). No-op on other
-    /// backends and on storage that was never allocated (nothing can be in
-    /// flight against it).
+    /// its writer when `writes`, for scoped synchronization (e.g. AMD and CUDA
+    /// `wait_storage`, CUDA cross-lane ordering). No-op on backends without
+    /// scoped sync and on storage that was never allocated.
     pub fn record_completion(&self, token: &Arc<dyn crate::sync::CompletionToken>, writes: bool) {
-        match self.data.raw.get() {
-            Some(RawBuffer::AmdDevice { gpu_addr, device, .. }) => device.core().record_producer(*gpu_addr, token),
-            Some(RawBuffer::Cuda { device_ptr, device, .. }) => device.record_producer(*device_ptr, token, writes),
-            _ => {}
+        if let Some(storage) = self.data.raw.get() {
+            storage.record_completion(Arc::clone(token), writes);
         }
     }
 
-    /// The CUDA storage base of this buffer when it is allocated on `device`.
-    pub(crate) fn cuda_base(&self, device: &Arc<crate::cuda::CudaDevice>) -> Option<u64> {
-        match self.data.raw.get() {
-            Some(RawBuffer::Cuda { device_ptr, device: owner, .. }) if Arc::ptr_eq(owner, device) => Some(*device_ptr),
-            _ => None,
-        }
-    }
-
-    /// Get a raw pointer to the buffer data for kernel execution.
-    ///
-    /// # Safety
-    ///
-    /// The returned pointer is only valid while the buffer is allocated.
-    /// The caller must ensure:
-    /// - Buffer remains allocated during pointer lifetime
-    /// - No conflicting accesses occur during kernel execution
-    /// - Pointer is not used after buffer is freed
-    ///
-    /// # Panics
-    ///
-    /// Panics if the buffer is not yet allocated.
-    pub unsafe fn as_raw_ptr(&self) -> *mut u8 {
-        let raw = self.data.raw();
-        match raw {
-            RawBuffer::Cpu { data, .. } => {
-                // SAFETY: Caller is responsible for ensuring no conflicting access.
-                // This is already an unsafe function - caller guarantees exclusive access.
-                unsafe { (&mut *data.get()).as_mut_ptr().add(self.offset) }
-            }
-            RawBuffer::Mmap { data, .. } => {
-                // Read-only mmap: writing through this pointer is UB.
-                unsafe { data.as_ptr().add(self.offset) as *mut u8 }
-            }
-            RawBuffer::Metal { contents, .. } => {
-                // Host pointer into the shared MTLBuffer; `MetalProgram::execute`
-                // resolves it back to (MTLBuffer, offset) through the device's
-                // pointer registry. Not drained here: this is the dispatch path
-                // and GPU-side ordering is the queue's job.
-                unsafe { contents.as_ptr().add(self.offset) }
-            }
-            RawBuffer::AmdDevice { gpu_addr, .. } => {
-                // GPU virtual address — what AMD kernels see in their kernarg
-                // buffer for buffer parameters. The CPU never dereferences
-                // this pointer; it's just stuffed into the kernarg slot.
-                (*gpu_addr as usize + self.offset) as *mut u8
-            }
-            // Device pointer for the kernarg slot, as on AMD.
-            RawBuffer::Cuda { device_ptr, .. } => (*device_ptr as usize + self.offset) as *mut u8,
-        }
-    }
-
-    /// Resolve this buffer view to the address consumed by a target program.
-    /// This is Tinygrad HCQ's host-side GETADDR stage: AMD returns a GPU VA,
-    /// while host backends return their process address.
+    /// Resolve this buffer view to the flat virtual address consumed by a
+    /// target program (Tinygrad HCQ's host-side GETADDR stage). Handle-only
+    /// storages (e.g. ANE `IOSurface`) return `Err(Error::Unsupported { op: "device_address" })`.
     pub fn device_address(&self) -> Result<u64> {
         self.ensure_allocated()?;
-        // SAFETY: the returned integer is used only while the owning Buffer is
-        // retained by the execution plan; it is never dereferenced here.
-        Ok(unsafe { self.as_raw_ptr() } as usize as u64)
+        self.data.storage().device_address(self.offset)
     }
 
-    /// Get the raw data pointer for testing buffer identity.
-    ///
-    /// This is used in tests to verify cache reuse by comparing pointer addresses.
-    /// Returns the pointer to the underlying buffer data.
+    /// Get the base device/host address for testing buffer identity.
     #[cfg(test)]
     pub(crate) fn raw_data_ptr(&self) -> usize {
-        let raw = self.data.raw();
-        match raw {
-            RawBuffer::Cpu { data, .. } => {
-                // SAFETY: Only reading the pointer address for test comparison
-                unsafe { (*data.get()).as_ptr() as usize }
-            }
-            RawBuffer::Mmap { data, .. } => data.as_ptr() as usize,
-            RawBuffer::AmdDevice { gpu_addr, .. } => *gpu_addr as usize,
-            RawBuffer::Metal { contents, .. } => contents.as_ptr() as usize,
-            RawBuffer::Cuda { device_ptr, .. } => *device_ptr as usize,
-        }
+        self.data.storage().device_address(0).expect("raw_data_ptr requires addressable storage") as usize
     }
 }
 
@@ -912,34 +765,4 @@ impl StorageWeak {
     pub fn is_alive(&self) -> bool {
         self.data.strong_count() != 0
     }
-}
-
-/// Host pointer into a managed or pinned CUDA allocation after waiting the
-/// storage's in-flight producers and readers (host access is not ordered
-/// against the plan streams); device-only allocations have no host side.
-fn cuda_host_ptr(
-    device: &Arc<crate::cuda::CudaDevice>,
-    device_ptr: u64,
-    host_ptr: Option<std::ptr::NonNull<u8>>,
-    offset: usize,
-) -> Result<*mut u8> {
-    let host_ptr = host_ptr.ok_or(crate::error::Error::NotCpuAccessible)?;
-    device.wait_storage(device_ptr)?;
-    // SAFETY: the view offset is bounded by the allocation (`Buffer::view`).
-    Ok(unsafe { host_ptr.as_ptr().add(offset) })
-}
-
-/// Drain the Metal device before raw host access: shared-storage reads and
-/// writes are not ordered against committed command buffers. Metal has no
-/// per-storage producer table (the AMD `wait_storage` equivalent), so the drain
-/// is device-wide; the in-flight list is pruned of completed buffers on every
-/// dispatch, so it stays cheap.
-fn metal_host_ptr(
-    device: &Arc<crate::metal::MetalDevice>,
-    contents: std::ptr::NonNull<u8>,
-    offset: usize,
-) -> Result<*mut u8> {
-    device.synchronize()?;
-    // SAFETY: the view offset is bounded by the allocation (`Buffer::view`).
-    Ok(unsafe { contents.as_ptr().add(offset) })
 }

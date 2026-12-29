@@ -3,9 +3,9 @@ use std::sync::Arc;
 use svod_dtype::MetalFamily;
 use test_case::test_case;
 
-use super::program::{download, host_ptr, upload, vadd_abi};
+use super::program::{download, host_addr, upload, vadd_abi};
 use super::{SCALE_MSL, VADD_MSL, compile_for_test, metal_alloc_or_skip};
-use crate::allocator::{Allocator, RawBuffer};
+use crate::allocator::{Allocator, Storage};
 use crate::device::{AbiParamDescriptor, AbiParamKind, Graph, GraphKernel, Program};
 use crate::metal::graph::needs_icb_fix;
 use crate::metal::{MetalAllocator, MetalGraph, MetalProgram};
@@ -25,11 +25,11 @@ pub(super) const N: usize = 4096;
 pub(super) struct Chain {
     pub(super) alloc: MetalAllocator,
     program: MetalProgram,
-    a: RawBuffer,
-    b: RawBuffer,
-    mid1: RawBuffer,
-    mid2: RawBuffer,
-    pub(super) out: RawBuffer,
+    a: Box<dyn Storage>,
+    b: Box<dyn Storage>,
+    mid1: Box<dyn Storage>,
+    mid2: Box<dyn Storage>,
+    pub(super) out: Box<dyn Storage>,
 }
 
 impl Chain {
@@ -54,7 +54,7 @@ impl Chain {
     /// `mid1 = a + b; mid2 = mid1 + b; out = mid2 + mid1` — every kernel reads
     /// the previous one's output, so the chain is only correct in order.
     pub(super) fn kernels(&self) -> Vec<GraphKernel<'_>> {
-        let launch = |buffers: Vec<*mut u8>| GraphKernel {
+        let launch = |buffers: Vec<u64>| GraphKernel {
             program: &self.program as &dyn Program,
             buffers,
             vals: vec![],
@@ -63,14 +63,14 @@ impl Chain {
             deps: vec![],
         };
         vec![
-            launch(vec![host_ptr(&self.mid1), host_ptr(&self.a), host_ptr(&self.b)]),
-            launch(vec![host_ptr(&self.mid2), host_ptr(&self.mid1), host_ptr(&self.b)]),
-            launch(vec![host_ptr(&self.out), host_ptr(&self.mid2), host_ptr(&self.mid1)]),
+            launch(vec![host_addr(self.mid1.as_ref()), host_addr(self.a.as_ref()), host_addr(self.b.as_ref())]),
+            launch(vec![host_addr(self.mid2.as_ref()), host_addr(self.mid1.as_ref()), host_addr(self.b.as_ref())]),
+            launch(vec![host_addr(self.out.as_ref()), host_addr(self.mid2.as_ref()), host_addr(self.mid1.as_ref())]),
         ]
     }
 
     fn flattened(&self) -> Vec<u64> {
-        self.kernels().iter().flat_map(|kernel| kernel.buffers.iter().map(|pointer| *pointer as u64)).collect()
+        self.kernels().into_iter().flat_map(|kernel| kernel.buffers).collect()
     }
 
     /// `out[i] = (a + b) + b + (a + b) = 2a + 3b`.
@@ -88,13 +88,13 @@ fn captured_chain_replays_in_order() {
     let Some(chain) = Chain::new() else { return };
     let graph = chain.capture();
     graph.replay(&[], &[]).unwrap();
-    assert_eq!(download(&chain.alloc, &chain.out, N), chain.expected());
+    assert_eq!(download(&chain.alloc, chain.out.as_ref(), N), chain.expected());
     // Replaying with the same bindings reuses the indirect commands untouched;
     // the second replay must wait for the first before re-submitting.
     for _ in 0..3 {
         graph.replay(&chain.flattened(), &[]).unwrap();
     }
-    assert_eq!(download(&chain.alloc, &chain.out, N), chain.expected());
+    assert_eq!(download(&chain.alloc, chain.out.as_ref(), N), chain.expected());
 }
 
 #[test]
@@ -102,12 +102,12 @@ fn replay_matches_per_call_dispatch() {
     let Some(chain) = Chain::new() else { return };
     let graph = chain.capture();
     graph.replay(&[], &[]).unwrap();
-    let batched = download(&chain.alloc, &chain.out, N);
-    chain.alloc._copyin(&chain.out, 0, &vec![0u8; N * 4]).unwrap();
+    let batched = download(&chain.alloc, chain.out.as_ref(), N);
+    chain.alloc._copyin(chain.out.as_ref(), 0, &vec![0u8; N * 4]).unwrap();
     for kernel in chain.kernels() {
         unsafe { kernel.program.execute(&kernel.buffers, &[], kernel.global_size, kernel.local_size, false) }.unwrap();
     }
-    assert_eq!(download(&chain.alloc, &chain.out, N), batched);
+    assert_eq!(download(&chain.alloc, chain.out.as_ref(), N), batched);
 }
 
 #[test]
@@ -121,20 +121,20 @@ fn replay_rebinds_changed_buffers() {
     let b2 = upload(&chain.alloc, &vec![1.0; N]);
     let out2 = upload(&chain.alloc, &vec![0.0; N]);
     let mut buffers = chain.flattened();
-    buffers[1] = host_ptr(&a2) as u64;
-    buffers[2] = host_ptr(&b2) as u64;
-    buffers[5] = host_ptr(&b2) as u64;
-    buffers[6] = host_ptr(&out2) as u64;
+    buffers[1] = host_addr(a2.as_ref());
+    buffers[2] = host_addr(b2.as_ref());
+    buffers[5] = host_addr(b2.as_ref());
+    buffers[6] = host_addr(out2.as_ref());
     graph.replay(&buffers, &[]).unwrap();
     // mid1 = 11, mid2 = 12, out2 = 23; the original output is untouched.
-    assert!(download(&chain.alloc, &out2, N).iter().all(|value| *value == 23.0));
-    assert_eq!(download(&chain.alloc, &chain.out, N), chain.expected());
+    assert!(download(&chain.alloc, out2.as_ref(), N).iter().all(|value| *value == 23.0));
+    assert_eq!(download(&chain.alloc, chain.out.as_ref(), N), chain.expected());
     // A sub-buffer view binds through its offset.
-    buffers[6] = unsafe { host_ptr(&out2).add(64 * 4) } as u64;
+    buffers[6] = host_addr(out2.as_ref()) + (64 * 4) as u64;
     graph.replay(&buffers, &[]).unwrap();
-    let shifted = download(&chain.alloc, &out2, N);
+    let shifted = download(&chain.alloc, out2.as_ref(), N);
     assert!(shifted[64..].iter().all(|value| *value == 23.0));
-    assert_eq!(shifted[..64], download(&chain.alloc, &out2, N)[..64]);
+    assert_eq!(shifted[..64], download(&chain.alloc, out2.as_ref(), N)[..64]);
 }
 
 #[test]
@@ -152,7 +152,7 @@ fn replay_arguments_are_validated() {
     assert!(format!("{error}").contains("no registered MTLBuffer"), "{error}");
     // The failed rebind left the other slots usable.
     graph.replay(&chain.flattened(), &[]).unwrap();
-    assert_eq!(download(&chain.alloc, &chain.out, N), chain.expected());
+    assert_eq!(download(&chain.alloc, chain.out.as_ref(), N), chain.expected());
 }
 
 #[test]
@@ -168,7 +168,7 @@ fn profiled_replay_stamps_every_kernel() {
         assert!(start >= previous_end, "kernels retire in order: {start} < {previous_end}");
         previous_end = end;
     }
-    assert_eq!(download(&chain.alloc, &chain.out, N), chain.expected());
+    assert_eq!(download(&chain.alloc, chain.out.as_ref(), N), chain.expected());
 }
 
 /// Scalar arguments would need a graph-owned argument buffer; the plan never
@@ -201,7 +201,7 @@ fn chains_with_scalars_are_declined() {
     let (out, a) = (upload(&alloc, &[0.0; 64]), upload(&alloc, &[1.0; 64]));
     let kernel = GraphKernel {
         program: &program,
-        buffers: vec![host_ptr(&out), host_ptr(&a)],
+        buffers: vec![host_addr(out.as_ref()), host_addr(a.as_ref())],
         vals: vec![3],
         global_size: Some([2, 1, 1]),
         local_size: Some([32, 1, 1]),
@@ -216,7 +216,7 @@ struct NotMetal;
 impl Program for NotMetal {
     unsafe fn execute(
         &self,
-        _: &[*mut u8],
+        _: &[u64],
         _: &[i64],
         _: Option<[usize; 3]>,
         _: Option<[usize; 3]>,

@@ -1,6 +1,8 @@
 //! `MTLResourceStorageModeShared` allocations: one unified-memory buffer per
 //! allocation, host-visible through `contents`.
 
+use std::any::Any;
+use std::mem::ManuallyDrop;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
@@ -8,9 +10,109 @@ use svod_dtype::DeviceSpec;
 
 use super::device::MetalDevice;
 use super::objc::{AutoreleasePool, Id, MTL_RESOURCE_STORAGE_MODE_SHARED, NSUInteger, ObjcId};
-use crate::allocator::{Allocator, BufferSpec, RawBuffer};
+use crate::allocator::{AllocSpec, Allocator, HostMapped, Storage};
 use crate::error::UnsupportedSnafu;
 use crate::{Error, Result};
+
+/// Metal shared-memory storage backed by an `MTLBuffer`.
+///
+/// `contents` is the host mapping of the unified-memory allocation: what the
+/// CPU memcpys through and, plus the view offset, what `device_address` hands
+/// to `MetalProgram::execute` / `MetalGraph`, which resolve it back to
+/// `(MTLBuffer, offset)` through the device's pointer registry.
+pub struct MetalStorage {
+    buffer: ManuallyDrop<ObjcId>,
+    contents: NonNull<u8>,
+    size: usize,
+    device: Arc<MetalDevice>,
+}
+
+// SAFETY: Metal buffer contents access is synchronized by the scheduler and
+// host fences (`device.synchronize()`).
+unsafe impl Send for MetalStorage {}
+unsafe impl Sync for MetalStorage {}
+
+impl std::fmt::Debug for MetalStorage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetalStorage")
+            .field("contents", &self.contents)
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MetalStorage {
+    pub fn contents(&self) -> NonNull<u8> {
+        self.contents
+    }
+
+    pub fn device(&self) -> &Arc<MetalDevice> {
+        &self.device
+    }
+}
+
+impl Drop for MetalStorage {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            tracing::warn!(size = self.size, "MetalStorage drop during panic unwind; allocation quarantined");
+            return;
+        }
+        // Committed kernels may still read this buffer; a failed drain cannot
+        // propagate from Drop, so quarantine the allocation instead.
+        if let Err(error) = self.device.synchronize() {
+            tracing::warn!(?error, size = self.size, "MetalStorage::drop: drain failed; allocation quarantined");
+            return;
+        }
+        self.device.unregister_buffer(self.contents.as_ptr() as usize);
+        // SAFETY: synchronized above and dropped at most once.
+        unsafe { ManuallyDrop::drop(&mut self.buffer) };
+    }
+}
+
+impl HostMapped for MetalStorage {
+    fn host_read_ptr(&self, offset: usize) -> Result<*const u8> {
+        self.device.synchronize()?;
+        // SAFETY: the caller bounds `offset` by the allocation.
+        Ok(unsafe { self.contents.as_ptr().add(offset) })
+    }
+
+    fn host_write_ptr(&self, offset: usize) -> Result<*mut u8> {
+        self.device.synchronize()?;
+        // SAFETY: the caller bounds `offset` by the allocation.
+        Ok(unsafe { self.contents.as_ptr().add(offset) })
+    }
+}
+
+impl Storage for MetalStorage {
+    fn size(&self) -> usize {
+        self.size
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn device_address(&self, offset: usize) -> Result<u64> {
+        // Host pointer into the shared MTLBuffer; `MetalProgram::execute`
+        // resolves it back to (MTLBuffer, offset) through the device's
+        // pointer registry. Not drained here: this is the dispatch path and
+        // GPU-side ordering is the queue's job.
+        Ok(unsafe { self.contents.as_ptr().add(offset) } as usize as u64)
+    }
+
+    fn host_mapped(&self) -> Option<&dyn HostMapped> {
+        Some(self)
+    }
+
+    fn try_zero_in_place(&self) -> Result<bool> {
+        // A recycled buffer may still be read by in-flight kernels; the host
+        // memset is not ordered on the GPU timeline.
+        self.device.synchronize()?;
+        // SAFETY: freshly popped from pool, synchronized above.
+        unsafe { std::ptr::write_bytes(self.contents.as_ptr(), 0, self.size) };
+        Ok(true)
+    }
+}
 
 #[derive(Clone)]
 pub struct MetalAllocator {
@@ -23,17 +125,15 @@ impl MetalAllocator {
         Ok(Self { dev: MetalDevice::open(device_id)?, device_id })
     }
 
-    /// Host pointer at `offset` into a Metal buffer, after draining the device:
+    /// Host pointer at `offset` into a Metal storage, after draining the device:
     /// shared-storage host access is not ordered against committed work.
-    fn host_ptr(&self, buffer: &RawBuffer, offset: usize) -> Result<*mut u8> {
-        match buffer {
-            RawBuffer::Metal { contents, .. } => {
-                self.dev.synchronize()?;
-                // SAFETY: the caller bounds `offset` by the allocation.
-                Ok(unsafe { contents.as_ptr().add(offset) })
-            }
-            other => unreachable!("MetalAllocator used with a non-Metal buffer: {other:?}"),
-        }
+    fn host_ptr(&self, storage: &dyn Storage, offset: usize) -> Result<*mut u8> {
+        let Some(metal) = storage.as_any().downcast_ref::<MetalStorage>() else {
+            unreachable!("MetalAllocator used with a non-Metal storage: {storage:?}");
+        };
+        self.dev.synchronize()?;
+        // SAFETY: the caller bounds `offset` by the allocation.
+        Ok(unsafe { metal.contents.as_ptr().add(offset) })
     }
 }
 
@@ -46,7 +146,8 @@ impl std::fmt::Debug for MetalAllocator {
 impl Allocator for MetalAllocator {
     /// `BufferSpec` flags are ignored: on Apple silicon every buffer is
     /// unified memory, so shared storage is both device-local and host-visible.
-    fn _alloc(&self, size: usize, _options: &BufferSpec, zero: bool) -> Result<RawBuffer> {
+    fn _alloc(&self, req: &AllocSpec<'_>, zero: bool) -> Result<Box<dyn Storage>> {
+        let size = req.size;
         let objc = self.dev.objc();
         let _pool = AutoreleasePool::push(objc);
         let alloc_len = size.max(1);
@@ -59,7 +160,7 @@ impl Allocator for MetalAllocator {
                 MTL_RESOURCE_STORAGE_MODE_SHARED,
             ))
         }
-        .ok_or_else(|| Error::Runtime { message: format!("Metal OOM allocating {size} bytes") })?;
+        .ok_or_else(|| Error::OutOfMemory { size, reason: "Metal newBufferWithLength returned nil".into() })?;
         // SAFETY: `contents` returns the host mapping of a shared buffer.
         let contents = NonNull::new(unsafe { objc.send0::<*mut u8>(buffer.as_raw(), objc.sels.contents) })
             .ok_or_else(|| Error::Runtime { message: "MTLBuffer has no host mapping".into() })?;
@@ -68,26 +169,10 @@ impl Allocator for MetalAllocator {
             unsafe { std::ptr::write_bytes(contents.as_ptr(), 0, alloc_len) };
         }
         self.dev.register_buffer(contents.as_ptr() as usize, alloc_len, buffer.clone());
-        Ok(RawBuffer::Metal { buffer, contents, size, device: self.dev.clone() })
+        Ok(Box::new(MetalStorage { buffer: ManuallyDrop::new(buffer), contents, size, device: self.dev.clone() }))
     }
 
-    fn _free(&self, buffer: RawBuffer, _options: &BufferSpec) {
-        let RawBuffer::Metal { contents, size, device, .. } = &buffer else {
-            tracing::debug!(?buffer, "MetalAllocator::free called with non-Metal buffer; dropping");
-            return;
-        };
-        // Committed kernels may still read this buffer; a failed drain cannot
-        // propagate from a free, so quarantine the allocation instead.
-        if let Err(error) = device.synchronize() {
-            tracing::warn!(?error, size, "MetalAllocator::free: drain failed; allocation quarantined");
-            std::mem::forget(buffer);
-            return;
-        }
-        device.unregister_buffer(contents.as_ptr() as usize);
-        drop(buffer);
-    }
-
-    fn _copyin(&self, dest: &RawBuffer, dest_off: usize, src: &[u8]) -> Result<()> {
+    fn _copyin(&self, dest: &dyn Storage, dest_off: usize, src: &[u8]) -> Result<()> {
         let dst = self.host_ptr(dest, dest_off)?;
         // SAFETY: the caller bounds `dest_off + src.len()`; host access is
         // exclusive after the drain.
@@ -95,15 +180,24 @@ impl Allocator for MetalAllocator {
         Ok(())
     }
 
-    fn _copyout(&self, dest: &mut [u8], src: &RawBuffer, src_off: usize) -> Result<()> {
+    fn _copyout(&self, dest: &mut [u8], src: &dyn Storage, src_off: usize) -> Result<()> {
         let source = self.host_ptr(src, src_off)?;
         // SAFETY: as `_copyin`.
         unsafe { std::ptr::copy_nonoverlapping(source, dest.as_mut_ptr(), dest.len()) };
         Ok(())
     }
 
-    fn _transfer(&self, dest: &RawBuffer, dest_off: usize, src: &RawBuffer, src_off: usize, sz: usize) -> Result<()> {
-        if !matches!((dest, src), (RawBuffer::Metal { .. }, RawBuffer::Metal { .. })) {
+    fn _transfer(
+        &self,
+        dest: &dyn Storage,
+        dest_off: usize,
+        src: &dyn Storage,
+        src_off: usize,
+        sz: usize,
+    ) -> Result<()> {
+        if dest.as_any().downcast_ref::<MetalStorage>().is_none()
+            || src.as_any().downcast_ref::<MetalStorage>().is_none()
+        {
             return UnsupportedSnafu { op: "transfer" }.fail();
         }
         let dst = self.host_ptr(dest, dest_off)?;

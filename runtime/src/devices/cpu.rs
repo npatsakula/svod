@@ -102,7 +102,7 @@ pub fn ensure_thread_pool(threads: usize) {
 unsafe fn execute_parallel(
     cif: &KernelCif,
     fn_ptr: *const (),
-    buffers: &[*mut u8],
+    buffers: &[u64],
     vals: &[i64],
     var_names: &[String],
     core_count: usize,
@@ -114,28 +114,20 @@ unsafe fn execute_parallel(
     })?;
     let fn_ptr_usize = fn_ptr as usize;
 
-    // Convert raw pointers to usize for Send-safe cross-thread sharing.
-    // Safety: buffer pointers are read-only and point to disjoint write
-    // regions per thread (guaranteed by shift_to transformation).
-    let buf_ptr = buffers.as_ptr() as usize;
-    let buf_len = buffers.len();
-
     // Nested parallelism policy: if we're already inside rayon work, avoid
     // spawning another parallel loop for core_id kernels.
     if rayon::current_thread_index().is_some() {
         for core_id in 0..core_count {
-            let bufs = unsafe { std::slice::from_raw_parts(buf_ptr as *const *mut u8, buf_len) };
             unsafe {
-                cif.dispatch(fn_ptr_usize as *const (), bufs, vals, Some((core_id_idx, core_id)))?;
+                cif.dispatch(fn_ptr_usize as *const (), buffers, vals, Some((core_id_idx, core_id)))?;
             }
         }
         return Ok(());
     }
 
     (0..core_count).into_par_iter().try_for_each(|core_id| -> Result<()> {
-        let bufs = unsafe { std::slice::from_raw_parts(buf_ptr as *const *mut u8, buf_len) };
         unsafe {
-            cif.dispatch(fn_ptr_usize as *const (), bufs, vals, Some((core_id_idx, core_id)))?;
+            cif.dispatch(fn_ptr_usize as *const (), buffers, vals, Some((core_id_idx, core_id)))?;
         }
         Ok(())
     })?;
@@ -151,7 +143,7 @@ unsafe fn execute_parallel(
 unsafe fn execute_kernel(
     cif: &KernelCif,
     fn_ptr: *const (),
-    buffers: &[*mut u8],
+    buffers: &[u64],
     vals: &[i64],
     var_names: &[String],
     global_size: Option<[usize; 3]>,
@@ -177,7 +169,7 @@ struct ClangProgram {
 impl Program for ClangProgram {
     unsafe fn execute(
         &self,
-        buffers: &[*mut u8],
+        buffers: &[u64],
         vals: &[i64],
         global_size: Option<[usize; 3]>,
         _local_size: Option<[usize; 3]>,
@@ -292,7 +284,7 @@ struct LlvmProgram {
 impl Program for LlvmProgram {
     unsafe fn execute(
         &self,
-        buffers: &[*mut u8],
+        buffers: &[u64],
         vals: &[i64],
         global_size: Option<[usize; 3]>,
         _local_size: Option<[usize; 3]>,

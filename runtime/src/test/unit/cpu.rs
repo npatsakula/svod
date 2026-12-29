@@ -163,7 +163,7 @@ fn cpu_dispatch_binds_arguments_by_abi_slot() {
     )
     .expect("compile interleaved ABI fixture");
     let (mut low, mut high) = (0i32, 0i32);
-    let buffers = [(&mut low as *mut i32).cast::<u8>(), (&mut high as *mut i32).cast::<u8>()];
+    let buffers = [(&mut low as *mut i32) as usize as u64, (&mut high as *mut i32) as usize as u64];
     let err = unsafe { kernel.execute_with_vals(&buffers[..1], &[17, -9]) }
         .expect_err("runtime ABI arity mismatch must be typed");
     assert!(matches!(err, crate::Error::Device { source: svod_device::Error::ProgramAbiMismatch { .. } }), "{err:?}");
@@ -178,7 +178,7 @@ fn cpu_dispatch_binds_arguments_by_abi_slot() {
     )
     .expect("compile sparse storage ABI fixture");
     let (mut first, mut second) = (0i32, 0i32);
-    let buffers = [(&mut first as *mut i32).cast::<u8>(), (&mut second as *mut i32).cast::<u8>()];
+    let buffers = [(&mut first as *mut i32) as usize as u64, (&mut second as *mut i32) as usize as u64];
     unsafe { kernel.execute_with_vals(&buffers, &[]).unwrap() };
     assert_eq!((first, second), (17, -9));
 }
@@ -200,7 +200,7 @@ fn cpu_dispatch_passes_scalars_at_their_declared_width(value: i32) {
     .expect("compile scalar-width fixture");
 
     let mut out = 0i32;
-    let buffers = [(&mut out as *mut i32).cast::<u8>()];
+    let buffers = [(&mut out as *mut i32) as usize as u64];
     unsafe { kernel.execute_with_vals(&buffers, &[value as i64]).expect("execute scalar-width fixture") };
     assert_eq!(out, value);
 }

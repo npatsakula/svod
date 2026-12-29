@@ -1,6 +1,7 @@
 arch/src/test/
 codegen/src/test/
 device/src/test/
+device/src/testing.rs
 dtype/src/test/
 ir/src/test/
 model/src/test/

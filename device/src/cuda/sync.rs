@@ -77,7 +77,7 @@ impl PlanContext for CudaPlanCtx {
     unsafe fn dispatch(
         &self,
         program: &dyn Program,
-        buffers: &[*mut u8],
+        buffers: &[u64],
         vals: &[i64],
         global_size: Option<[usize; 3]>,
         local_size: Option<[usize; 3]>,
@@ -111,6 +111,13 @@ impl PlanContext for CudaPlanCtx {
 
     fn completion_token(&self) -> Option<Arc<dyn CompletionToken>> {
         Some(Arc::new(self.stream.token().ok()?))
+    }
+
+    fn owns_storage(&self, storage: &dyn crate::allocator::Storage) -> bool {
+        storage
+            .as_any()
+            .downcast_ref::<super::allocator::CudaStorage>()
+            .is_some_and(|cuda| Arc::ptr_eq(cuda.device(), self.stream.device()))
     }
 
     fn synchronize(&self) -> Result<()> {

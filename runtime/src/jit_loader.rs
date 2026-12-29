@@ -61,7 +61,7 @@ impl JitKernel {
     ///
     /// Caller must ensure buffer pointers are valid/aligned and `vals` length
     /// matches `var_names`.
-    pub unsafe fn execute_with_vals(&self, buffers: &[*mut u8], vals: &[i64]) -> crate::Result<()> {
+    pub unsafe fn execute_with_vals(&self, buffers: &[u64], vals: &[i64]) -> crate::Result<()> {
         unsafe { self.cif.dispatch(self.fn_ptr, buffers, vals, None)? };
         Ok(())
     }

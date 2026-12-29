@@ -58,12 +58,12 @@ pub trait Program: Send + Sync {
     /// # Safety
     ///
     /// This is unsafe because:
-    /// - Buffer pointers must be valid and properly aligned
+    /// - Buffer addresses must be valid and properly aligned
     /// - Buffer sizes must match what the kernel expects
     /// - Caller must ensure no data races during execution
     unsafe fn execute(
         &self,
-        buffers: &[*mut u8],
+        buffers: &[u64],
         vals: &[i64],
         global_size: Option<[usize; 3]>,
         local_size: Option<[usize; 3]>,
@@ -87,7 +87,7 @@ pub trait Program: Send + Sync {
     /// Same contract as [`Program::execute`].
     unsafe fn execute_timed(
         &self,
-        buffers: &[*mut u8],
+        buffers: &[u64],
         vals: &[i64],
         global_size: Option<[usize; 3]>,
         local_size: Option<[usize; 3]>,
@@ -101,6 +101,14 @@ pub trait Program: Send + Sync {
     /// packets. Default returns nothing graphable.
     fn as_any(&self) -> &dyn std::any::Any {
         &()
+    }
+
+    /// Whether `storage` physically belongs to the device this program targets.
+    /// Defaults to `true` for host/mock programs; device backends override to
+    /// downcast and verify physical device identity (replacing closed
+    /// `NativeDevice`).
+    fn owns_storage(&self, _storage: &dyn crate::allocator::Storage) -> bool {
+        true
     }
 
     /// Mint reusable logical per-plan state, or `None` for per-call dispatch.
@@ -120,12 +128,12 @@ pub trait Program: Send + Sync {
     }
 }
 
-/// One graphable kernel: a program plus its fixed buffer pointers and launch
+/// One graphable kernel: a program plus its fixed buffer addresses and launch
 /// dims, captured once. Replay may replace the captured buffer addresses and
 /// scalar vars without rebuilding the backend command stream.
 pub struct GraphKernel<'a> {
     pub program: &'a dyn Program,
-    pub buffers: Vec<*mut u8>,
+    pub buffers: Vec<u64>,
     pub vals: Vec<i64>,
     pub global_size: Option<[usize; 3]>,
     pub local_size: Option<[usize; 3]>,
@@ -156,6 +164,11 @@ pub trait Graph: Send + Sync {
     /// conflicts with; see [`PlanContext::order_after`].
     fn order_after(&self, _accesses: &[(&crate::Buffer, bool)]) -> Result<()> {
         Ok(())
+    }
+
+    /// Whether `storage` physically belongs to the device this graph replays on.
+    fn owns_storage(&self, _storage: &dyn crate::allocator::Storage) -> bool {
+        true
     }
 
     /// Replay a profiling-specific linked variant and return ready per-dispatch
@@ -189,17 +202,23 @@ pub trait PlanContext: Send + Sync {
     ///
     /// # Safety
     ///
-    /// Same contract as [`Program::execute`]: buffer pointers must be valid and
+    /// Same contract as [`Program::execute`]: buffer addresses must be valid and
     /// correctly sized, and the caller must avoid data races.
     unsafe fn dispatch(
         &self,
         program: &dyn Program,
-        buffers: &[*mut u8],
+        buffers: &[u64],
         vals: &[i64],
         global_size: Option<[usize; 3]>,
         local_size: Option<[usize; 3]>,
         profile: bool,
     ) -> Result<Option<Arc<dyn crate::DispatchTimestamps>>>;
+
+    /// Whether `storage` physically belongs to the device backing this context.
+    /// Replaces closed `NativeDevice` checks before native linked replay.
+    fn owns_storage(&self, _storage: &dyn crate::allocator::Storage) -> bool {
+        true
+    }
 
     /// Order this context's next submissions after other contexts' in-flight
     /// work they conflict with, given every storage the plan touches as

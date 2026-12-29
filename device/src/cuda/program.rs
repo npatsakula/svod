@@ -280,13 +280,12 @@ impl CudaProgram {
     pub(crate) unsafe fn launch(
         &self,
         stream: CUstream,
-        buffers: &[*mut u8],
+        buffers: &[u64],
         vals: &[i64],
         global_size: Option<[usize; 3]>,
         local_size: Option<[usize; 3]>,
     ) -> Result<()> {
-        let addresses: smallvec::SmallVec<[u64; 8]> = buffers.iter().map(|pointer| *pointer as u64).collect();
-        let mut blob = self.pack(&addresses, vals)?;
+        let mut blob = self.pack(buffers, vals)?;
         let launch = self.launch_dims(global_size, local_size)?;
         let api = self.dev.enter()?;
         let mut params = kernel_params(&self.layout, &mut blob);
@@ -519,7 +518,7 @@ pub(crate) fn kernel_params(layout: &ClikeKernargLayout, blob: &mut [u8]) -> Sma
 impl Program for CudaProgram {
     unsafe fn execute(
         &self,
-        buffers: &[*mut u8],
+        buffers: &[u64],
         vals: &[i64],
         global_size: Option<[usize; 3]>,
         local_size: Option<[usize; 3]>,
@@ -539,7 +538,7 @@ impl Program for CudaProgram {
     /// nothing flushes the caches the stream's earlier work left.
     unsafe fn execute_timed(
         &self,
-        buffers: &[*mut u8],
+        buffers: &[u64],
         vals: &[i64],
         global_size: Option<[usize; 3]>,
         local_size: Option<[usize; 3]>,
@@ -564,6 +563,13 @@ impl Program for CudaProgram {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+
+    fn owns_storage(&self, storage: &dyn crate::allocator::Storage) -> bool {
+        storage
+            .as_any()
+            .downcast_ref::<super::allocator::CudaStorage>()
+            .is_some_and(|cuda| Arc::ptr_eq(cuda.device(), &self.dev))
     }
 
     fn new_exec_context(&self) -> Result<Option<Box<dyn crate::device::PlanContext>>> {

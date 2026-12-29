@@ -215,7 +215,7 @@ impl MetalProgram {
     /// Encode one dispatch into its own command buffer and commit it.
     fn submit(
         &self,
-        buffers: &[*mut u8],
+        buffers: &[u64],
         vals: &[i64],
         global_size: Option<[usize; 3]>,
         local_size: Option<[usize; 3]>,
@@ -299,7 +299,7 @@ impl MetalProgram {
 impl Program for MetalProgram {
     unsafe fn execute(
         &self,
-        buffers: &[*mut u8],
+        buffers: &[u64],
         vals: &[i64],
         global_size: Option<[usize; 3]>,
         local_size: Option<[usize; 3]>,
@@ -318,7 +318,7 @@ impl Program for MetalProgram {
     /// nothing flushes the caches the queue's earlier work left.
     unsafe fn execute_timed(
         &self,
-        buffers: &[*mut u8],
+        buffers: &[u64],
         vals: &[i64],
         global_size: Option<[usize; 3]>,
         local_size: Option<[usize; 3]>,
@@ -336,6 +336,13 @@ impl Program for MetalProgram {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+
+    fn owns_storage(&self, storage: &dyn crate::allocator::Storage) -> bool {
+        storage
+            .as_any()
+            .downcast_ref::<super::allocator::MetalStorage>()
+            .is_some_and(|metal| Arc::ptr_eq(metal.device(), &self.dev))
     }
 
     /// The pipeline's static limits; Metal exposes no register counts, so the

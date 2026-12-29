@@ -34,7 +34,8 @@ void add_kernel(float* restrict a, float* restrict b, float* restrict out) {
     let mut b = [2.0f32];
     let mut out = [0.0f32];
 
-    let buffers = vec![a.as_mut_ptr() as *mut u8, b.as_mut_ptr() as *mut u8, out.as_mut_ptr() as *mut u8];
+    let buffers =
+        vec![a.as_mut_ptr() as usize as u64, b.as_mut_ptr() as usize as u64, out.as_mut_ptr() as usize as u64];
 
     unsafe {
         kernel.execute_with_vals(&buffers, &[]).unwrap();

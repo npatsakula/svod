@@ -11,16 +11,247 @@
 
 #![cfg(unix)]
 
+use std::any::Any;
+use std::ptr::NonNull;
 use std::sync::Arc;
 
 use svod_dtype::DeviceSpec;
-use tracing::debug;
 
-use crate::allocator::{Allocator, AmdBufferGuard, BufferSpec, RawBuffer};
+use crate::allocator::{AllocSpec, Allocator, HostMapped, Storage};
 use crate::amd::device::AmdDevice;
 use crate::amd::iface::{AllocKind, HUGE_PAGE};
 use crate::amd::va_registry::AllocTag;
-use crate::error::{Result, UnsupportedSnafu};
+use crate::error::{Error, Result, UnsupportedSnafu};
+use crate::sync::CompletionToken;
+
+/// Private AMD device allocation for internal driver infrastructure (queue
+/// rings, GART, EOP, CWSR context, kernarg arenas, signal pool chunks, code
+/// objects, PM4/AQL command buffers, PMC/SQTT readback, SDMA staging).
+///
+/// Not wrapped in `dyn Storage` and never registered in the user-buffer
+/// storage table. Owns teardown in `Drop` with panic/poison/explicit
+/// quarantine so construction guards (`AmdBufferGuard`) and manual
+/// `free_amd_device_in_place` calls are unnecessary.
+pub(crate) struct AmdAllocation {
+    gpu_addr: u64,
+    host_ptr: Option<NonNull<u8>>,
+    size: usize,
+    handle: u64,
+    device: Arc<AmdDevice>,
+    quarantined: bool,
+}
+
+// SAFETY: GPU/host mappings are valid for the allocation's lifetime; access is
+// synchronized by the owning driver subsystem.
+unsafe impl Send for AmdAllocation {}
+unsafe impl Sync for AmdAllocation {}
+
+impl std::fmt::Debug for AmdAllocation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AmdAllocation")
+            .field("gpu_addr", &format_args!("{:#x}", self.gpu_addr))
+            .field("size", &self.size)
+            .field("cpu_accessible", &self.host_ptr.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AmdAllocation {
+    pub(crate) fn gpu_addr(&self) -> u64 {
+        self.gpu_addr
+    }
+
+    pub(crate) fn require_host_ptr(&self, what: &'static str) -> Result<(u64, NonNull<u8>)> {
+        let host = self.host_ptr.ok_or(Error::NotHostVisible { what })?;
+        Ok((self.gpu_addr, host))
+    }
+
+    pub(crate) fn device(&self) -> &Arc<AmdDevice> {
+        &self.device
+    }
+
+    /// Prevent `Drop` from freeing this allocation (used when a drain or queue
+    /// teardown failed and the GPU may still reference the mapping).
+    pub(crate) fn quarantine(&mut self) {
+        self.quarantined = true;
+    }
+}
+
+impl Drop for AmdAllocation {
+    fn drop(&mut self) {
+        if self.quarantined {
+            return;
+        }
+        if std::thread::panicking() {
+            tracing::warn!(
+                gpu_addr = self.gpu_addr,
+                size = self.size,
+                "quarantining AMD allocation during panic unwind"
+            );
+            return;
+        }
+        if self.device.core().poison_error().is_some() {
+            tracing::warn!(
+                gpu_addr = self.gpu_addr,
+                size = self.size,
+                "quarantining AMD allocation referenced by a poisoned device"
+            );
+            return;
+        }
+        self.device.core().iface().free_raw(self.gpu_addr, self.size, self.handle);
+    }
+}
+
+/// AMD GPU VRAM/GTT user-buffer storage allocated via KFD ioctls.
+///
+/// `gpu_addr` is the GPU virtual address that kernels see in their kernarg
+/// slot. `host_ptr` is `Some(_)` only when `cpu_accessible`; the pointer is a
+/// host-side mmap of the same buffer, suitable for memcpy. `handle` is KFD's
+/// opaque allocation handle, used for the matching free/unmap ioctls. `device`
+/// keeps the underlying KFD/DRM fds alive for the lifetime of the storage.
+pub struct AmdStorage {
+    gpu_addr: u64,
+    host_ptr: Option<NonNull<u8>>,
+    size: usize,
+    handle: u64,
+    device: Arc<AmdDevice>,
+    /// Device VRAM, whose host stores pass HDP; else uncached GTT.
+    vram: bool,
+}
+
+// SAFETY: AMD buffer contents access is synchronized by the scheduler and
+// `wait_storage` / `HostWrite` fences.
+unsafe impl Send for AmdStorage {}
+unsafe impl Sync for AmdStorage {}
+
+impl std::fmt::Debug for AmdStorage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AmdStorage")
+            .field("gpu_addr", &format_args!("{:#x}", self.gpu_addr))
+            .field("size", &self.size)
+            .field("cpu_accessible", &self.host_ptr.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AmdStorage {
+    pub fn gpu_addr(&self) -> u64 {
+        self.gpu_addr
+    }
+
+    pub fn host_ptr(&self) -> Option<NonNull<u8>> {
+        self.host_ptr
+    }
+
+    pub fn device(&self) -> &Arc<AmdDevice> {
+        &self.device
+    }
+
+    pub fn is_vram(&self) -> bool {
+        self.vram
+    }
+}
+
+impl Drop for AmdStorage {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            tracing::warn!(gpu_addr = self.gpu_addr, size = self.size, "quarantining AMD storage during panic unwind");
+            return;
+        }
+        if self.device.core().poison_error().is_some() {
+            tracing::warn!(
+                gpu_addr = self.gpu_addr,
+                size = self.size,
+                "quarantining AMD storage referenced by a poisoned device"
+            );
+            return;
+        }
+        // Drain the device's submitted work before tearing down the mapping.
+        // `device.synchronize()` → `core.synchronize_all()` drains EVERY
+        // connector registered on this core — this is the per-VM fence: all
+        // queues share one page table, so unmapping `gpu_addr` while ANY
+        // queue's CP still references it faults the whole VM. Drop cannot
+        // propagate a failed drain; quarantine the mapping instead.
+        if let Err(error) = self.device.synchronize() {
+            tracing::warn!(
+                ?error,
+                gpu_addr = self.gpu_addr,
+                size = self.size,
+                "AmdStorage::drop: drain failed; allocation quarantined"
+            );
+            return;
+        }
+        self.device.core().unregister_storage(self.gpu_addr);
+        self.device.core().iface().free_raw(self.gpu_addr, self.size, self.handle);
+    }
+}
+
+impl HostMapped for AmdStorage {
+    fn host_read_ptr(&self, offset: usize) -> Result<*const u8> {
+        let ptr = self.host_ptr.ok_or(Error::NotCpuAccessible)?;
+        // Async dispatch: drain before raw host access — host-pointer reads
+        // aren't ordered on the GPU timeline.
+        self.device.core().wait_storage(self.gpu_addr)?;
+        // SAFETY: BAR-backed VRAM mapping is valid for the lifetime of AmdStorage.
+        Ok(unsafe { ptr.as_ptr().add(offset) })
+    }
+
+    fn host_write_ptr(&self, offset: usize) -> Result<*mut u8> {
+        let ptr = self.host_ptr.ok_or(Error::NotCpuAccessible)?;
+        // Host stores aren't ordered on the GPU timeline: wait the storage's
+        // in-flight readers and writers first.
+        self.device.core().wait_storage(self.gpu_addr)?;
+        // SAFETY: BAR-backed VRAM mapping is valid for the lifetime of AmdStorage.
+        Ok(unsafe { ptr.as_ptr().add(offset) })
+    }
+
+    fn finish_host_write(&self) {
+        if self.vram {
+            self.device.core().hdp().defer();
+        }
+    }
+}
+
+impl Storage for AmdStorage {
+    fn size(&self) -> usize {
+        self.size
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn device_address(&self, offset: usize) -> Result<u64> {
+        Ok(self.gpu_addr + offset as u64)
+    }
+
+    fn host_mapped(&self) -> Option<&dyn HostMapped> {
+        self.host_ptr.is_some().then_some(self)
+    }
+
+    fn fence_reuse(&self) -> Result<()> {
+        self.device.core().wait_storage(self.gpu_addr)
+    }
+
+    fn try_zero_in_place(&self) -> Result<bool> {
+        let Some(ptr) = self.host_ptr else {
+            return Ok(false);
+        };
+        // This VA was just recycled from the pool: wait its recorded producers
+        // before the host memset, which isn't ordered on the GPU timeline.
+        self.device.core().wait_storage(self.gpu_addr)?;
+        // SAFETY: freshly popped from the pool, no live aliases.
+        unsafe { std::ptr::write_bytes(ptr.as_ptr(), 0, self.size) };
+        if self.vram {
+            self.device.core().hdp().flush();
+        }
+        Ok(true)
+    }
+
+    fn record_completion(&self, token: Arc<dyn CompletionToken>, _writes: bool) {
+        self.device.core().record_producer(self.gpu_addr, &token);
+    }
+}
 
 /// VRAM-/GTT-backed buffer allocator routed through KFD ioctls.
 #[derive(Clone)]
@@ -50,17 +281,36 @@ impl AmdAllocator {
             .ok_or(crate::error::Error::Unsupported { op: "device-only VRAM copy requires the SDMA copy queue" })
     }
 
-    /// Allocate GTT-pinned system memory with `COHERENT | UNCACHED | PUBLIC`
-    /// flags — host-visible, uncached, for what the host writes per submission
-    /// outside [`Self::alloc_submission_tagged`]: queue rings, GART pages and
-    /// signal slots. The `uncached` branch sets **GTT**, not VRAM (uncached and
-    /// VRAM are mutually exclusive in the flag composition).
-    pub fn alloc_uncached(&self, size: usize) -> Result<RawBuffer> {
-        do_alloc(&self.dev, size, AllocKind::UncachedGtt, /*cpu_accessible=*/ true, /*zero_init=*/ true)
+    /// Allocate uncached GTT user-buffer storage (registered for scoped sync).
+    pub fn alloc_uncached_storage(&self, size: usize) -> Result<Box<dyn Storage>> {
+        let storage = do_alloc_storage(
+            &self.dev,
+            size,
+            AllocKind::UncachedGtt,
+            AllocTag::Gtt,
+            /*cpu_accessible=*/ true,
+            /*zero_init=*/ true,
+        )?;
+        Ok(Box::new(storage))
     }
 
-    pub(crate) fn alloc_uncached_tagged(&self, size: usize, tag: AllocTag) -> Result<RawBuffer> {
-        do_alloc_tagged(
+    /// Allocate GTT-pinned system memory with `COHERENT | UNCACHED | PUBLIC`
+    /// flags — host-visible, uncached, for internal driver infrastructure
+    /// outside [`Self::alloc_submission_tagged`]: queue rings, GART pages and
+    /// signal slots.
+    pub(crate) fn alloc_uncached(&self, size: usize) -> Result<AmdAllocation> {
+        do_alloc_internal(
+            &self.dev,
+            size,
+            AllocKind::UncachedGtt,
+            AllocTag::Gtt,
+            /*cpu_accessible=*/ true,
+            /*zero_init=*/ true,
+        )
+    }
+
+    pub(crate) fn alloc_uncached_tagged(&self, size: usize, tag: AllocTag) -> Result<AmdAllocation> {
+        do_alloc_internal(
             &self.dev,
             size,
             AllocKind::UncachedGtt,
@@ -72,7 +322,7 @@ impl AmdAllocator {
 
     /// Kernargs and command buffers: VRAM or uncached GTT, as
     /// [`crate::amd::iface::Hdp`] places them.
-    pub(crate) fn alloc_submission_tagged(&self, size: usize, tag: AllocTag) -> Result<RawBuffer> {
+    pub(crate) fn alloc_submission_tagged(&self, size: usize, tag: AllocTag) -> Result<AmdAllocation> {
         if self.dev.hdp().submissions_in_vram() {
             self.alloc_host_visible_tagged(size, tag)
         } else {
@@ -82,14 +332,33 @@ impl AmdAllocator {
 
     /// Host-visible VRAM. Host stores into it go through HDP, so the writer
     /// flushes them ([`crate::amd::iface::Hdp::flush`]) before a GPU reads them.
-    pub(crate) fn alloc_host_visible_tagged(&self, size: usize, tag: AllocTag) -> Result<RawBuffer> {
-        do_alloc_tagged(
+    pub(crate) fn alloc_host_visible_tagged(&self, size: usize, tag: AllocTag) -> Result<AmdAllocation> {
+        do_alloc_internal(
             &self.dev,
             size,
             AllocKind::DeviceVram { executable: true },
             tag,
             /*cpu_accessible=*/ true,
             /*zero_init=*/ true,
+        )
+    }
+
+    /// Direct executable VRAM allocation for internal infrastructure (code
+    /// objects, EOP rings, SQTT trace buffers) with explicit `zero_init`.
+    pub(crate) fn alloc_vram_internal(
+        &self,
+        size: usize,
+        tag: AllocTag,
+        cpu_accessible: bool,
+        zero_init: bool,
+    ) -> Result<AmdAllocation> {
+        do_alloc_internal(
+            &self.dev,
+            whole_huge_pages(size),
+            AllocKind::DeviceVram { executable: true },
+            tag,
+            cpu_accessible,
+            zero_init,
         )
     }
 }
@@ -105,143 +374,121 @@ impl std::fmt::Debug for AmdAllocator {
 }
 
 impl Allocator for AmdAllocator {
-    fn _alloc(&self, size: usize, options: &BufferSpec, zero: bool) -> Result<RawBuffer> {
+    fn _alloc(&self, req: &AllocSpec<'_>, zero: bool) -> Result<Box<dyn Storage>> {
         // Force cpu_access when there is no SDMA copy queue: without SDMA the
         // only way to move data is the host `memmove` path, which needs a host
         // mapping: `cpu_access = options.cpu_access || !has_sdma_queue`.
-        let cpu_access = options.cpu_access || !self.dev.has_sdma_queue();
+        let cpu_access = req.spec.cpu_access || !self.dev.has_sdma_queue();
         // The seam only zero-fills host-mapped buffers and now *rejects*
         // `zero && !cpu_access`. So ask it to zero only when host-mapped; for a
         // device-only buffer pass `zero=false` and SDMA-zero it ourselves below,
         // keeping `zero=true` honored regardless of host visibility.
         let seam_zero = zero && cpu_access;
-        let buf = AmdBufferGuard::new(do_alloc(
+        let storage = do_alloc_storage(
             &self.dev,
-            whole_huge_pages(size),
+            whole_huge_pages(req.size),
             AllocKind::DeviceVram { executable: true },
+            AllocTag::Vram,
             cpu_access,
             seam_zero,
-        )?);
-        if zero && let RawBuffer::AmdDevice { host_ptr: None, gpu_addr, size: bsize, .. } = buf.buffer() {
-            self.copy_queue()?.device_zero(*gpu_addr, *bsize)?;
+        )?;
+        if zero && storage.host_ptr.is_none() {
+            self.copy_queue()?.device_zero(storage.gpu_addr, storage.size)?;
         }
-        Ok(buf.into_inner())
+        Ok(Box::new(storage))
     }
 
-    fn _copyin(&self, dest: &RawBuffer, dest_off: usize, src: &[u8]) -> Result<()> {
-        match dest {
-            RawBuffer::AmdDevice { host_ptr: Some(ptr), gpu_addr, vram, .. } => {
-                // Wait this storage's recorded producers AND readers (a host
-                // overwrite is a WAR hazard against in-flight readers). Direct
-                // host writes aren't ordered on the GPU timeline.
-                self.dev.core().wait_storage(*gpu_addr)?;
-                // SAFETY: host mapping valid for the buffer's lifetime;
-                // scheduler exclusivity. `dest_off + src.len()` is bounded by the caller.
-                let dst = unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr().add(dest_off), src.len()) };
-                dst.copy_from_slice(src);
-                // VRAM stores leave HDP here; the next compute dispatch reading
-                // this VA does a full `acquire_mem` (L2 invalidate) in its prologue.
-                if *vram {
-                    self.dev.core().hdp().flush();
-                }
-                Ok(())
-            }
-            RawBuffer::AmdDevice { host_ptr: None, gpu_addr, .. } => {
-                // Device-local VRAM: wait this storage's recorded producers
-                // and readers, then stage host→device through the SDMA copy
-                // queue (which self-fences its own transfer).
-                self.dev.core().wait_storage(*gpu_addr)?;
-                self.copy_queue()?.host_to_device(gpu_addr + dest_off as u64, src)
-            }
-            other => unreachable!("AmdAllocator::_copyin on non-AMD buffer: {other:?}"),
-        }
-    }
-
-    fn _copyout(&self, dest: &mut [u8], src: &RawBuffer, src_off: usize) -> Result<()> {
-        match src {
-            RawBuffer::AmdDevice { host_ptr: Some(ptr), gpu_addr, .. } => {
-                // Dispatch is async: wait this storage's recorded producers
-                // before reading GPU-written results (scoped — other plans'
-                // lanes keep running).
-                self.dev.core().wait_storage(*gpu_addr)?;
-                let src_slice = unsafe { std::slice::from_raw_parts(ptr.as_ptr().add(src_off), dest.len()) };
-                dest.copy_from_slice(src_slice);
-                Ok(())
-            }
-            RawBuffer::AmdDevice { host_ptr: None, gpu_addr, .. } => {
-                // Wait the producing kernels, then stage device→host through
-                // the SDMA copy queue (which host-waits each chunk before the
-                // memcpy out).
-                self.dev.core().wait_storage(*gpu_addr)?;
-                self.copy_queue()?.device_to_host(dest, gpu_addr + src_off as u64)
-            }
-            other => unreachable!("AmdAllocator::_copyout on non-AMD buffer: {other:?}"),
-        }
-    }
-
-    fn _transfer(&self, dest: &RawBuffer, dest_off: usize, src: &RawBuffer, src_off: usize, sz: usize) -> Result<()> {
-        match (dest, src) {
-            (
-                RawBuffer::AmdDevice { host_ptr: Some(dst_ptr), gpu_addr: dst_gpu, vram, .. },
-                RawBuffer::AmdDevice { host_ptr: Some(src_ptr), gpu_addr: src_gpu, .. },
-            ) => {
-                // Wait both storages' recorded work before the host memmove:
-                // `src` may still be written and `dst` may be an in-flight
-                // read/write target. Host pointer access isn't ordered on any
-                // GPU timeline — same contract as `_copyin`/`_copyout`.
-                self.dev.core().wait_storage(*src_gpu)?;
-                self.dev.core().wait_storage(*dst_gpu)?;
-                // Memory-planned views may overlap. Tinygrad's no-SDMA path uses
-                // memmove, so retain those semantics instead of creating aliased
-                // slices and lowering to memcpy.
-                unsafe {
-                    std::ptr::copy(src_ptr.as_ptr().add(src_off), dst_ptr.as_ptr().add(dest_off), sz);
-                }
-                // HDP flushed here, L2 by the consumer dispatch (cf. `_copyin`).
-                if *vram {
-                    self.dev.core().hdp().flush();
-                }
-                Ok(())
-            }
-            (RawBuffer::AmdDevice { gpu_addr: dst_gpu, .. }, RawBuffer::AmdDevice { gpu_addr: src_gpu, .. }) => {
-                // At least one side is device-only VRAM (no host mapping):
-                // direct device→device SDMA copy (both VAs always exist).
-                self.dev.core().wait_storage(*src_gpu)?;
-                self.dev.core().wait_storage(*dst_gpu)?;
-                self.copy_queue()?.device_to_device(dst_gpu + dest_off as u64, src_gpu + src_off as u64, sz)
-            }
-            _ => UnsupportedSnafu { op: "transfer" }.fail(),
-        }
-    }
-
-    fn _free(&self, buffer: RawBuffer, _options: &BufferSpec) {
-        let (gpu_addr, host_ptr, size, handle, device) = match buffer {
-            RawBuffer::AmdDevice { gpu_addr, host_ptr, size, handle, device, .. } => {
-                (gpu_addr, host_ptr, size, handle, device)
-            }
-            // Wrong-allocator-for-buffer-type would be a programming bug.
-            // Falling through means we leak the buffer; CPU/CUDA arms would
-            // just drop their backing storage.
-            other => {
-                debug!(?other, "AmdAllocator::free called with non-AMD buffer; dropping");
-                return;
-            }
+    fn _copyin(&self, dest: &dyn Storage, dest_off: usize, src: &[u8]) -> Result<()> {
+        let Some(amd) = dest.as_any().downcast_ref::<AmdStorage>() else {
+            unreachable!("AmdAllocator::_copyin on non-AMD storage: {dest:?}");
         };
-        // 0. Drain the device's submitted work before tearing down the
-        //    mapping. `device.synchronize()` → `core.synchronize_all()` drains
-        //    EVERY connector registered on this core — this is the per-VM
-        //    fence: all queues share one page table, so unmapping `gpu_addr`
-        //    while ANY queue's CP still references it faults the whole VM.
-        //    Drop cannot propagate a failed drain; quarantine the mapping instead.
-        if let Err(error) = device.synchronize() {
-            tracing::warn!(?error, gpu_addr, size, "AmdAllocator::free: drain failed; allocation quarantined");
-            return;
+        if let Some(ptr) = amd.host_ptr {
+            // Wait this storage's recorded producers AND readers (a host
+            // overwrite is a WAR hazard against in-flight readers). Direct
+            // host writes aren't ordered on the GPU timeline.
+            self.dev.core().wait_storage(amd.gpu_addr)?;
+            // SAFETY: host mapping valid for the buffer's lifetime;
+            // scheduler exclusivity. `dest_off + src.len()` is bounded by the caller.
+            let dst = unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr().add(dest_off), src.len()) };
+            dst.copy_from_slice(src);
+            // VRAM stores leave HDP here; the next compute dispatch reading
+            // this VA does a full `acquire_mem` (L2 invalidate) in its prologue.
+            if amd.vram {
+                self.dev.core().hdp().flush();
+            }
+            Ok(())
+        } else {
+            // Device-local VRAM: wait this storage's recorded producers
+            // and readers, then stage host→device through the SDMA copy
+            // queue (which self-fences its own transfer).
+            self.dev.core().wait_storage(amd.gpu_addr)?;
+            self.copy_queue()?.host_to_device(amd.gpu_addr + dest_off as u64, src)
         }
-        // The unmap + munmap + free (host or PROT_NONE reservation share the
-        // same VA region) is the backend's job.
-        let _ = host_ptr;
-        device.core().unregister_storage(gpu_addr);
-        device.core().iface().free_raw(gpu_addr, size, handle);
+    }
+
+    fn _copyout(&self, dest: &mut [u8], src: &dyn Storage, src_off: usize) -> Result<()> {
+        let Some(amd) = src.as_any().downcast_ref::<AmdStorage>() else {
+            unreachable!("AmdAllocator::_copyout on non-AMD storage: {src:?}");
+        };
+        if let Some(ptr) = amd.host_ptr {
+            // Dispatch is async: wait this storage's recorded producers
+            // before reading GPU-written results (scoped — other plans'
+            // lanes keep running).
+            self.dev.core().wait_storage(amd.gpu_addr)?;
+            let src_slice = unsafe { std::slice::from_raw_parts(ptr.as_ptr().add(src_off), dest.len()) };
+            dest.copy_from_slice(src_slice);
+            Ok(())
+        } else {
+            // Wait the producing kernels, then stage device→host through
+            // the SDMA copy queue (which host-waits each chunk before the
+            // memcpy out).
+            self.dev.core().wait_storage(amd.gpu_addr)?;
+            self.copy_queue()?.device_to_host(dest, amd.gpu_addr + src_off as u64)
+        }
+    }
+
+    fn _transfer(
+        &self,
+        dest: &dyn Storage,
+        dest_off: usize,
+        src: &dyn Storage,
+        src_off: usize,
+        sz: usize,
+    ) -> Result<()> {
+        let (Some(dst_amd), Some(src_amd)) =
+            (dest.as_any().downcast_ref::<AmdStorage>(), src.as_any().downcast_ref::<AmdStorage>())
+        else {
+            return UnsupportedSnafu { op: "transfer" }.fail();
+        };
+        if let (Some(dst_ptr), Some(src_ptr)) = (dst_amd.host_ptr, src_amd.host_ptr) {
+            // Wait both storages' recorded work before the host memmove:
+            // `src` may still be written and `dst` may be an in-flight
+            // read/write target. Host pointer access isn't ordered on any
+            // GPU timeline — same contract as `_copyin`/`_copyout`.
+            self.dev.core().wait_storage(src_amd.gpu_addr)?;
+            self.dev.core().wait_storage(dst_amd.gpu_addr)?;
+            // Memory-planned views may overlap. Tinygrad's no-SDMA path uses
+            // memmove, so retain those semantics instead of creating aliased
+            // slices and lowering to memcpy.
+            unsafe {
+                std::ptr::copy(src_ptr.as_ptr().add(src_off), dst_ptr.as_ptr().add(dest_off), sz);
+            }
+            // HDP flushed here, L2 by the consumer dispatch (cf. `_copyin`).
+            if dst_amd.vram {
+                self.dev.core().hdp().flush();
+            }
+            Ok(())
+        } else {
+            // At least one side is device-only VRAM (no host mapping):
+            // direct device→device SDMA copy (both VAs always exist).
+            self.dev.core().wait_storage(src_amd.gpu_addr)?;
+            self.dev.core().wait_storage(dst_amd.gpu_addr)?;
+            self.copy_queue()?.device_to_device(
+                dst_amd.gpu_addr + dest_off as u64,
+                src_amd.gpu_addr + src_off as u64,
+                sz,
+            )
+        }
     }
 
     /// Drain all in-flight GPU work on this device. Without this override the
@@ -270,28 +517,6 @@ impl Allocator for AmdAllocator {
     }
 }
 
-/// Shared body for VRAM and GTT allocations. The KFD ioctls (VA reservation,
-/// alloc, host mmap, map_memory_to_gpu) live behind the backend seam; this just
-/// attaches the owning `AmdDevice` to the result so `RawBuffer::AmdDevice` can
-/// keep the KFD/DRM fds alive for the buffer's lifetime.
-fn do_alloc(
-    dev: &Arc<AmdDevice>,
-    size: usize,
-    kind: AllocKind,
-    cpu_accessible: bool,
-    zero_init: bool,
-) -> Result<RawBuffer> {
-    // Diagnostic tag for the VA registry: scratch is tagged at its own call
-    // site (`device::alloc_scratch`), kernargs and command buffers at theirs
-    // (`alloc_submission_tagged`); everything routed through here is either a
-    // VRAM data/code buffer or GTT control memory.
-    let tag = match kind {
-        AllocKind::DeviceVram { .. } => AllocTag::Vram,
-        AllocKind::UncachedGtt => AllocTag::Gtt,
-    };
-    do_alloc_tagged(dev, size, kind, tag, cpu_accessible, zero_init)
-}
-
 /// A data buffer's bytes: a huge page or more takes whole huge pages. A partial
 /// last one costs the whole buffer's translation, and more the larger the tail;
 /// aligning the VA alone does not avoid it.
@@ -299,28 +524,50 @@ fn whole_huge_pages(size: usize) -> usize {
     if size >= HUGE_PAGE { size.next_multiple_of(HUGE_PAGE) } else { size }
 }
 
-fn do_alloc_tagged(
+fn do_alloc_storage(
     dev: &Arc<AmdDevice>,
     size: usize,
     kind: AllocKind,
     tag: AllocTag,
     cpu_accessible: bool,
     zero_init: bool,
-) -> Result<RawBuffer> {
+) -> Result<AmdStorage> {
     let r = dev.core().iface().alloc_raw(size, kind, tag, cpu_accessible, zero_init)?;
-    if matches!(kind, AllocKind::DeviceVram { .. }) {
-        dev.core().register_storage(r.gpu_va);
-        if zero_init && r.host_ptr.is_some() {
-            // The host zero-filled VRAM through the BAR.
-            dev.core().hdp().flush();
-        }
+    let vram = matches!(kind, AllocKind::DeviceVram { .. });
+    dev.core().register_storage(r.gpu_va);
+    if vram && zero_init && r.host_ptr.is_some() {
+        // The host zero-filled VRAM through the BAR.
+        dev.core().hdp().flush();
     }
-    Ok(RawBuffer::AmdDevice {
+    Ok(AmdStorage {
         gpu_addr: r.gpu_va,
         host_ptr: r.host_ptr,
         size: r.size,
         handle: r.handle,
         device: Arc::clone(dev),
-        vram: matches!(kind, AllocKind::DeviceVram { .. }),
+        vram,
+    })
+}
+
+fn do_alloc_internal(
+    dev: &Arc<AmdDevice>,
+    size: usize,
+    kind: AllocKind,
+    tag: AllocTag,
+    cpu_accessible: bool,
+    zero_init: bool,
+) -> Result<AmdAllocation> {
+    let r = dev.core().iface().alloc_raw(size, kind, tag, cpu_accessible, zero_init)?;
+    if matches!(kind, AllocKind::DeviceVram { .. }) && zero_init && r.host_ptr.is_some() {
+        // The host zero-filled VRAM through the BAR.
+        dev.core().hdp().flush();
+    }
+    Ok(AmdAllocation {
+        gpu_addr: r.gpu_va,
+        host_ptr: r.host_ptr,
+        size: r.size,
+        handle: r.handle,
+        device: Arc::clone(dev),
+        quarantined: false,
     })
 }

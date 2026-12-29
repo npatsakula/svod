@@ -13,12 +13,13 @@ use std::sync::Arc;
 use snafu::ensure;
 use svod_dtype::AmdArch;
 
-use crate::allocator::{Allocator, AmdBufferGuard, BufferSpec, RawBuffer};
 use crate::amd::AmdAllocator;
+use crate::amd::allocator::AmdAllocation;
 use crate::amd::connector::SubmissionFinalizer;
 use crate::amd::regwrite::RegWriter;
 use crate::amd::sys::{drm, ioctl, pm4};
 use crate::amd::topology::AmdNode;
+use crate::amd::va_registry::AllocTag;
 use crate::error::{Error, Result, SqttUnsupported, sqtt_unsupported};
 use crate::profile::{CodeImage, SeTrace, SqttConfig, SqttTrace, StablePstate};
 use crate::sync::DispatchTimestamps;
@@ -254,9 +255,9 @@ pub fn trace_bytes(arch: AmdArch, wptr: u32, se_buf_va: u64, window: usize) -> (
 
 /// The buffers and streams of one traced dispatch, before submission.
 pub(crate) struct Capture {
-    trace: AmdBufferGuard,
+    trace: AmdAllocation,
     trace_host: NonNull<u8>,
-    wptrs: AmdBufferGuard,
+    wptrs: AmdAllocation,
     wptrs_host: NonNull<u8>,
     pub(crate) start: Vec<u32>,
     pub(crate) stop: Vec<u32>,
@@ -281,18 +282,21 @@ impl Capture {
         let arch = core.arch;
         let topology = SqttTopology::from_node(&core.node);
         let bytes = config.window.bytes() * topology.se as usize;
-        let spec = BufferSpec { cpu_access: true, ..Default::default() };
-        let trace = match allocator.alloc_direct(bytes, &spec, false) {
+        let trace = match allocator.alloc_vram_internal(
+            bytes,
+            AllocTag::Vram,
+            /*cpu_accessible=*/ true,
+            /*zero_init=*/ false,
+        ) {
             Ok(buffer) => buffer,
             Err(error) => {
                 tracing::debug!(?error, bytes, "SQTT trace buffer falls back to uncached GTT");
                 allocator.alloc_uncached(bytes)?
             }
         };
-        let trace = AmdBufferGuard::new(trace);
-        let wptrs = AmdBufferGuard::new(allocator.alloc_uncached((topology.se as usize * 4).max(64))?);
-        let (trace_va, trace_host) = host_visible(trace.buffer())?;
-        let (wptr_va, wptrs_host) = host_visible(wptrs.buffer())?;
+        let wptrs = allocator.alloc_uncached((topology.se as usize * 4).max(64))?;
+        let (trace_va, trace_host) = trace.require_host_ptr("SQTT buffer")?;
+        let (wptr_va, wptrs_host) = wptrs.require_host_ptr("SQTT buffer")?;
         let (start, stop) = build_streams(&config, sqtt_arch, &topology, workgroups, trace_va, wptr_va)?;
         let mclk_mhz = current_mclk_mhz(core.node.drm_render_minor);
         Ok(Self { trace, trace_host, wptrs, wptrs_host, start, stop, config, arch, ses: topology.se, code, mclk_mhz })
@@ -308,9 +312,9 @@ impl Capture {
         SqttHandle {
             inner,
             finalizer,
-            trace: self.trace.into_inner(),
+            trace: self.trace,
             trace_host: self.trace_host,
-            wptrs: self.wptrs.into_inner(),
+            wptrs: self.wptrs,
             wptrs_host: self.wptrs_host,
             config: self.config,
             arch: self.arch,
@@ -334,21 +338,14 @@ pub fn current_dpm_mhz(levels: &str) -> Option<u64> {
     level.split_whitespace().next()?.to_ascii_lowercase().strip_suffix("mhz")?.parse().ok()
 }
 
-fn host_visible(buffer: &RawBuffer) -> Result<(u64, NonNull<u8>)> {
-    match buffer {
-        RawBuffer::AmdDevice { gpu_addr, host_ptr: Some(host), .. } => Ok((*gpu_addr, *host)),
-        _ => Err(Error::NotHostVisible { what: "SQTT buffer" }),
-    }
-}
-
 /// A traced dispatch's handle: keeps the trace and write-pointer buffers alive
 /// until the trace is read after sync.
 pub struct SqttHandle {
     inner: Arc<dyn DispatchTimestamps>,
     finalizer: Arc<SubmissionFinalizer>,
-    trace: RawBuffer,
+    trace: AmdAllocation,
     trace_host: NonNull<u8>,
-    wptrs: RawBuffer,
+    wptrs: AmdAllocation,
     wptrs_host: NonNull<u8>,
     config: SqttConfig,
     arch: AmdArch,
@@ -368,14 +365,11 @@ impl Drop for SqttHandle {
             return;
         }
         if let Err(error) = self.finalizer.wait(30_000) {
-            if let RawBuffer::AmdDevice { device, .. } = &self.trace {
-                device.core().poison(&error.to_string());
-            }
+            self.trace.device().core().poison(&error.to_string());
+            self.trace.quarantine();
+            self.wptrs.quarantine();
             tracing::warn!(?error, "SqttHandle drop: trace allocations quarantined");
-            return;
         }
-        self.trace.free_amd_device_in_place();
-        self.wptrs.free_amd_device_in_place();
     }
 }
 
@@ -392,9 +386,7 @@ impl DispatchTimestamps for SqttHandle {
         if !self.finalizer.retired() {
             return None;
         }
-        let RawBuffer::AmdDevice { gpu_addr: trace_va, .. } = &self.trace else {
-            unreachable!("an SQTT trace buffer is an AMD allocation")
-        };
+        let trace_va = self.trace.gpu_addr();
         let window = self.config.window.bytes();
         let per_se = (0..self.ses)
             .map(|se| {

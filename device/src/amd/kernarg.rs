@@ -25,8 +25,8 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 
-use crate::allocator::{AmdBufferGuard, RawBuffer};
 use crate::amd::AmdAllocator;
+use crate::amd::allocator::AmdAllocation;
 use crate::amd::device::AmdDeviceCore;
 use crate::amd::signal::AmdSignal;
 use crate::error::{Error, Result};
@@ -50,7 +50,7 @@ pub struct KernargArena {
     /// Poisoned when a wait on the GPU fails. `Weak` because the program that
     /// owns this arena also indirectly owns the core via `Arc<AmdDevice>`.
     core: Weak<AmdDeviceCore>,
-    _buffer: RawBuffer,
+    _buffer: AmdAllocation,
 }
 
 // SAFETY: the ring is Mutex-protected and a reserved range is written only
@@ -117,27 +117,11 @@ impl Ring {
     }
 }
 
-impl Drop for KernargArena {
-    /// Free the 16 MiB backing. `RawBuffer` lacks a `Drop` (the
-    /// allocator path consumes it by destructure), so the arena would otherwise
-    /// leak its allocation. This runs when the LAST `PoolQueue` sharing the
-    /// arena drops, after that queue's `Drop` has drained it; the core keeps
-    /// only a `Weak`, so the arena does not outlive the lanes that use it.
-    fn drop(&mut self) {
-        self._buffer.free_amd_device_in_place();
-    }
-}
-
 impl KernargArena {
     pub fn new(allocator: &AmdAllocator, core: &Arc<AmdDeviceCore>) -> Result<Arc<Self>> {
         // Queue publication fences these stores before ringing the doorbell.
-        let buffer = AmdBufferGuard::new(
-            allocator.alloc_submission_tagged(ARENA_BYTES, crate::amd::va_registry::AllocTag::Kernarg)?,
-        );
-        let (base_gpu, base_host) = match buffer.buffer() {
-            RawBuffer::AmdDevice { gpu_addr, host_ptr: Some(h), .. } => (*gpu_addr, *h),
-            _ => return Err(Error::NotHostVisible { what: "kernarg arena" }),
-        };
+        let buffer = allocator.alloc_submission_tagged(ARENA_BYTES, crate::amd::va_registry::AllocTag::Kernarg)?;
+        let (base_gpu, base_host) = buffer.require_host_ptr("kernarg arena")?;
         Ok(Arc::new(Self {
             base_gpu,
             base_host,
@@ -145,7 +129,7 @@ impl KernargArena {
             ring: Mutex::default(),
             settled: Condvar::new(),
             core: Arc::downgrade(core),
-            _buffer: buffer.into_inner(),
+            _buffer: buffer,
         }))
     }
 

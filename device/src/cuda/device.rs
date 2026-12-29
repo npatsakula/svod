@@ -853,8 +853,19 @@ impl CudaStream {
     /// ([`CudaDevice::order_lane_after`]); buffers of another device or not
     /// yet allocated have nothing in flight here.
     pub fn order_after(&self, accesses: &[(&crate::Buffer, bool)]) -> Result<()> {
-        let bases: smallvec::SmallVec<[(u64, bool); 16]> =
-            accesses.iter().filter_map(|(buffer, writes)| Some((buffer.cuda_base(&self.dev)?, *writes))).collect();
+        let bases: smallvec::SmallVec<[(u64, bool); 16]> = accesses
+            .iter()
+            .filter_map(|(buffer, writes)| {
+                let base = buffer.with_allocated_storage(|storage| {
+                    storage
+                        .as_any()
+                        .downcast_ref::<super::allocator::CudaStorage>()
+                        .filter(|cuda| Arc::ptr_eq(cuda.device(), &self.dev))
+                        .map(|cuda| cuda.device_ptr())
+                })??;
+                Some((base, *writes))
+            })
+            .collect();
         self.dev.order_lane_after(&self.lane, &bases)
     }
 

@@ -22,7 +22,7 @@ use std::sync::Arc;
 use parking_lot::{ReentrantMutex, ReentrantMutexGuard, const_reentrant_mutex};
 use svod_dtype::{AddrSpace, DType};
 
-use crate::allocator::{Allocator, BufferSpec, RawBuffer};
+use crate::allocator::{AllocSpec, Allocator, BufferSpec, Storage};
 use crate::cuda::{CudaAllocator, CudaDevice, CudaProgram};
 use crate::device::{AbiParamDescriptor, AbiParamKind};
 
@@ -290,21 +290,20 @@ pub(crate) fn f32_bytes(values: &[f32]) -> &[u8] {
 }
 
 /// A device-local buffer holding `values`.
-pub(crate) fn upload(alloc: &CudaAllocator, values: &[f32]) -> RawBuffer {
+pub(crate) fn upload(alloc: &CudaAllocator, values: &[f32]) -> Box<dyn Storage> {
     let spec = BufferSpec { cpu_access: false, ..BufferSpec::default() };
-    let buffer = alloc._alloc(values.len() * 4, &spec, false).unwrap();
-    alloc._copyin(&buffer, 0, f32_bytes(values)).unwrap();
+    let buffer = alloc._alloc(&AllocSpec::bytes(values.len() * 4, spec), false).unwrap();
+    alloc._copyin(buffer.as_ref(), 0, f32_bytes(values)).unwrap();
     buffer
 }
 
-pub(crate) fn download(alloc: &CudaAllocator, buffer: &RawBuffer, len: usize) -> Vec<f32> {
+pub(crate) fn download(alloc: &CudaAllocator, buffer: &dyn Storage, len: usize) -> Vec<f32> {
     let mut bytes = vec![0u8; len * 4];
     alloc._copyout(&mut bytes, buffer, 0).unwrap();
     bytes.as_chunks::<4>().0.iter().map(|chunk| f32::from_le_bytes(*chunk)).collect()
 }
 
 /// The kernarg address of a buffer: its device pointer.
-pub(crate) fn device_ptr(buffer: &RawBuffer) -> *mut u8 {
-    let RawBuffer::Cuda { device_ptr, .. } = buffer else { unreachable!() };
-    *device_ptr as usize as *mut u8
+pub(crate) fn device_ptr(buffer: &dyn Storage) -> u64 {
+    buffer.device_address(0).unwrap()
 }

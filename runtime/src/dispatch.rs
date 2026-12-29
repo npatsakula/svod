@@ -60,7 +60,7 @@ impl KernelCif {
     pub unsafe fn dispatch(
         &self,
         fn_ptr: *const (),
-        buffers: &[*mut u8],
+        buffers: &[u64],
         vals: &[i64],
         var_patch: Option<(usize, usize)>,
     ) -> svod_device::Result<()> {
@@ -86,7 +86,7 @@ impl KernelCif {
             let (mut buffer_idx, mut var_idx) = (0usize, 0usize);
             for &storage in &self.abi {
                 if storage {
-                    packed.ptrs.push(buffers[buffer_idx]);
+                    packed.ptrs.push(buffers[buffer_idx] as usize as *mut u8);
                     buffer_idx += 1;
                 } else {
                     packed.scalars.push(vals[var_idx] as i32);

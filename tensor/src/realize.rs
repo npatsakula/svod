@@ -2054,7 +2054,11 @@ fn beam_search_optimize(
     // `TimingBatch` says why one at a time ranked the clock, not the kernels.
     let benchmark = |batch: &[CompiledBeamProgram], early_stop: Option<Duration>| -> Vec<Option<Duration>> {
         use std::panic::{AssertUnwindSafe, catch_unwind};
-        let buffer_ptrs: Vec<*mut u8> = buffers.iter().map(|buffer| unsafe { buffer.as_raw_ptr() }).collect();
+        let Ok(buffer_ptrs) =
+            buffers.iter().map(|buffer| buffer.device_address()).collect::<std::result::Result<Vec<u64>, _>>()
+        else {
+            return vec![None; batch.len()];
+        };
         let loaded: Vec<Option<Loaded>> = batch
             .iter()
             .map(|candidate| match (dev_runtime)(&candidate.compiled) {
