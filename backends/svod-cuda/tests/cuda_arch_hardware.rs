@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use libtest_mimic::{Arguments, Failed, Trial};
 use ndarray::{Array1, Array2, Array4};
+use svod_cpu::CpuBackend;
 use svod_cuda::{CudaAllocator, CudaGraph, CudaProgram, has_devices, resolve_cuda_arch};
 use svod_device::allocator::{AllocSpec, Allocator, BufferSpec, Storage};
 use svod_device::device::{AbiParamDescriptor, AbiParamKind, GraphKernel, Program};
@@ -16,7 +17,6 @@ use svod_device::error::Error;
 use svod_device::profile::{CudaCounter, PmcCounter};
 use svod_dtype::{DType, DeviceSpec, ScalarDType};
 use svod_ir::{AddrSpace, ConstValue, TensorMap, TensorMapSwizzle};
-use svod_runtime::CpuBackend;
 use svod_schedule::optimizer::{HeuristicsConfig, Opt, OptArg, OptOps, OptStrategy, OptimizerConfig, TcSelect};
 use svod_tensor::{PrepareConfig, Tensor};
 
@@ -367,6 +367,7 @@ fn main() -> ExitCode {
         return libtest_mimic::run(&args, trials).exit_code();
     }
 
+    svod_cpu::register();
     svod_cuda::register();
     if !has_devices() {
         let reason = "CUDA hardware tests require a live NVIDIA GPU (`hw-tests`)";

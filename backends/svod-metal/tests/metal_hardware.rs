@@ -35,6 +35,7 @@ uint3 gid [[threadgroup_position_in_grid]], uint3 lid [[thread_position_in_threa
   uint i = gid.x * 32 + lid.x;\n  out[i] = a[i] * float(n);\n}\n";
 
 fn require_metal_device() -> Arc<MetalDevice> {
+    svod_cpu::register();
     svod_metal::register();
     assert!(has_devices(), "Metal hardware tests require a live Metal GPU on this host");
     MetalDevice::open(0).expect("MetalDevice::open(0) must succeed on Metal host")
@@ -851,7 +852,7 @@ fn compiler_identity_is_stable_and_backend_specific() {
     let (_, second) = create_metal_codegen(0).unwrap();
     assert_eq!(first.cache_key(), second.cache_key());
     assert!(first.cache_key().starts_with("metal:"), "{}", first.cache_key());
-    let (_, cpu) = svod_runtime::create_cpu_codegen(svod_runtime::CpuBackend::Clang).unwrap();
+    let (_, cpu) = svod_cpu::create_cpu_codegen(svod_cpu::CpuBackend::Clang).unwrap();
     assert_ne!(first.cache_key(), cpu.cache_key());
     assert_eq!(first.compile(&vadd_spec()).unwrap().bytes, second.compile(&vadd_spec()).unwrap().bytes);
 }

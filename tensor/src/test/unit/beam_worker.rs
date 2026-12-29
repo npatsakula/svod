@@ -168,9 +168,10 @@ fn a_slots_socket_file_is_gone_once_it_stops_listening() {
 /// A CPU worker initialization for the first backend this host can compile.
 #[cfg(unix)]
 fn cpu_worker_init() -> Option<WorkerInit> {
+    svod_cpu::register();
     let mut found = None;
-    for backend in [svod_runtime::CpuBackend::Clang, svod_runtime::CpuBackend::Llvm] {
-        let Ok((renderer, compiler)) = svod_runtime::create_cpu_codegen(backend) else { continue };
+    for backend in [svod_cpu::CpuBackend::Clang, svod_cpu::CpuBackend::Llvm] {
+        let Ok((renderer, compiler)) = svod_cpu::create_cpu_codegen(backend) else { continue };
         let profile = svod_schedule::OptimizerRenderer::cpu().with_codegen_renderer(renderer.as_ref());
         found = Some(WorkerInit {
             protocol_version: BEAM_WORKER_PROTOCOL_VERSION,

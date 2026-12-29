@@ -338,6 +338,8 @@ fn try_invoke_worker_init_symbol(symbol: &str) {
 fn try_invoke_worker_init_symbol(_symbol: &str) {}
 
 fn worker_codegen(init: &WorkerInit) -> Result<WorkerCodegen> {
+    #[cfg(feature = "cpu")]
+    svod_cpu::register();
     if let Some(sym) = init.register_symbol.as_deref() {
         try_invoke_worker_init_symbol(sym);
     }
@@ -881,14 +883,14 @@ mod started {
         }
 
         /// The process of the worker in `slot`, for a test that kills one.
-        #[cfg(test)]
+        #[cfg(all(test, feature = "cpu"))]
         pub(super) fn pid(&self, slot: usize) -> Option<u32> {
             self.workers.get(slot).map(|worker| worker.child.id())
         }
 
         /// No worker can be started any more, as after the program file went
         /// from disk; for a test.
-        #[cfg(test)]
+        #[cfg(all(test, feature = "cpu"))]
         pub(super) fn lose_executable(&mut self) {
             self.exe = PathBuf::from("/no/such/program");
         }
@@ -1129,6 +1131,6 @@ impl WorkerPool {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu"))]
 #[path = "test/unit/beam_worker.rs"]
 mod tests;

@@ -947,7 +947,7 @@ pub(super) fn make_if_model(cond_value: bool, x_values: &[f32]) -> ModelProto {
 // Codegen-required tests (realize/to_vec)
 // =========================================================================
 
-svod_tensor::codegen_tests! {
+crate::test::helpers::codegen_tests! {
     fn test_if_true_condition(config) {
         let importer = OnnxImporter::new();
         let model = make_if_model(true, &[1.0, 2.0, 3.0]);
@@ -1454,7 +1454,7 @@ svod_tensor::codegen_tests! {
 // Doc example tests — mirrors code blocks from onnx.md and onnx/README.md
 // =========================================================================
 
-svod_tensor::codegen_tests! {
+crate::test::helpers::codegen_tests! {
     /// onnx.md "Simple: All-Initializer Models" — destructure + realize_batch
     fn test_doc_all_initializer_realize_batch(config) {
         use crate::importer::OnnxModel;

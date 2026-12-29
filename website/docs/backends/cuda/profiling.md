@@ -16,7 +16,7 @@ CUDA backend puts into those handles, and which tiers exist.
 | **4 — hardware counters** | yes | CUPTI range profiler (`libcupti.so.13`) |
 
 ```bash
-SVOD_DEVICE=CUDA:0 cargo run --release -p svod-model --example gigaam_infer -- --profile ./audio.wav
+SVOD_DEVICE=CUDA:0 cargo run --release -p svod-examples --bin gigaam_infer -- --profile ./audio.wav
 ```
 
 ---
@@ -116,7 +116,7 @@ flash-attention kernel; `dram` is what separates a bandwidth-bound kernel
 from an issue-bound one.
 
 ```bash
-SVOD_DEVICE=CUDA:0 SVOD_PMC=1 cargo run --release -p svod-model --example gigaam_infer -- --profile ./audio.wav
+SVOD_DEVICE=CUDA:0 SVOD_PMC=1 cargo run --release -p svod-examples --bin gigaam_infer -- --profile ./audio.wav
 ```
 
 The `tk_bench` example times the hand kernels alone. It reads event timestamps, not

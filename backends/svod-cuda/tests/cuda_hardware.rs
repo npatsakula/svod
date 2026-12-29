@@ -16,6 +16,7 @@ use ndarray::Array2;
 use parking_lot::{ReentrantMutex, ReentrantMutexGuard, const_reentrant_mutex};
 use smallvec::smallvec;
 use svod_codegen::Renderer;
+use svod_cpu::CpuBackend;
 use svod_cuda::compile::{Ptxas, cuda_toolchain, validate_ptx};
 use svod_cuda::device::STAGING_BYTES;
 use svod_cuda::nvptx::smem::{
@@ -40,7 +41,7 @@ use svod_dtype::{AddrSpace, CudaArch, DType, DeviceSpec, ScalarDType};
 use svod_ir::{BinaryOp, ConstValue, KernelInfo, TensorMap, TensorMapSwizzle, UOp};
 use svod_runtime::clang::with_compile_deadline;
 use svod_runtime::object_cache::ObjectCache;
-use svod_runtime::{CpuBackend, DEVICE_FACTORIES, ProfileOptions};
+use svod_runtime::{DEVICE_FACTORIES, ProfileOptions};
 use svod_schedule::{BeamConfig, OptStrategy, OptimizerConfig};
 use svod_tensor::{PrepareConfig, Tensor};
 use test_case::test_case;
@@ -69,6 +70,7 @@ impl<T> Deref for Hardware<T> {
 }
 
 fn require_cuda_device() -> Hardware<Arc<CudaDevice>> {
+    svod_cpu::register();
     svod_cuda::register();
     let serial = SERIAL.lock();
     assert!(has_devices(), "CUDA hardware tests require a live CUDA GPU on this host");
@@ -82,6 +84,7 @@ fn require_cuda_alloc() -> Hardware<CudaAllocator> {
 }
 
 fn require_cuda_arch() -> CudaArch {
+    svod_cpu::register();
     svod_cuda::register();
     assert!(has_devices(), "CUDA hardware tests require a live CUDA GPU on this host");
     resolve_cuda_arch(0).expect("resolve_cuda_arch(0) must succeed on CUDA host")
@@ -2015,7 +2018,7 @@ fn compiler_identity_is_stable_and_backend_specific() {
     let (_, second) = create_cuda_codegen(0, arch).unwrap();
     assert_eq!(first.cache_key(), second.cache_key());
     assert!(first.cache_key().starts_with("nvptx-clang:"), "{}", first.cache_key());
-    let (_, cpu) = svod_runtime::create_cpu_codegen(CpuBackend::Llvm).unwrap();
+    let (_, cpu) = svod_cpu::create_cpu_codegen(CpuBackend::Llvm).unwrap();
     assert_ne!(first.cache_key(), cpu.cache_key());
     let (_, other) = create_cuda_codegen(0, CudaArch { major: 7, minor: 5 }).unwrap();
     assert_ne!(first.cache_key(), other.cache_key());

@@ -3689,6 +3689,7 @@ dependencies = [
  "snafu",
  "svod-codegen",
  "svod-conformance",
+ "svod-cpu",
  "svod-device",
  "svod-dtype",
  "svod-ir",
@@ -3734,12 +3735,39 @@ version = "0.6.0"
 dependencies = [
  "enumset",
  "libtest-mimic",
+ "svod-cpu",
  "svod-device",
  "svod-dtype",
  "svod-ir",
  "svod-onnx",
  "svod-runtime",
  "svod-tensor",
+]
+
+[[package]]
+name = "svod-cpu"
+version = "0.6.0"
+dependencies = [
+ "libc",
+ "libffi",
+ "libloading 0.9.0",
+ "libtest-mimic",
+ "memmap2",
+ "object",
+ "parking_lot 0.12.5",
+ "rayon",
+ "smallvec",
+ "snafu",
+ "svod-codegen",
+ "svod-conformance",
+ "svod-device",
+ "svod-dtype",
+ "svod-ir",
+ "svod-runtime",
+ "svod-tensor",
+ "tempfile",
+ "test-case",
+ "tracing",
 ]
 
 [[package]]
@@ -3756,6 +3784,7 @@ dependencies = [
  "smallvec",
  "svod-codegen",
  "svod-conformance",
+ "svod-cpu",
  "svod-device",
  "svod-dtype",
  "svod-ir",
@@ -3803,6 +3832,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "svod-examples"
+version = "0.6.0"
+dependencies = [
+ "bytemuck",
+ "clap",
+ "hf-hub",
+ "hound",
+ "ndarray",
+ "ndarray-npy",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "svod-amd",
+ "svod-arch",
+ "svod-cpu",
+ "svod-cuda",
+ "svod-device",
+ "svod-dtype",
+ "svod-ir",
+ "svod-macros",
+ "svod-metal",
+ "svod-model",
+ "svod-runtime",
+ "svod-tensor",
+ "svod-tk",
+ "tiktoken-rs",
+ "tracing-subscriber",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "svod-ir"
 version = "0.6.0"
 dependencies = [
@@ -3845,6 +3905,7 @@ dependencies = [
  "smallvec",
  "svod-codegen",
  "svod-conformance",
+ "svod-cpu",
  "svod-device",
  "svod-dtype",
  "svod-ir",
@@ -3862,14 +3923,12 @@ dependencies = [
  "base64 0.23.1",
  "bon",
  "bytemuck",
- "clap",
  "criterion",
  "fearless_simd",
  "flate2",
  "hf-hub",
  "hound",
  "ndarray",
- "ndarray-npy",
  "nom",
  "proptest",
  "prost",
@@ -3882,6 +3941,7 @@ dependencies = [
  "snafu",
  "svod-amd",
  "svod-arch",
+ "svod-cpu",
  "svod-cuda",
  "svod-device",
  "svod-dtype",
@@ -3895,8 +3955,6 @@ dependencies = [
  "test-case",
  "tiktoken-rs",
  "tracing",
- "tracing-subscriber",
- "unicode-normalization",
  "zip 8.6.0",
 ]
 
@@ -3911,6 +3969,7 @@ dependencies = [
  "prost-build",
  "smallvec",
  "snafu",
+ "svod-cpu",
  "svod-dtype",
  "svod-ir",
  "svod-schedule",
@@ -3924,9 +3983,6 @@ version = "0.6.0"
 dependencies = [
  "gimli",
  "libc",
- "libffi",
- "libloading 0.9.0",
- "memmap2",
  "object",
  "papaya",
  "parking_lot 0.12.5",
@@ -3991,6 +4047,7 @@ dependencies = [
  "snafu",
  "strum",
  "svod-codegen",
+ "svod-cpu",
  "svod-device",
  "svod-dtype",
  "svod-ir",
@@ -4015,6 +4072,7 @@ dependencies = [
  "snafu",
  "svod-amd",
  "svod-codegen",
+ "svod-cpu",
  "svod-cuda",
  "svod-device",
  "svod-dtype",

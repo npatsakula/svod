@@ -3,7 +3,7 @@ use ndarray::{Array4, array};
 use svod_ir::ops;
 use svod_schedule::testing::setup_test_tracing;
 
-svod_tensor::codegen_tests! {
+crate::test::helpers::codegen_tests! {
     fn test_registry_matmul(config) {
         let registry = OpRegistry::new();
         let a = Tensor::from_ndarray(&array![[1.0f32, 2.0], [3.0, 4.0]]);

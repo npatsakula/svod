@@ -175,7 +175,7 @@ factory is registered when *any* node is supported, so `AMD:0` can still fail
 with `DeviceUnavailable` if node 0 itself is an unsupported part:
 
 ```bash
-SVOD_DEVICE=AMD:0 cargo run --release -p svod-model --example gigaam_infer -- ./audio.wav
+SVOD_DEVICE=AMD:0 cargo run --release -p svod-examples --bin gigaam_infer -- ./audio.wav
 ```
 
 The only run-time host requirement beyond a supported AMD GPU is `clang` with

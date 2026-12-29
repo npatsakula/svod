@@ -1,0 +1,45 @@
+[package]
+name = "svod-examples"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Runnable end-to-end model and benchmark examples for Svod with pluggable backend registration"
+
+[features]
+default = ["cpu", "metal", "cuda", "amd"]
+cpu = ["dep:svod-cpu"]
+metal = ["dep:svod-metal"]
+cuda = ["dep:svod-cuda"]
+amd = ["dep:svod-amd"]
+
+[dependencies]
+svod-arch = { path = "../arch" }
+svod-device = { path = "../device" }
+svod-dtype = { path = "../dtype" }
+svod-ir = { path = "../ir" }
+svod-macros = { path = "../macros" }
+svod-model = { path = "../model" }
+svod-runtime = { path = "../runtime" }
+svod-tensor = { path = "../tensor" }
+svod-tk = { path = "../tk" }
+
+svod-cpu = { path = "../backends/svod-cpu", optional = true }
+svod-metal = { path = "../backends/svod-metal", optional = true }
+svod-cuda = { path = "../backends/svod-cuda", optional = true }
+svod-amd = { path = "../backends/svod-amd", optional = true }
+
+bytemuck = "1.25.0"
+clap = { version = "4.5", features = ["derive"] }
+hf-hub = { version = "1.0", features = ["blocking"] }
+hound = "3.5.1"
+ndarray.workspace = true
+ndarray-npy = "0.10"
+rustc-hash = "2"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+tiktoken-rs = "0.12"
+tracing-subscriber = "0.3.23"
+unicode-normalization = "0.1.25"

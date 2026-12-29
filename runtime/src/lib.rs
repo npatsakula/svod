@@ -26,15 +26,11 @@ pub mod clang;
 pub mod custom_function;
 pub mod device_registry;
 pub mod devices;
-pub(crate) mod dispatch;
 pub mod error;
 pub mod execution_plan;
 pub mod executor;
-pub mod jit_loader;
 pub mod kernel_cache;
 pub mod leveling;
-pub mod llvm;
-mod llvm_inprocess;
 pub mod object_cache;
 pub mod profiler;
 pub mod sqtt;
@@ -42,16 +38,12 @@ pub mod sqtt;
 #[cfg(test)]
 pub mod test;
 
-pub use benchmark::{time_kernel, warmup_thread_pool};
+pub use benchmark::{ensure_thread_pool, time_kernel, warmup_thread_pool};
 pub use custom_function::{
     CUSTOM_FUNCTIONS, CustomFunctionOutputRule, CustomFunctionRegistration, CustomFunctionRegistry,
     CustomFunctionRunner, output_indices_for, run_custom_function,
 };
 pub use device_registry::{CodegenFactory, CodegenPair, DEVICE_FACTORIES, DeviceFactory, DeviceFactoryRegistry};
-pub use devices::cpu::{
-    CpuBackend, cpu_device_with_backend, create_cpu_codegen, create_cpu_device, create_cpu_device_with_backend,
-    ensure_thread_pool,
-};
 pub use error::*;
 pub use execution_plan::{
     ExecutionPlan, ExecutionPlanBuilder, PreparedCopy, PreparedCustomFunction, PreparedGraph, PreparedKernel,
@@ -62,7 +54,6 @@ pub use executor::{
 };
 pub use kernel_cache::*;
 pub use leveling::{compute_topological_levels, compute_topological_order};
-pub use llvm::*;
 pub use profiler::{
     KernelAggregate, KernelExport, KernelProfile, KernelShareExport, KernelStaticInfo, OriginAggregate, OriginExport,
     OriginNodeExport, OriginView, PmcSelection, ProfileExport, ProfileOptions, Raw, RunProfile, Sink, SqttOptions,

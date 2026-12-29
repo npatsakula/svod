@@ -1,9 +1,6 @@
 //! Error types for runtime execution.
 
-use std::path::PathBuf;
-
 use snafu::Snafu;
-use svod_device::error::describe;
 
 /// Result type for runtime operations.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -59,22 +56,6 @@ pub enum Error {
     #[snafu(display("Execution failed ({context}): {source}"))]
     Exec { source: svod_device::Error, context: String },
 
-    /// LLVM error.
-    #[snafu(display("LLVM error: {reason}"))]
-    LlvmError { reason: String },
-
-    /// No libLLVM candidate could be loaded and bound; one failure per candidate.
-    #[snafu(display("no usable libLLVM: {}", failures.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")))]
-    LlvmUnavailable { failures: Vec<Error> },
-
-    /// A shared library could not be loaded.
-    #[snafu(display("cannot load library {}: {}", path.display(), describe(source)))]
-    LibraryLoad { source: libloading::Error, path: PathBuf },
-
-    /// A symbol could not be resolved in a loaded shared library.
-    #[snafu(display("cannot resolve symbol `{symbol}` in {}: {}", path.display(), describe(source)))]
-    LibrarySymbol { source: libloading::Error, path: PathBuf, symbol: String },
-
     /// Unsupported device type.
     #[snafu(display("Unsupported device type: {device}"))]
     UnsupportedDevice { device: String },
@@ -113,11 +94,6 @@ pub enum JitSource {
     /// Symbol name contained an interior NUL.
     #[snafu(display("{source}"))]
     Nul { source: std::ffi::NulError },
-
-    /// Shared-library load/symbol resolution (`dlopen-fallback` path only).
-    #[cfg(feature = "dlopen-fallback")]
-    #[snafu(display("{}", describe(source)))]
-    Lib { source: libloading::Error },
 }
 
 // `From<underlying> for JitSource` backs the `JitResultExt::jit` helper below,
@@ -137,13 +113,6 @@ impl From<object::Error> for JitSource {
 impl From<std::ffi::NulError> for JitSource {
     fn from(source: std::ffi::NulError) -> Self {
         JitSource::Nul { source }
-    }
-}
-
-#[cfg(feature = "dlopen-fallback")]
-impl From<libloading::Error> for JitSource {
-    fn from(source: libloading::Error) -> Self {
-        JitSource::Lib { source }
     }
 }
 

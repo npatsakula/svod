@@ -21,7 +21,7 @@ pub use layers::{BatchNorm2d, Conv2d, ConvTranspose2d, Embedding, LayerNorm, Rms
 pub use linear::Linear;
 pub use lstm_cell::{LSTMCell, LstmCell};
 pub use module::{Module, StateDict, get_tensor, prefixed};
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu"))]
 pub(crate) use rnn::run_direction;
 pub use rnn::{
     GruCell, GruDirection, GruOutput, LinearBeforeReset, LstmOutput, RecurrentCell, RnnCell, RnnDirection, RnnLayout,
@@ -224,6 +224,7 @@ impl Tensor {
     /// # Examples
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::array;
     /// let logprobs = Tensor::from_ndarray(&array![[-0.5f32, -1.0, -2.0]]);
@@ -233,11 +234,13 @@ impl Tensor {
     /// let val = loss.as_vec::<f32>().unwrap();
     /// // -(-0.5) = 0.5
     /// assert!((val[0] - 0.5).abs() < 1e-5);
+    /// # }
     /// ```
     ///
     /// With sum reduction:
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use svod_tensor::nn::Reduction;
     /// # use ndarray::array;
@@ -248,6 +251,7 @@ impl Tensor {
     /// let val = loss.as_vec::<f32>().unwrap();
     /// // sum of 0.5 + 0.3 = 0.8
     /// assert!((val[0] - 0.8).abs() < 1e-5);
+    /// # }
     /// ```
     #[builder]
     #[track_caller]
@@ -307,6 +311,7 @@ impl Tensor {
     /// # Examples
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::array;
     /// let x = Tensor::from_ndarray(&array![1.0f32, 2.0, 3.0]);
@@ -316,6 +321,7 @@ impl Tensor {
     /// // Default is inference mode: output == input
     /// assert_eq!(out.as_vec::<f32>().unwrap(), vec![1.0, 2.0, 3.0]);
     /// assert_eq!(mask.as_vec::<bool>().unwrap(), vec![true, true, true]);
+    /// # }
     /// ```
     #[builder]
     #[track_caller]
@@ -346,6 +352,7 @@ impl Tensor {
     /// Basic convolution with no padding:
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::Array4;
     /// let x = Tensor::from_ndarray(&Array4::from_elem((1, 1, 5, 5), 1.0f32));
@@ -356,11 +363,13 @@ impl Tensor {
     /// assert_eq!(shape, [1, 1, 3, 3]);
     /// // Each output element sums a 3x3 window of ones = 9.0
     /// assert_eq!(y.as_vec::<f32>().unwrap(), vec![9.0; 9]);
+    /// # }
     /// ```
     ///
     /// With explicit padding and strides:
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::Array4;
     /// let x = Tensor::from_ndarray(&Array4::from_elem((1, 1, 5, 5), 1.0f32));
@@ -370,6 +379,7 @@ impl Tensor {
     /// let shape: Vec<_> = y.shape().unwrap().iter().map(|d| d.as_const().unwrap()).collect();
     /// assert_eq!(shape, [1, 1, 3, 3]);
     /// assert_eq!(y.as_vec::<f32>().unwrap(), vec![4.0, 6.0, 4.0, 6.0, 9.0, 6.0, 4.0, 6.0, 4.0]);
+    /// # }
     /// ```
     #[builder]
     #[track_caller]
@@ -423,6 +433,7 @@ impl Tensor {
     /// Basic transposed convolution (upsampling):
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::Array4;
     /// let x = Tensor::from_ndarray(&Array4::from_elem((1, 1, 2, 2), 1.0f32));
@@ -432,11 +443,13 @@ impl Tensor {
     /// let vals = y.as_vec::<f32>().unwrap();
     /// assert_eq!(vals.len(), 16); // 4x4 output
     /// assert_eq!(vals[5], 4.0); // center sees full overlap
+    /// # }
     /// ```
     ///
     /// With stride (larger upsampling factor):
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::Array4;
     /// let x = Tensor::from_ndarray(&Array4::from_elem((1, 1, 2, 2), 1.0f32));
@@ -445,6 +458,7 @@ impl Tensor {
     /// y.realize().unwrap();
     /// let vals = y.as_vec::<f32>().unwrap();
     /// assert_eq!(vals.len(), 25); // 5x5 output
+    /// # }
     /// ```
     #[builder]
     #[track_caller]
@@ -546,6 +560,7 @@ impl Tensor {
     /// # Examples
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::Array4;
     /// let x = Tensor::from_ndarray(&Array4::from_elem((1, 1, 4, 4), 1.0f32));
@@ -555,11 +570,13 @@ impl Tensor {
     /// assert_eq!(shape, [1, 1, 3, 3]);
     /// // Average of all-ones windows is 1.0
     /// assert!(y.as_vec::<f32>().unwrap().iter().all(|&v| (v - 1.0).abs() < 1e-6));
+    /// # }
     /// ```
     ///
     /// With strides:
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::Array4;
     /// let x = Tensor::from_ndarray(&Array4::from_elem((1, 1, 4, 4), 1.0f32));
@@ -568,6 +585,7 @@ impl Tensor {
     /// let shape: Vec<_> = y.shape().unwrap().iter().map(|d| d.as_const().unwrap()).collect();
     /// assert_eq!(shape, [1, 1, 2, 2]);
     /// assert_eq!(y.as_vec::<f32>().unwrap(), vec![1.0; 4]);
+    /// # }
     /// ```
     #[builder]
     #[track_caller]
@@ -616,6 +634,7 @@ impl Tensor {
     /// # Examples
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::Array4;
     /// let x = Tensor::from_ndarray(&Array4::from_elem((1, 1, 4, 4), 1.0f32));
@@ -625,6 +644,7 @@ impl Tensor {
     /// assert_eq!(shape, [1, 1, 3, 3]);
     /// // L2 pool of 2x2 window of ones = sqrt(4) = 2.0
     /// assert!((y.as_vec::<f32>().unwrap()[0] - 2.0).abs() < 1e-5);
+    /// # }
     /// ```
     #[builder]
     #[track_caller]
@@ -694,6 +714,7 @@ impl Tensor {
     /// # Examples
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::Array4;
     /// let x = Tensor::from_ndarray(&Array4::from_elem((1, 4, 1, 1), 1.0f32));
@@ -702,11 +723,13 @@ impl Tensor {
     /// let shape: Vec<_> = y.shape().unwrap().iter().map(|d| d.as_const().unwrap()).collect();
     /// assert_eq!(shape, [1, 1, 2, 2]);
     /// assert_eq!(y.as_vec::<f32>().unwrap(), vec![1.0; 4]);
+    /// # }
     /// ```
     ///
     /// Using CRD mode (PyTorch pixel_shuffle order):
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use svod_tensor::nn::DepthToSpaceMode;
     /// # use ndarray::Array4;
@@ -714,6 +737,7 @@ impl Tensor {
     /// let y = x.depth_to_space().blocksize(2).mode(DepthToSpaceMode::Crd).call().unwrap();
     /// y.realize().unwrap();
     /// assert_eq!(y.as_vec::<f32>().unwrap(), vec![1.0; 4]);
+    /// # }
     /// ```
     #[builder]
     #[track_caller]
@@ -782,6 +806,7 @@ impl Tensor {
     /// # Examples
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::Array4;
     /// let x = Tensor::from_ndarray(&Array4::from_elem((1, 1, 4, 4), 1.0f32));
@@ -790,6 +815,7 @@ impl Tensor {
     /// let shape: Vec<_> = y.shape().unwrap().iter().map(|d| d.as_const().unwrap()).collect();
     /// assert_eq!(shape, [1, 4, 2, 2]);
     /// assert_eq!(y.as_vec::<f32>().unwrap(), vec![1.0; 16]);
+    /// # }
     /// ```
     #[track_caller]
     pub fn space_to_depth(&self, blocksize: usize) -> Result<Tensor> {

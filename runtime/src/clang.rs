@@ -1,18 +1,12 @@
-//! Clang compilation backend for C codegen.
+//! Shared Clang toolchain discovery, target probing, compile deadlines, and IR dump helpers.
 //!
-//! By default, compiles C source via `clang -c` stdin→stdout and loads the
-//! resulting object via custom ELF parsing + mmap (no temp files, no dlopen).
-//!
-//! With `dlopen-fallback` feature: compiles via `clang -shared -O2` and loads
-//! the resulting shared library via `dlopen` for kernel execution.
+//! Used by `svod-cpu`, `svod-cuda`, `svod-amd`, and the BEAM worker pool.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use object::read::{Object, ObjectSymbol};
-use object::{Architecture, BinaryFormat, Endianness, ObjectKind};
 use sha2::{Digest, Sha256};
 
 use crate::error::JitResultExt;
@@ -72,7 +66,7 @@ impl ClangToolchain {
     /// Resolve `flags` into the concrete target description clang will use —
     /// `-###` reports the selected `-target-cpu` and feature list — so it can
     /// be persisted as `CompilerIdentity::target_architecture`.
-    pub(crate) fn target_identity(&self, cache: Option<&ObjectCache>, flags: &[String]) -> Result<String> {
+    pub fn target_identity(&self, cache: Option<&ObjectCache>, flags: &[String]) -> Result<String> {
         let probe_input = probe_key(&self.executable_digest, flags, host_cpu_fingerprint());
         let create = || {
             let mut command = Command::new(&self.executable);
@@ -96,12 +90,12 @@ impl ClangToolchain {
     }
 
     /// The LLVM tool `name` (`llvm-objdump`) installed beside this clang, else the one on `PATH`.
-    pub(crate) fn sibling(&self, name: &str) -> Result<PathBuf> {
+    pub fn sibling(&self, name: &str) -> Result<PathBuf> {
         let beside = self.executable.parent().map(|dir| dir.join(name)).filter(|tool| tool.is_file());
         beside.map_or_else(|| resolve_executable(name), Ok)
     }
 
-    pub(crate) fn command(&self) -> Command {
+    pub fn command(&self) -> Command {
         Command::new(&self.executable)
     }
 
@@ -158,22 +152,30 @@ pub fn run_piped(mut command: Command, input: &[u8], what: &str) -> Result<Vec<u
     Ok(output.stdout)
 }
 
-/// A compiler process with its input, output and error piped. Under a
-/// [`with_compile_deadline`] it is its own process group, so a kill at the
-/// deadline reaches the tools the driver runs (the linker), which would hold
-/// the pipes open.
-fn spawn_compiler(command: &mut Command, what: &'static str) -> Result<std::process::Child> {
+/// Place `command` in its own Unix process group when a [`with_compile_deadline`]
+/// is active on this thread, so a kill at the deadline reaches child tools.
+pub fn apply_compile_deadline_process_group(command: &mut Command) {
     #[cfg(unix)]
     if DEADLINE.get().is_some() {
         std::os::unix::process::CommandExt::process_group(command, 0);
     }
+    #[cfg(not(unix))]
+    let _ = command;
+}
+
+/// A compiler process with its input, output and error piped. Under a
+/// [`with_compile_deadline`] it is its own process group, so a kill at the
+/// deadline reaches the tools the driver runs (the linker), which would hold
+/// the pipes open.
+pub fn spawn_compiler(command: &mut Command, what: &'static str) -> Result<std::process::Child> {
+    apply_compile_deadline_process_group(command);
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().jit(what)
 }
 
 /// A compiler's output once it exits, `input` written and its pipes drained
 /// meanwhile. Under a [`with_compile_deadline`] on this thread the process is
 /// killed there and its compile fails ([`wait_until`]).
-pub(crate) fn wait_compiler(mut child: std::process::Child, input: &[u8], what: &str) -> Result<std::process::Output> {
+pub fn wait_compiler(mut child: std::process::Child, input: &[u8], what: &str) -> Result<std::process::Output> {
     match DEADLINE.get() {
         Some(deadline) => wait_until(child, input, deadline, what),
         None => {
@@ -236,7 +238,7 @@ fn wait_until(
 }
 
 /// Does `executable` list `target` under `--print-targets`?
-pub(crate) fn probe_target(executable: &Path, target: &str) -> bool {
+pub fn probe_target(executable: &Path, target: &str) -> bool {
     let Ok(output) = Command::new(executable).arg("--print-targets").output() else { return false };
     output.status.success()
         && String::from_utf8_lossy(&output.stdout).lines().any(|line| line.split_whitespace().next() == Some(target))
@@ -316,160 +318,72 @@ pub fn probe_key(executable_digest: &[u8; 32], flags: &[String], host: Option<&[
     Some(input)
 }
 
-/// Digest of the stable `/proc/cpuinfo` lines that decide what `native`
+/// Digest of the stable host CPU identity lines that decide what `native`
 /// resolves to. Per-core frequency and bogomips are excluded: they change
 /// between runs on one machine and must not evict the probe.
 fn host_cpu_fingerprint() -> Option<&'static [u8; 32]> {
     static FINGERPRINT: std::sync::OnceLock<Option<[u8; 32]>> = std::sync::OnceLock::new();
     FINGERPRINT
         .get_or_init(|| {
-            const STABLE: &[&str] = &[
-                "vendor_id",
-                "cpu family",
-                "model",
-                "model name",
-                "stepping",
-                "flags",
-                "Features",
-                "CPU implementer",
-                "CPU architecture",
-                "CPU variant",
-                "CPU part",
-                "isa",
-                "uarch",
-            ];
-            let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").ok()?;
-            let mut digest = Sha256::new();
-            digest.update(std::env::consts::ARCH.as_bytes());
-            for line in cpuinfo.lines() {
-                let Some((key, _)) = line.split_once(':') else { continue };
-                if STABLE.contains(&key.trim()) {
-                    digest.update(line.trim().as_bytes());
-                    digest.update(b"\n");
+            #[cfg(target_os = "macos")]
+            {
+                let mut digest = Sha256::new();
+                digest.update(std::env::consts::ARCH.as_bytes());
+                let mut any = false;
+                for name in [c"hw.cputype", c"hw.cpusubtype", c"hw.cpufamily", c"machdep.cpu.brand_string"] {
+                    let mut len = 0usize;
+                    // SAFETY: querying sysctl buffer length with null output pointer.
+                    if unsafe {
+                        libc::sysctlbyname(name.as_ptr(), std::ptr::null_mut(), &mut len, std::ptr::null_mut(), 0)
+                    } != 0
+                        || len == 0
+                    {
+                        continue;
+                    }
+                    let mut buf = vec![0u8; len];
+                    // SAFETY: `buf` has capacity `len` bytes for sysctl output.
+                    if unsafe {
+                        libc::sysctlbyname(name.as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0)
+                    } == 0
+                    {
+                        digest.update(name.to_bytes());
+                        digest.update(&buf[..len]);
+                        any = true;
+                    }
                 }
+                any.then(|| digest.finalize().into())
             }
-            Some(digest.finalize().into())
+            #[cfg(not(target_os = "macos"))]
+            {
+                const STABLE: &[&str] = &[
+                    "vendor_id",
+                    "cpu family",
+                    "model",
+                    "model name",
+                    "stepping",
+                    "flags",
+                    "Features",
+                    "CPU implementer",
+                    "CPU architecture",
+                    "CPU variant",
+                    "CPU part",
+                    "isa",
+                    "uarch",
+                ];
+                let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+                let mut digest = Sha256::new();
+                digest.update(std::env::consts::ARCH.as_bytes());
+                for line in cpuinfo.lines() {
+                    let Some((key, _)) = line.split_once(':') else { continue };
+                    if STABLE.contains(&key.trim()) {
+                        digest.update(line.trim().as_bytes());
+                        digest.update(b"\n");
+                    }
+                }
+                Some(digest.finalize().into())
+            }
         })
         .as_ref()
-}
-
-pub(crate) fn c_object_flags() -> Vec<String> {
-    #[cfg(feature = "dlopen-fallback")]
-    {
-        let march = match std::env::consts::ARCH {
-            "x86_64" | "loongarch64" => "-march=native",
-            "riscv64" => "-march=rv64g",
-            _ => "-mcpu=native",
-        };
-        let mut flags = vec!["-shared", "-O2", march, "-fPIC", "-fno-math-errno", "-fno-ident", "-lm", "-x", "c"]
-            .into_iter()
-            .map(str::to_string)
-            .collect::<Vec<_>>();
-        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-        flags.push("-ffixed-x18".into());
-        flags.extend(["-", "-o", "<temporary-shared-object>"].map(str::to_string));
-        flags
-    }
-    #[cfg(not(feature = "dlopen-fallback"))]
-    {
-        crate::jit_loader::c_object_flags()
-    }
-}
-
-pub(crate) fn compile_c_object(toolchain: &ClangToolchain, src: &str, flags: &[String]) -> Result<Vec<u8>> {
-    #[cfg(not(feature = "dlopen-fallback"))]
-    {
-        let child = spawn_compiler(toolchain.command().args(flags), "spawn clang (is clang installed?)")?;
-        let output = wait_compiler(child, src.as_bytes(), "clang compilation")?;
-        if !output.status.success() {
-            return Err(Error::JitCompilation {
-                reason: format!(
-                    "clang compilation failed:\n{}\nSource:\n{src}",
-                    String::from_utf8_lossy(&output.stderr)
-                ),
-            });
-        }
-        if output.stdout.is_empty() {
-            return Err(Error::JitCompilation { reason: "clang produced empty output".into() });
-        }
-        Ok(output.stdout)
-    }
-    #[cfg(feature = "dlopen-fallback")]
-    {
-        let directory = tempfile::tempdir().jit("create clang output directory")?;
-        let output_path = directory.path().join("kernel.so");
-        let mut args = flags.to_vec();
-        *args.last_mut().expect("C flags have output placeholder") = output_path.display().to_string();
-        #[cfg(unix)]
-        let mut command = {
-            let mut command = toolchain.command();
-            if DEADLINE.get().is_some() {
-                std::os::unix::process::CommandExt::process_group(&mut command, 0);
-            }
-            command
-        };
-        #[cfg(not(unix))]
-        let mut command = toolchain.command();
-        let child = command
-            .args(&args)
-            .stdin(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .jit("spawn clang shared-object compiler")?;
-        let output = wait_compiler(child, src.as_bytes(), "clang shared-object compilation")?;
-        if !output.status.success() {
-            return Err(Error::JitCompilation {
-                reason: format!("clang shared-object compilation failed:\n{}", String::from_utf8_lossy(&output.stderr)),
-            });
-        }
-        std::fs::read(output_path).jit("read clang shared object")
-    }
-}
-
-pub(crate) fn validate_c_object(bytes: &[u8], symbol: &str) -> Result<()> {
-    #[cfg(not(feature = "dlopen-fallback"))]
-    let expected_kind = ObjectKind::Relocatable;
-    #[cfg(feature = "dlopen-fallback")]
-    let expected_kind = ObjectKind::Dynamic;
-    validate_host_object(bytes, symbol, expected_kind)
-}
-
-pub(crate) fn validate_relocatable_object(bytes: &[u8], symbol: &str) -> Result<()> {
-    validate_host_object(bytes, symbol, ObjectKind::Relocatable)
-}
-
-fn validate_host_object(bytes: &[u8], symbol: &str, expected_kind: ObjectKind) -> Result<()> {
-    let file = object::File::parse(bytes).jit("parse cached CPU object")?;
-    if file.format() != BinaryFormat::Elf
-        || file.endianness() != host_endianness()
-        || file.architecture() != host_architecture()?
-    {
-        return Err(Error::JitCompilation { reason: "cached CPU object has incompatible ELF target".into() });
-    }
-    if file.kind() != expected_kind {
-        return Err(Error::JitCompilation {
-            reason: format!("cached CPU object kind {:?} does not match expected {expected_kind:?}", file.kind()),
-        });
-    }
-    if !file.symbols().any(|candidate| candidate.is_definition() && candidate.name() == Ok(symbol)) {
-        return Err(Error::JitCompilation { reason: format!("cached CPU object has no entry symbol {symbol:?}") });
-    }
-    Ok(())
-}
-
-fn host_architecture() -> Result<Architecture> {
-    match std::env::consts::ARCH {
-        "x86_64" => Ok(Architecture::X86_64),
-        "aarch64" => Ok(Architecture::Aarch64),
-        "riscv64" => Ok(Architecture::Riscv64),
-        "loongarch64" => Ok(Architecture::LoongArch64),
-        "powerpc64" => Ok(Architecture::PowerPc64),
-        arch => Err(Error::JitCompilation { reason: format!("unsupported CPU object architecture {arch}") }),
-    }
-}
-
-fn host_endianness() -> Endianness {
-    if cfg!(target_endian = "little") { Endianness::Little } else { Endianness::Big }
 }
 
 pub fn resolve_executable(name: &str) -> Result<PathBuf> {
@@ -506,109 +420,9 @@ pub fn run_probe(executable: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(crate) fn hex(bytes: &[u8]) -> String {
+pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
-
-// Default: JIT ELF loader (no temp files, no dlopen)
-#[cfg(not(feature = "dlopen-fallback"))]
-pub use crate::jit_loader::JitKernel as ClangKernel;
-
-// Fallback: dlopen-based loading
-#[cfg(feature = "dlopen-fallback")]
-mod dlopen_impl {
-    use crate::Result;
-    use crate::dispatch::KernelCif;
-    use crate::error::JitResultExt;
-
-    /// A compiled C kernel loaded as a shared library.
-    pub struct ClangKernel {
-        _lib: libloading::Library,
-        fn_ptr: *const (),
-        name: String,
-        var_names: Vec<String>,
-        cif: KernelCif,
-        _tmp_dir: tempfile::TempDir,
-    }
-
-    // SAFETY: The function pointer points to read-only compiled code
-    // in the loaded shared library. Multiple threads can call it concurrently.
-    unsafe impl Send for ClangKernel {}
-    unsafe impl Sync for ClangKernel {}
-
-    impl ClangKernel {
-        pub fn compile_with_abi(
-            src: &str,
-            name: &str,
-            var_names: Vec<String>,
-            abi: &[svod_device::device::AbiParamDescriptor],
-        ) -> Result<Self> {
-            let buffer_count = abi.iter().filter(|arg| arg.is_storage()).count();
-            svod_device::device::validate_abi_descriptors(abi, buffer_count, &var_names)?;
-            let toolchain = super::ClangToolchain::discover(None)?;
-            let flags = super::c_object_flags();
-            let bytes = super::compile_c_object(&toolchain, src, &flags)?;
-            Self::load_object_with_abi(&bytes, name, var_names, abi)
-        }
-
-        pub fn load_object_with_abi(
-            bytes: &[u8],
-            name: &str,
-            var_names: Vec<String>,
-            abi: &[svod_device::device::AbiParamDescriptor],
-        ) -> Result<Self> {
-            let buffer_count = abi.iter().filter(|arg| arg.is_storage()).count();
-            svod_device::device::validate_abi_descriptors(abi, buffer_count, &var_names)?;
-            super::validate_c_object(bytes, name)?;
-            let tmp_dir = tempfile::tempdir().jit("create shared-object load directory")?;
-            let so_path = tmp_dir.path().join(format!("{name}.so"));
-            std::fs::write(&so_path, bytes).jit("write cached shared object")?;
-            let lib = unsafe { libloading::Library::new(&so_path).jit("load shared library")? };
-
-            let fn_ptr = unsafe {
-                let func: libloading::Symbol<unsafe extern "C" fn()> = lib
-                    .get(name.as_bytes())
-                    .map_err(|e| crate::Error::FunctionNotFound { name: format!("{name}: {e}") })?;
-                *func as *const ()
-            };
-
-            let cif = KernelCif::from_abi(abi)?;
-            tracing::debug!(kernel.name = %name, "Clang kernel compiled and loaded (dlopen)");
-
-            Ok(Self { _lib: lib, fn_ptr, name: name.to_string(), var_names, cif, _tmp_dir: tmp_dir })
-        }
-
-        /// Execute the kernel with buffer pointers and variable values.
-        ///
-        /// # Safety
-        ///
-        /// Caller must ensure buffer pointers are valid/aligned and `vals` length
-        /// matches `var_names`.
-        pub unsafe fn execute_with_vals(&self, buffers: &[u64], vals: &[i64]) -> Result<()> {
-            unsafe { self.cif.dispatch(self.fn_ptr, buffers, vals, None)? };
-            Ok(())
-        }
-
-        pub(crate) fn cif(&self) -> &KernelCif {
-            &self.cif
-        }
-
-        pub fn var_names(&self) -> &[String] {
-            &self.var_names
-        }
-
-        pub fn fn_ptr(&self) -> *const () {
-            self.fn_ptr
-        }
-
-        pub fn name(&self) -> &str {
-            &self.name
-        }
-    }
-}
-
-#[cfg(feature = "dlopen-fallback")]
-pub use dlopen_impl::ClangKernel;
 
 #[cfg(test)]
 #[path = "test/unit/clang.rs"]

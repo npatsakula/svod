@@ -78,12 +78,15 @@ pub mod transformer;
 pub mod variable;
 
 // Re-export for public API
+#[cfg(all(test, feature = "cpu"))]
+pub(crate) use config::codegen_tests;
 pub use config::{DeviceResolver, PrepareConfig, device_supports_storage_dtype};
 pub use index::{Idx, IndexSpec};
 pub use memory_planner::PlannerMode;
 pub use operand::Operand;
+#[cfg(all(test, feature = "cpu"))]
+pub(crate) use svod_cpu::CpuBackend;
 pub use svod_dtype::default_device::{clear_default_device, default_device, set_default_device, with_default_device};
-pub use svod_runtime::CpuBackend;
 pub use tensor_registry::apply_map_to_tensors;
 pub use variable::{BoundVariable, Variable};
 
@@ -169,11 +172,13 @@ pub struct KernelInfo {
 /// # Examples
 ///
 /// ```
+/// # if cfg!(feature = "cpu") {
 /// # use svod_tensor::Tensor;
 /// let a = Tensor::from_slice(&[1.0f32, 2.0, 3.0]);
 /// let b = Tensor::from_slice(&[4.0f32, 5.0, 6.0]);
 /// let c = (&a + &b).unwrap();  // Lazy - only builds UOp graph
 /// c.realize().unwrap();  // Executes the computation
+/// # }
 /// ```
 ///
 /// Cloning shares the entry, so a realized graph is visible through every
@@ -1122,5 +1127,5 @@ impl Tensor {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu"))]
 mod test;

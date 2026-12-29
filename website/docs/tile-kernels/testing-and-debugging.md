@@ -139,7 +139,7 @@ The Nemotron example warms up once (which also fills the tune store), then times
 second run, printing its per-kernel report:
 
 ```bash
-cargo run -p svod-model --release --example nemotron_diarize -- audio_1.wav --dtype bf16 --profile
+cargo run -p svod-examples --release --bin nemotron_diarize -- audio_1.wav --dtype bf16 --profile
 ```
 
 tk kernels appear under their kernel names (`gemm`, `conv`, `flash_attention`, `heads`,

@@ -22,6 +22,7 @@ impl Tensor {
     /// # Examples
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::array;
     /// let x = Tensor::from_ndarray(&array![[1.0f32, 2.0, 3.0], [4.0, 5.0, 6.0]]);
@@ -30,6 +31,7 @@ impl Tensor {
     /// let vals = y.as_vec::<f32>().unwrap();
     /// // Each row is independently normalized to mean~0, std~1
     /// assert!((vals[0] + vals[1] + vals[2]).abs() < 1e-5);
+    /// # }
     /// ```
     #[track_caller]
     pub fn layernorm(&self, axis: isize, eps: f64) -> Result<Tensor> {
@@ -49,6 +51,7 @@ impl Tensor {
     /// # Examples
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::array;
     /// let x = Tensor::from_ndarray(&array![[1.0f32, 2.0, 3.0]]);
@@ -58,6 +61,7 @@ impl Tensor {
     /// let vals = y.to_vec::<f32>().unwrap();
     /// // Middle element normalizes to 0, so it is left with the bias.
     /// assert!((vals[1] - 1.0).abs() < 1e-4);
+    /// # }
     /// ```
     #[builder]
     #[track_caller]
@@ -81,6 +85,7 @@ impl Tensor {
     /// # Examples
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::array;
     /// let x = Tensor::from_ndarray(&array![[1.0f32, 2.0, 3.0]]);
@@ -88,6 +93,7 @@ impl Tensor {
     /// mean.realize().unwrap();
     /// let mean_val = mean.as_vec::<f32>().unwrap();
     /// assert!((mean_val[0] - 2.0).abs() < 1e-5);
+    /// # }
     /// ```
     #[track_caller]
     pub fn layernorm_with_stats(&self, axis: isize, eps: f64) -> Result<(Tensor, Tensor, Tensor)> {
@@ -107,6 +113,7 @@ impl Tensor {
     /// # Examples
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::array;
     /// let x = Tensor::from_ndarray(&array![[1.0f32, 2.0, 3.0]]);
@@ -116,6 +123,7 @@ impl Tensor {
     /// // RMS of [1,2,3] = sqrt((1+4+9)/3) ≈ 2.16
     /// // Output ≈ [0.46, 0.93, 1.39]
     /// assert!((vals[0] - 1.0 / (14.0f32 / 3.0).sqrt()).abs() < 1e-4);
+    /// # }
     /// ```
     #[track_caller]
     pub fn rms_norm(&self, axis: isize, eps: f64) -> Result<Tensor> {
@@ -133,6 +141,7 @@ impl Tensor {
     /// # Examples
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::array;
     /// let x = Tensor::from_ndarray(&array![[1.0f32, 2.0, 3.0]]);
@@ -140,6 +149,7 @@ impl Tensor {
     /// let y = x.rms_norm_with().weight(&w).call().unwrap();
     /// let vals = y.to_vec::<f32>().unwrap();
     /// assert!((vals[0] - 2.0 / (14.0f32 / 3.0).sqrt()).abs() < 1e-4);
+    /// # }
     /// ```
     #[builder]
     #[track_caller]
@@ -178,6 +188,7 @@ impl Tensor {
     /// L2 normalization (default `p=2`):
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::array;
     /// let x = Tensor::from_ndarray(&array![[3.0f32, 4.0]]);
@@ -187,11 +198,13 @@ impl Tensor {
     /// // L2 norm of [3,4] = 5, so output ≈ [0.6, 0.8]
     /// assert!((vals[0] - 0.6).abs() < 1e-5);
     /// assert!((vals[1] - 0.8).abs() < 1e-5);
+    /// # }
     /// ```
     ///
     /// L1 normalization (`p=1`):
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::array;
     /// let x = Tensor::from_ndarray(&array![[3.0f32, 4.0]]);
@@ -200,6 +213,7 @@ impl Tensor {
     /// let vals = y.as_vec::<f32>().unwrap();
     /// // L1 norm of [3,4] = 7, so output ≈ [3/7, 4/7]
     /// assert!((vals[0] - 3.0 / 7.0).abs() < 1e-5);
+    /// # }
     /// ```
     #[track_caller]
     pub fn lp_normalize(&self, axis: isize, p: i64) -> Result<Tensor> {
@@ -221,6 +235,7 @@ impl Tensor {
     /// # Examples
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::array;
     /// let x = Tensor::from_ndarray(&array![[1.0f32, 2.0, 3.0], [4.0, 5.0, 6.0]]);
@@ -231,6 +246,7 @@ impl Tensor {
     /// assert!((vals[0] - (1.0 - 3.5) / (35.0f32 / 12.0).sqrt()).abs() < 1e-4);
     /// assert!(vals[0] < 0.0);
     /// assert!(vals[5] > 0.0);
+    /// # }
     /// ```
     #[track_caller]
     pub fn mean_variance_normalize(&self, axes: &[isize], eps: f64) -> Result<Tensor> {

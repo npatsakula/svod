@@ -526,7 +526,7 @@ impl OutputShape {
         Ok(self.layout(values)?.live_numel())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cpu"))]
     pub(crate) fn from_dims(dims: Vec<Dim>) -> Self {
         Self { dims, dtype: None }
     }

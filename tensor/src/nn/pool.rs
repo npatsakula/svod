@@ -242,6 +242,7 @@ impl Tensor {
     /// Basic 2x2 average pooling:
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::Array4;
     /// let x = Tensor::from_ndarray(&Array4::from_elem((1, 1, 4, 4), 1.0f32));
@@ -250,6 +251,7 @@ impl Tensor {
     /// let shape: Vec<_> = y.shape().unwrap().iter().map(|d| d.as_const().unwrap()).collect();
     /// assert_eq!(shape, vec![1, 1, 2, 2]);
     /// assert_eq!(y.as_vec::<f32>().unwrap(), vec![1.0; 4]);
+    /// # }
     /// ```
     ///
     /// With explicit stride:
@@ -266,6 +268,7 @@ impl Tensor {
     /// With padding and `count_include_pad` disabled:
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::Array4;
     /// let x = Tensor::from_ndarray(&Array4::from_elem((1, 1, 2, 2), 1.0f32));
@@ -279,6 +282,7 @@ impl Tensor {
     /// y.realize().unwrap();
     /// // With count_include_pad=false, only non-padded elements count in the average
     /// assert_eq!(y.as_vec::<f32>().unwrap(), vec![1.0; 9]);
+    /// # }
     /// ```
     #[builder]
     #[track_caller]
@@ -377,6 +381,7 @@ impl Tensor {
     /// Basic 2x2 max pooling:
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::Array4;
     /// let x = Tensor::from_ndarray(&Array4::from_elem((1, 1, 4, 4), 1.0f32));
@@ -385,11 +390,13 @@ impl Tensor {
     /// let shape: Vec<_> = y.shape().unwrap().iter().map(|d| d.as_const().unwrap()).collect();
     /// assert_eq!(shape, vec![1, 1, 2, 2]);
     /// assert_eq!(y.as_vec::<f32>().unwrap(), vec![1.0; 4]);
+    /// # }
     /// ```
     ///
     /// With stride and padding:
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::Array4;
     /// let x = Tensor::from_ndarray(&Array4::from_elem((1, 1, 4, 4), 1.0f32));
@@ -403,6 +410,7 @@ impl Tensor {
     /// let shape: Vec<_> = y.shape().unwrap().iter().map(|d| d.as_const().unwrap()).collect();
     /// assert_eq!(shape, vec![1, 1, 4, 4]);
     /// assert_eq!(y.as_vec::<f32>().unwrap(), vec![1.0; 16]);
+    /// # }
     /// ```
     #[builder]
     #[track_caller]
@@ -458,6 +466,7 @@ impl Tensor {
     /// # Examples
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::Array4;
     /// let x = Tensor::from_ndarray(&Array4::from_elem((1, 1, 4, 4), 1.0f32));
@@ -470,6 +479,7 @@ impl Tensor {
     /// let shape: Vec<_> = values.shape().unwrap().iter().map(|d| d.as_const().unwrap()).collect();
     /// assert_eq!(shape, vec![1, 1, 2, 2]);
     /// assert_eq!(values.as_vec::<f32>().unwrap(), vec![1.0; 4]);
+    /// # }
     /// ```
     #[builder]
     #[track_caller]
@@ -673,6 +683,7 @@ impl Tensor {
     /// Reconstruct a 4x4 image from 2x2 blocks with no overlap:
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::Array3;
     /// // 1 batch, 1 channel, 2x2 block = 4 cols, 4 sliding positions
@@ -689,6 +700,7 @@ impl Tensor {
     /// assert_eq!(shape, vec![1, 1, 4, 4]);
     /// // Non-overlapping blocks of ones reconstruct to all ones
     /// assert_eq!(img.as_vec::<f32>().unwrap(), vec![1.0; 16]);
+    /// # }
     /// ```
     #[builder]
     #[track_caller]

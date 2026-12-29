@@ -17,6 +17,7 @@ impl Tensor {
     /// # Examples
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use svod_dtype::DType;
     /// let x = Tensor::from_slice([300.0f32, -10.0, 128.0]);
@@ -24,6 +25,7 @@ impl Tensor {
     /// y.realize().unwrap();
     /// let vals = y.as_vec::<u8>().unwrap();
     /// assert_eq!(vals, vec![255, 0, 128]);
+    /// # }
     /// ```
     #[track_caller]
     pub fn clamp_cast(&self, dtype: DType) -> Result<Self> {

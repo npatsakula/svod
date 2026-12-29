@@ -10,6 +10,7 @@ impl ConformanceTarget for AmdTarget {
     }
 
     fn init(&self) -> Result<BackendCapabilities, String> {
+        svod_cpu::register();
         svod_amd::register();
         if !svod_amd::has_devices() {
             return Err("no AMD GPU detected on this host (/dev/kfd unavailable)".to_string());

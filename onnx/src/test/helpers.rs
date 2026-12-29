@@ -5,10 +5,44 @@ pub(crate) use crate::parser::onnx::{
     tensor_proto,
 };
 pub(crate) use crate::registry::*;
+pub(crate) use svod_cpu::CpuBackend;
 pub(crate) use svod_dtype::{DType, ScalarDType};
 pub(crate) use svod_tensor::{PrepareConfig, Tensor};
 
 use crate::conformance::{OnnxLightCase, OnnxNodeCase, OnnxOutcome, OnnxRunConfig, run_light_case, run_node_case};
+
+macro_rules! codegen_tests {
+    () => {};
+    ($(#[$meta:meta])* fn $name:ident($config:ident) $body:block $($rest:tt)*) => {
+        mod $name {
+            #[allow(unused_imports)]
+            use super::*;
+
+            #[test]
+            $(#[$meta])*
+            fn clang() {
+                ::svod_schedule::testing::setup_test_tracing();
+                ::svod_dtype::default_device::with_default_device(::svod_dtype::DeviceSpec::cpu(), || {
+                    let $config = ::svod_tensor::PrepareConfig::for_cpu_backend(crate::test::helpers::CpuBackend::Clang);
+                    $body
+                });
+            }
+
+            #[test]
+            $(#[$meta])*
+            fn llvm() {
+                ::svod_schedule::testing::setup_test_tracing();
+                ::svod_dtype::default_device::with_default_device(::svod_dtype::DeviceSpec::cpu(), || {
+                    let $config = ::svod_tensor::PrepareConfig::for_cpu_backend(crate::test::helpers::CpuBackend::Llvm);
+                    $body
+                });
+            }
+        }
+        crate::test::helpers::codegen_tests!($($rest)*);
+    };
+}
+
+pub(crate) use codegen_tests;
 
 pub(crate) fn make_attr_int(name: &str, val: i64) -> AttributeProto {
     AttributeProto { name: name.to_string(), i: val, ..Default::default() }

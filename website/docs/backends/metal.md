@@ -45,7 +45,7 @@ resolves to `METAL:0` when nothing selects a device, so `SVOD_DEVICE=CPU` is
 how a Mac opts back into the CPU backend (`dtype/src/default_device.rs`).
 
 ```bash
-SVOD_DEVICE=METAL:0 cargo run --release -p svod-model --example gigaam_infer -- ./audio.wav
+SVOD_DEVICE=METAL:0 cargo run --release -p svod-examples --bin gigaam_infer -- ./audio.wav
 ```
 
 `svod_device::metal::has_devices()` loads the Objective-C runtime and calls

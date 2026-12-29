@@ -303,6 +303,6 @@ fn apply_map_to_tensors_inner(
     drop(replaced);
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu"))]
 #[path = "test/unit/tensor_registry.rs"]
 mod tests;

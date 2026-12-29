@@ -25,14 +25,14 @@ mod {fn_name} {{
     #[test]
     {attr}fn clang() {{
         ::svod_schedule::testing::setup_test_tracing();
-        let config = svod_tensor::PrepareConfig::for_cpu_backend(svod_tensor::CpuBackend::Clang);
+        let config = ::svod_tensor::PrepareConfig::for_cpu_backend(crate::test::helpers::CpuBackend::Clang);
         {helper_call}
     }}
 
     #[test]
     {attr}fn llvm() {{
         ::svod_schedule::testing::setup_test_tracing();
-        let config = svod_tensor::PrepareConfig::for_cpu_backend(svod_tensor::CpuBackend::Llvm);
+        let config = ::svod_tensor::PrepareConfig::for_cpu_backend(crate::test::helpers::CpuBackend::Llvm);
         {helper_call}
     }}
 }}

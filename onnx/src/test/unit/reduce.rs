@@ -1,7 +1,7 @@
 use crate::test::helpers::*;
 use ndarray::array;
 
-svod_tensor::codegen_tests! {
+crate::test::helpers::codegen_tests! {
     fn test_registry_reduce_sum(config) {
         let registry = OpRegistry::new();
         let x = Tensor::from_ndarray(&array![[1.0f32, 2.0], [3.0, 4.0]]);

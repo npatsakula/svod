@@ -192,7 +192,7 @@ The example binaries that install one call `tracing_subscriber::fmt::init()` in
 # Surface the alloc/free debug lines and the fault error from gigaam_infer:
 RUST_LOG=svod_device=debug \
 SVOD_DEVICE=AMD:0 \
-  cargo run --release -p svod-model --example gigaam_infer -- ./audio.wav
+  cargo run --release -p svod-examples --bin gigaam_infer -- ./audio.wav
 ```
 
 :::tip[The pipeline debugger]

@@ -32,11 +32,13 @@ use svod_amd::signal::SignalPool;
 // ------------------------------------------------------------------ helpers
 
 fn require_amdgpu_clang() {
+    svod_cpu::register();
     svod_amd::register();
     assert!(has_amdgpu_target(), "hw-tests requires clang built with the AMDGPU target (--target=amdgcn-amd-amdhsa)");
 }
 
 fn require_amd_alloc() -> AmdAllocator {
+    svod_cpu::register();
     svod_amd::register();
     assert!(svod_amd::has_devices(), "hw-tests requires a supported AMD GPU (/dev/kfd + KFD topology)");
     AmdAllocator::new(0).expect("open AMD:0 allocator")

@@ -313,9 +313,11 @@ impl Tensor {
     ///
     /// # Examples
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// let a = Tensor::from_slice(&[1.0f32, 2.0, 3.0]);
     /// assert_eq!((&a + &a).unwrap().to_vec::<f32>().unwrap(), vec![2.0, 4.0, 6.0]);
+    /// # }
     /// ```
     pub fn to_vec<T: HasDType + Default + Clone>(&self) -> Result<Vec<T>> {
         self.realized_for_read()?;
@@ -328,10 +330,12 @@ impl Tensor {
     ///
     /// # Examples
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::array;
     /// let a = Tensor::from_ndarray(&array![[1.0f32, 2.0], [3.0, 4.0]]);
     /// assert_eq!(a.matmul(&a).unwrap().to_ndarray::<f32>().unwrap(), array![[7.0f32, 10.0], [15.0, 22.0]].into_dyn());
+    /// # }
     /// ```
     pub fn to_ndarray<T: HasDType + Default + Clone>(&self) -> Result<ndarray::ArrayD<T>> {
         self.realized_for_read()?;
@@ -346,9 +350,11 @@ impl Tensor {
     ///
     /// # Examples
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// let a = Tensor::from_slice(&[1.0f32, 2.0, 3.0]);
     /// assert_eq!(a.sum(()).unwrap().item::<f32>().unwrap(), 6.0);
+    /// # }
     /// ```
     pub fn item<T: HasDType + Default + Clone>(&self) -> Result<T> {
         let numel = self.numel()?;

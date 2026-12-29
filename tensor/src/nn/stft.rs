@@ -160,11 +160,13 @@ impl Tensor {
     /// # Examples
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use svod_tensor::nn::Window;
     /// # use svod_dtype::DType;
     /// let w = Tensor::window(&Window::Hann, 4, true, DType::Float32).unwrap();
     /// assert_eq!(w.to_vec::<f32>().unwrap(), vec![0.0, 0.5, 1.0, 0.5]);
+    /// # }
     /// ```
     #[track_caller]
     pub fn window(kind: &Window, n: usize, periodic: bool, dtype: DType) -> Result<Tensor> {
@@ -1076,9 +1078,11 @@ impl Tensor {
     /// # Examples
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// let z = Tensor::from_slice([3.0f32, 4.0]).try_reshape([1, 2]).unwrap();
     /// assert_eq!(z.magnitude(0.0).unwrap().to_vec::<f32>().unwrap(), vec![5.0]);
+    /// # }
     /// ```
     #[track_caller]
     pub fn magnitude(&self, eps: f64) -> Result<Tensor> {

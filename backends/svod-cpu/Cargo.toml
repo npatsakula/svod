@@ -1,0 +1,48 @@
+[package]
+name = "svod-cpu"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Host CPU backend (Clang C and LLVM IR compilers, in-process libLLVM, in-memory ELF JIT loader, and libffi/rayon dispatch) for Svod"
+
+[features]
+default = []
+dlopen-fallback = ["dep:tempfile"]
+onnx-conformance = ["svod-conformance/onnx"]
+
+[dependencies]
+svod-dtype = { path = "../../dtype", version = "=0.6.0" }
+svod-ir = { path = "../../ir", version = "=0.6.0" }
+svod-device = { path = "../../device", version = "=0.6.0" }
+svod-codegen = { path = "../../codegen", version = "=0.6.0" }
+svod-runtime = { path = "../../runtime", version = "=0.6.0" }
+
+libc = "0.2"
+libffi = "5.1.0"
+libloading = "0.9"
+memmap2 = "0.9"
+object = { version = "0.40", default-features = false, features = ["elf", "macho", "read"] }
+parking_lot = "0.12"
+rayon = "1.11"
+smallvec.workspace = true
+snafu = "0.9"
+tempfile = { version = "3", optional = true }
+tracing = "0.1"
+
+[dev-dependencies]
+libtest-mimic = "0.8"
+svod-conformance = { path = "../../conformance" }
+svod-tensor = { path = "../../tensor" }
+tempfile = "3"
+test-case = "3.3.1"
+
+[[test]]
+name = "conformance"
+harness = false
+
+[[test]]
+name = "onnx_conformance"
+harness = false
+required-features = ["onnx-conformance"]

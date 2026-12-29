@@ -27,7 +27,7 @@ byte-identical to a build without the feature. Two switches:
 | `SVOD_ORIGIN_DEPTH=<n>` | rollups keep the first `n` path segments (unset or `0` = full path, printed as `depth leaf`) |
 
 ```bash
-SVOD_DEVICE=AMD:0 SVOD_ORIGIN=1 cargo run --release -p svod-model --example gigaam_infer -- \
+SVOD_DEVICE=AMD:0 SVOD_ORIGIN=1 cargo run --release -p svod-examples --bin gigaam_infer -- \
     audio.wav --profile --origin-depth 3 --profile-json profile.json
 ```
 

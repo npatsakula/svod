@@ -2,6 +2,8 @@ arch/src/test/
 backends/svod-amd/examples/
 backends/svod-amd/src/test/
 backends/svod-amd/tests/
+backends/svod-cpu/src/test/
+backends/svod-cpu/tests/
 backends/svod-cuda/src/test/
 backends/svod-cuda/tests/
 backends/svod-metal/src/test/
@@ -27,7 +29,7 @@ submodules/
 scripts/
 ir/examples/
 tensor/examples/
-model/examples/
+examples/
 model/benches/
 macros/src/module/test.rs
 macros/src/patterns/test/

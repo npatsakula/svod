@@ -4,10 +4,11 @@ use snafu::ResultExt;
 use svod_device::device::Device;
 use svod_device::registry::DeviceRegistry;
 use svod_ir::DeviceSpec;
-use svod_runtime::CpuBackend;
 use svod_schedule::OptimizerConfig;
 
-use crate::error::{DeviceFactorySnafu, DeviceSnafu};
+use crate::error::DeviceFactorySnafu;
+#[cfg(feature = "cpu")]
+use crate::error::DeviceSnafu;
 use crate::memory_planner::PlannerMode;
 
 /// Resolves a `DeviceSpec` into a concrete `Device` for compilation.
@@ -32,18 +33,25 @@ struct EnvResolver;
 
 impl DeviceResolver for EnvResolver {
     fn resolve(&self, spec: &DeviceSpec, registry: &DeviceRegistry) -> crate::Result<Arc<Device>> {
+        #[cfg(feature = "cpu")]
+        if spec.is_cpu() {
+            svod_cpu::register();
+        }
         svod_runtime::DEVICE_FACTORIES.device(spec, registry).context(DeviceFactorySnafu).map_err(Into::into)
     }
 }
 
-/// Creates CPU devices with a specific backend; delegates other device types
-/// to `DEVICE_FACTORIES`. This is the resolver used by `PrepareConfig::for_cpu_backend()`.
-struct CpuBackendResolver(CpuBackend);
+/// Resolver creating CPU devices with a specific backend; delegates
+/// other device types to `DEVICE_FACTORIES`.
+#[cfg(feature = "cpu")]
+struct CpuBackendResolver(svod_cpu::CpuBackend);
 
+#[cfg(feature = "cpu")]
 impl DeviceResolver for CpuBackendResolver {
     fn resolve(&self, spec: &DeviceSpec, registry: &DeviceRegistry) -> crate::Result<Arc<Device>> {
         if spec.is_cpu() {
-            svod_runtime::cpu_device_with_backend(registry, self.0).context(DeviceSnafu).map_err(Into::into)
+            svod_cpu::register();
+            svod_cpu::cpu_device_with_backend(registry, self.0).context(DeviceSnafu).map_err(Into::into)
         } else {
             svod_runtime::DEVICE_FACTORIES.device(spec, registry).context(DeviceFactorySnafu).map_err(Into::into)
         }
@@ -136,21 +144,13 @@ impl PrepareConfig {
         Self { device_local_outputs: true, ..Self::from_env() }
     }
 
-    /// Convenience constructor: specific CPU backend with optimizer settings
-    /// resolved from env (`BEAM`, `SVOD_NOOPT`, `IGNORE_BEAM_CACHE`,
-    /// `BEAM_*`, `SVOD_*`). Used by the `codegen_tests!` macro so a single
-    /// `BEAM=4 cargo test` flips every codegen-test target to BEAM
-    /// without changing test bodies.
-    pub fn for_cpu_backend(backend: CpuBackend) -> Self {
-        Self {
-            optimizer: OptimizerConfig::from_env(),
-            resolver: Arc::new(CpuBackendResolver(backend)),
-            planner_mode: crate::memory_planner::mode_from_env(),
-            disable_schedule_cache: false,
-            ephemeral: false,
-            device_local_outputs: false,
-            threads: svod_schedule::thread_budget(),
-        }
+    /// Convenience constructor selecting a specific CPU backend with optimizer
+    /// settings resolved from env (`BEAM`, `SVOD_NOOPT`, `IGNORE_BEAM_CACHE`,
+    /// `BEAM_*`, `SVOD_*`).
+    #[cfg(feature = "cpu")]
+    pub fn for_cpu_backend(backend: svod_cpu::CpuBackend) -> Self {
+        svod_cpu::register();
+        Self::from_env().with_resolver(Arc::new(CpuBackendResolver(backend)))
     }
 
     /// Override the [`DeviceResolver`] used to resolve [`DeviceSpec`]s into [`Device`]s.
@@ -237,7 +237,7 @@ impl From<OptimizerConfig> for PrepareConfig {
 /// }
 /// // Generates: test_sort_random::clang, test_sort_random::llvm
 /// ```
-#[macro_export]
+#[cfg(all(test, feature = "cpu"))]
 macro_rules! codegen_tests {
     // Base case
     () => {};
@@ -359,6 +359,9 @@ macro_rules! codegen_tests {
     };
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu"))]
+pub(crate) use codegen_tests;
+
+#[cfg(all(test, feature = "cpu"))]
 #[path = "test/unit/config.rs"]
 mod tests;

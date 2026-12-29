@@ -230,7 +230,7 @@ impl DeviceResolver for GraphOnlyResolver {
         if *spec == self.spec {
             Ok(Arc::clone(&self.device))
         } else {
-            PrepareConfig::for_cpu_backend(svod_runtime::CpuBackend::Clang).resolve_device(spec, registry)
+            PrepareConfig::for_cpu_backend(svod_cpu::CpuBackend::Clang).resolve_device(spec, registry)
         }
     }
 
@@ -267,11 +267,11 @@ fn graph_planner_transactional_decline_falls_through_to_normal_kernels() {
     let calls = Arc::new(AtomicUsize::new(0));
     let planner: Arc<dyn GraphPlanner> =
         Arc::new(AddClaimPlanner { id: "decline-test-v1".into(), decline: true, calls: Arc::clone(&calls) });
-    let cpu_device = PrepareConfig::for_cpu_backend(svod_runtime::CpuBackend::Clang)
+    let cpu_device = PrepareConfig::for_cpu_backend(svod_cpu::CpuBackend::Clang)
         .resolve_device(&DeviceSpec::cpu(), svod_device::registry::registry())
         .unwrap();
 
-    let mut config = PrepareConfig::for_cpu_backend(svod_runtime::CpuBackend::Clang)
+    let mut config = PrepareConfig::for_cpu_backend(svod_cpu::CpuBackend::Clang)
         .with_resolver(Arc::new(GraphOnlyResolver { spec: DeviceSpec::cpu(), device: cpu_device, planner }));
     config.disable_schedule_cache = true;
 
@@ -470,7 +470,7 @@ fn graph_only_device_routes_unclaimed_ops_and_size1_copy_to_companion_automatica
             decline: true,
             calls: Arc::new(AtomicUsize::new(0)),
         });
-        let mut config = PrepareConfig::for_cpu_backend(svod_runtime::CpuBackend::Clang)
+        let mut config = PrepareConfig::for_cpu_backend(svod_cpu::CpuBackend::Clang)
             .with_resolver(Arc::new(GraphOnlyResolver { spec, device, planner: declining }));
         config.disable_schedule_cache = true;
 
@@ -509,7 +509,7 @@ fn graph_only_default_device_realize_batch_bufferless_preserves_output_count() {
     let device = Arc::new(Device::without_kernel(spec, Arc::clone(&alloc)));
     let declining: Arc<dyn GraphPlanner> =
         Arc::new(AddClaimPlanner { id: "gonpu-batch".into(), decline: true, calls: Arc::new(AtomicUsize::new(0)) });
-    let mut config = PrepareConfig::for_cpu_backend(svod_runtime::CpuBackend::Clang)
+    let mut config = PrepareConfig::for_cpu_backend(svod_cpu::CpuBackend::Clang)
         .with_resolver(Arc::new(GraphOnlyResolver { spec, device, planner: declining }));
     config.disable_schedule_cache = true;
 
@@ -555,7 +555,7 @@ fn opaque_graph_subgraph_is_tag_free_and_schedule_cache_keys_on_companion_device
     // 2. Verify SCHEDULE_CACHE key changes when companion device changes for a graph-only device.
     let x = mock_npu_tensor(&alloc, &[1.0, 2.0, 3.0, 4.0]);
     let y = (&x * 2.0f32).unwrap();
-    let cfg = PrepareConfig::for_cpu_backend(svod_runtime::CpuBackend::Clang);
+    let cfg = PrepareConfig::for_cpu_backend(svod_cpu::CpuBackend::Clang);
     let key_cpu_companion = svod_dtype::default_device::with_default_device(DeviceSpec::cpu(), || {
         crate::schedule_cache::cache_key_for(&y, &cfg).unwrap()
     });
@@ -698,7 +698,7 @@ fn graph_stream_executor_batches_contiguous_ops_tracks_liveness_and_isolates_rep
     });
     let device = Arc::new(Device::without_kernel(spec, Arc::clone(&alloc)).with_graph_compiler(compiler));
     let planner: Arc<dyn GraphPlanner> = Arc::new(ChainedAddPlanner);
-    let mut config = PrepareConfig::for_cpu_backend(svod_runtime::CpuBackend::Clang)
+    let mut config = PrepareConfig::for_cpu_backend(svod_cpu::CpuBackend::Clang)
         .with_resolver(Arc::new(GraphOnlyResolver { spec, device, planner }));
     config.disable_schedule_cache = true;
 
@@ -788,7 +788,7 @@ fn opaque_graph_nd_output_feeds_unclaimed_cpu_avg_pool() {
             Ok(if claimed { memo.get(&svod_ir::UOpKey(Arc::clone(&sink))).cloned().unwrap_or(sink) } else { sink })
         });
 
-        let mut config = PrepareConfig::for_cpu_backend(svod_runtime::CpuBackend::Clang)
+        let mut config = PrepareConfig::for_cpu_backend(svod_cpu::CpuBackend::Clang)
             .with_resolver(Arc::new(GraphOnlyResolver { spec, device, planner }));
         config.disable_schedule_cache = true;
 
