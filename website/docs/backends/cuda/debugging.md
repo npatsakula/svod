@@ -26,7 +26,7 @@ error.
 | `SVOD_OBJECT_CACHE_MAX_BYTES` | 1 GiB | Cache budget |
 | `CUDA_PATH` | unset | Last place searched for `ptxas` (`$CUDA_PATH/bin`, after `PATH` and `/opt/cuda/bin`) and CUPTI (`$CUDA_PATH/lib64`, `$CUDA_PATH/extras/CUPTI/lib64`); also selects the toolkit's `cuda.h` the `cuda::sys` parity test binds (`$CUDA_PATH/include`, searched before `/opt/cuda` and `/usr/local/cuda`) |
 | `SVOD_PROFILE_ITERS`, `SVOD_ORIGIN`, `SVOD_ORIGIN_DEPTH` | | Profiler knobs, see [Profiling](./profiling.md) |
-| `RUST_LOG` | unset | `svod_device=info` carries the device open line; `svod_device=debug` adds the JIT info log, graph capture and replay fallbacks; `svod_runtime=debug` logs each NVPTX compile (arch and IR size) and an unusable `ptxas` |
+| `RUST_LOG` | unset | `svod_cuda=info` carries the device open line; `svod_cuda=debug` adds the JIT info log, graph capture and replay fallbacks, each NVPTX compile (arch and IR size), and an unusable `ptxas` |
 
 There is no CUDA-specific dispatch dump; the driver JIT log and `tracing` cover
 what `SVOD_DEBUG_DISPATCH` does on AMD.
@@ -51,8 +51,8 @@ open `/dev/nvidia*`.
 
 ## Reading a JIT failure
 
-A PTX the driver rejects surfaces as `Error::CudaJit`, whose display is the
-cause followed by the driver's error log:
+A PTX the driver rejects surfaces as `Error::Backend { backend: "CUDA", reason }`,
+whose display carries the cause followed by the driver's error log:
 
 ```text
 CUDA JIT of kernel "r_64_32" failed: CUDA_ERROR_INVALID_PTX: a PTX JIT compilation failed
@@ -63,7 +63,7 @@ ptxas application ptx input, line 27; error   : ...
 ISA of the module (the pin follows the compute capability: 7.8 up to sm_88, 8.4 on sm_89
 and sm_90, 8.6 to 8.8 across Blackwell), see the
 [requirements](./overview.md). The info log (warnings, register spills) is
-logged at `debug` level under `svod_device`. When `ptxas` pre-assembled the
+logged at `debug` level under `svod_cuda`. When `ptxas` pre-assembled the
 kernel there is no driver JIT and the same diagnostic arrives from `ptxas`
 itself, as the message of a failed compile.
 
@@ -77,8 +77,9 @@ cached PTX targets sm_80, not sm_86                          # a corrupt or fore
 
 The first one is the important trap: a misspelt `llvm.nvvm.*` intrinsic is
 not a clang error, it becomes an external call. The fix is in
-`codegen/src/llvm/nvptx/` or the intrinsic declaration table in
-`codegen/src/llvm/text/mod.rs`.
+`backends/svod-cuda/src/nvptx/` (including `NvptxTargetHooks::target_intrinsic_declarations`
+in `backends/svod-cuda/src/nvptx/mod.rs`) or the shared intrinsic declaration
+table in `codegen/src/llvm/text/mod.rs`.
 
 A cubin entry is checked instead by `validate_cubin` (a little-endian ELF64
 for `EM_CUDA` defining the entry as code), and its `.param` list is checked
@@ -97,7 +98,7 @@ pre-assemble kernels when it happens to be installed — and if it is there its
 tools also work on the dumped IR:
 
 ```bash
-SVOD_DUMP_NVPTX_IR=/tmp/nvptx SVOD_DEVICE=CUDA:0 cargo test -p svod-tensor -- some_test
+SVOD_DUMP_NVPTX_IR=/tmp/nvptx cargo test -p svod-cuda --features hw-tests --test conformance -- some_test
 
 # Reproduce the exact compile, then assemble with ptxas to see the real diagnostics
 clang -x ir -S -O3 --target=nvptx64-nvidia-cuda -march=sm_86 --cuda-feature=+ptx78 \
@@ -143,10 +144,10 @@ SVOD_DEVICE=CUDA:0 compute-sanitizer --tool memcheck \
 ```
 
 For a wrong result rather than a fault, the graph replay fallback is worth a
-look: `RUST_LOG=svod_device=debug` prints `CUDA graph replay with re-aliased
+look: `RUST_LOG=svod_cuda=debug` prints `CUDA graph replay with re-aliased
 buffers; using the capture-order chain` when a replay's buffer aliasing
-differs from capture, and `SVOD_DEVICE=CUDA:0 cargo test -p svod-tensor` runs
-the `codegen_tests!` `cuda` variants, the same tensor-level assertions the CPU
+differs from capture, and `cargo test -p svod-cuda --features hw-tests --test conformance`
+runs the unified conformance suite — the same tensor-level assertions the CPU
 backends pass, one kernel at a time.
 
 :::tip[The pipeline debugger]

@@ -13,13 +13,12 @@ sidebar_label: 限制与路线图
 
 | 缺口 | 今天的状况 | 位置 |
 |---|---|---|
-| **fp8 转换** | 一次到 `FP8E4M3` / `FP8E5M2` 的 cast（或从它们出发的 cast）会在渲染时失败（`NVPTX fp8 cast ...`）；sm_89 的 `cvt.*.e4m3x2` intrinsic 并未发射。fp8 的 `mma.sync` 行在 `resolve_mma` 中存在，但喂不进去。 | `codegen/src/llvm/nvptx/ops.rs` |
-| **流序释放** | `cuMemFree*` 会同步整台设备，并在此期间阻塞其他所有线程的驱动调用；在 `LruAllocator` 下 `_free` 很罕见，但 `cuMemFreeAsync` 未做绑定。 | `device/src/cuda/allocator.rs` |
+| **fp8 转换** | 一次到 `FP8E4M3` / `FP8E5M2` 的 cast（或从它们出发的 cast）会在渲染时失败（`NVPTX fp8 cast ...`）；sm_89 的 `cvt.*.e4m3x2` intrinsic 并未发射。fp8 的 `mma.sync` 行在 `resolve_mma` 中存在，但喂不进去。 | `backends/svod-cuda/src/nvptx/ops.rs` |
+| **流序释放** | `cuMemFree*` 会同步整台设备，并在此期间阻塞其他所有线程的驱动调用；在 `BufferPool` 下释放存储很罕见，但 `cuMemFreeAsync` 未做绑定。 | `backends/svod-cuda/src/allocator.rs` |
 | **点对点复制** | `cuMemcpyPeerAsync` / `cuDeviceCanAccessPeer` 未做绑定。一次 `CUDA:0 → CUDA:1` 的复制在执行器中走 `SyncStrategy::PeerToPeer`，而它回落到 `Buffer::copy_from`；两个分配器就是两台设备，因此字节要经由一个宿主 `Vec` 中转。 | `runtime/src/executor.rs`、`device/src/buffer.rs` |
-| **动态共享内存** | 启动传的是 `shared_mem_bytes = 0`；只用到静态 `.shared`，而 `cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES)` 从不被调用，因此一个需要超过每 block 默认上限的内核会在 JIT 时失败。设备工厂会预先拒绝一台上限低于 profile `shared_max`（48 KiB）的设备。 | `device/src/cuda/program.rs`、`runtime/src/devices/cuda.rs` |
-| **Hopper / Blackwell 矩阵路径** | 只降低了 `mma.sync`（`m16n8kK`）；没有 `wgmma`，没有 `tcgen05`。 | `codegen/src/llvm/nvptx/wmma.rs` |
-| **没有 `ptxas` 的宿主上的 cubin** | 没有 CUDA toolkit 时，对象缓存存的是 PTX 文本，每一次新鲜加载都要付出驱动 JIT 的代价（驱动会把它缓存在 `~/.nv/ComputeCache`）。并不附带汇编器：`ptxas` 装了才用（`object_format: cubin-v1`），否则这活儿交给驱动。 | `runtime/src/cuda/compile.rs` |
-| **用户态 NV 驱动** | Tinygrad 的 `ops_nv`（直接的 GPU-FIFO 提交）需要为每个驱动分支生成一套 ABI；Svod 留在稳定的 `libcuda.so.1` API 上。`NV` 在 `SVOD_DEVICE` 中被刻意*不*接受（只接受 `CUDA` 和 `GPU`）；这个名字为那个未来的后端保留。 | `device/src/registry.rs` |
+| **Blackwell 矩阵路径** | 已降低 `mma.sync`（`m16n8kK`）与 Hopper `wgmma.mma_async`（`sm_90a`）；尚未降低 Blackwell `tcgen05`。 | `backends/svod-cuda/src/nvptx/{wmma,wgmma}.rs` |
+| **没有 `ptxas` 的宿主上的 cubin** | 没有 CUDA toolkit 时，对象缓存存的是 PTX 文本，每一次新鲜加载都要付出驱动 JIT 的代价（驱动会把它缓存在 `~/.nv/ComputeCache`）。并不附带汇编器：`ptxas` 装了才用（`object_format: cubin-v1`），否则这活儿交给驱动。 | `backends/svod-cuda/src/compile.rs` |
+| **用户态 NV 驱动** | Tinygrad 的 `ops_nv`（直接的 GPU-FIFO 提交）需要为每个驱动分支生成一套 ABI；Svod 留在稳定的 `libcuda.so.1` API 上。`NV` 在 `SVOD_DEVICE` 中被刻意*不*接受（只接受 `CUDA` 和 `GPU`）；这个名字为那个未来的后端保留。 | `backends/svod-cuda/src/lib.rs` |
 
 算是数值上的注记而非缺口：f64 的 `Exp2` / `Log2` 以及全部超越函数都走多项式
 路径（[代码生成](./codegen.md)）；`lg2.approx.f32` 对渲染器可用，但普通的图
@@ -53,8 +52,7 @@ sidebar_label: 限制与路线图
    `cuMemcpyPeerAsync`，并把 `SyncStrategy::PeerToPeer` 路由到它们上面。
 3. **fp8**：降低 sm_89 的 `cvt` intrinsic，好让 fp8 的 `mma.sync` 行变得可达，
    并让 `for_cuda_arch` 能构建出 sm_89 的 profile。
-4. 经由 `cuFuncSetAttribute` 支持**动态共享内存**，好让一个内核可以超出每 block
-   默认的 48 KiB 上限。
 
-带作用域的同步与 CUPTI 硬件计数器是另外两项；它们都已经落地
-（[架构](./architecture.md)、[剖析](./profiling.md)）。
+带作用域的同步、CUPTI 硬件计数器、Hopper `wgmma`/TMA 以及动态共享内存
+（`svod_dynamic_shared_bytes` + `cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES)`）
+都已经落地（[架构](./architecture.md)、[代码生成](./codegen.md)、[剖析](./profiling.md)）。

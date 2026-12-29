@@ -4,7 +4,7 @@ sidebar_label: AM 驱动
 
 # AM 驱动（用户态）
 
-**AM** 是位于 `device/src/amd/am/` 之下、实验性的、尚不可选择的用户态驱动，它直接
+**AM** 是位于 `backends/svod-amd/src/am/` 之下、实验性的、尚不可选择的用户态驱动，它直接
 与 AMD GPU 的 PCI BAR 对话，而不经过 `amdgpu`/KFD。它在思路上追随 tinygrad 的 AM
 驱动，但面向的是另一类硬件（虚拟功能而非裸机）。它只是**脚手架**：纯逻辑部分已
 实现并有单元测试，初始化流程曾在一块真实 GPU 上运行过一次，但从未有任何内核通过
@@ -12,15 +12,15 @@ sidebar_label: AM 驱动
 
 :::caution[不可选择，不可运行]
 `SVOD_AMD_BACKEND=am` 会被拒绝（`unknown SVOD_AMD_BACKEND=am (only 'kfd'
-supported)`，`device/src/amd/device.rs`）：`am/` 中没有任何部分实现
+supported)`，`backends/svod-amd/src/device.rs`）：`am/` 中没有任何部分实现
 [`AmdIface`](./overview.md) 接缝，因此 `AmdDevice` 无法使用它。这些代码只能通过
-独立的 `device/examples/am_*.rs` 程序访问。下面的状态描述的是
+独立的 `backends/svod-amd/examples/am_*.rs` 程序访问（`cargo run -p svod-amd --example am_discovery`）。下面的状态描述的是
 它唯一一次硬件运行实际运行到的内容，而不是持续性的
 保证——它没有 CI 或硬件测试。
 :::
 
 该模块在每台 Unix 宿主上编译（`cfg(unix)`，与后端其余部分一样），因此它总会经过
-类型检查和 lint，其逻辑也有单元测试（`device/src/test/unit/amd/am/` 下的单元
+类型检查和 lint，其逻辑也有单元测试（`backends/svod-amd/src/test/unit/amd/am/` 下的单元
 测试：页表、TLSF、内存管理器、寄存器表、discovery 解析器）。
 
 ---
@@ -29,7 +29,7 @@ supported)`，`device/src/amd/device.rs`）：`am/` 中没有任何部分实现
 
 `AmDev::open` 只接受 GC IP 版本为 9.4（CDNA3）的 GPU 的 **SR-IOV 虚拟功能**——
 初始化所用硬件是一个直通进 KVM 客户机的 MI300 级 VF。非 VF 的功能或其他 GC 版本会被
-拒绝（`device/src/amd/am/dev.rs`）。gfx11 页表编码仍然保留实现并有单元测试，gfx9
+拒绝（`backends/svod-amd/src/am/dev.rs`）。gfx11 页表编码仍然保留实现并有单元测试，gfx9
 路径复用的正是它的几何结构与物理范围辅助函数。
 
 作为 VF 而非裸机，这一点塑造了整个驱动：
@@ -72,18 +72,18 @@ PDB1/PDB2 叶子标记为 `PDE_PTE`；gfx12 为 `unimplemented!`（常量已记�
 
 tinygrad 是一个有时不存在的子模块，因此构建从不依赖它。
 `device/tools/gen_am_regs.py` 需手动运行：它解析 tinygrad 的
-`autogen/am/regs.py`，并输出已提交的 `am/regs_gen.rs`。启动时 `select` 选择主版本
+`autogen/am/regs.py`，并输出已提交的 `backends/svod-amd/src/am/regs_gen.rs`。启动时 `select` 选择主版本
 相同且 `≤ ip_ver` 的最大表版本。已提交的表涵盖 gfx9.4.3 集合（`gc_9_4_3`、
 `mmhub_1_8_0`、`osssys_4_4_2`、`sdma_4_4_2`、`nbio_7_9_0`、`hdp_4_4_2`、
 `mp_11_0_0`、`mp_13_0_0`）和 gfx11.5.0 集合（`gc_11_5_0`、`mmhub_3_3_0`、
 `mp_14_0_2`、`nbio_7_11_0`、`hdp_6_0_0`、`osssys_6_0_0`）；KFD 路径的硬件计数器
-（`amd/pmc.rs`）用的也是 gfx11 GC 表。
+（`backends/svod-amd/src/pmc.rs`）用的也是 gfx11 GC 表。
 
 ---
 
 ## 示例
 
-每个 `device/examples/am_*.rs` 程序都是一个独立的初始化验证工具。它唯一一次
+每个 `backends/svod-amd/examples/am_*.rs` 程序都是一个独立的初始化验证工具。它唯一一次
 硬件运行确认了以下结果：
 
 | 示例 | 作用 | 结果 |

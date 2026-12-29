@@ -4,18 +4,19 @@ sidebar_label: Metal
 
 # Metal बैकएंड
 
-Svod Metal के माध्यम से Apple GPUs पर चलता है। बैकएंड सीधे Objective-C runtime के विरुद्ध
-लिखा गया है: `libobjc`, `Metal.framework` और private `MTLCompiler.framework` run time पर
-`dlopen` किए जाते हैं और हर call एक hand-declared C signature के साथ `objc_msgSend` है
-(`device/src/metal/objc.rs`)। कोई `objc2` या `metal` crate नहीं, कोई cargo feature नहीं और
-कोई `cfg(target_os)` gate नहीं: module हर host पर compile और type-check होता है, और Linux
-machine बस `dlopen` में fail होती है और डिवाइस कभी register नहीं करती। कर्नेल C renderer की
-Metal dialect (`codegen/src/c/metal.rs`) द्वारा Metal Shading Language के रूप में render होते
-हैं और process में एक metallib में compile होते हैं।
+Svod Metal के माध्यम से Apple GPUs पर चलता है। बैकएंड `svod-metal` क्रेट में रहता है और
+सीधे Objective-C runtime के विरुद्ध लिखा गया है: `libobjc`, `Metal.framework` और private
+`MTLCompiler.framework` run time पर `dlopen` किए जाते हैं और हर call एक hand-declared C
+signature के साथ `objc_msgSend` है (`backends/svod-metal/src/objc.rs`)। कोई `objc2` या
+`metal` crate नहीं, कोई cargo feature नहीं और कोई `cfg(target_os)` gate नहीं: क्रेट हर
+host पर compile और type-check होता है, और Linux machine बस `dlopen` में fail होती है और
+रनटाइम डिवाइस फ़ैक्टरी कभी register नहीं करती। कर्नेल `CDialectHooks` के ज़रिए `CRenderer`
+में प्लग किए गए `MetalDialect` (`backends/svod-metal/src/dialect.rs`) द्वारा Metal
+Shading Language के रूप में render होते हैं और process में एक metallib में compile होते हैं।
 
-code `device/src/metal/` (device, allocator, compile, program, graph, Metal 4 profiler),
-`runtime/src/devices/metal.rs` (device factory) और `codegen/src/c/metal.rs` (dialect) में
-रहता है।
+कोड `backends/svod-metal/src/` के अंतर्गत रहता है (device, allocator, compile, program,
+graph, Metal 4 profiler, MSL dialect के लिए `dialect.rs`, और डिवाइस फ़ैक्टरी के लिए
+`runtime.rs`)।
 
 ---
 
@@ -27,11 +28,12 @@ code `device/src/metal/` (device, allocator, compile, program, graph, Metal 4 pr
 ([Tile कर्नेल](../tile-kernels/overview.md))। पुराने systems के लिए
 लिखे गए paths (public `newLibraryWithSource:` compile fallback, pre-Apple9
 indirect-command-buffer workaround, `metal3.x` / `metal2.0` language standards) implement
-किए गए हैं पर ऐसे hardware पर validated नहीं हैं। कोई Metal डिवाइस मौजूद न होने पर hardware
-tests ख़ुद skip हो जाते हैं, इसलिए Linux CI केवल host-side tests चलाता है।
+किए गए हैं पर ऐसे hardware पर validated नहीं हैं। हार्डवेयर टेस्ट्स `svod-metal` के
+`hw-tests` फ़ीचर के पीछे गेटेड हैं (और यदि कोई Metal GPU मौजूद न हो तो स्पष्ट रूप से
+assert करते हैं), इसलिए Linux CI केवल host-side यूनिट टेस्ट्स चलाता है।
 
 केवल system default डिवाइस (`METAL:0`) supported है; `MTLCopyAllDevices` enumeration एक
-follow-up है (`device/src/metal/device.rs`)।
+follow-up है (`backends/svod-metal/src/device.rs`)।
 
 ---
 
@@ -43,13 +45,14 @@ follow-up है (`device/src/metal/device.rs`)।
 तरीका `SVOD_DEVICE=CPU` है (`dtype/src/default_device.rs`)।
 
 ```bash
-SVOD_DEVICE=METAL:0 cargo run --release -p svod-model --example gigaam_infer -- ./audio.wav
+SVOD_DEVICE=METAL:0 cargo run --release -p svod-examples --bin gigaam_infer -- ./audio.wav
 ```
 
-`svod_device::metal::has_devices()` Objective-C runtime load करता है और
-`MTLCreateSystemDefaultDevice` call करता है; runtime की device registry `"METAL"` factory को
-केवल तभी register करती है जब यह सफल हो। खोलने पर डिवाइस नाम और GPU family के साथ एक `info`
-line log होती है (`RUST_LOG=svod_device=info`)।
+`svod_metal::has_devices()` Objective-C runtime load करता है और
+`MTLCreateSystemDefaultDevice` call करता है; `svod_metal::register()` `"METAL"` डिवाइस
+क्लास और BEAM कोडजेन फ़ैक्टरी को पंजीकृत करता है, और `"METAL"` रनटाइम डिवाइस फ़ैक्टरी को
+केवल तभी पंजीकृत करता है जब `has_devices()` सफल हो। खोलने पर डिवाइस नाम और GPU family के
+साथ एक `info` line log होती है (`RUST_LOG=svod_metal=info`)।
 
 family को `supportsFamily:` से Apple12 से नीचे Apple1 तक, फिर Mac2, probe किया जाता है, और
 `MetalFamily { Unknown, Mac2, Apple(n) }` के रूप में रखा जाता है। यह renderer का
@@ -61,8 +64,10 @@ family को `supportsFamily:` से Apple12 से नीचे Apple1 तक
 
 ## Codegen: MSL dialect
 
-`CRenderer::metal()` `CDialect::Metal` के साथ CPU C renderer है; इसके अस्तित्व से Clang
-output नहीं बदलता। एक कर्नेल इस तरह render होता है
+`svod_metal::metal_renderer()` (और `metal_renderer_for_family(family)`)
+`CRenderer::with_hooks(Arc::new(MetalDialect::new()))` (`svod_codegen::c::CDialectHooks`
+का एक implementation) बनाता है; इसके अस्तित्व से Clang output नहीं बदलता। एक कर्नेल इस
+तरह render होता है
 
 ```c
 #include <metal_stdlib>
@@ -93,7 +98,7 @@ kernel void r_64_32(device float* data0, device float* data1, constant int& data
 (Metal optimizer profile में `global_max`)।
 
 **Types.** Float64, हर fp8 format और 4 से चौड़े vectors render पर reject होते हैं
-(`reject_unsupported_metal_dtypes`, `codegen/src/c/types.rs`); scheduler पहले ही internal
+(`reject_unsupported_metal_dtypes`, `backends/svod-metal/src/dialect.rs`); scheduler पहले ही internal
 f64 को f32 में demote कर देता है। bf16 arithmetic `float` के माध्यम से promote होता है, और
 bf16 narrowing integer round-to-nearest-even pattern set उपयोग करता है।
 
@@ -108,14 +113,14 @@ off है (`-fno-fast-math`, या public path पर `MTLMathModeSafe`) त�
 प्रति-shape helper में lower होता है: एक shape, 32 threads पर 8×8×8, प्रति लेन दो elements,
 f32→f32, f16→f32, f16→f16, bf16→f32 और bf16→bf16 के लिए (optimizer profile में
 `METAL_888`)। Dialect hand kernels के लिए `simd_shuffle`, `simd_shuffle_xor` और
-`simdgroup_barrier` builders भी export करता है (`codegen/src/c/metal.rs`); tk का emitter
+`simdgroup_barrier` builders भी export करता है (`backends/svod-metal/src/dialect.rs`); tk का emitter
 Apple पर lane move को `simd_shuffle_xor` में lower करता है, पर अभी कोई tk कर्नेल Apple पर नहीं चलता।
 
 ---
 
 ## Compile path
 
-`compile_msl` (`device/src/metal/compile.rs`) source को Apple के private
+`compile_msl` (`backends/svod-metal/src/compile.rs`) source को Apple के private
 `MTLCodeGenService` को भेजता है — वही path जो tinygrad उपयोग करता है — और एक hand-built
 Objective-C block callback के माध्यम से metallib (`MTLB` magic, `ENDT` trailer) प्राप्त करता
 है, 60 s timeout और एक समय में एक request के साथ। flags हैं
@@ -179,12 +184,13 @@ candidates को rank करता है।
 
 ## Memory
 
-हर allocation `MTLResourceStorageModeShared` में एक `MTLBuffer` है: Apple silicon unified
-memory है, इसलिए `BufferSpec` flags ignore होते हैं और `copyin` / `copyout` / `_transfer`
-एक `synchronize()` के बाद `contents` पर host `memcpy` / `memmove` हैं। कोई private या
-managed buffers नहीं और कोई blit encoders नहीं। एक free पहले डिवाइस को drain करता है; यदि
-drain fail हो तो allocation को in-flight कर्नेल के नीचे release करने के बजाय leak कर दिया
-जाता है।
+हर allocation एक `MetalStorage` (`backends/svod-metal/src/allocator.rs`, जो `Storage`
+और `HostMapped` लागू करता है) है जो `MTLResourceStorageModeShared` में एक `MTLBuffer` को
+लपेटता है: Apple silicon unified memory है, इसलिए `BufferSpec` flags ignore होते हैं और
+`copyin` / `copyout` / `_transfer` एक `synchronize()` के बाद `contents` पर host `memcpy` /
+`memmove` हैं। कोई private या managed buffers नहीं और कोई blit encoders नहीं। एक free पहले
+डिवाइस को drain करता है; यदि drain fail हो तो allocation को in-flight कर्नेल के नीचे
+release करने के बजाय leak कर दिया जाता है।
 
 ---
 
@@ -211,7 +217,7 @@ tinygrad का `FIX_METAL_ICB` workaround (प्रति pipeline एक ख�
 | 3 — static resources | आंशिक | `staticThreadgroupMemoryLength` से `lds_bytes`, `threadExecutionWidth` से `wave_size`, `occupancy` `maxTotalThreadsPerThreadgroup / 1024` के रूप में; कोई register counts नहीं |
 | 4 — hardware counters | नहीं | |
 
-`Mtl4Profiler` (`device/src/metal/mtl4.rs`) केवल profiled graph replay के लिए मौजूद है: यह हर
+`Mtl4Profiler` (`backends/svod-metal/src/mtl4.rs`) केवल profiled graph replay के लिए मौजूद है: यह हर
 indirect command को अकेले एक Metal 4 command buffer में दो precise timestamps के बीच चलाता
 है, bound buffers पर एक residency set और एक shared event wait के साथ। एक MTL4 encoder चुपचाप
 उस indirect command का पहला execution skip कर देता है जिसकी pipeline उसे नहीं दी गई थी, इसलिए
@@ -231,15 +237,14 @@ indirect command को अकेले एक Metal 4 command buffer में 
 
 कोई Metal-specific environment variables नहीं हैं। साझा वाले लागू होते हैं: `SVOD_DEVICE`,
 `SVOD_OBJECT_CACHE` / `SVOD_OBJECT_CACHE_DIR`, module cache के लिए `XDG_CACHE_HOME`, और
-graph capture व decline messages के लिए `RUST_LOG=svod_device=debug`।
+graph capture व decline messages के लिए `RUST_LOG=svod_metal=debug`।
 
 ---
 
 ## Tests
 
 ```bash
-cargo test -p svod-device metal          # host tests everywhere; hardware tests self-skip
-cargo test -p svod-codegen metal         # MSL golden tests
-SVOD_DEVICE=METAL:0 cargo test -p svod-tensor   # codegen_tests! `metal` variants
-SVOD_DEVICE=METAL:0 cargo test -p svod-onnx
+cargo test -p svod-metal                                                          # होस्ट यूनिट टेस्ट्स और MSL गोल्डन टेस्ट्स
+cargo test -p svod-metal --features hw-tests                                      # अनुरूपता + metal_hardware
+cargo test -p svod-metal --features onnx-conformance --test onnx_conformance      # ONNX अनुरूपता सूट
 ```

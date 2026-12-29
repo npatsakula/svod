@@ -130,8 +130,9 @@ pub fn realize(&self) -> Result<()> {
 | Шаг | Код | Назначение |
 |------|------|---------|
 | Мультиустройство | `multi_pm()`, `lower_allreduce_pm()` | Разрешение шардирования тензоров на нескольких устройствах, понижение `ALLREDUCE` |
+| Планировщики графов | `apply_graph_planners()` | Вызов зарегистрированных планировщиков `GraphPlanner` до rangeify (до `resolve_calls()`), чтобы бэкенды выгрузки графов видели семантические `Op::Function` вида `"svod.*"` нетронутыми и забирали статические подграфы в `Op::Call(Op::OpaqueGraph)`; маршрутизация незанятых операций на чисто графовых устройствах (`has_kernel_backend == false`) на `companion_device` с `Op::Copy` |
 | Теги | `add_tags_patterns()` | Нумерация каждого узла, чтобы идентичность тензоров пережила переписывания |
-| Вызовы | `resolve_calls()` | Встраивание непредкомпилированных `FUNCTION`, свёртка `GETTUPLE(TUPLE)` |
+| Вызовы | `resolve_calls()` | Встраивание незанятых `FUNCTION` (оставляя захваченные тела `OpaqueGraph` непрозрачными), свёртка `GETTUPLE(TUPLE)` |
 | Ранние переписывания | `movement_op_patterns() + early_rewrites() + split_reduceop_patterns()` | Очистка movement-операций; разбиение больших редукций на две стадии |
 | Назначение диапазонов | `indexing::run_rangeify` | Решить, что материализуется (`pm_generate_realize_map`), назначить `RANGE` на каждую выходную ось, затем понизить `REDUCE_AXIS` → `REDUCE`, `PAD` → `WHERE`, `STACK` → `WHERE` и вставить `STAGE` + `INDEX` там, где значения материализуются |
 | Мега-проход | `symbolic() + pm_reduce_simplify() + movement_op_patterns() + buffer_folding() + dead_axis_removal() + pm_remove_bufferize()` | Один цикл до неподвижной точки: алгебра, упрощение редукций, свёртка буферов, удаление мёртвых осей, удаление `STAGE`, которые можно слить |
@@ -225,11 +226,13 @@ pub struct ScheduleItem {
 
 | `SVOD_MEMORY_PLANNER` | Режим | Эффект |
 |---|---|---|
-| не задано, `1`, `arena` | `Arena` (по умолчанию) | Упаковать планируемые буферы в одну TLSF-арену на устройство; каждый логический буфер становится `Buffer::view` в неё |
-| `remap`, `pool` | `Remap` | Объединять целые буферы в пулы по `(device, dtype, size rounded to 256 B)` и подменять `Arc<Buffer>` |
+| не задано, `1`, `arena` | `Arena` (по умолчанию) | Упаковать планируемые буферы с поддержкой views в одну TLSF-арену на устройство; каждый логический буфер становится `Buffer::view` в неё (хранилища только по дескриптору с `!supports_views()`, такие как `IOSurface` на ANE, пропускаются) |
+| `remap`, `pool` | `Remap` | Объединять целые буферы в пулы по `(device, dtype, size rounded to 256 B)` (или по точным `(size, shape)` для аллокаторов дескрипторов с `!supports_views()`) и подменять `Arc<Buffer>` |
 | `0`, `off`, `none`, `disabled` | `Disabled` | Каждый буфер сохраняет собственное выделение |
 
-Входы, выходы, память с алиасами, дисковые буферы и операнды копирований/пользовательских функций никогда не планируются.
+Входы, выходы, неизменяемые веса (`Buffer::is_immutable()`), память с алиасами,
+дисковые буферы и операнды копирований/пользовательских функций никогда не
+планируются.
 
 ### Компиляция ядер и кэши
 
@@ -261,7 +264,7 @@ ast ──► apply_pre_optimization ──► heuristics | BEAM ──► post-
 
 ```rust
 pub struct ExecutionPlan {
-    ops: Vec<PreparedOp>,               // CompiledProgram | BufferCopy | CustomFunction
+    ops: Vec<PreparedOp>,               // CompiledProgram | BufferCopy | CustomFunction | CompiledGraph
     op_order: Vec<usize>,               // topological order
     op_levels: Vec<Vec<usize>>,         // Kahn levels: ops in one level are independent
     buffers: Vec<Buffer>,
@@ -271,7 +274,7 @@ pub struct ExecutionPlan {
     runtime_var_vals: HashMap<String, i64>,
     graph: OnceLock<Option<Box<dyn Graph>>>,          // captured on first execute (GPU)
     plan_ctx: OnceLock<Option<Box<dyn PlanContext>>>, // the plan's own queue
-    // ... HCQ executor state elided
+    // ... HCQ and GraphStreamExecutor state elided
 }
 ```
 
@@ -289,14 +292,19 @@ pub struct ExecutionPlan {
 
 ## Кодогенерация
 
-Два рендерера (`svod_codegen::Renderer`) покрывают четыре бэкенда устройств; выбор делает устройство:
+`svod-codegen` предоставляет два обобщённых рендерера (`LlvmTextRenderer` и
+`CRenderer`) с открытыми трейтами хуков (`LlvmTargetHooks` и `CDialectHooks`),
+которые специализируются подключаемыми крейтами бэкендов; бэкенды выгрузки
+графов обходят поядерный рендеринг и вместо этого компилируют захваченные
+подграфы `Op::OpaqueGraph` через `GraphCompiler`:
 
-| Бэкенд устройства | Рендерер | Выход |
-|----------------|----------|--------|
-| **CPU** | `LlvmTextRenderer` (по умолчанию) или `CRenderer` (`SVOD_CPU_BACKEND=clang`) | Текст LLVM IR или исходник на C |
-| **CUDA** | `LlvmTextRenderer::nvptx(arch)` | LLVM IR, ABI `ptx_kernel` |
-| **AMD** | `LlvmTextRenderer::amd(arch)` | LLVM IR, ABI `amdgpu_kernel` |
-| **Metal** | `CRenderer::metal()` | Metal Shading Language |
+| Крейт бэкенда | Устройство | Путь | Выход |
+|---|---|---|---|
+| `svod-cpu` | **CPU** | `LlvmTextRenderer` (по умолчанию) или `CRenderer` (`SVOD_CPU_BACKEND=clang`) | Текст LLVM IR или исходник на C |
+| `svod-cuda` | **CUDA** | `LlvmTextRenderer::with_hooks(NvptxTargetHooks)` | LLVM IR, ABI `ptx_kernel` |
+| `svod-amd` | **AMD** | `LlvmTextRenderer::with_hooks(AmdTargetHooks)` | LLVM IR, ABI `amdgpu_kernel` |
+| `svod-metal` | **Metal** | `CRenderer::with_hooks(MetalDialect)` | Metal Shading Language |
+| `svod-ane` | **ANE** | `AneGraphPlanner` (`Op::OpaqueGraph`, до `resolve_calls()`) → `AneGraphCompiler` | CoreML MIL `ios18` + веса `BLOBFILE` (`e5rt`) |
 
 ```rust
 pub trait Renderer {
@@ -352,7 +360,7 @@ GPU-бэкенды вместо этого отдают тот же LLVM IR др
 
 1. **Воспроизведение графа.** Если каждая операция — скомпилированное ядро на устройстве плана без непривязанных символьных переменных и у устройства есть фабрика графов (CUDA Graphs, граф AMD PM4/AQL, indirect command buffer в Metal), план захватывает всю последовательность диспетчеризации при первом `execute()` и затем воспроизводит её, исправляя только изменившиеся аргументы ядер. Страница [JIT-графы](./jit-graphs.md#graph-capture-and-replay) описывает бэкенды и их переключатели.
 2. **Нативный связанный план** (AMD). Планы, которые граф захватить не может, — с переменными времени выполнения, копированиями или пользовательскими функциями, — захватываются как один связанный поток команд HCQ, аргументы ядер в котором переупаковываются при каждом воспроизведении.
-3. **Диспетчеризация по операциям.** Иначе план проходит `op_levels` уровень за уровнем и отправляет каждую операцию в собственную очередь плана (`PlanContext::dispatch`, асинхронно на GPU) или напрямую вызывает программу на CPU.
+3. **Диспетчеризация по операциям и пакетирование графовых потоков.** Иначе план проходит `op_levels` уровень за уровнем и отправляет каждую операцию в собственную очередь плана (`PlanContext::dispatch`, асинхронно на GPU), напрямую вызывает программу на CPU или пакетирует смежные операции `CompiledGraph` на одном устройстве через `GraphStreamExecutor` бэкенда (например, `e5rt_execution_stream` в `svod-ane`).
 
 Внутри одного плана операции одного уровня *не* выполняются на отдельных потоках хоста: уровни служат барьером переиспользования для планировщика памяти и порядком захвата графа. Параллелизм на CPU — внутри ядра (оси `Thread` распределяются по пулу rayon) и между разными планами. Каждый `PreparedKernel` несёт своё устройство, поэтому план может охватывать несколько устройств, а операции `BufferCopy` перемещают данные между ними.
 
@@ -469,7 +477,7 @@ loop_k.end:
 
 | Переменная | Эффект |
 |----------|--------|
-| `SVOD_DEVICE` | Устройство по умолчанию (`CPU`, `CUDA:0`, `AMD:0`, `METAL`); если не задано — Metal на macOS, CPU в остальных случаях |
+| `SVOD_DEVICE` | Устройство по умолчанию (`CPU`, `CUDA:0`, `AMD:0`, `METAL:0`, `ANE:0`, …); если не задано — `CPU`, если не переопределено через `set_platform_default` |
 | `SVOD_CPU_BACKEND` | `llvm` (по умолчанию) или `clang` |
 | `SVOD_THREADS` | Бюджет потоков для компиляции и CPU-ядер (по умолчанию: доступный параллелизм) |
 | `SVOD_NOOPT`, `BEAM=N` | Стратегия оптимизатора: никакой или beam search ширины N (по умолчанию: эвристики) |

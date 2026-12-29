@@ -118,7 +118,7 @@ fn shapes() -> Result<(), Box<dyn std::error::Error>> {
 symbolic हो तो विफल होता है; `dim(axis)` एक `SInt` (स्थिर या symbolic) लौटाता है; `dim_const(axis)`
 `usize` या `NonConstDim` लौटाता है; `shape()` पूरा `Shape` है। `dtype()` और
 `device()` विफल नहीं होते। `Tensor` `Debug` लागू करता है और केवल
-मेटाडेटा प्रिंट करता है — `Tensor { shape: [4], dtype: Scalar(Float32), device: Cpu, realized: false }` —
+मेटाडेटा प्रिंट करता है — `Tensor { shape: [4], dtype: Scalar(Float32), device: DeviceId("CPU"), realized: false }` —
 डेटा कभी नहीं, क्योंकि उसके लिए डिवाइस से पढ़ना ज़रूरी होगा।
 
 **ब्रॉडकास्टिंग** NumPy का पालन करती है: shapes दाईं ओर से संरेखित होते हैं और हर axis
@@ -350,24 +350,48 @@ input बफ़र आवंटित करता है और हर कॉ�
 
 ## डिवाइस
 
-टेंसर डिफ़ॉल्ट डिवाइस पर बनाए जाते हैं: सेट हो तो `SVOD_DEVICE`, अन्यथा
-macOS पर `METAL:0` और बाकी जगह `CPU`। लिखने का रूप `NAME[:index]` है,
-case-insensitive:
+टेंसर डिफ़ॉल्ट डिवाइस पर बनाए जाते हैं: सेट हो तो `SVOD_DEVICE` (पंजीकृत डिवाइस क्लासेस
+के विरुद्ध पार्स किया जाता है; अज्ञात या ग़लत होने पर स्पष्ट रूप से विफल होता है), अन्यथा
+`CPU`, जब तक कि `set_platform_default` के ज़रिए कोई प्लेटफ़ॉर्म डिफ़ॉल्ट प्रदाता इंस्टॉल
+न किया गया हो। लिखने का रूप `NAME[:index]` है, case-insensitive:
 
-| `SVOD_DEVICE` | बैकएंड |
-|---|---|
-| `CPU` | प्रोसेस के भीतर कंपाइल किया गया LLVM IR (`SVOD_CPU_BACKEND=clang` C बैकएंड चुनता है) |
-| `CUDA:0` (उपनाम `GPU`) | NVIDIA, `libcuda.so.1` रनटाइम पर लोड होता है |
-| `AMD:0` (उपनाम `HIP`) | AMD, सीधी KFD queues |
-| `METAL:0` | Apple GPU |
+| `SVOD_DEVICE` | बैकएंड क्रेट | विवरण |
+|---|---|---|
+| `CPU` | `svod-cpu` | प्रोसेस के भीतर कंपाइल किया गया LLVM IR (`SVOD_CPU_BACKEND=clang` C बैकएंड चुनता है) |
+| `CUDA:0` (उपनाम `GPU`) | `svod-cuda` | NVIDIA, `libcuda.so.1` रनटाइम पर लोड होता है |
+| `AMD:0` (उपनाम `HIP`) | `svod-amd` | AMD, सीधी KFD queues |
+| `METAL:0` | `svod-metal` | Apple GPU, Metal फ़्रेमवर्क रनटाइम पर लोड होते हैं |
+| `ANE:0` | `svod-ane` | Apple Neural Engine, साथी CPU फ़ॉलबैक के साथ Espresso `e5rt` के ज़रिए CoreML MIL `ios18` |
 
 ```rust
 use svod_dtype::DeviceSpec;
 use svod_tensor::{Tensor, set_default_device, with_default_device};
 
-let on_gpu = cpu_tensor.to(DeviceSpec::Cuda { device_id: 0 });   // lazy COPY node
-set_default_device(DeviceSpec::Cuda { device_id: 0 });            // this thread, from now on
-with_default_device(DeviceSpec::Cpu, || Tensor::zeros(&[4], DType::Float32));  // scoped
+let on_gpu = cpu_tensor.to(DeviceSpec::cuda(0));                 // lazy COPY node
+let on_ane = cpu_tensor.to(DeviceSpec::indexed("ANE", 0));       // open DeviceId for any backend
+set_default_device(DeviceSpec::cuda(0));                         // this thread, from now on
+with_default_device(DeviceSpec::cpu(), || Tensor::zeros(&[4], DType::Float32));  // scoped
+```
+
+`svod-tensor` डिफ़ॉल्ट रूप से `cpu` फ़ीचर सक्षम करता है (`svod-cpu` पंजीकृत करते हुए);
+बैकएंड-मुक्त कोर के लिए `default-features = false` के साथ `svod-tensor` पर निर्भर करें,
+और आप जो भी बैकएंड क्रेट लिंक करते हैं उसके लिए स्टार्टअप पर `<backend>::register()` कॉल
+करें। `ANE:0` जैसे ग्राफ़-ऑफ़लोड बैकएंड्स पर, होस्ट राइट्स को अस्वीकार करने और यह संकेत
+देने के लिए कि बफ़र को कंपाइल किए गए स्थिर वेट ब्लॉब्स में बेक किया जा सकता है, रियलाइज़्ड
+पैरामीटर टेंसरों पर `weight.mark_immutable()?` कॉल करें।
+
+### चलाने योग्य उदाहरण (`svod-examples`)
+
+एंड-टू-एंड मॉडल और बेंचमार्क बाइनरी `svod-examples` वर्कस्पेस क्रेट
+(`examples/src/bin/*`) में रहती हैं। इसके Cargo फ़ीचर्स पाँचों बैकएंड क्रेट्स (`cpu`,
+`metal`, `cuda`, `amd`, `ane` — सभी डिफ़ॉल्ट रूप से सक्षम) को गेट करते हैं, और हर बाइनरी
+`SVOD_DEVICE` पार्स करने से पहले हर सक्षम बैकएंड को पंजीकृत करने के लिए `main()` की
+शुरुआत में `svod_examples::init()` कॉल करती है:
+
+```bash
+SVOD_DEVICE=METAL:0 cargo run -p svod-examples --release --bin gigaam_infer -- audio.wav
+SVOD_DEVICE=ANE:0   cargo run -p svod-examples --release --bin gigaam_infer -- audio.wav
+cargo run -p svod-examples --no-default-features --features cpu --release --bin resnet_classify -- --hub
 ```
 
 कंपाइल किए गए कर्नेल डिस्क पर कैश होते हैं (`~/.cache/svod/objects`, या
@@ -550,7 +574,7 @@ constructors विफल नहीं हो सकते और सीधा `
 | बैच realize | `Tensor::realize_batch([&a, &b])?` |
 | एक बार कंपाइल | `let plan = t.prepare()?; plan.execute()?` |
 | डेटा निकालना | `t.to_vec::<f32>()?`, `t.to_ndarray::<f32>()?`, `t.item::<f32>()?` |
-| डिवाइस चुनना | `SVOD_DEVICE=CUDA:0`, `t.to(DeviceSpec::Cuda { device_id: 0 })` |
+| डिवाइस चुनना | `SVOD_DEVICE=CUDA:0`, `t.to(DeviceSpec::cuda(0))` |
 
 **अगले कदम:**
 

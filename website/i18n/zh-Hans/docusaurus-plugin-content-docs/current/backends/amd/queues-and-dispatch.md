@@ -113,7 +113,8 @@ Active -> Quarantined
 安全的 GPU 后备。
 
 如果 `CREATE_QUEUE` 成功，而 doorbell 映射与回滚销毁双双失败，
-`setup_ring` 会返回 `AmdQueueStillActive`。调用方会在分配守卫展开之前
+`setup_ring` 会返回带有 `"AMD queue still active: "` 前缀的 `Error::Backend`
+（`queue_still_active_error`）。调用方会在分配守卫展开之前
 毒化设备，以免一个活着的 KFD 队列观测到已被释放的环内存。
 
 一次穿过某条通道向上展开的 panic 会隔离该通道，但不会毒化设备；只有在其
@@ -182,8 +183,7 @@ pub trait AmdIface: Send + Sync + std::fmt::Debug {
 计算队列的错误字是 AQL 的 `queue_inactive_signal`（CP 在停止队列时把一个代码
 写入其中）以及其 CWSR 头所指向的 `ErrorReason` 字（KFD 在其中置上队列异常的
 位）。两者都会触发队列事件。timeline 等待在从 `wait_events` 醒来时以及超时时
-读取所有通道的错误字，并以 `Error::AmdQueueError` 毒化设备，该错误给出解码后的
-原因（见[调试](./debugging.md)）。
+读取所有通道的错误字，并以指明解码后原因的 `Error::Backend { backend: "AMD", .. }` 毒化设备（见[调试](./debugging.md)）。
 
 `flush_hdp` 把宿主写入 VRAM 的数据从 HDP 刷出，并等待刷新落地；`KfdIface` 写
 KFD 的 MMIO-remap 刷新寄存器，若 KFD 不提供 remap 页（SR-IOV VF），则写一个

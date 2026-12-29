@@ -12,7 +12,7 @@ sidebar_label: ONNX 推理
 |---|---|
 | 前向推理 | 支持 |
 | 算子 | 162 / 200 个标准算子（[覆盖表](https://github.com/npatsakula/svod/blob/main/onnx/PARITY.md)） |
-| 一致性 | 1357 个 ONNX 后端节点测试在两个 CPU 后端（Clang、LLVM）上通过；当 `SVOD_DEVICE` 选择 AMD 或 CUDA 时测试套件也在其上运行 |
+| 一致性 | 通过可插拔的 `svod-conformance/onnx` 测试套件覆盖 CPU、AMD、CUDA、Metal 与 ANE 上的 1357 个 ONNX 后端节点测试及 `light/` 模型 |
 | 动态维度 | 在导入时绑定（见[动态维度](#dynamic-dimensions)） |
 | Microsoft contrib 算子 | `Attention`、`RotaryEmbedding`、`SkipLayerNormalization`、`EmbedLayerNormalization`、`BiasGelu`、`FastGelu` |
 | 训练 / 反向传播 | 不支持 |
@@ -292,6 +292,32 @@ println!("variables: {:?}", model.variables);
 
 ---
 
+## 可插拔 ONNX 一致性测试
+
+`svod_onnx::conformance` 暴露了面向官方 ONNX 后端测试数据集（`node/` 算子测试和
+`light/` 端到端模型，通过 `ONNX_TEST_DATA` 或
+`submodules/onnx/onnx/backend/test/data` 发现）的可复用发现与执行辅助接口。
+`svod-conformance` crate 在其 `onnx` feature 下封装了这些能力
+（`svod_conformance::run_onnx`），使每个树内或树外后端都能以能力驱动的数据类型过滤、
+逐数据类型容差以及对不支持用例的显式 `ignored` 报告来运行同一套测试：
+
+```bash
+# 在指定后端上运行完整 ONNX 一致性测试套件（light/ + node/）
+cargo test -p svod-cpu   --features onnx-conformance --test onnx_conformance
+cargo test -p svod-metal --features onnx-conformance --test onnx_conformance
+cargo test -p svod-ane   --features onnx-conformance --test onnx_conformance
+cargo test -p svod-cuda  --features onnx-conformance --test onnx_conformance
+cargo test -p svod-amd   --features onnx-conformance --test onnx_conformance
+
+# 仅筛选 light/ 视觉模型或单个节点测试
+cargo test -p svod-ane --features onnx-conformance --test onnx_conformance -- onnx::light::
+
+# 自动检测当前宿主上所有可用后端并运行硬件与 ONNX light/ 套件
+scripts/test-hw.sh --onnx
+```
+
+---
+
 ## 小结
 
 | 方面 | 细节 |
@@ -300,7 +326,7 @@ println!("variables: {:?}", model.variables);
 | **运行时输入** | 构建张量，传给 `import_model_with_inputs`，两次运行之间通过 `with_host_write` 写入 |
 | **动态维度** | 导入时绑定：`&[("batch", 8)]`；每种批大小导入一次 |
 | **算子** | 162 / 200（[覆盖表](https://github.com/npatsakula/svod/blob/main/onnx/PARITY.md)） |
-| **一致性** | 1357 个节点测试在 Clang 和 LLVM 上通过；AMD 和 CUDA 通过 `SVOD_DEVICE` |
+| **一致性** | 可插拔 `svod-conformance/onnx`（`light/` + `node/`），覆盖 CPU、AMD、CUDA、Metal 与 ANE |
 | **扩展** | com.microsoft `Attention`、`RotaryEmbedding`、`SkipLayerNormalization`、`EmbedLayerNormalization`、`BiasGelu`、`FastGelu` |
 | **限制** | 不支持训练、`Loop` / `Scan`、形状多态的 `If`，也不支持运行时重新绑定动态维度 |
 

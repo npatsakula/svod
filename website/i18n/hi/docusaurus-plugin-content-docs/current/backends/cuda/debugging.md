@@ -25,7 +25,7 @@ knobs की सूची देता है और बताता है क�
 | `SVOD_OBJECT_CACHE_MAX_BYTES` | 1 GiB | cache का budget |
 | `CUDA_PATH` | unset | `ptxas` (`$CUDA_PATH/bin`, `PATH` और `/opt/cuda/bin` के बाद) और CUPTI (`$CUDA_PATH/lib64`, `$CUDA_PATH/extras/CUPTI/lib64`) के लिए आख़िरी में खोजी जाने वाली जगह; `cuda::sys` parity test जिस toolkit के `cuda.h` से बँधता है वह भी यही चुनती है (`$CUDA_PATH/include`, `/opt/cuda` और `/usr/local/cuda` से पहले खोजा जाता है) |
 | `SVOD_PROFILE_ITERS`, `SVOD_ORIGIN`, `SVOD_ORIGIN_DEPTH` | | Profiler knobs, देखें [Profiling](./profiling.md) |
-| `RUST_LOG` | unset | `svod_device=info` device open line देता है; `svod_device=debug` उसमें JIT info log, graph capture और replay fallbacks जोड़ देता है; `svod_runtime=debug` हर NVPTX compile (arch और IR size) और एक अनुपयोगी `ptxas` log करता है |
+| `RUST_LOG` | unset | `svod_cuda=info` device open line देता है; `svod_cuda=debug` उसमें JIT info log, graph capture और replay fallbacks, हर NVPTX compile (arch और IR size), और एक अनुपयोगी `ptxas` जोड़ देता है |
 
 कोई CUDA-specific dispatch dump नहीं है; driver JIT log और `tracing` वही कवर करते हैं जो
 AMD पर `SVOD_DEBUG_DISPATCH` करता है।
@@ -50,8 +50,8 @@ no CUDA GPU available: CUDA cuInit failed: ...           # driver loaded, no usa
 
 ## एक JIT failure पढ़ना
 
-जिस PTX को driver reject करता है वह `Error::CudaJit` के रूप में सामने आती है, जिसका display
-cause है और उसके बाद driver का error log:
+जिस PTX को driver reject करता है वह `Error::Backend { backend: "CUDA", reason }` के रूप में
+सामने आती है, जिसका display cause और उसके बाद driver का error log रखता है:
 
 ```text
 CUDA JIT of kernel "r_64_32" failed: CUDA_ERROR_INVALID_PTX: a PTX JIT compilation failed
@@ -61,7 +61,7 @@ ptxas application ptx input, line 27; error   : ...
 `CUDA_ERROR_UNSUPPORTED_PTX_VERSION` का अर्थ है कि driver module की PTX ISA से पुराना है
 (pin compute capability का अनुसरण करता है: sm_88 तक 7.8, sm_89 और sm_90 पर 8.4, Blackwell भर में
 8.6 से 8.8), देखें [आवश्यकताएँ](./overview.md)। Info log
-(warnings, register spills) `svod_device` के अंतर्गत `debug` level पर log होता है। जब
+(warnings, register spills) `svod_cuda` के अंतर्गत `debug` level पर log होता है। जब
 `ptxas` ने kernel को पहले ही assemble कर दिया हो तो कोई driver JIT होता ही नहीं और वही
 diagnostic ख़ुद `ptxas` से, एक असफल compile के message के रूप में, आती है।
 
@@ -74,8 +74,9 @@ cached PTX targets sm_80, not sm_86                          # a corrupt or fore
 ```
 
 पहला वाला ही असली जाल है: एक ग़लत लिखा गया `llvm.nvvm.*` intrinsic clang के लिए error नहीं
-है, वह एक external call बन जाता है। इसका fix `codegen/src/llvm/nvptx/` में है या
-`codegen/src/llvm/text/mod.rs` की intrinsic declaration table में।
+है, वह एक external call बन जाता है। इसका fix `backends/svod-cuda/src/nvptx/` (जिसमें
+`backends/svod-cuda/src/nvptx/mod.rs` में `NvptxTargetHooks::target_intrinsic_declarations`
+शामिल है) में है या `codegen/src/llvm/text/mod.rs` की साझा intrinsic declaration table में।
 
 एक cubin entry की जाँच इसके बजाय `validate_cubin` करता है (एक little-endian ELF64,
 `EM_CUDA` के लिए, जो entry को code के रूप में define करता है), और उसकी `.param` list की
@@ -93,7 +94,7 @@ Run time पर किसी चीज़ को CUDA toolkit की *ज़र�
 उसके tools dumped IR पर भी काम करते हैं:
 
 ```bash
-SVOD_DUMP_NVPTX_IR=/tmp/nvptx SVOD_DEVICE=CUDA:0 cargo test -p svod-tensor -- some_test
+SVOD_DUMP_NVPTX_IR=/tmp/nvptx cargo test -p svod-cuda --features hw-tests --test conformance -- some_test
 
 # Reproduce the exact compile, then assemble with ptxas to see the real diagnostics
 clang -x ir -S -O3 --target=nvptx64-nvidia-cuda -march=sm_86 --cuda-feature=+ptx78 \
@@ -138,10 +139,10 @@ SVOD_DEVICE=CUDA:0 compute-sanitizer --tool memcheck \
 ```
 
 Fault के बजाय एक ग़लत result के लिए, graph replay fallback देखने लायक़ है:
-`RUST_LOG=svod_device=debug` तब `CUDA graph replay with re-aliased buffers; using the
+`RUST_LOG=svod_cuda=debug` तब `CUDA graph replay with re-aliased buffers; using the
 capture-order chain` print करता है जब एक replay की buffer aliasing capture से अलग हो, और
-`SVOD_DEVICE=CUDA:0 cargo test -p svod-tensor` `codegen_tests!` के `cuda` variants चलाता है,
-वही tensor-level assertions जो CPU बैकएंड pass करते हैं, एक बार में एक kernel।
+`cargo test -p svod-cuda --features hw-tests --test conformance` एकीकृत अनुरूपता सूट
+चलाता है — वही tensor-level assertions जो CPU बैकएंड pass करते हैं, एक बार में एक kernel।
 
 :::tip[Pipeline debugger]
 Compiler-side issues (कौन-से UOps ने कौन-सी IR बनाई) के लिए `/svod-debug` skill

@@ -20,9 +20,10 @@ sidebar_label: Введение
 
 </div>
 
-Svod компилирует ленивые тензорные графы в слитые (fused) ядра для CPU, GPU AMD и
-NVIDIA без единого вендорского рантайма в цепочке: ни PyTorch, ни ROCm/HIP, ни
-CUDA toolkit. Он следует дизайну [Tinygrad](https://github.com/tinygrad/tinygrad):
+Svod компилирует ленивые тензорные графы в слитые (fused) ядра для CPU, GPU AMD,
+NVIDIA и Apple — а также выгружает статические подграфы на Apple Neural Engine —
+без единого вендорского ML-рантайма в цепочке: ни PyTorch, ни ROCm/HIP, ни CUDA
+toolkit. Он следует дизайну [Tinygrad](https://github.com/tinygrad/tinygrad):
 небольшое проверяемое IR (UOp), перезаписи на паттернах и прямой конвейер от
 тензоров до машинного кода.
 
@@ -34,8 +35,10 @@ Svod поставляется с речевыми, текстовыми и ви�
 - **Одно представление от начала до конца.** PyTorch проводит модель через семь
   и более IR, и каждая граница — это мост, который вендор должен построить, и
   разрыв контекста при отладке. В Svod единый граф UOp строится, оптимизируется,
-  планируется и рендерится. Новому ускорителю нужны лишь три части: генератор
-  кода, аллокатор буферов и запускатель ядер.
+  планируется и рендерится. Каждый аппаратный бэкенд живёт в собственном
+  подключаемом крейте — либо как ядерный бэкенд (рендерер, компилятор, загрузчик
+  программ, аллокатор), либо как бэкенд выгрузки графов (планировщик графов,
+  компилятор графов, скомпилированный граф, аллокатор).
 - **Промышленный Rust.** Статические типы и нативная конкурентность вместо
   Python-обвязки вокруг GIL. Деплой — один бинарник, без привязок к LibTorch или
   ONNX Runtime и без вендорских SDK.
@@ -53,7 +56,7 @@ Svod поставляется с речевыми, текстовыми и ви�
 
 | Область | Модели |
 |---|---|
-| Распознавание речи | Whisper, GigaAM v3 (CTC, RN-T) |
+| Распознавание речи | Whisper, GigaAM v4 (CTC или RN-T, головы `e2e` и `raw`), GigaAM Multilingual v2 |
 | Детекция речи (VAD) | FireRedVAD, Silero VAD |
 | Улучшение речи | GTCRN |
 | Анализ дикторов | Nemotron-3-Diarization, DiariZen, WeSpeaker |
@@ -152,19 +155,25 @@ jit_wrapper! {
 
 ## Бэкенды
 
-| Устройство | Селектор | Компиляция | Рантайм |
-|---|---|---|---|
-| CPU | `CPU` (по умолчанию вне macOS) | LLVM IR через `libLLVM`, загружаемый во время выполнения, с откатом на `clang`; C-бэкенд Clang | Собственный ELF-загрузчик JIT, многопоточный |
-| GPU AMD | `AMD:N` | `clang --target=amdgcn-amd-amdhsa` | Прямые очереди KFD (AQL/PM4), без HIP и рантайма ROCm |
-| GPU NVIDIA | `CUDA:N` | `clang` NVPTX → PTX → `ptxas` или JIT драйвера | `libcuda.so.1`, загружаемая во время выполнения, без CUDA toolkit |
-| GPU Apple | `METAL:N` (по умолчанию на macOS) | MSL → metallib | Фреймворки Metal, загружаемые во время выполнения |
+| Устройство | Селектор | Крейт | Компиляция | Рантайм |
+|---|---|---|---|---|
+| CPU | `CPU` (по умолчанию) | [`svod-cpu`](https://github.com/npatsakula/svod/tree/main/backends/svod-cpu/) | LLVM IR через `libLLVM`, загружаемый во время выполнения, с откатом на `clang`; C-бэкенд Clang | Собственный ELF-загрузчик JIT, многопоточный |
+| GPU AMD | `AMD:N` | [`svod-amd`](https://github.com/npatsakula/svod/tree/main/backends/svod-amd/) | `clang --target=amdgcn-amd-amdhsa` | Прямые очереди KFD (AQL/PM4), без HIP и рантайма ROCm |
+| GPU NVIDIA | `CUDA:N` | [`svod-cuda`](https://github.com/npatsakula/svod/tree/main/backends/svod-cuda/) | `clang` NVPTX → PTX → `ptxas` или JIT драйвера | `libcuda.so.1`, загружаемая во время выполнения, без CUDA toolkit |
+| GPU Apple | `METAL:N` | [`svod-metal`](https://github.com/npatsakula/svod/tree/main/backends/svod-metal/) | MSL → metallib | Фреймворки Metal, загружаемые во время выполнения |
+| Apple Neural Engine | `ANE:0` | [`svod-ane`](https://github.com/npatsakula/svod/tree/main/backends/svod-ane/) | CoreML MIL `ios18` + веса `BLOBFILE` через Espresso `e5rt` | Хранилище `IOSurface`, пакетирование потоков `e5rt`, откат на вспомогательный CPU |
 
-Каждый GPU-бэкенд вкомпилирован и регистрируется только при наличии
-оборудования. Чтобы выбрать бэкенд, задайте `SVOD_DEVICE` или вызовите
-`Tensor::to(device)`.
+Каждый бэкенд — независимый подключаемый крейт в
+[`backends/`](https://github.com/npatsakula/svod/tree/main/backends/), который
+через `register()` регистрирует свой `DeviceClass`, фабрику устройств и (где
+применимо) фабрику кодогенерации для BEAM или планировщик `GraphPlanner` до
+rangeify. Аппаратные фабрики регистрируются только тогда, когда проверка во
+время выполнения (`has_devices()`) находит ускоритель. Чтобы выбрать устройство,
+задайте `SVOD_DEVICE` или вызовите `Tensor::to(device)`.
 
 CPU-код тестируется на x86_64, aarch64, riscv64 и ppc64le под Linux и macOS.
-GPU: AMD RDNA 3.5, RDNA 4 и CDNA 3, NVIDIA sm_80 и новее, а также Apple M3 и новее.
+GPU и NPU: AMD RDNA 3.5, RDNA 4 и CDNA 3, NVIDIA sm_80 и новее, а также Apple
+Silicon M3 и новее (Metal и ANE).
 
 ## Доклады и статьи
 
@@ -183,18 +192,21 @@ Morok — прежнее название Svod.
 
 | Крейт | Роль |
 |---|---|
-| [`dtype`](https://github.com/npatsakula/svod/tree/main/dtype/) | Скалярные, векторные, указательные и image-типы, включая bf16 и fp8 |
-| [`ir`](https://github.com/npatsakula/svod/tree/main/ir/) | Графовое IR UOp с хеш-консингом, символьными целыми и происхождением |
+| [`dtype`](https://github.com/npatsakula/svod/tree/main/dtype/) | Скалярные, векторные, указательные и image-типы (включая bf16 и fp8), открытый `DeviceId`/`DeviceSpec` |
+| [`ir`](https://github.com/npatsakula/svod/tree/main/ir/) | Графовое IR UOp с хеш-консингом, символьными целыми, `OpaqueGraph` и происхождением |
 | [`macros`](https://github.com/npatsakula/svod/tree/main/macros/) | DSL перезаписей `patterns!` и `jit_wrapper!` |
-| [`schedule`](https://github.com/npatsakula/svod/tree/main/schedule/) | RANGEIFY, проходы перезаписи, эвристики и BEAM, верификация Z3 |
-| [`codegen`](https://github.com/npatsakula/svod/tree/main/codegen/) | Рендереры LLVM IR (CPU, AMDGPU, NVPTX), C и MSL |
-| [`device`](https://github.com/npatsakula/svod/tree/main/device/) | Буферы, аллокаторы, mmap, драйверы KFD, CUDA и Metal, аппаратные графы |
-| [`runtime`](https://github.com/npatsakula/svod/tree/main/runtime/) | Компиляция ядер, кэширование, планы выполнения и профилировщик |
-| [`tensor`](https://github.com/npatsakula/svod/tree/main/tensor/) | Ленивый тензорный API, модули `nn` и планировщик памяти |
+| [`schedule`](https://github.com/npatsakula/svod/tree/main/schedule/) | RANGEIFY, хук планировщика графов до rangeify, проходы перезаписи, эвристики и BEAM, верификация Z3 |
+| [`codegen`](https://github.com/npatsakula/svod/tree/main/codegen/) | Обобщённые рендереры LLVM IR и C с открытыми точками расширения `LlvmTargetHooks` и `CDialectHooks` |
+| [`device`](https://github.com/npatsakula/svod/tree/main/device/) | Буферы, `Storage`/`Allocator` на основе возможностей, реестр `DeviceClass`, компонуемый `Device` и трейты выгрузки графов |
+| [`runtime`](https://github.com/npatsakula/svod/tree/main/runtime/) | Открытый реестр `DEVICE_FACTORIES`, кэш объектов, `ExecutionPlan` (ядра, копирования, `CompiledGraph`) и профилировщик |
+| [`backends/svod-{cpu,metal,cuda,amd,ane}`](https://github.com/npatsakula/svod/tree/main/backends/) | Подключаемые крейты бэкендов: CPU, Metal, CUDA, AMD (KFD/AQL/PM4) и Apple Neural Engine (MIL/`e5rt`) |
+| [`tensor`](https://github.com/npatsakula/svod/tree/main/tensor/) | Ленивый тензорный API, модули `nn` и планировщик памяти (`--no-default-features` без бэкендов) |
 | [`tk`](https://github.com/npatsakula/svod/tree/main/tk/) | Тайловый язык, библиотека ядер, планировщик и тюнер за слоем операций |
-| [`onnx`](https://github.com/npatsakula/svod/tree/main/onnx/) | Импортёр ONNX |
+| [`onnx`](https://github.com/npatsakula/svod/tree/main/onnx/) | Импортёр ONNX и переиспользуемый раннер тестов соответствия |
 | [`arch`](https://github.com/npatsakula/svod/tree/main/arch/) | Хост-декодеры, VAD-сегментация, аудио- и текстовый пайплайны |
-| [`model`](https://github.com/npatsakula/svod/tree/main/model/) | Предобученные модели и примеры |
+| [`model`](https://github.com/npatsakula/svod/tree/main/model/) | Предобученные модели и загрузчики с Hugging Face Hub |
+| [`conformance`](https://github.com/npatsakula/svod/tree/main/conformance/) | Набор тестов соответствия бэкендов и ONNX на основе возможностей (`svod-conformance`) |
+| [`examples`](https://github.com/npatsakula/svod/tree/main/examples/) | Запускаемые бинарники моделей и бенчмарков (`svod-examples`) с бэкендами под cargo-фичами |
 
 ## Использование библиотеки
 
@@ -202,17 +214,12 @@ Morok — прежнее название Svod.
 GigaAM с сегментацией через FireRedVAD:
 
 ```rust
-let model = GigaAm::from_hub_with_revision("vpermilp/GigaAM-v3", "ctc")?;
-let bounds = EncoderBounds {
-    sample_rate: model.config.sample_rate as u32,
-    hop_length: model.config.hop_length,
-    subsampling_factor: model.config.subsampling_factor,
-    max_mel_frames: model.config.max_mel_frames,
-    recommended_target_secs: model.recommended_chunk_secs(),
-};
+let model = GigaAm::from_hub_with_revision("ai-sage/GigaAM-v4", "rnnt")?;   // "ctc" for the CTC revision
+let bounds = model.encoder_bounds();
 let splitter = FireRedVadSplitter::from_hub(&bounds)?;
 let mut asr = Asr::assemble(splitter, |max_chunk| GigaAmTranscriber::new(model, opts, max_chunk))?;
-let result = asr.transcribe_default(&waveform)?;
+let result = asr.transcribe(&waveform, RunOptions::default())?;
+// result.text() is the `e2e` head; result.alternatives() holds the `raw` one.
 ```
 
 Любую ONNX-модель можно скомпилировать один раз и воспроизводить. Граф трассируется на вашем

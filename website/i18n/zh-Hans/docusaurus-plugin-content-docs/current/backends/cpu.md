@@ -14,11 +14,14 @@ CPU 后端在运行时把每个内核编译为原生机器码，并在进程内�
 
 只接受这两种写法及其大写形式（`CpuBackend::parse`）；其他任何值都会记录一条警告并
 选择 LLVM。两条路径都产出可重定位的 ELF 目标文件，由 [JIT 加载器](./jit-loader.md)
-在内存中映射并重定位；两者都不写临时文件，也不 `dlopen` 共享库。相关接线位于
-`runtime/src/devices/cpu.rs`。
+在内存中映射并重定位；两者都不写临时文件，也不 `dlopen` 共享库。该后端位于
+`svod-cpu` crate，相关接线在 `backends/svod-cpu/src/runtime.rs`。
 
-`"CPU"` 设备工厂无条件注册，CPU 在除 macOS 之外的所有地方都是默认设备，macOS 上
-默认设备是 `METAL:0`（见 [后端](./overview.md)）。
+调用 `svod_cpu::register()` 会注册 `"CPU"` 运行时设备工厂与 BEAM 代码生成工厂。
+调用方也可以通过 `PrepareConfig::for_cpu_backend(CpuBackend::Llvm)` 或
+`PrepareConfig::for_cpu_backend(CpuBackend::Clang)` 以编程方式固定特定的 CPU 代码生成
+路径，而无需修改 `SVOD_CPU_BACKEND`。CPU 在除 macOS 之外的所有地方都是默认设备，
+macOS 上默认设备是 `METAL:0`（见 [后端](./overview.md)）。
 
 ---
 
@@ -38,7 +41,7 @@ entry:
 
 ### 进程内 libLLVM
 
-`runtime/src/llvm_inprocess.rs` 通过 `libloading` 从共享 libLLVM 绑定 LLVM-C API。
+`backends/svod-cpu/src/llvm_inprocess.rs` 通过 `libloading` 从共享 libLLVM 绑定 LLVM-C API。
 该库每个进程查找一次，顺序如下：
 
 1. `SVOD_LLVM_LIB=<path>`——此时该文件是唯一候选；
@@ -74,7 +77,7 @@ Apple 的 Metal 编译器框架以 `RTLD_GLOBAL` 加载自己的 libLLVM，它�
 
 ### clang 回退
 
-`compile_ir_to_object_with` 把 IR 通过管道交给 clang，从 stdin 到 stdout：
+`compile_ir_to_object_with`（`backends/svod-cpu/src/llvm.rs`）把 IR 通过管道交给 clang，从 stdin 到 stdout：
 
 ```text
 clang -x ir -c -O2 -march=native -fPIC -fno-math-errno -fno-stack-protector \
@@ -101,17 +104,20 @@ clang -c -x c -O2 <cpu flag> -fPIC -ffreestanding -fno-math-errno -fno-stack-pro
 `-march=rv64g`，其他地方为 `-mcpu=native`（在 ARM 上 `-march=native` 只设置 ISA
 系列）。源码是可读的，这正是该路径的用途：无需阅读 LLVM IR 即可查看内核做了什么。
 
-`clang` 只在 `PATH` 上解析（`ClangToolchain::discover`）；没有 `SVOD_CLANG` 或 `CC`
-覆盖。它在目标缓存中的身份是
+`clang` 只在 `PATH` 上解析（`svod_runtime::clang::ClangToolchain::discover`，位于
+`runtime/src/clang.rs`）；没有 `SVOD_CLANG` 或 `CC` 覆盖。CPU 侧的 C 编译与目标校验
+位于 `backends/svod-cpu/src/clang.rs`。它在目标缓存中的身份是
 `path=...;sha256=<binary digest>;version=<clang --version>`，C 路径还额外记录从
 `clang -###` 解析出的 `-target-cpu` 与特性（当某个标志为 `native` 时用
 `/proc/cpuinfo` 做指纹），因此在一台机器上编译的目标文件不会在另一种 CPU 上被复用。
 
 :::tip[dlopen 回退]
-`svod-runtime` 的 `dlopen-fallback` cargo feature **仅对 C 路径**替换 ELF 加载器：
-`clang -shared ... -lm` 把 `kernel.so` 写入临时目录，再由 `libloading` 打开。它更慢，
-是为内存内加载器无法工作的平台准备的；目标缓存将其记录为 `elf-shared-dlopen-v1`，
-CI 以 `test-dlopen-fallback` 检查运行它。LLVM 路径始终使用内存内加载器。
+`svod-cpu` 的 `dlopen-fallback` cargo feature **仅对 C 路径**替换 ELF 加载器：
+`clang -shared ... -lm` 把共享库写入临时目录，再由 `libloading` 打开。它更慢，
+是为内存内加载器无法工作的平台准备的；目标缓存将其在 ELF 宿主上记录为
+`elf-shared-dlopen-v1`，在 macOS 上记录为 `macho-shared-dlopen-v1`（此时目标校验器
+期望动态 Mach-O 二进制并接受带 `_` 前缀的入口符号），CI 以 `test-dlopen-fallback`
+检查运行它。LLVM 路径始终使用内存内加载器。
 :::
 
 ---
@@ -157,7 +163,7 @@ LLVM 路径从其支持的操作中移除了 `Erf`（它会被分解），C 路�
 `LlvmKernel`：映射后的目标文件、入口指针、变量名以及一个 `KernelCif`。ABI 为按
 ABI 槽位顺序排列的 `void kernel(ptr..., i32...)`：存储参数为 `Type::pointer()`，
 标量为 `Type::i32()`，执行器携带的 `i64` 值被截断为 `i32`。调用本身经由
-**libffi**（`cif.call(CodePtr(fn_ptr), &args)`，`runtime/src/dispatch.rs`），
+**libffi**（`cif.call(CodePtr(fn_ptr), &args)`，`backends/svod-cpu/src/dispatch.rs`），
 这就是内核签名可以逐内核变化、而无需为每种参数个数做一次 transmute 的原因。
 
 CPU 没有 graph 工厂、没有计划上下文，也没有时间戳：每个内核都是一次同步调用，
@@ -192,4 +198,15 @@ CPU 没有 graph 工厂、没有计划上下文，也没有时间戳：每个内
 | `SVOD_OBJECT_CACHE_MAX_BYTES` | 1 GiB | 缓存预算 |
 | `SVOD_DUMP_LLVM_IR` | 未设置 | 接收每个内核渲染出的 LLVM IR 的目录 |
 | `SVOD_DUMP_POST_O2_IR` | 未设置 | 接收 clang `-O2` 流水线之后 IR 的目录 |
-| `RUST_LOG` | 未设置 | `svod_runtime=debug` 会说明由哪个生成器编译（libLLVM 或 clang），并记录每次内核编译与加载；意外回退到 clang 时为 `warn` |
+| `RUST_LOG` | 未设置 | `svod_cpu=debug` 会说明由哪个生成器编译（libLLVM 或 clang），并记录每次内核编译与加载；意外回退到 clang 时为 `warn` |
+
+---
+
+## 测试
+
+```bash
+cargo test -p svod-cpu --lib                                                     # CPU 编译器、JIT 加载器与派发单元测试
+cargo test -p svod-cpu --test conformance                                        # 统一一致性测试套件（clang 与 llvm 双路径）
+cargo test -p svod-cpu --features onnx-conformance --test onnx_conformance       # ONNX 一致性测试套件
+cargo test -p svod-cpu --features dlopen-fallback --lib                          # 经 dlopen-fallback 的 C 路径（ELF / macOS Mach-O）
+```

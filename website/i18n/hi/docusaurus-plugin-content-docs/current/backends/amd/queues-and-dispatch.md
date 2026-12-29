@@ -120,9 +120,9 @@ doorbell unmap का fail होना एक host mapping leak के रू�
 backing को अनावश्यक रूप से quarantine नहीं करता।
 
 यदि `CREATE_QUEUE` सफल होता है पर doorbell mapping और rollback destruction दोनों fail होते हैं,
-तो `setup_ring` `AmdQueueStillActive` return करता है। Caller allocation guards के unwind होने
-से पहले device को poison कर देता है, जो एक live KFD queue को freed ring memory observe करने से
-रोकता है।
+तो `setup_ring` `"AMD queue still active: "` उपसर्ग (`queue_still_active_error`) वाला एक
+`Error::Backend` return करता है। Caller allocation guards के unwind होने से पहले device को
+poison कर देता है, जो एक live KFD queue को freed ring memory observe करने से रोकता है।
 
 किसी lane से होकर unwind होने वाला panic उस lane को quarantine करता है पर device को poison
 नहीं करता; केवल वह reservation जो अपने doorbell के ring होने के *बाद* abandon हुआ हो
@@ -193,7 +193,7 @@ polling के जाग सके।
 समय एक code लिखता है, और वह `ErrorReason` word जिसकी ओर उसके CWSR headers point करते हैं,
 जिसमें KFD queue exception के bits set करता है। दोनों queue event raise करते हैं। एक timeline
 wait `wait_events` से जागने पर और timeout होने पर हर lane के words पढ़ता है, और device को
-`Error::AmdQueueError` से poison करता है, जो decoded cause बताता है (देखें
+decoded cause बताने वाले `Error::Backend { backend: "AMD", .. }` से poison करता है (देखें
 [Debugging](./debugging.md))।
 
 `flush_hdp` host के VRAM stores को HDP से flush करता है और flush के land होने तक wait करता है;

@@ -65,13 +65,14 @@ pub enum Op {
     Unary(UnaryOp, Arc<UOp>),              // Sqrt, Exp, etc.
     Ternary(TernaryOp, Arc<UOp>, Arc<UOp>, Arc<UOp>),  // Where, MulAcc, etc.
 
-    // Compilation stages are nodes too
+    // Compilation stages and graph offload are nodes too
     Program { sink: Arc<UOp>, info: Box<ProgramInfo>, linear: Option<Arc<UOp>>, source: Option<Arc<UOp>>, binary: Option<Arc<UOp>> },
-    // ... 60 variants in all
+    OpaqueGraph { subgraph: Arc<UOp>, info: Box<OpaqueGraphInfo> },
+    // ... 62 variants in all
 }
 ```
 
-Enum में abstraction लेवल के हिसाब से व्यवस्थित 60 variants हैं (अलग-अलग `UnaryOp`/`BinaryOp`/`TernaryOp` kinds गिनें तो लगभग 100 ऑपरेशन); [op bestiary](./op-bestiary.md) हर एक को दर्ज करता है:
+Enum में abstraction लेवल के हिसाब से व्यवस्थित 62 variants हैं (अलग-अलग `UnaryOp`/`BinaryOp`/`TernaryOp` kinds गिनें तो लगभग 100 ऑपरेशन); [op bestiary](./op-bestiary.md) हर एक को दर्ज करता है:
 
 | कैटेगरी | उदाहरण | क्या रिप्रेज़ेंट करता है |
 |----------|----------|-------------------|
@@ -80,7 +81,7 @@ Enum में abstraction लेवल के हिसाब से व्य�
 | **Control** | `RANGE`, `END`, `IF`, `BARRIER` | लूप और branch स्ट्रक्चर |
 | **Memory** | `LOAD`, `STORE`, `INDEX`, `BUFFER` | हार्डवेयर मेमोरी एक्सेस |
 | **ALU** | `ADD`, `MUL`, `SQRT`, `EXP`, `WHERE` | CPU/GPU instructions |
-| **Callable** | `CALL`, `FUNCTION`, `PROGRAM`, `LINEAR`, `SOURCE` | Kernels और उनकी कम्पाइलेशन स्टेजें |
+| **Callable** | `CALL`, `FUNCTION`, `PROGRAM`, `OPAQUE_GRAPH`, `LINEAR`, `SOURCE` | Kernels, ऑफ़लोड किए गए सबग्राफ़ और उनकी कम्पाइलेशन स्टेजें |
 | **Advanced** | `WMMA` | Tensor cores और उनका expansion metadata |
 
 जब आप `uop.tree()` से UOp ग्राफ़ प्रिंट करते हैं, तो उसका स्ट्रक्चर ASCII tree के रूप में दिखता है:
@@ -347,11 +348,11 @@ __global__ void matmul(float* C, float* A, float* B) {
 | पहलू | ONNX | XLA HLO | Triton | **Svod** |
 |--------|------|---------|--------|-----------|
 | **उद्देश्य** | मॉडल interchange | Backend ऑप्टिमाइज़ेशन | GPU kernel DSL | पूरा कम्पाइलेशन |
-| **Operators** | ~200 हाई-लेवल | ~100–150 हाई-लेवल | Tile operations | 60 multi-level |
+| **Operators** | ~200 हाई-लेवल | ~100–150 हाई-लेवल | Tile operations | 62 multi-level |
 | **लूप मॉडल** | Implicit | Implicit | Tile-based | **एक्सप्लिसिट `RANGE`** |
 | **मेमोरी** | Pure values | Pure values → buffers | एक्सप्लिसिट pointers | **एक्सप्लिसिट `LOAD`/`STORE`** |
 | **ऑप्टिमाइज़ेशन** | कोई नहीं | ख़ास passes | MLIR patterns | **एकीकृत रीराइटिंग** |
-| **Targets** | Runtime engines | CPU/GPU/TPU | सिर्फ़ GPU | CPU/GPU |
+| **Targets** | Runtime engines | CPU/GPU/TPU | सिर्फ़ GPU | CPU/GPU/NPU |
 
 **ONNX** portability को अधिकतम करता है। `Conv` और `MatMul` जैसे ऑपरेशन implementation की हर detail छिपा देते हैं। मॉडल exchange के लिए बढ़िया, लेकिन जो दिखता नहीं उसे ऑप्टिमाइज़ नहीं कर सकते।
 

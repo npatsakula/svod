@@ -4,9 +4,10 @@ sidebar_label: 代码生成
 
 # 代码生成：NVPTX target
 
-CUDA 后端复用了 LLVM 文本渲染器，只是多了第三个 target，
-`LlvmTarget::Nvptx(CudaArch)`（`LlvmTextRenderer::nvptx(arch)`）。与 AMD 的
-发射器一样，`codegen/src/llvm/nvptx/` 组合在 CPU 发射器之上：它拦截那些
+CUDA 后端将 `NvptxTargetHooks`（`svod_cuda::nvptx_renderer(arch)` →
+`LlvmTextRenderer::with_hooks(Arc::new(NvptxTargetHooks::new(arch)))`）接入共享的
+LLVM 文本渲染器（`svod_codegen::llvm::LlvmTextRenderer`）。与 AMD 的
+发射器一样，`backends/svod-cuda/src/nvptx/` 组合在 CPU 发射器之上：它拦截那些
 NVPTX 后端无法为其通用 LLVM 形式做指令选择的操作（`Special`、`Barrier`、
 LOCAL 缓冲区、`Log2`、`Wmma`、fp8 cast），而让其余一切（ALU、INDEX、LOAD、
 STORE、CAST、RANGE）原样穿过。这张降低表是用 clang 22 与 `ptxas` 13.3 在
@@ -53,7 +54,7 @@ attributes #0 = { nounwind "no-builtins" "no-trapping-math"="true" "nvvm.maxntid
 | 工作 id | `llvm.amdgcn.workgroup.id.*` / `workitem.id.*` | `llvm.nvvm.read.ptx.sreg.ctaid.{x,y,z}` / `tid.{x,y,z}` |
 | barrier | `fence syncscope("workgroup")` + `s.barrier` | `fence syncscope("block") release; llvm.nvvm.barrier0; fence syncscope("block") acquire`（`bar.sync 0`） |
 | 地址空间 | global 1、LDS 3、private 5 | `cp.async` / `ldmatrix` 的 cast 中是 shared 3、global 1；内核参数是通用指针，REG 缓冲区保持为普通的 `alloca` |
-| 共享内存 | `addrspace(3)` 模块全局量 | 同上 |
+| 共享内存 | `addrspace(3)` 模块全局量 | 不超过 `MAX_STATIC_SHARED_BYTES` 时为 `addrspace(3)` 模块全局量；超过后为 `@svod_dynamic_shared` 的切片，并在 `addrspace(4)` 中导出 `@svod_dynamic_shared_bytes` |
 | launch bound | `"amdgpu-flat-work-group-size"` | `"nvvm.maxntid"` |
 
 NVPTX 把工作组作用域叫做 `"block"`；`syncscope("workgroup")` 会被拒绝。
@@ -74,7 +75,7 @@ NVPTX 会把 `fdiv ... arcp afn` 降低为 `rcp.approx.f32`，而单纯的 `cont
 
 NVPTX 对通用的 `@llvm.{exp,log,sin,cos,pow}` intrinsic **没有降低**（指令选择
 失败），并且会把 `@llvm.erf` 发射成一个只会在 `ptxas` 内部失败的外部调用。
-因此 CUDA 渲染器包装（`runtime/src/devices/cuda.rs`）把 `Exp`、`Log`、`Log2`、`Sin`、
+因此 CUDA 渲染器包装（`backends/svod-cuda/src/runtime.rs`）把 `Exp`、`Log`、`Log2`、`Sin`、
 `Cos`、`Tan`、`Erf`、`Pow`、`Max` 和 `Threefry` 从它的 `supported_ops` 中移除，由调度器
 在渲染之前将它们分解。它的 `decompositor` 是 `nvptx_decomposition_patterns()`：AMD 的
 那一套（在原生 `exp2` / `log2` 之上做多项式 `exp`/`log`/`cos`/`tan`/`pow`、整数域的
@@ -106,10 +107,13 @@ bool 在 PTX 中是谓词寄存器，但在内存中是字节，因此 NVPTX 的
 
 ---
 
-## Tensor core：`mma.sync`
+## Tensor core：`mma.sync` 与 `wgmma`
 
-`Wmma` 降低为一个由 `resolve_mma(arch, in_dtype, acc_dtype, (N, M, K))` 选出的
-`@llvm.nvvm.mma.*` intrinsic。每个 CUDA profile 都是一个 `m16n8kK` 形状；
+`Wmma` 降低为一个由 `resolve_mma(arch, in_dtype, acc_dtype, (N, M, K))`
+（`backends/svod-cuda/src/nvptx/wmma.rs`）选出的 `@llvm.nvvm.mma.*` intrinsic，
+或者在 Hopper（`sm_90a`）上当内核请求 `wgmma.*` 乘积时降低为 warpgroup
+`wgmma.mma_async` 内联 PTX 块（`backends/svod-cuda/src/nvptx/wgmma.rs`）。
+每个 `mma.sync` profile 都是一个 `m16n8kK` 形状；
 PTX ISA 为每一行规定了最低计算能力：
 
 | 输入 → 累加器 | K | intrinsic 后缀 | 最低 |
@@ -134,20 +138,21 @@ f32 累加器以 `float` 传递；聚合结果会被重新组装回 WMMA 天然�
 蝶形步）、`shfl_idx`、`shfl_up` 与 `shfl_down`——外加 `globaltimer()`
 （`llvm.nvvm.read.ptx.sreg.globaltimer`，纳秒级的 GPU 时钟）。
 
-共享内存构造器（`codegen/src/llvm/nvptx/smem.rs`）正是让 tile 内核能像在 AMD
+共享内存构造器（`backends/svod-cuda/src/nvptx/smem.rs`）正是让 tile 内核能像在 AMD
 上那样借 `.shared` 中转的东西：`ldmatrix`（sm_75+）直接按 `mma.sync` 期望的
-寄存器布局载入一块矩阵片段，而 `cp_async` / `cp_async_16`（sm_80+）把
-global → shared 的拷贝绕开寄存器，再用 `cp_async_commit`、`cp_async_wait` 和
-`cp_async_wait_all` 提交与等待。`CpAsyncCache` 就是这次拷贝的缓存策略——`.cg`
-（只走 L2，16 字节）或 `.ca`（L1 与 L2，4、8 或 16 字节）。每个构造器都自带
-`declare`；`dedup_declares` 为每个函数名只保留第一份，于是一个满是 `cp.async`
-的内核只把该 intrinsic 声明一次。
+寄存器布局载入一块矩阵片段，`cp_async` / `cp_async_16`（sm_80+）把
+global → shared 的拷贝绕开寄存器（用 `cp_async_commit`、`cp_async_wait` 和
+`cp_async_wait_all` 提交与等待；`CpAsyncCache` 选择 `.cg` 或 `.ca`），
+而 Hopper（`sm_90`）的 mbarrier 与 TMA 批量张量拷贝（`bulk_tensor_load`、
+`bulk_tensor_store`、`mbarrier_*`、`proxy_fence`）则发射为锁定在 PTX ISA 8.x 的
+内联 PTX。每个构造器都自带 `declare`；`dedup_declares` 为每个函数名只保留第一份，
+于是一个满是 `cp.async` 的内核只把该 intrinsic 声明一次。
 
 ---
 
 ## 编译到 PTX
 
-`compile_ir_to_ptx`（`runtime/src/cuda/compile.rs`）把 IR 通过管道灌进宿主的
+`compile_ir_to_ptx`（`backends/svod-cuda/src/compile.rs`）把 IR 通过管道灌进宿主的
 clang，从 stdin 到 stdout，与 AMD 和 CPU 路径完全一样：
 
 ```text
@@ -171,8 +176,8 @@ clang -x ir -S -O3 --target=nvptx64-nvidia-cuda -march=sm_86 --cuda-feature=+ptx
 
 PTX ISA 版本按架构锁定，而不是交给 clang——它的默认值取决于它找到的 CUDA toolkit
 （带 CUDA 13 的 clang 22：`.version 8.8`，需要一个 CUDA 12.9 驱动；没有 toolkit 时：
-一个对任何 tensor core 都太老的版本）。`ptx_isa`（`codegen/src/llvm/nvptx/mod.rs`）把算力映射到认识该型号的最老 ISA：
+一个对任何 tensor core 都太老的版本）。`ptx_isa`（`backends/svod-cuda/src/nvptx/mod.rs`）把算力映射到认识该型号的最老 ISA：
 直到 sm_88 为 `+ptx78`，从 sm_89 起直到每一个 9.x 为 `+ptx84`（fp8 的 `mma.sync` 形状自 8.4
-起才存在），sm_100 到 sm_102 为 `+ptx86`，sm_120 为 `+ptx87`，其余每一个 10.x 及更新的型号
+起才存在；`march` 在 sm_90 上选择 `sm_90a` 以支持 warpgroup `wgmma`），sm_100 到 sm_102 为 `+ptx86`，sm_120 为 `+ptx87`，其余每一个 10.x 及更新的型号
 （sm_103、sm_110、sm_121……）为 `+ptx88`。更老的会被 clang 拒绝：
 `PTX version 8.4 does not support target 'sm_120'. Minimum required PTX version is 8.7`。

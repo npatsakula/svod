@@ -130,8 +130,9 @@ When you write `tensor.reshape([2, 3]).expand([4, 2, 3]).sum(axis=0)`, those mov
 | Step | Code | Purpose |
 |------|------|---------|
 | Multi-device | `multi_pm()`, `lower_allreduce_pm()` | Resolve sharding of multi-device tensors, lower `ALLREDUCE` |
+| Graph planners | `apply_graph_planners()` | Invoke registered pre-rangeify `GraphPlanner`s (before `resolve_calls()`) so graph-offload backends see semantic `"svod.*"` `Op::Function`s intact and claim static subgraphs into `Op::Call(Op::OpaqueGraph)`; route unclaimed ops on graph-only devices (`has_kernel_backend == false`) to `companion_device` with `Op::Copy` |
 | Tags | `add_tags_patterns()` | Number every node so tensor identity survives the rewrites |
-| Calls | `resolve_calls()` | Inline non-precompiled `FUNCTION`s, fold `GETTUPLE(TUPLE)` |
+| Calls | `resolve_calls()` | Inline unclaimed `FUNCTION`s (leaving claimed `OpaqueGraph` bodies opaque), fold `GETTUPLE(TUPLE)` |
 | Early rewrites | `movement_op_patterns() + early_rewrites() + split_reduceop_patterns()` | Clean up movement ops; split large reductions in two stages |
 | Range assignment | `indexing::run_rangeify` | Decide what materializes (`pm_generate_realize_map`), assign a `RANGE` per output axis, then lower `REDUCE_AXIS` → `REDUCE`, `PAD` → `WHERE`, `STACK` → `WHERE`, and insert `STAGE` + `INDEX` where values materialize |
 | Mega-pass | `symbolic() + pm_reduce_simplify() + movement_op_patterns() + buffer_folding() + dead_axis_removal() + pm_remove_bufferize()` | One fixpoint loop: algebra, reduction simplification, buffer folding, dead-axis removal, removal of `STAGE`s that can be fused |
@@ -225,11 +226,12 @@ Before anything is allocated, the planner (`tensor/src/memory_planner/`) decides
 
 | `SVOD_MEMORY_PLANNER` | Mode | Effect |
 |---|---|---|
-| unset, `1`, `arena` | `Arena` (default) | Pack plannable buffers into one per-device TLSF arena; each logical buffer becomes a `Buffer::view` into it |
-| `remap`, `pool` | `Remap` | Pool whole buffers by `(device, dtype, size rounded to 256 B)` and swap `Arc<Buffer>`s |
+| unset, `1`, `arena` | `Arena` (default) | Pack plannable viewable buffers into one per-device TLSF arena; each logical buffer becomes a `Buffer::view` into it (non-viewable handle storages with `!supports_views()`, such as ANE `IOSurface`, are skipped) |
+| `remap`, `pool` | `Remap` | Pool whole buffers by `(device, dtype, size rounded to 256 B)` (or exact `(size, shape)` for `!supports_views()` handle allocators) and swap `Arc<Buffer>`s |
 | `0`, `off`, `none`, `disabled` | `Disabled` | Every buffer keeps its own allocation |
 
-Inputs, outputs, aliased storage, disk buffers and copy/custom-function operands are never planned.
+Inputs, outputs, immutable weights (`Buffer::is_immutable()`), aliased storage,
+disk buffers and copy/custom-function operands are never planned.
 
 ### Per-kernel compilation and the caches
 
@@ -261,7 +263,7 @@ The result (`runtime/src/execution_plan.rs`):
 
 ```rust
 pub struct ExecutionPlan {
-    ops: Vec<PreparedOp>,               // CompiledProgram | BufferCopy | CustomFunction
+    ops: Vec<PreparedOp>,               // CompiledProgram | BufferCopy | CustomFunction | CompiledGraph
     op_order: Vec<usize>,               // topological order
     op_levels: Vec<Vec<usize>>,         // Kahn levels: ops in one level are independent
     buffers: Vec<Buffer>,
@@ -271,7 +273,7 @@ pub struct ExecutionPlan {
     runtime_var_vals: HashMap<String, i64>,
     graph: OnceLock<Option<Box<dyn Graph>>>,          // captured on first execute (GPU)
     plan_ctx: OnceLock<Option<Box<dyn PlanContext>>>, // the plan's own queue
-    // ... HCQ executor state elided
+    // ... HCQ and GraphStreamExecutor state elided
 }
 ```
 
@@ -289,14 +291,19 @@ The plan is **reusable**: compile once, execute many times with different data i
 
 ## Code Generation
 
-Two renderers (`svod_codegen::Renderer`) cover the four device backends; the device picks:
+`svod-codegen` provides two generic renderers (`LlvmTextRenderer` and
+`CRenderer`) with open hook traits (`LlvmTargetHooks` and `CDialectHooks`) that
+pluggable backend crates specialize; graph-offload backends bypass per-kernel
+rendering and compile claimed `Op::OpaqueGraph` subgraphs through
+`GraphCompiler` instead:
 
-| Device backend | Renderer | Output |
-|----------------|----------|--------|
-| **CPU** | `LlvmTextRenderer` (default) or `CRenderer` (`SVOD_CPU_BACKEND=clang`) | LLVM IR text, or C source |
-| **CUDA** | `LlvmTextRenderer::nvptx(arch)` | LLVM IR, `ptx_kernel` ABI |
-| **AMD** | `LlvmTextRenderer::amd(arch)` | LLVM IR, `amdgpu_kernel` ABI |
-| **Metal** | `CRenderer::metal()` | Metal Shading Language |
+| Backend crate | Device | Path | Output |
+|---|---|---|---|
+| `svod-cpu` | **CPU** | `LlvmTextRenderer` (default) or `CRenderer` (`SVOD_CPU_BACKEND=clang`) | LLVM IR text, or C source |
+| `svod-cuda` | **CUDA** | `LlvmTextRenderer::with_hooks(NvptxTargetHooks)` | LLVM IR, `ptx_kernel` ABI |
+| `svod-amd` | **AMD** | `LlvmTextRenderer::with_hooks(AmdTargetHooks)` | LLVM IR, `amdgpu_kernel` ABI |
+| `svod-metal` | **Metal** | `CRenderer::with_hooks(MetalDialect)` | Metal Shading Language |
+| `svod-ane` | **ANE** | `AneGraphPlanner` (`Op::OpaqueGraph`, pre-`resolve_calls()`) → `AneGraphCompiler` | CoreML MIL `ios18` + `BLOBFILE` weights (`e5rt`) |
 
 ```rust
 pub trait Renderer {
@@ -352,7 +359,7 @@ GPU backends hand the same LLVM IR to the driver instead: PTX JIT-ed by the CUDA
 
 1. **Graph replay.** If every op is a compiled kernel on the plan's device with no unbound symbolic variable, and the device has a graph factory (CUDA Graphs, AMD PM4/AQL graph, Metal indirect command buffer), the plan captures the whole dispatch sequence on the first `execute()` and replays it afterwards, patching only the kernel arguments that changed. The [JIT Graphs](./jit-graphs.md#graph-capture-and-replay) page documents the backends and their switches.
 2. **Native linked plan** (AMD). Plans a graph cannot capture — those with runtime variables, copies, or custom functions — are captured as one linked HCQ command stream whose kernel arguments are repacked per replay.
-3. **Per-op dispatch.** Otherwise the plan walks `op_levels` level by level and submits each op to the plan's own queue (`PlanContext::dispatch`, asynchronous on GPUs) or calls the CPU program directly.
+3. **Per-op dispatch and graph-stream batching.** Otherwise the plan walks `op_levels` level by level and submits each op to the plan's own queue (`PlanContext::dispatch`, asynchronous on GPUs), calls the CPU program directly, or batches contiguous same-device `CompiledGraph` ops through the backend's `GraphStreamExecutor` (e.g., `svod-ane`'s `e5rt_execution_stream`).
 
 Within one plan, ops in a level are *not* run on separate host threads: the levels are the memory planner's reuse barrier and the graph capture order. CPU parallelism is inside a kernel (`Thread` axes split over the rayon pool) and across distinct plans. Each `PreparedKernel` carries its own device, so a plan can span devices, with `BufferCopy` ops moving data between them.
 
@@ -469,7 +476,7 @@ The variables that steer this pipeline (optimizer and backend knobs are listed o
 
 | Variable | Effect |
 |----------|--------|
-| `SVOD_DEVICE` | Default device (`CPU`, `CUDA:0`, `AMD:0`, `METAL`); Metal on macOS, CPU elsewhere when unset |
+| `SVOD_DEVICE` | Default device (`CPU`, `CUDA:0`, `AMD:0`, `METAL:0`, `ANE:0`, …); `CPU` when unset unless overridden via `set_platform_default` |
 | `SVOD_CPU_BACKEND` | `llvm` (default) or `clang` |
 | `SVOD_THREADS` | Compile and CPU-kernel thread budget (default: available parallelism) |
 | `SVOD_NOOPT`, `BEAM=N` | Optimizer strategy: none, or beam search of width N (default: heuristics) |

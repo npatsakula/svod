@@ -8,7 +8,7 @@ Svod IR डंप डीबग करते समय आपको ऐसे ऑ
 
 **क्या कवर है:** वे ऑपरेशन जिन्हें व्याख्या चाहिए — लूप कंट्रोल, रिडक्शन, मेमोरी ऑपरेशन, कर्नेल स्ट्रक्चर, वेक्टराइज़ेशन, tensor cores।
 
-**क्या कवर नहीं है:** ट्रिवियल ALU ऑपरेशन (`Add`, `Mul`, `Sqrt`, आदि) जो बिल्कुल वैसे ही काम करते हैं जैसा आप सोचते हैं। `Op` में 60 variants हैं; उनमें से तीन (`Unary`, `Binary`, `Ternary`) एक op kind रखते हैं, इसलिए हर kind को अलग गिनें तो लगभग 100 ऑपरेशन बनते हैं।
+**क्या कवर नहीं है:** ट्रिवियल ALU ऑपरेशन (`Add`, `Mul`, `Sqrt`, आदि) जो बिल्कुल वैसे ही काम करते हैं जैसा आप सोचते हैं। `Op` में 62 variants हैं; उनमें से तीन (`Unary`, `Binary`, `Ternary`) एक op kind रखते हैं, इसलिए हर kind को अलग गिनें तो लगभग 100 ऑपरेशन बनते हैं।
 
 उदाहरणों में नोड लेबल `UOp::tree()` की वर्तनी इस्तेमाल करते हैं: `[id] NAME : dtype`, इसलिए `RANGE(R0, Global)` का मतलब है `Global` टाइप का renumbered axis `R0`, और `[10] → (see above)` पहले प्रिंट हो चुका एक शेयर्ड नोड है।
 
@@ -294,11 +294,12 @@ Call {
 
 | फ़ील्ड | टाइप | उद्देश्य |
 |-------|------|---------|
-| `name` | `Option<String>` | पढ़ने लायक callable नाम |
+| `name` | `Option<String>` | पढ़ने लायक callable नाम (जैसे `"svod.conv"`, `"svod.sdpa"`) |
 | `grad_tag` | `Option<String>` | gradient-callback identity के लिए आरक्षित |
 | `origin` | `Option<OriginId>` | stored value के root का origin — कर्नेल किसके खाते में जाता है |
 | `origins` | `OriginSet` | body से हटाए जाने से पहले उसमें पहुँच योग्य हर origin |
 | `precompile` / `precompile_backward` | `bool` | Eager-compile संकेत |
+| `attrs` | `SmallVec<[(String, CallAttr); 4]>` | हाई-लेवल सिमैंटिक `Op::Function`s से जुड़े जेनेरिक key-value attributes (`CallAttr::{Int, FloatBits, Bool, Ints, Str}`) ताकि pre-rangeify `GraphPlanner`s उन्हें नेटिवली लोअर कर सकें जबकि `resolve_calls()` के पास सटीक प्रिमिटिव फ़ॉलबैक बॉडी बनी रहे |
 
 Kernel CALL वह जगह है जहाँ dispatch वह attribution रखता है जिसे profiler rollups पढ़ते हैं; देखें
 [कर्नेल Origins](./kernel-origins.md)।
@@ -323,6 +324,30 @@ GetTuple { src: Arc<UOp>, index: usize }
 ```
 
 `Tuple` अलग-अलग तरह की values को pack करता है; इसका dtype हमेशा `Void` है। `GetTuple` किसी `Tuple` से (या ऐसे `Function` से जिसकी body `Tuple` है) element `index` निकालता है; इसका dtype अंदर के element से मेल खाता है। वरना-Void function सीमा के पार कई outputs ले जाने के लिए इस्तेमाल होता है।
+
+### OPAQUE_GRAPH — ऑफ़लोड किया गया एक्सेलेरेटर सबग्राफ़ {#opaque_graph--offloaded-accelerator-subgraph}
+
+```rust
+OpaqueGraph {
+    subgraph: Arc<UOp>,
+    info: Box<OpaqueGraphInfo>,
+}
+```
+
+पूर्ण-सबग्राफ़ ऑफ़लोड (जैसे `svod-ane` का CoreML MIL में लोअर करना) के लिए pre-rangeify
+`GraphPlanner` द्वारा उत्सर्जित `Op::Call` की बॉडी। `resolve_calls()` क्लेम की गई
+`OpaqueGraph` बॉडीज़ को अपारदर्शी छोड़ देता है ताकि `subgraph` के भीतर के सिमैंटिक
+`Op::Function` नोड्स `GraphCompiler::compile` के लिए अक्षुण्ण रहें। `OpaqueGraphInfo`
+निम्नलिखित रखता है:
+
+| फ़ील्ड | टाइप | उद्देश्य |
+|-------|------|---------|
+| `target` | `DeviceSpec` | इस सबग्राफ़ के लिए टारगेट एक्सेलेरेटर डिवाइस |
+| `planner_id` | `String` | इसे क्लेम करने वाले `GraphPlanner` की स्थिर पहचान (शेड्यूल कैश keys में शामिल) |
+| `input_slots` | `Vec<usize>` | डायनामिक इनपुट्स के लिए असंगत `Call::args` बफ़र स्लॉट इंडेक्स |
+| `weight_slots` | `Vec<usize>` | बेक्ड/स्थिर weights (अपरिवर्तनीय रूप से सील किए गए) के लिए असंगत स्लॉट इंडेक्स |
+| `output_slots` | `Vec<usize>` | इस ग्राफ़ द्वारा लिखे गए असंगत गैर-खाली स्लॉट इंडेक्स |
+| `metadata` | `Vec<u8>` | वैकल्पिक बैकएंड-निजी संरचनात्मक मेटाडेटा (कोई रॉ पॉइंटर या वेट मान नहीं) |
 
 ### PROGRAM — Compile-Pipeline कंटेनर {#program--compile-pipeline-container}
 
@@ -661,7 +686,7 @@ flowchart TD
 | **रिडक्शन** | `REDUCE_AXIS`, `REDUCE`, `ALLREDUCE` |
 | **मेमोरी** | `BUFFER`, `SLICE`, `STAGE`, `INDEX`, `LOAD`, `STORE`, `GETADDR`, `COPY` |
 | **Multi-device** | `MSTACK`, `MSELECT`, `MULTI` |
-| **कर्नेल और Callable** | `SINK`, `GROUP`, `CALL`, `FUNCTION`, `TUPLE`, `GET_TUPLE`, `PROGRAM`, `LINEAR`, `SOURCE`, `PROGRAM_BINARY`, `AFTER`, `BARRIER` |
+| **कर्नेल और Callable** | `SINK`, `GROUP`, `CALL`, `FUNCTION`, `TUPLE`, `GET_TUPLE`, `OPAQUE_GRAPH`, `PROGRAM`, `LINEAR`, `SOURCE`, `PROGRAM_BINARY`, `AFTER`, `BARRIER` |
 | **वेक्टर** | `STACK`, `INDEX`, `VCONST` |
 | **Expansion** | `AxisType::Upcast` या `AxisType::Unroll` वाला `RANGE` |
 | **हार्डवेयर** | `WMMA`, `SPECIAL`, `INS` |

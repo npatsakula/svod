@@ -118,7 +118,7 @@ array once; a non-contiguous array goes through an intermediate `Vec`.
 symbolic; `dim(axis)` returns an `SInt` (constant or symbolic); `dim_const(axis)`
 returns `usize` or `NonConstDim`; `shape()` is the whole `Shape`. `dtype()` and
 `device()` are infallible. `Tensor` implements `Debug` and prints only
-metadata — `Tensor { shape: [4], dtype: Scalar(Float32), device: Cpu, realized: false }` —
+metadata — `Tensor { shape: [4], dtype: Scalar(Float32), device: DeviceId("CPU"), realized: false }` —
 never the data, which would force a device read.
 
 **Broadcasting** follows NumPy: shapes align from the right and every axis
@@ -350,24 +350,48 @@ import does the same job.
 
 ## Devices
 
-Tensors are created on the default device: `SVOD_DEVICE` if set, otherwise
-`METAL:0` on macOS and `CPU` elsewhere. The spelling is `NAME[:index]`,
-case-insensitive:
+Tensors are created on the default device: `SVOD_DEVICE` if set (parsed against
+registered device classes; fails loudly if unknown or malformed), otherwise
+`CPU` unless a platform default provider is installed via
+`set_platform_default`. The spelling is `NAME[:index]`, case-insensitive:
 
-| `SVOD_DEVICE` | Backend |
-|---|---|
-| `CPU` | LLVM IR compiled in-process (`SVOD_CPU_BACKEND=clang` selects the C backend) |
-| `CUDA:0` (alias `GPU`) | NVIDIA, `libcuda.so.1` loaded at runtime |
-| `AMD:0` (alias `HIP`) | AMD, direct KFD queues |
-| `METAL:0` | Apple GPU |
+| `SVOD_DEVICE` | Backend crate | Description |
+|---|---|---|
+| `CPU` | `svod-cpu` | LLVM IR compiled in-process (`SVOD_CPU_BACKEND=clang` selects the C backend) |
+| `CUDA:0` (alias `GPU`) | `svod-cuda` | NVIDIA, `libcuda.so.1` loaded at runtime |
+| `AMD:0` (alias `HIP`) | `svod-amd` | AMD, direct KFD queues |
+| `METAL:0` | `svod-metal` | Apple GPU, Metal frameworks loaded at runtime |
+| `ANE:0` | `svod-ane` | Apple Neural Engine, CoreML MIL `ios18` via Espresso `e5rt` with companion CPU fallback |
 
 ```rust
 use svod_dtype::DeviceSpec;
 use svod_tensor::{Tensor, set_default_device, with_default_device};
 
-let on_gpu = cpu_tensor.to(DeviceSpec::Cuda { device_id: 0 });   // lazy COPY node
-set_default_device(DeviceSpec::Cuda { device_id: 0 });            // this thread, from now on
-with_default_device(DeviceSpec::Cpu, || Tensor::zeros(&[4], DType::Float32));  // scoped
+let on_gpu = cpu_tensor.to(DeviceSpec::cuda(0));                 // lazy COPY node
+let on_ane = cpu_tensor.to(DeviceSpec::indexed("ANE", 0));       // open DeviceId for any backend
+set_default_device(DeviceSpec::cuda(0));                         // this thread, from now on
+with_default_device(DeviceSpec::cpu(), || Tensor::zeros(&[4], DType::Float32));  // scoped
+```
+
+`svod-tensor` enables the `cpu` feature by default (registering `svod-cpu`);
+depend on `svod-tensor` with `default-features = false` for a backend-free
+core, and call `<backend>::register()` at startup for each backend crate you
+link. On graph-offload backends such as `ANE:0`, call `weight.mark_immutable()?`
+on realized parameter tensors to reject host writes and signal that the buffer
+may be baked into compiled constant weight blobs.
+
+### Runnable examples (`svod-examples`)
+
+End-to-end model and benchmark binaries live in the `svod-examples` workspace
+crate (`examples/src/bin/*`). Its Cargo features gate the five backend crates
+(`cpu`, `metal`, `cuda`, `amd`, `ane` — all enabled by default), and every
+binary calls `svod_examples::init()` at the start of `main()` to register every
+enabled backend before parsing `SVOD_DEVICE`:
+
+```bash
+SVOD_DEVICE=METAL:0 cargo run -p svod-examples --release --bin gigaam_infer -- audio.wav
+SVOD_DEVICE=ANE:0   cargo run -p svod-examples --release --bin gigaam_infer -- audio.wav
+cargo run -p svod-examples --no-default-features --features cpu --release --bin resnet_classify -- --hub
 ```
 
 Compiled kernels are cached on disk (`~/.cache/svod/objects`, or
@@ -550,7 +574,7 @@ while the binary operators return `Result<Tensor>`.
 | Batch realize | `Tensor::realize_batch([&a, &b])?` |
 | Compile once | `let plan = t.prepare()?; plan.execute()?` |
 | Extract data | `t.to_vec::<f32>()?`, `t.to_ndarray::<f32>()?`, `t.item::<f32>()?` |
-| Pick a device | `SVOD_DEVICE=CUDA:0`, `t.to(DeviceSpec::Cuda { device_id: 0 })` |
+| Pick a device | `SVOD_DEVICE=CUDA:0`, `t.to(DeviceSpec::cuda(0))` |
 
 **Next steps:**
 

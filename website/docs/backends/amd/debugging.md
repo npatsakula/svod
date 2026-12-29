@@ -25,7 +25,7 @@ panic that eventually surfaces it is a delayed re-throw at the next
 
 ## The VA registry
 
-`device/src/amd/va_registry.rs` is a diagnostic side-table that maps every live
+`backends/svod-amd/src/va_registry.rs` is a diagnostic side-table that maps every live
 GPU VA range back to its owning allocation. It is pure bookkeeping — no GPU
 dependency — so the classification logic is unit- and property-tested on any
 host. One `VaRegistry` lives on `KfdIface` (a fault corrupts the whole VM, so
@@ -94,7 +94,7 @@ Unmapped: va is in NO tracked allocation; nearest live below: VRAM buffer
 
 ## How a fault is reported
 
-In `KfdIface::wait_events` (`device/src/amd/iface.rs`), when the memory-fault
+In `KfdIface::wait_events` (`backends/svod-amd/src/iface.rs`), when the memory-fault
 event has fired (`gpu_id != 0`), the fields are copied out of the bindgen union
 payload into locals, the VA is classified, and an enriched message is built:
 
@@ -106,10 +106,10 @@ Imprecise=false ErrorType=…) — va is at offset +0x40 within a LIVE scratch �
 It is logged **once** via a `fault_logged: AtomicBool` latch and a
 `tracing::error!`. The one-shot matters: the memory-fault event is not
 auto-reset, so subsequent poll-fault calls (`wait_events(0)`) re-observe the same
-fault — logging every time would spam. It is then returned as a typed
-`Error::GpuFault`, whose `Display` is the string above; the poison latch
-records that text and re-throws it as an `Error::Runtime` (prefixed
-`runtime error: `) at every later entry point. A wait that expires without a
+fault — logging every time would spam. It is then returned as an
+`Error::Backend { backend: "AMD", reason }`, whose `reason` is the string above;
+the poison latch records that text and re-throws it as an `Error::Runtime`
+(prefixed `runtime error: `) at every later entry point. A wait that expires without a
 fault or a queue error is a distinct `Error::TimelineTimeout`.
 (A hardware-exception event, slot `[2]`, reports
 `reset_type`/`reset_cause`/`memory_lost` instead — those have no faulting VA to
@@ -128,8 +128,9 @@ allocation (`QueueInactive`) holding two words:
 PM4 queues use only `ErrorReason`. Both words raise the device's queue event, so
 a waiter sleeping in `WAIT_EVENTS` wakes. A wait reads every lane's words when it
 wakes from `WAIT_EVENTS` and when it times out. The first error it finds poisons
-the device and returns as `Error::AmdQueueError`, carrying the queue id, the word
-that reported it, the raw code and the decoded cause:
+the device and returns as an `Error::Backend { backend: "AMD", reason }`,
+carrying the queue id, the word that reported it, the raw code and the decoded
+cause:
 
 ```text
 AMD compute queue 3 stopped: insufficient scratch (queue_inactive_signal 0x401)
@@ -140,7 +141,7 @@ AMD compute queue 3 stopped: insufficient scratch (queue_inactive_signal 0x401)
 ## The poison latch
 
 A memory fault corrupts the whole per-VM page table, so the device is dead after
-one. `AmdDeviceCore` (`device/src/amd/device.rs`) holds a poison latch —
+one. `AmdDeviceCore` (`backends/svod-amd/src/device.rs`) holds a poison latch —
 `poisoned: AtomicBool` + `error_msg: OnceLock<String>` — checked at every
 dispatch and synchronize entry point:
 
@@ -162,7 +163,7 @@ fails fast — the GPU state and cached mappings are no longer trustworthy.
 ## Dispatch instrumentation: `SVOD_DEBUG_DISPATCH`
 
 Setting `SVOD_DEBUG_DISPATCH` (to anything) turns on `eprintln` dumps at two
-points, both in `device/src/amd/program.rs`:
+points, both in `backends/svod-amd/src/program.rs`:
 
 - **`[program-load]`** — per program: kernarg/private/group sizes,
   `kernel_code_properties` (decoded bit-by-bit), user-SGPR count, `wave32`, and
@@ -190,7 +191,7 @@ The example binaries that install one call `tracing_subscriber::fmt::init()` in
 
 ```bash
 # Surface the alloc/free debug lines and the fault error from gigaam_infer:
-RUST_LOG=svod_device=debug \
+RUST_LOG=svod_amd=debug \
 SVOD_DEVICE=AMD:0 \
   cargo run --release -p svod-examples --bin gigaam_infer -- ./audio.wav
 ```
@@ -214,7 +215,7 @@ When a `NotPresent` fault recurs, the workflow is:
    buffer freed while a kernel still referenced it; "NO tracked allocation" with
    a nearby neighbour is an overrun (the gap tells you by how much).
 2. Re-run with `SVOD_DEBUG_DISPATCH` set to see the exact VAs of the dispatch
-   that faulted, and `RUST_LOG=svod_device=debug` to see the alloc/free history
+   that faulted, and `RUST_LOG=svod_amd=debug` to see the alloc/free history
    leading up to it.
 3. Cross-reference the faulting VA against the dumped scratch and buffer VAs.
 

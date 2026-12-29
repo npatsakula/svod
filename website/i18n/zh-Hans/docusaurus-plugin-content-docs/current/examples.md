@@ -112,7 +112,7 @@ fn shapes() -> Result<(), Box<dyn std::error::Error>> {
 **查看形状。**`dims()` 返回 `Vec<usize>`，任一轴是符号维度时失败；`dim(axis)` 返回
 `SInt`（常量或符号）；`dim_const(axis)` 返回 `usize`，否则 `NonConstDim`；`shape()`
 是完整的 `Shape`。`dtype()` 和 `device()` 不会失败。`Tensor` 实现了 `Debug`，只打印
-元数据——`Tensor { shape: [4], dtype: Scalar(Float32), device: Cpu, realized: false }`——
+元数据——`Tensor { shape: [4], dtype: Scalar(Float32), device: DeviceId("CPU"), realized: false }`——
 从不打印数据，否则会强制从设备读取。
 
 **广播**遵循 NumPy 的规则：形状从右对齐，每个轴要么相等要么为 1。
@@ -334,23 +334,45 @@ fn stream(frames: &[Vec<f32>]) -> Result<(), Box<dyn std::error::Error>> {
 
 ## 设备
 
-张量在默认设备上创建：若设置了 `SVOD_DEVICE` 则用它，否则 macOS 上是 `METAL:0`，
-其他平台是 `CPU`。拼写形式为 `NAME[:index]`，不区分大小写：
+张量在默认设备上创建：若设置了 `SVOD_DEVICE` 则使用它（对照已注册的设备类解析；
+未知或格式错误的值会显式报错），否则为 `CPU`，除非通过 `set_platform_default`
+安装了平台默认提供器。拼写形式为 `NAME[:index]`，不区分大小写：
 
-| `SVOD_DEVICE` | 后端 |
-|---|---|
-| `CPU` | 进程内编译的 LLVM IR（`SVOD_CPU_BACKEND=clang` 选择 C 后端） |
-| `CUDA:0`（别名 `GPU`） | NVIDIA，运行时加载 `libcuda.so.1` |
-| `AMD:0`（别名 `HIP`） | AMD，直接使用 KFD 队列 |
-| `METAL:0` | Apple GPU |
+| `SVOD_DEVICE` | 后端 crate | 说明 |
+|---|---|---|
+| `CPU` | `svod-cpu` | 进程内编译的 LLVM IR（`SVOD_CPU_BACKEND=clang` 选择 C 后端） |
+| `CUDA:0`（别名 `GPU`） | `svod-cuda` | NVIDIA，运行时加载 `libcuda.so.1` |
+| `AMD:0`（别名 `HIP`） | `svod-amd` | AMD，直接使用 KFD 队列 |
+| `METAL:0` | `svod-metal` | Apple GPU，运行时加载 Metal 框架 |
+| `ANE:0` | `svod-ane` | Apple Neural Engine，通过 Espresso `e5rt` 编译 CoreML MIL `ios18`，附带伴随 CPU 回退 |
 
 ```rust
 use svod_dtype::DeviceSpec;
 use svod_tensor::{Tensor, set_default_device, with_default_device};
 
-let on_gpu = cpu_tensor.to(DeviceSpec::Cuda { device_id: 0 });   // lazy COPY node
-set_default_device(DeviceSpec::Cuda { device_id: 0 });            // this thread, from now on
-with_default_device(DeviceSpec::Cpu, || Tensor::zeros(&[4], DType::Float32));  // scoped
+let on_gpu = cpu_tensor.to(DeviceSpec::cuda(0));                 // lazy COPY node
+let on_ane = cpu_tensor.to(DeviceSpec::indexed("ANE", 0));       // open DeviceId for any backend
+set_default_device(DeviceSpec::cuda(0));                         // this thread, from now on
+with_default_device(DeviceSpec::cpu(), || Tensor::zeros(&[4], DType::Float32));  // scoped
+```
+
+`svod-tensor` 默认启用 `cpu` feature（注册 `svod-cpu`）；依赖 `svod-tensor` 时
+指定 `default-features = false` 可得到不含任何后端的核心，并在启动时为你链接的每个
+后端 crate 调用 `<backend>::register()`。在 `ANE:0` 等图卸载后端上，对已实例化的参数
+张量调用 `weight.mark_immutable()?` 可拒绝宿主写入，并表明该缓冲区可被烘焙进已编译的
+常量权重数据块。
+
+### 可运行示例（`svod-examples`）
+
+端到端模型与基准测试二进制位于工作区 crate `svod-examples`（`examples/src/bin/*`）。
+其 Cargo feature 控制五个后端 crate（`cpu`、`metal`、`cuda`、`amd`、`ane`——默认全部
+启用），且每个二进制都在 `main()` 开头调用 `svod_examples::init()`，在解析
+`SVOD_DEVICE` 之前注册所有已启用的后端：
+
+```bash
+SVOD_DEVICE=METAL:0 cargo run -p svod-examples --release --bin gigaam_infer -- audio.wav
+SVOD_DEVICE=ANE:0   cargo run -p svod-examples --release --bin gigaam_infer -- audio.wav
+cargo run -p svod-examples --no-default-features --features cpu --release --bin resnet_classify -- --hub
 ```
 
 编译好的内核缓存在磁盘上（`~/.cache/svod/objects`，或 `$SVOD_OBJECT_CACHE_DIR`；
@@ -521,7 +543,7 @@ assert_eq!(mel.dims()?, vec![80, 101]);
 | 批量执行 | `Tensor::realize_batch([&a, &b])?` |
 | 编译一次 | `let plan = t.prepare()?; plan.execute()?` |
 | 提取数据 | `t.to_vec::<f32>()?`、`t.to_ndarray::<f32>()?`、`t.item::<f32>()?` |
-| 选择设备 | `SVOD_DEVICE=CUDA:0`、`t.to(DeviceSpec::Cuda { device_id: 0 })` |
+| 选择设备 | `SVOD_DEVICE=CUDA:0`、`t.to(DeviceSpec::cuda(0))` |
 
 **下一步：**
 

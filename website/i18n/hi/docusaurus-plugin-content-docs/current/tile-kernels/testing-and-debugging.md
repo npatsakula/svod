@@ -138,7 +138,7 @@ Nemotron example एक बार warm up करता है (जिससे t
 profile करता है, और उसकी per-kernel report छापता है:
 
 ```bash
-cargo run -p svod-model --release --example nemotron_diarize -- audio_1.wav --dtype bf16 --profile
+cargo run -p svod-examples --release --bin nemotron_diarize -- audio_1.wav --dtype bf16 --profile
 ```
 
 tk kernels अपने कर्नेल नामों (`gemm`, `conv`, `flash_attention`, `heads`, `layer_norm`, …) के तहत

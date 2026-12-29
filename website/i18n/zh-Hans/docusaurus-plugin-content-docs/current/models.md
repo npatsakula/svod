@@ -11,7 +11,8 @@ sidebar_label: 运行模型
 
 | 领域 | 模型 | 模块 | 权重 |
 |---|---|---|---|
-| 语音识别 | GigaAM v3（CTC、RN-T） | `gigaam` | `vpermilp/GigaAM-v3` |
+| 语音识别 | GigaAM v4（CTC 或 RN-T，包含 `e2e` 与 `raw` 两个头） | `gigaam` | `ai-sage/GigaAM-v4` |
+| 语音识别 | GigaAM Multilingual v2（RN-T，21 种语言） | `gigaam` | `ai-sage/GigaAM-Multilingual-v2` |
 | 语音识别 | Whisper（tiny … large-v3、turbo） | `whisper` | `vpermilp/whisper` |
 | 语音活动检测 | FireRedVAD（批量、流式） | `firered_vad` | `vpermilp/firered_vad` |
 | 语音活动检测 | Silero VAD 16k | `silero_vad` | `vpermilp/silero-vad` |
@@ -44,8 +45,8 @@ svod-dtype  = "0.2"
 任何东西。GPU 后端已编译进来，驱动存在时会自行注册——用 `SVOD_DEVICE` 选择一个：
 
 ```bash
-SVOD_DEVICE=CUDA:0 cargo run --release -p svod-model --example whisper_infer -- audio.wav
-SVOD_DEVICE=AMD:0  cargo run --release -p svod-model --example gigaam_infer -- audio.wav
+SVOD_DEVICE=CUDA:0 cargo run --release -p svod-examples --bin whisper_infer -- audio.wav
+SVOD_DEVICE=AMD:0  cargo run --release -p svod-examples --bin gigaam_infer -- audio.wav
 ```
 
 权重存放在 Hugging Face 缓存中（`HF_HUB_CACHE`，默认 `~/.cache/huggingface`；受限
@@ -57,19 +58,19 @@ SVOD_DEVICE=AMD:0  cargo run --release -p svod-model --example gigaam_infer -- a
 ## 示例程序
 
 每个示例都是
-[`model/examples`](https://github.com/npatsakula/svod/tree/main/model/examples)
+[`examples/src/bin`](https://github.com/npatsakula/svod/tree/main/examples/src/bin)
 下的完整程序，也是了解它所驱动模型的最佳起点。所有音频示例都要求 16 kHz 单声道 WAV。
 
 ```bash
-cargo run -p svod-model --release --example gigaam_infer   -- audio.wav [--rnnt] [--timestamps]
-cargo run -p svod-model --release --example whisper_infer  -- audio.wav [--size base] [--language auto] [--timestamps]
-cargo run -p svod-model --release --example vad_stream     -- audio.wav                # streaming VAD events
-cargo run -p svod-model --release --example vad_bench      -- audio.wav                # Silero vs FireRedVAD
-cargo run -p svod-model --release --example gtcrn_enhance  -- --in noisy.wav --out clean.wav --hub
-cargo run -p svod-model --release --example nemotron_diarize -- audio.wav [--stream low|very-low|ultra-low]
-cargo run -p svod-model --release --example qwen3_embed    -- --texts texts.txt --batches 1,8,32 --max-len 512
-cargo run -p svod-model --release --example resnet_classify -- --hub --image dog.bin --side 224
-cargo run -p svod-model --release --example yolo_detect    -- --hub --scale small --image photo.bin --side 640
+cargo run -p svod-examples --release --bin gigaam_infer   -- audio.wav [--revision rnnt|ctc] [--language ru] [--timestamps]
+cargo run -p svod-examples --release --bin whisper_infer  -- audio.wav [--size base] [--language auto] [--timestamps]
+cargo run -p svod-examples --release --bin vad_stream     -- audio.wav                # streaming VAD events
+cargo run -p svod-examples --release --bin vad_bench      -- audio.wav                # Silero vs FireRedVAD
+cargo run -p svod-examples --release --bin gtcrn_enhance  -- --in noisy.wav --out clean.wav --hub
+cargo run -p svod-examples --release --bin nemotron_diarize -- audio.wav [--stream low|very-low|ultra-low]
+cargo run -p svod-examples --release --bin qwen3_embed    -- --texts texts.txt --batches 1,8,32 --max-len 512
+cargo run -p svod-examples --release --bin resnet_classify -- --hub --image dog.bin --side 224
+cargo run -p svod-examples --release --bin yolo_detect    -- --hub --scale small --image photo.bin --side 640
 ```
 
 图像输入是原始的 `f32` NCHW 文件（`3 × side × side × 4` 字节，归一化到 0–1）；省略
@@ -80,7 +81,7 @@ GFLOP/s 和 GB/s。设置 `SVOD_ORIGIN=1` 后，每个内核都会归因到产�
 `--origin-depth N` 把报告汇总到模块深度 `N`：
 
 ```bash
-SVOD_ORIGIN=1 cargo run -p svod-model --release --example gigaam_infer -- \
+SVOD_ORIGIN=1 cargo run -p svod-examples --release --bin gigaam_infer -- \
     audio.wav --profile --origin-depth 3 --profile-json profile.json
 ```
 
@@ -90,44 +91,60 @@ SVOD_ORIGIN=1 cargo run -p svod-model --release --example gigaam_infer -- \
 
 ### GigaAM
 
+GigaAM v4 在一个编码器下挂载两个输出头：`e2e` 输出带标点和大小写的文本，`raw`
+则归一化为无标点的小写文本。同一个检查点同时包含两个头，因此经过一次编码器即可得到
+两份转写结果——`e2e` 为主转写文本，`raw` 作为名为 `"raw"` 的备选结果并列返回。
+输出头的*类型*跟随权重 revision（`rnnt` 为默认，或 `ctc`）；覆盖 21 种语言的
+Multilingual-v2 检查点接受一个语言标签。v4 面向完整语音块做离线转写，不再延续 v3
+的流式器。
+
 长音频转写是一条流水线：VAD 把波形切成适合编码器大小的语音块，每块分别转写，再带着
 时间戳拼接回去。`Asr::assemble` 把两半接起来，使转写器的 JIT 按分块器能产生的最大块
 大小只准备一次：
 
 ```rust
-use svod_arch::pipelines::audio::{Asr, RunOptions};
-use svod_model::audio::EncoderBounds;
+use svod_arch::pipelines::audio::{Asr, RunOptions, Transcribed};
 use svod_model::firered_vad::FireRedVadSplitter;
-use svod_model::gigaam::{GigaAm, GigaAmTranscriber, TranscribeOpts};
+use svod_model::gigaam::{GigaAm, GigaAmTranscriber, HeadName, TranscribeOpts};
 
-let model = GigaAm::from_hub_with_revision("vpermilp/GigaAM-v3", "ctc")?;   // "e2e_rnnt" for RN-T
-let bounds = EncoderBounds {
-    sample_rate: model.config.sample_rate as u32,
-    hop_length: model.config.hop_length,
-    subsampling_factor: model.config.subsampling_factor,
-    max_mel_frames: model.config.max_mel_frames,
-    recommended_target_secs: model.recommended_chunk_secs(),
-};
+// "ctc" loads the CTC revision; the Multilingual checkpoint takes a language:
+// GigaAm::from_hub_with_revision("ai-sage/GigaAM-Multilingual-v2", "rnnt")?.with_language("ru")?
+let model = GigaAm::from_hub_with_revision("ai-sage/GigaAM-v4", "rnnt")?;
+let bounds = model.encoder_bounds();
 let splitter = FireRedVadSplitter::from_hub(&bounds)?;
 let opts = TranscribeOpts::default();
 let mut asr = Asr::assemble(splitter, |max_chunk| GigaAmTranscriber::new(model, opts, max_chunk))?;
 
 let result = asr.transcribe(&waveform, RunOptions { words: true, ..Default::default() })?;
-println!("{}", result.text);
-for chunk in &result.chunks {
-    for word in chunk.words.iter().flatten() {
-        println!("[{:.2} - {:.2}] {}", chunk.start_sec + word.start, chunk.start_sec + word.end, word.text);
+println!("{}", result.text());                                    // the e2e head
+println!("{}", result.alternative(HeadName::Raw).unwrap().text()); // the raw head
+for chunk in result.chunks() {
+    for word in chunk.words() {
+        println!("[{:.2} - {:.2}] {}", chunk.start_sec() + word.start, chunk.start_sec() + word.end, word.text);
     }
 }
 ```
 
-头部（CTC 或 RN-T）跟随权重的 revision。`TranscribeOpts` 保存结构性的选择——
-`beam_decode` 和 SDPA 分数缓冲区预算 `max_scores_mib`——而 `RunOptions`（`words`、
-`segments`、`profile`）是逐调用的开关，所以一个 `Asr` 可服务所有模式。
-`FireRedVadSplitter::builder()` 暴露分块参数（`threshold`、`min_duration`、
-`max_duration`、`target_duration`……）；`SVOD_VAD_THRESHOLD` 和
-`SVOD_VAD_TARGET_CHUNK_SECS` 从环境覆盖默认值。换成 `FixedLengthSplitter` 或
-`SileroVadSplitter` 无需改动转写器。
+`TranscribeOpts` 保存结构性的选择——`beam_decode` 和 SDPA 分数缓冲区预算
+`max_scores_mib`——而 `RunOptions`（`words`、`segments`、`profile`）是逐调用的开关，
+所以一个 `Asr` 可服务所有模式。`FireRedVadSplitter::builder()` 暴露分块参数
+（`threshold`、`min_duration`、`max_duration`、`target_duration`……）；
+`SVOD_VAD_THRESHOLD` 和 `SVOD_VAD_TARGET_CHUNK_SECS` 从环境覆盖默认值。换成
+`FixedLengthSplitter` 或 `SileroVadSplitter` 无需改动转写器。
+
+如需由调用方自行控制批处理，可手动构造窗口几何信息、一并解码、校验返回数量并完成
+各语音块的拼装：
+
+```rust
+use svod_arch::pipelines::audio::{ChunkWindow, Transcription, Transcriber, WindowDecodes};
+
+let metas: Vec<_> = chunks.iter().map(|chunk| ChunkWindow::new(chunk, waveform.len(), transcriber.sample_rate())).collect();
+let windows: Vec<_> = metas.iter().map(|meta| &waveform[meta.decode_range()]).collect();
+let (decodes, profile) = transcriber.transcribe_windows(&windows, RunOptions::default())?;
+let decodes = WindowDecodes::parse(metas.len(), decodes)?;
+let chunks = decodes.into_iter().zip(&metas).map(|(decode, meta)| meta.finish(decode)).collect();
+let result = Transcription::from_chunks(chunks, profile);
+```
 
 ### Whisper
 
@@ -135,7 +152,8 @@ Whisper 解码固定的 30 秒窗口，因此分块器是 `FixedLengthSplitter`�
 mel → 编码器 → 带温度回退的缓存 beam 解码，按需再做 DTW 词对齐：
 
 ```rust
-use svod_arch::pipelines::audio::{Asr, FixedLengthSplitter, RunOptions};
+use std::num::NonZeroUsize;
+use svod_arch::pipelines::audio::{Asr, FixedLengthSplitter, RunOptions, Transcribed};
 use svod_model::whisper::{
     CHUNK_LENGTH, DecodeOptions, DecodeStrategy, ModelDimensions, SAMPLE_RATE, Whisper,
     WhisperAlignedTranscriber, WhisperSize, WhisperTokenizer,
@@ -153,10 +171,11 @@ let options = DecodeOptions {
 };
 let window = CHUNK_LENGTH * SAMPLE_RATE;
 let transcriber = WhisperAlignedTranscriber::new(model, tokenizer, options, size, window)?;
-let mut asr = Asr::new(FixedLengthSplitter::new(window, SAMPLE_RATE), transcriber);
+let splitter = FixedLengthSplitter::new(NonZeroUsize::new(window).unwrap(), NonZeroUsize::new(SAMPLE_RATE).unwrap());
+let mut asr = Asr::new(splitter, transcriber);
 
 let result = asr.transcribe(&waveform, RunOptions::default())?;
-println!("{}", result.text);
+println!("{}", result.text());
 ```
 
 `WhisperSize::from_name("large-v3")` 解析命令行的拼写，`WhisperPlan`（`encoder_batch`、

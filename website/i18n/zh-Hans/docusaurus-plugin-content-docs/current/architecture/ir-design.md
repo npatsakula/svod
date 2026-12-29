@@ -65,13 +65,14 @@ pub enum Op {
     Unary(UnaryOp, Arc<UOp>),              // Sqrt, Exp, etc.
     Ternary(TernaryOp, Arc<UOp>, Arc<UOp>, Arc<UOp>),  // Where, MulAcc, etc.
 
-    // Compilation stages are nodes too
+    // Compilation stages and graph offload are nodes too
     Program { sink: Arc<UOp>, info: Box<ProgramInfo>, linear: Option<Arc<UOp>>, source: Option<Arc<UOp>>, binary: Option<Arc<UOp>> },
-    // ... 60 variants in all
+    OpaqueGraph { subgraph: Arc<UOp>, info: Box<OpaqueGraphInfo> },
+    // ... 62 variants in all
 }
 ```
 
-该枚举共有 60 个变体，按抽象层级组织（把各个 `UnaryOp`/`BinaryOp`/`TernaryOp` 种类都算上，约有 100 种操作）；[操作图鉴](./op-bestiary.md)逐一记录了它们：
+该枚举共有 62 个变体，按抽象层级组织（把各个 `UnaryOp`/`BinaryOp`/`TernaryOp` 种类都算上，约有 100 种操作）；[操作图鉴](./op-bestiary.md)逐一记录了它们：
 
 | 类别 | 示例 | 表示什么 |
 |----------|----------|-------------------|
@@ -80,7 +81,7 @@ pub enum Op {
 | **控制** | `RANGE`, `END`, `IF`, `BARRIER` | 循环与分支结构 |
 | **内存** | `LOAD`, `STORE`, `INDEX`, `BUFFER` | 硬件内存访问 |
 | **ALU** | `ADD`, `MUL`, `SQRT`, `EXP`, `WHERE` | CPU/GPU 指令 |
-| **可调用** | `CALL`, `FUNCTION`, `PROGRAM`, `LINEAR`, `SOURCE` | 内核及其编译阶段 |
+| **可调用** | `CALL`, `FUNCTION`, `PROGRAM`, `OPAQUE_GRAPH`, `LINEAR`, `SOURCE` | 内核、卸载子图及其编译阶段 |
 | **高级** | `WMMA` | 张量核心及其展开元数据 |
 
 用 `uop.tree()` 打印 UOp 图时，你会看到以 ASCII 树呈现的结构：
@@ -341,11 +342,11 @@ __global__ void matmul(float* C, float* A, float* B) {
 | 方面 | ONNX | XLA HLO | Triton | **Svod** |
 |--------|------|---------|--------|-----------|
 | **目的** | 模型交换 | 后端优化 | GPU 内核 DSL | 完整编译 |
-| **算子** | 约 200 个高层算子 | 约 100–150 个高层算子 | tile 操作 | 60 个，多层级 |
+| **算子** | 约 200 个高层算子 | 约 100–150 个高层算子 | tile 操作 | 62 个，多层级 |
 | **循环模型** | 隐式 | 隐式 | 基于 tile | **显式 `RANGE`** |
 | **内存** | 纯值 | 纯值 → 缓冲区 | 显式指针 | **显式 `LOAD`/`STORE`** |
 | **优化** | 无 | 专门的 pass | MLIR 模式 | **统一的重写** |
-| **目标** | 运行时引擎 | CPU/GPU/TPU | 仅 GPU | CPU/GPU |
+| **目标** | 运行时引擎 | CPU/GPU/TPU | 仅 GPU | CPU/GPU/NPU |
 
 **ONNX** 追求最大的可移植性。`Conv` 和 `MatMul` 这样的操作隐藏了所有实现细节。非常适合模型交换，但你无法优化你看不到的东西。
 

@@ -4,131 +4,158 @@ sidebar_label: 概览
 
 # 后端
 
-后端是渲染后内核之下的一切：把 UOp IR 变成源码的渲染器、把源码变成目标文件的
-编译器、把目标文件变成可调用 `Program` 的加载器、一个分配器，以及可选的
-graph。Svod 提供四个后端，全部位于同一个二进制文件中；给定宿主上具体存在哪些，
-在运行时决定。
+Svod 通过可插拔后端架构将核心编译与执行和硬件驱动解耦。全部五个内置后端都作为独立 crate 位于 `backends/` 下：
 
-| 设备 | 硬件 | 渲染器 | 编译路径 | Graph 重放 | 状态 |
-|---|---|---|---|---|---|
-| [`CPU`](./cpu.md) | x86_64、aarch64、riscv64、loongarch64、ppc64le | LLVM IR 文本（默认）或 C | 进程内 libLLVM，否则 `clang -c`；[内存内 ELF 加载器](./jit-loader.md) | 无（同步调用） | 生产可用 |
-| [`AMD:N`](./amd/overview.md) | CDNA3、RDNA3、RDNA3.5、RDNA4（Linux，KFD） | LLVM IR 文本，AMDGPU 目标 | 以 `amdgcn` 目标调用 `clang` → 加载进 VRAM 的 ELF 代码对象 | AQL 命令流（PM4 需显式启用） | 生产可用 |
-| [`CUDA:N`](./cuda/overview.md) | NVIDIA，驱动 CUDA 12.0+ | LLVM IR 文本，NVPTX 目标 | 以 NVPTX 目标调用 `clang` → PTX，已安装时用 `ptxas`，否则用驱动 JIT | CUDA graphs | 生产可用 |
-| [`METAL:N`](./metal.md) | Apple GPU | C，Metal 方言 | 进程内的 Apple `MTLCodeGenService` → metallib | 间接命令缓冲区 | 已在 Apple9 / macOS 26 上验证 |
+| 设备 | Crate | 硬件 | 执行模型 | 编译路径 | Graph 重放 / 批处理 | 状态 |
+|---|---|---|---|---|---|---|
+| [`CPU`](./cpu.md) | `svod-cpu` | x86_64、aarch64、riscv64、loongarch64、ppc64le | 内核（`KernelBackend`） | 经进程内 `libLLVM`（否则 `clang -x ir`）编译 LLVM IR，或经 `clang -c` 编译 C；[内存内 ELF 加载器](./jit-loader.md) | 无（同步调用） | 生产可用 |
+| [`AMD:N`](./amd/overview.md) | `svod-amd` | CDNA3、RDNA3、RDNA3.5、RDNA4（Linux，KFD） | 内核（`KernelBackend`） | AMDGPU LLVM IR（`LlvmTargetHooks`）→ `clang --target=amdgcn-amd-amdhsa` → ELF 代码对象 | AQL 命令流（PM4 需显式启用） | 生产可用 |
+| [`CUDA:N`](./cuda/overview.md) | `svod-cuda` | NVIDIA，驱动 CUDA 12.0+ | 内核（`KernelBackend`） | NVPTX LLVM IR（`LlvmTargetHooks`）→ `clang` → PTX → `ptxas` 或驱动 JIT | CUDA graphs | 生产可用 |
+| [`METAL:N`](./metal.md) | `svod-metal` | Apple GPU | 内核（`KernelBackend`） | MSL（`CDialectHooks`）→ 进程内 `MTLCodeGenService` → metallib | 间接命令缓冲区 | 已在 Apple9 / macOS 26 上验证 |
+| [`ANE:0`](./ane.md) | `svod-ane` | Apple Neural Engine（Apple Silicon macOS） | 图卸载（`GraphPlanner` + `GraphCompiler`，伴随 CPU 回退） | CoreML MIL `ios18` + `BLOBFILE` 权重 → Espresso `e5rt`（`mask = 0x4`） | `e5rt_execution_stream` 批处理（`GraphStreamExecutor`） | 已在 Apple Silicon macOS 上验证 |
 
-每个后端编译出的目标文件都经过同一个磁盘目标缓存，其键由源码和每个后端各自的
-`CompilerIdentity` 组成（[CPU 页面](./cpu.md)）。
+核心 crate（`svod-dtype`、`svod-ir`、`svod-schedule`、`svod-codegen`、`svod-device`、`svod-runtime`）不包含任何厂商后端代码。使用 `svod-tensor --no-default-features` 编译时完全不依赖任何后端（其默认的 `cpu` feature 会链接 `svod-cpu`）。所有 SIMT 后端编译出的内核目标文件共享同一个磁盘目标缓存，其键由源码和 `CompilerIdentity` 组成（[CPU 页面](./cpu.md)）；`svod-ane` 则在各自的内容寻址目录下缓存编译后的 E5 bundle。
 
 ---
 
-## 选择设备
+## 开放的 `DeviceId` / `DeviceSpec` 与选择设备
 
-`SVOD_DEVICE` 选择张量与内核的默认设备。其值按 `NAME[:N]` 不区分大小写地解析
-（`dtype/src/default_device.rs`）：
+设备标识（`dtype/src/device_id.rs`）是一个开放的驻留类型 `DeviceId`（别名为 `DeviceSpec`），而非封闭枚举，因此树外后端无需修改 `svod-dtype` 即可引入新的设备家族：
 
-| 值 | 设备 |
+- 内置便捷构造函数：`DeviceSpec::cpu()`、`DeviceSpec::metal(0)`、`DeviceSpec::cuda(0)`、`DeviceSpec::amd(0)`、`DeviceSpec::disk(path)`、`DeviceSpec::webgpu()`。
+- 面向任意后端的通用构造函数：`DeviceSpec::indexed("ANE", 0)`、`DeviceSpec::singleton("ASCEND")`、`DeviceSpec::named("MYNPU", "Core/A")`。
+
+`SVOD_DEVICE` 选择进程默认设备，按 `NAME[:N]` 不区分大小写地对照 `svod-device` 中已注册的 `DeviceClass` 解析：
+
+| 写法 | 规范 `DeviceSpec` |
 |---|---|
-| `CPU` | `DeviceSpec::Cpu` |
-| `AMD[:N]`、`HIP[:N]` | `DeviceSpec::Amd { device_id }`——KFD 拓扑中的第 N 个 GPU 节点 |
-| `CUDA[:N]`、`GPU[:N]` | `DeviceSpec::Cuda { device_id }` |
-| `METAL[:N]` | `DeviceSpec::Metal { device_id }`（只有 `0` 存在） |
+| `CPU`、`CPU:0` | `DeviceSpec::cpu()` |
+| `AMD[:N]`、`HIP[:N]` | `DeviceSpec::amd(N)` |
+| `CUDA[:N]`、`GPU[:N]` | `DeviceSpec::cuda(N)` |
+| `METAL[:N]` | `DeviceSpec::metal(N)` |
+| `ANE[:0]` | `DeviceSpec::indexed("ANE", 0)` |
+| `DISK:<path>` | `DeviceSpec::disk(path)`（只读 mmap；不能运行内核） |
 
-只写 `NAME` 即设备 0。`NV` 保留给未来的用户态 NVIDIA 驱动：`DeviceSpecExt::parse` 会拒绝它，而
-`SVOD_DEVICE` 会像对待任何无法解析的值一样忽略它，回退到平台默认值。
-没有任何东西选择设备时，采用平台默认值：**macOS 上为 `METAL:0`，其他地方为
-`CPU`**。完整的优先级依次是：`with_default_device` 作用域、线程局部的
-`set_default_device`、`SVOD_DEVICE`（每个进程读取一次）、平台默认值。GPU 架构
-从不是 spec 的一部分：它是已打开设备的属性，因此一块物理 GPU 只有一个身份，
-内核缓存以设备报告的内容为键。
-
-`svod-device` 中的 `DeviceSpecExt::parse` 接受同样的写法，另外还有
-`DISK:<path>`（一个只读、内存映射的文件设备，不能运行内核）和 `WEBGPU`，
-后者尚无分配器，会以 `DeviceUnavailable` 失败。
+只写 `NAME` 默认为索引 `0`。完整优先级依次为：`with_default_device` 作用域、线程局部 `set_default_device`、`SVOD_DEVICE`（每进程读取一次；未知或格式错误的值会显式报错，而不是静默回退），最后是 `platform_default()`（默认为 **`CPU`**，可在首次读取前通过 `set_platform_default` 覆盖）。硬件架构（如 `sm_89`、`gfx1201`、`Apple9`）是已打开设备的属性，绝不是 `DeviceSpec` 的一部分。
 
 ---
 
-## 运行时检测的注册
+## 注册与运行时硬件检测
 
-每个后端都在每台宿主上编译——AMD、CUDA 或 Metal 都没有 cargo feature。CUDA 和
-Metal 绑定是基于 `libloading` 的纯 Rust 代码，可在任何地方编译；面向 AMD 内核
-驱动的模块是 `cfg(unix)`。因此 Linux 或 macOS 上的 `cargo check` 会对它们全部做
-类型检查。后端是否*可用*，
-在设备工厂注册表首次被访问时决定
-（`runtime/src/device_registry.rs`）：
+每个后端 crate 都能在任意宿主上编译（`svod-metal`、`svod-cuda` 和 `svod-ane` 在运行时通过 `libloading` 绑定系统库；`svod-amd` 的 KFD 绑定采用 `cfg(unix)`）。每个 crate 都暴露一个幂等的 `register()` 入口（由应用程序、测试或 `svod_examples::init()` 调用）：
 
-```rust
-registry.register_factory("CPU", ...);                        // always
-if svod_device::amd::has_devices()   { registry.register_factory("AMD", ...); }
-if svod_device::metal::has_devices() { registry.register_factory("METAL", ...); }
-if svod_device::cuda::has_devices()  { registry.register_factory("CUDA", ...); }
-```
+1. 通过 `svod_device::register_device_class` 注册其 [`DeviceClass`](https://github.com/npatsakula/svod/blob/main/device/src/registry.rs)（规范名称、别名、`max_buffers`、分配器工厂、`use_buffer_pool`、`has_kernel_backend` 以及存储/计算数据类型钩子）。
+2. 调用其无副作用且带记忆化的 `has_devices()` 探测；如果存在对应硬件，则通过 `DEVICE_FACTORIES.register_factory` 注册 `DeviceFactory`。
+3. 对 SIMT 后端注册不打开设备的 `CodegenFactory`（以及供派生的 BEAM 工作进程使用的 `unsafe fn register_worker_init_symbol`）；对图卸载后端则通过 `DEVICE_FACTORIES.register_graph_planner` 注册 rangeify 前的 `GraphPlanner`。
 
-每个探测都无副作用且带记忆化：AMD 读取 KFD sysfs 拓扑并询问是否有节点属于受支持
-的架构；Metal 对 Apple 框架执行 `dlopen` 并请求系统默认设备；CUDA 加载
-`libcuda.so.1`，绑定它用到的每个入口点，调用 `cuInit` 并统计设备数。没有对应硬件
-的宿主就根本没有这种设备类型，请求它会以 `UnsupportedDevice` 失败。到处编译一切
-的意义在于：对共享的 `Program` / `PlanContext` / `Graph` trait 的改动会在任何
-开发者机器上打破构建，而不仅仅是在装有 GPU 的那台上。
-
-注册表为每个 `DeviceSpec` 缓存一个 `Device`（`DEVICE_FACTORIES`）；构造过程——
-打开 KFD、探测工具链——在映射锁之外运行，按 spec 串行化，构造失败会让槽位保持
-为空以便重试。分配器位于 `svod-device` 中一个独立的注册表
-（`registry::registry()`），其中每个计算分配器都被包装在 `LruAllocator` 中，
-按大小和 spec 池化已释放的缓冲区。
+`svod-device` 只内置与宿主无关的 `CPU` 和 `DISK` 设备类（以及 `WEBGPU` 占位符）。打开不可用或未注册的设备会以 `UnsupportedDevice` 或 `DeviceUnavailable` 失败。
 
 ---
 
-## 后端需要实现什么
+## 基于能力的 `Storage` 与 `Allocator`
 
-一个 `Device`（`device/src/device.rs`）由五部分组成：
+每个分配器都返回基于能力的 `Box<dyn Storage>`（`device/src/allocator.rs`），暴露可选的硬件能力：
+
+| 能力 | 方法 | 作用 |
+|---|---|---|
+| 线性地址 | `Storage::device_address(offset) -> Result<u64>` | 传入 `&[u64]` 内核 ABI 的平坦设备/宿主虚拟地址。纯句柄存储（例如 ANE `IOSurface`）返回 `Err(Error::Unsupported { op: "device_address" })` |
+| 子缓冲区视图 | `Storage::supports_views() -> bool` | 指示 `Buffer::view` 和 TLSF arena 打包是否合法（不可偏移的句柄返回 `false`） |
+| 宿主映射 | `Storage::host_mapped() -> Option<&dyn HostMapped>` | 面向 CPU、mmap、Metal shared、CUDA managed/pinned 和 BAR 映射缓冲区的零拷贝宿主读/写（`host_read_ptr`、`host_write_ptr`、`finish_host_write`） |
+| 缓冲池生命周期 | `fence_reuse`、`try_zero_in_place`、`record_completion` | 资源释放在 `Drop` 中完成；`BufferPool` 在 `SVOD_POOL_BUDGET_MB`（默认 1 GiB）预算内回收已释放存储，当 `!supports_views()` 时精确匹配 `(spec, size, shape, dtype)` |
+| 外部封装 | `Buffer::from_storage` | 零拷贝封装外部分配的存储（`IOSurface`、DMA-BUF 等） |
+| 不可变性 | `Buffer::mark_immutable` / `Tensor::mark_immutable` | 单向封印，拒绝宿主写入并向 `GraphPlanner` 标明常量权重 |
+| 对端/统一内存拷贝 | `Allocator::supports_foreign_copy_{from,to}`、`try_copy_{from,to}_foreign` | 跨分配器单次拷贝传输（例如 `IOSurface <-> CPU/Metal`），无需中转 `Vec` |
+
+---
+
+## 可组合的 `Device` 架构
+
+`Device`（`device/src/device.rs`）将一个 `Allocator` 与可选的内核级和/或图级执行能力组合在一起：
 
 ```rust
 pub struct Device {
     pub device: DeviceSpec,
     pub allocator: Arc<dyn Allocator>,
-    pub compilers: Vec<CompilerPair>,     // (Arc<dyn Renderer>, Arc<dyn Compiler>)
-    pub renderer: Arc<dyn Renderer>,
-    pub compiler: Arc<dyn Compiler>,
-    pub runtime: RuntimeFactory,          // Fn(&CompiledSpec) -> Result<Box<dyn Program>>
-    pub graph: Option<GraphFactory>,      // Fn(&[GraphKernel]) -> Result<Option<Box<dyn Graph>>>
+    pub kernel: Option<KernelBackend>,
+    pub graph_planner: Option<Arc<dyn GraphPlanner>>,
+    pub graph_compiler: Option<Arc<dyn GraphCompiler>>,
 }
 ```
 
-| Trait | 必需方法 | 作用 |
+这一接口统一支持三种加速器形态：
+
+- **SIMT / 向量设备**（`CPU`、`AMD`、`CUDA`、`METAL`）：`kernel: Some(KernelBackend)`。
+- **混合设备**：`kernel: Some(KernelBackend)` 加 `graph_planner` / `graph_compiler`。
+- **纯图 NPU**（`ANE`）：`kernel: None`（`Device::without_kernel`）加 `graph_planner` 和 `graph_compiler`。当 `DeviceClass::has_kernel_backend == false` 时，Svod 的核心调度器会自动通过显式的 `Op::Copy` 边界将所有未被认领的操作路由到 `companion_device`。
+
+### 内核执行（`KernelBackend`）
+
+| 组件 | 作用 |
+|---|---|
+| `Renderer` | 将内核 UOp AST 降级为 `ProgramSpec`（源码、入口、ABI、启动尺寸），并报告 `supported_ops`、`decompositor`、`extra_matcher`、`target_arch` 以及 `optimizer_spec() -> Option<OptimizerSpec>` |
+| `Compiler` | 将 `ProgramSpec` 编译为 `CompiledSpec` 字节；`cache_key`（`CompilerIdentity`）作为目标缓存的键 |
+| `RuntimeFactory` | 校验语义阶段身份后，将 `CompiledSpec` 加载为 `Box<dyn Program>` |
+| `Program` | 使用 `&[u64]` 缓冲区地址与 `&[i64]` 标量参数执行内核（`execute`、`execute_timed`、`owns_storage`、`new_exec_context`、`resource_usage`） |
+| `PlanContext` | 每计划状态，用于异步队列、完成令牌、时间戳、PMC/SQTT 性能分析以及原生链接重放 |
+| `GraphFactory` / `Graph` | 可选的静态内核链捕获/重放（CUDA Graphs、AMD AQL/PM4、Metal ICB） |
+
+### 图卸载（`device/src/graph_offload.rs`）
+
+| Trait | 阶段 | 作用 |
 |---|---|---|
-| `Renderer` | `render`、`device`、`supported_ops` | UOp 图 → `ProgramSpec`（源码、入口、ABI、启动尺寸）。`gpu_arch` 选择优化器配置；`decompositor` 和 `extra_matcher` 降级目标无法选择的操作 |
-| `Compiler` | `compile`、`cache_key` | `ProgramSpec` → `CompiledSpec` 字节；`cache_key` 是作为目标缓存键的 `CompilerIdentity` |
-| `RuntimeFactory` | — | 把 `CompiledSpec` 加载为 `Program`；`Device::new` 对它进行包装，使每个 spec 的阶段身份先被校验 |
-| `Program` | `execute`、`name` | 一次内核启动；`execute_timed`（供 BEAM 使用的 GPU 时钟时长）、`new_exec_context`、`resource_usage` 和 `as_any` 是可选的 |
-| `PlanContext` | `dispatch`、`synchronize` | 由 `Program::new_exec_context` 创建的每个计划的状态：通道、完成令牌、时间戳、计数器（`set_pmc`）、原生链接重放（`replay_linked_plan`） |
-| `Allocator` | `_alloc`、`name`、`device_spec` | 其余均可选：`_copyin` / `_copyout` / `_transfer` 默认返回 `Unsupported` 错误，`_free` 直接释放缓冲区，`synchronize` 不做任何事，`supports_device_local` 为 `false` |
-| `Graph` | `replay` | 以一次提交重放的已捕获内核链；`completion_token`、`replay_profiled` 可选 |
-| `CompletionToken`、`TimelineSignal`、`DispatchTimestamps` | | 执行器消费的同步与性能分析句柄（`device/src/sync.rs`） |
+| `GraphPlanner` | rangeify 前（`resolve_calls()` 之前） | 检查结构图（此时语义 `"svod.*"` `Op::Function` 仍完整），并事务性地将符合条件的子图认领为 `Op::Call(Op::OpaqueGraph)` |
+| `GraphCompiler` / `GraphCompileSession` | 计划准备期 | 结合具体缓冲区（`input_slots`、`weight_slots`、`output_slots`）将每个 `Op::OpaqueGraph` 编译为 `Arc<dyn CompiledGraph>`；会话的 `finish()` 支持多图权重打包 |
+| `CompiledGraph` / `GraphReplayState` | 执行期 | 针对带类型的 `&[&Buffer]` 句柄执行（绝不使用原始 `&[u64]`），并在 `ExecutionPlan::replicate()` 中为每个副本重新铸造可变重放状态 |
+| `GraphStreamExecutor` | 执行期 | 可选的每计划批处理器，在单一硬件流上提交连续的同设备 `CompiledGraph` 运行 |
 
-启动约定由所有 GPU 后端共享：`global_size` 是以工作组为单位的网格，`local_size`
-是以线程为单位的工作组；CPU 把 `global_size[0]` 用作 `core_id` 切分。内核参数是
-ABI 的 `PARAM` 槽位，按顺序排列——先指针，后 `i32` 标量——每个加载器都以同样方式
-打包（AMD 和 CUDA 上为 `ClikeKernargLayout`，Metal 上为按位置的
-`setBuffer`/`setBytes`，CPU 上为 libffi CIF）。
+### 开放扩展钩子
 
-### 添加后端
+后端无需修改核心 crate 即可接入共享编译器基础设施：
 
-`runtime/src/devices/` 中的四个工厂就是模板。每个 `create_*_device` 都做同样的
-五件事：
+- **`OptimizerSpec` 与 `OptimizerProfile`**（`device/src/device.rs`）：由 `Renderer::optimizer_spec()` 返回的纯数据目标规格（wave 大小、向量访问宽度、tensor core 形状、local/shared 限制、tile 策略、BEAM 并行编译标志）。
+- **`CDialectHooks`**（`codegen/src/c/dialect.rs`）：通过 `CRenderer::with_hooks` 特化 `CRenderer`（被 `svod-metal` 用于 MSL）。
+- **`LlvmTargetHooks`**（`codegen/src/llvm/common/target.rs`）：通过 `LlvmTextRenderer::with_hooks` 特化 `LlvmTextRenderer`（被 `svod-amd` 和 `svod-cuda` 使用）。
+- **`CodegenFactory` 与 `unsafe fn register_worker_init_symbol`**（`runtime/src/device_registry.rs`）：使派生的 BEAM 工作进程能够在 `main()` 之前通过 `dlsym` 注册后端，并在不打开硬件上下文的情况下编译候选内核。
 
-1. 从注册表获取其 `DeviceSpec` 对应的分配器；
-2. 围绕一个代码生成入口点构建渲染器包装
-   （`LlvmTextRenderer::amd(arch)`、`LlvmTextRenderer::nvptx(arch)`、
-   `CRenderer::metal()` 或 CPU 渲染器），声明 `supported_ops`、
-   分解模式和 `gpu_arch`；
-3. 构建带有 `CompilerIdentity` 和 `ObjectCache` 的编译器，产出加载器能够校验的
-   字节（`validate_amd_object`、`validate_ptx` /
-   `validate_cubin`、`validate_metallib`，CPU 上为 ELF 检查）；
-4. 安装一个 `RuntimeFactory`，把这些字节加载为该后端的
-   `Program`；
-5. 可选地调用 `with_graph(...)` 以支持捕获/重放。
+---
 
-然后它以自己的设备类型字符串注册工厂，并以 `has_devices()` 探测作为门控；调度器
-还需要为新目标提供一份优化器配置（`OptimizerRenderer::for_*`：wave 大小、
-tensor core 形状、共享内存与 local 限制）。每个后端都另有一个 `create_*_codegen`，
-以便 BEAM 工作进程无需打开设备即可渲染和编译。
+## 一致性与硬件测试
+
+`svod-conformance`（`conformance/`）提供了一套由能力驱动的测试框架（`libtest-mimic`），供所有树内与树外后端共享。后端实现 `ConformanceTarget`，返回 `BackendCapabilities`（支持的 `DTypeSet`、`FeatureFlags`、数值容差以及显式的 `unsupported_cases`），并暴露 `harness = false` 集成测试：
+
+- `svod_conformance::run(target)` — 张量、归约、移动、融合、性能分析、副本复制以及后端契约用例（在硬件 crate 上通过 `--features hw-tests` 启用）。
+- `svod_conformance::run_onnx(target)` — 完整的 ONNX `light/` 和 `node/` 一致性测试（`--features onnx-conformance`，由 `svod-conformance/onnx` 和 `svod_onnx::conformance` 支撑）。
+
+```bash
+# 自动检测并测试当前宿主上所有可用后端
+scripts/test-hw.sh
+scripts/test-hw.sh --list
+scripts/test-hw.sh --onnx --require metal --require ane
+
+# 直接运行单个后端
+cargo test -p svod-cpu --lib --test conformance
+cargo test -p svod-metal --features hw-tests --lib --test conformance --test metal_hardware
+cargo test -p svod-ane --features onnx-conformance --test onnx_conformance
+```
+
+---
+
+## 添加后端
+
+创建一个独立 crate，依赖 `svod-dtype`、`svod-ir`、`svod-device` 和 `svod-runtime`（SIMT 后端还需依赖 `svod-codegen`）。
+
+### SIMT / 内核后端
+
+1. **存储与分配器**：实现 `Storage`（带 `device_address` 以及可选的 `HostMapped`）和 `Allocator`；通过 `svod_device::register_device_class` 注册 `DeviceClass`（`has_kernel_backend: true`）。
+2. **渲染器**：实现 `CDialectHooks` 或 `LlvmTargetHooks`（或自定义的 `svod_device::device::Renderer`），并返回描述 wave 大小、硬件限制和 tensor core 的 `OptimizerSpec`。
+3. **编译器与加载器**：实现 `Compiler`（带 `CompilerIdentity` 缓存键与 `ObjectCache`）和返回 `Box<dyn Program>` 的 `RuntimeFactory`（可选实现 `PlanContext` 和 `GraphFactory`）。
+4. **注册**：暴露 `has_devices()` 和 `register()`，注册设备工厂（以 `has_devices()` 为门控）、`CodegenFactory` 以及供 BEAM 使用的 `register_worker_init_symbol`。
+5. **一致性测试**：将 `tests/conformance.rs` 和 `tests/onnx_conformance.rs` 接入 `svod-conformance`。
+
+### 图卸载后端（NPU / 加速器）
+
+1. **存储与分配器**：实现 `Storage`（纯句柄内存将 `supports_views() -> false`）和 `Allocator`（可选支持直接跨分配器拷贝）；如果未被认领的操作需要回退到伴随 CPU，则注册 `has_kernel_backend: false` 的 `DeviceClass`。
+2. **规划器**：实现 `GraphPlanner`，使用 `GraphPlanContext::new_output_buffer` 和 `wrap_output` 将静态子图（以及任何受支持的 `"svod.*"` 语义 `Op::Function`）认领为 `Op::Call(Op::OpaqueGraph)`。
+3. **编译器与运行时**：实现 `GraphCompiler`、`GraphCompileSession`、`CompiledGraph`（带每副本的 `GraphReplayState`），以及可选的用于流批处理的 `GraphStreamExecutor`。
+4. **注册**：暴露 `has_devices()` 和 `register()`，注册 `DeviceClass`、`DEVICE_FACTORIES.register_graph_planner` 以及 `Device::without_kernel(...)` 工厂（混合加速器则使用 `Device::new(...)`）。
+5. **一致性测试**：实现 `ConformanceTarget`（按需设置 `FeatureFlags::COMPANION_FALLBACK` / `BAKED_WEIGHTS`）并运行 `svod-conformance` 与 ONNX 一致性测试。

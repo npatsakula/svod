@@ -59,7 +59,7 @@ attributes read at load:
 |---|---|---|
 | `VGPR` | `vgprs` | `CU_FUNC_ATTRIBUTE_NUM_REGS` (registers per thread) |
 | `SGPR` | `sgprs` | `-` (no scalar register file on NVIDIA) |
-| `LDS` | `lds_bytes` | `CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES` (static `.shared`) |
+| `LDS` | `lds_bytes` | `CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES` + exported dynamic shared bytes (`svod_dynamic_shared_bytes`) |
 | `scratch` | `scratch_bytes` | `CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES` (`.local` per thread) |
 | `occ%` | `occupancy` | `cuOccupancyMaxActiveBlocksPerMultiprocessor(block) × block / max threads per SM`, clamped to 1 |
 
@@ -76,7 +76,7 @@ registers, shared memory and the per-SM block limit.
 Counters come from the CUPTI range profiler, bound at runtime from one
 soname, `libcupti.so.13`, looked up on the loader path and then in
 `/opt/cuda/lib64`, `/usr/local/cuda/extras/CUPTI/lib64` and
-`$CUDA_PATH/{lib64,extras/CUPTI/lib64}` (`device/src/cuda/cupti.rs`). CUDA 13
+`$CUDA_PATH/{lib64,extras/CUPTI/lib64}` (`backends/svod-cuda/src/cupti.rs`). CUDA 13
 folded the PerfWorks host API into CUPTI, so that one library carries the
 whole sequence — CUPTI `dlopen`s `libnvperf_host.so` itself, which therefore
 has to be resolvable by the loader, and a `CUPTI_ERROR_NOT_INITIALIZED` is
@@ -165,5 +165,5 @@ Readback is host-driven and one session cannot overlap the next, so a counted
 dispatch synchronizes in place. Any CUPTI failure degrades that dispatch to
 timing only rather than failing the run.
 
-For in-kernel timing experiments, `svod_codegen::llvm::nvptx::globaltimer()`
+For in-kernel timing experiments, `svod_cuda::nvptx::globaltimer()`
 builds a `CUSTOM` node reading `%globaltimer`, the nanosecond GPU clock.

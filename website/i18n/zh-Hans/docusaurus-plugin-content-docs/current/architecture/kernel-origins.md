@@ -20,7 +20,7 @@ profile 报告 `r_128_3_32_4_2_2_2_4_4_192_2` 耗时 100 ms，说明的只是内
 | `SVOD_ORIGIN_DEPTH=<n>` | 汇总保留前 `n` 个路径段（未设置或 `0` = 完整路径，打印为 `depth leaf`） |
 
 ```bash
-SVOD_DEVICE=AMD:0 SVOD_ORIGIN=1 cargo run --release -p svod-model --example gigaam_infer -- \
+SVOD_DEVICE=AMD:0 SVOD_ORIGIN=1 cargo run --release -p svod-examples --bin gigaam_infer -- \
     audio.wav --profile --origin-depth 3 --profile-json profile.json
 ```
 

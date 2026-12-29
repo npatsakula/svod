@@ -234,12 +234,13 @@ Four lower-level infallible accessors expose plan details for tooling:
 Most callers do not need these. Calling any per-step method before `prepare()`
 is a compile error, because those methods exist only on `FooJit`.
 
-`replicate()` shares the compiled kernels and weights (no `Arc<Model>` is kept
-after `prepare()`), snapshots the bytes of every input and state buffer, forks
-the storage the plan writes (intermediates, outputs) without copying it,
-re-mints arena views so aliasing is preserved, and gives the replica a fresh
-queue, graph and timelines. Replicate while the source plan is idle: the
-snapshot is not synchronized with in-flight work.
+`replicate()` shares the compiled kernels, compiled offloaded graphs, and
+weights (no `Arc<Model>` is kept after `prepare()`), snapshots the bytes of
+every input and state buffer, forks the storage the plan writes (intermediates,
+outputs) without copying it, re-mints arena views so aliasing is preserved, and
+gives the replica a fresh queue, graph, timelines, and per-replica
+`GraphReplayState` / `GraphStreamExecutor`. Replicate while the source plan is
+idle: the snapshot is not synchronized with in-flight work.
 
 ---
 
@@ -304,6 +305,7 @@ memory planner packs intermediates into arena views that alias.
 | CUDA | `cuGraphAddKernelNode` DAG, `cuGraphInstantiate`, `cuGraphLaunch` | on by default; `cuGraphExecKernelNodeSetParams` patches only nodes whose arguments changed; a replay whose buffers alias differently from the capture runs a capture-order chain instead of the DAG |
 | AMD | one linked HCQ command stream (AQL packets or PM4) with graph-owned kernarg storage, replayed by a single doorbell | AQL queues (multi-XCC parts, or `SVOD_AMD_AQL=1`) capture by default; PM4 capture is opt-in with `SVOD_PM4_GRAPH=1` |
 | Metal | `MTLIndirectCommandBuffer` with per-command barriers, one `executeCommandsInBuffer` per replay | declines when any kernel takes scalar arguments or on a virtualized GPU; waits for the previous replay before rebinding |
+| ANE | `e5rt_execution_stream` via `GraphStreamExecutor` | batches consecutive `CompiledGraph` ops onto one cached stream with on-chip intermediate `IOSurface` forwarding |
 | CPU | — | no graph factory; kernels are called directly |
 
 **Fallbacks.** When no graph is used, an AMD plan — dynamic-shape ones included
@@ -472,7 +474,11 @@ Violating the contract produces one of two failure modes: wrong results,
 because the cached plan replays with a stale assumption about a value that
 turned out to vary; or silent slowness, because every call ends up in a
 recompile path. Diagnose these by re-reading the build closure; kernel output
-rarely helps.
+rarely helps. For model parameter tensors that never change across replays,
+calling `Tensor::mark_immutable()` (or `Buffer::mark_immutable()`) seals the
+storage against host writes and lets graph-offload planners (such as `ANE:0`)
+bake them as constant weights; externally allocated handles (`IOSurface`,
+DMA-BUF) can be wrapped zero-copy via `Buffer::from_storage`.
 
 ---
 

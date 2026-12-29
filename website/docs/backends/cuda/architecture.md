@@ -5,17 +5,21 @@ sidebar_label: Architecture
 # Architecture
 
 This page follows the backend from the driver binding up to graph replay.
-Everything below is in `device/src/cuda/` unless noted.
+Everything below is in `backends/svod-cuda/src/` unless noted.
 
 ```text
-mod.rs        the dl_api! runtime-binding macro and the module's re-exports
+lib.rs        the dl_api! runtime-binding macro, registration, and the crate's re-exports
 sys.rs        the bound driver entry points (libloading), CUresult, handles
 device.rs     CudaDevice: primary context, limits, lanes, base event, scoped-sync tables, poison latch
-allocator.rs  CudaAllocator: device / managed / pinned memory, staged copies
-program.rs    CudaProgram: cubin or PTX module load, cuLaunchKernel, execute_timed, resources
+allocator.rs  CudaAllocator, CudaStorage: device / managed / pinned memory, staged copies
+program.rs    CudaProgram: cubin or PTX module load, dynamic shared opt-in, cuLaunchKernel, execute_timed, resources
+tensor_map.rs cuTensorMapEncodeTiled encoding for TMA tensor-map parameters
 sync.rs       CudaPlanCtx, CudaDispatchTimestamps, CudaCompletionToken
 graph.rs      CudaGraph: a CUDA graph DAG from GraphKernel::deps, patched replays
 cupti.rs      the CUPTI range profiler behind Tier 4 (see Profiling)
+compile.rs    clang NVPTX driver, NVVM intrinsic probe, ptxas cubin assembly
+runtime.rs    create_cuda_device / create_cuda_codegen / CudaRendererWrapper / CudaCompiler
+nvptx/        NvptxTargetHooks, ops, smem, wmma, wgmma, probe (see Codegen)
 ```
 
 ---
@@ -24,7 +28,7 @@ cupti.rs      the CUPTI range profiler behind Tier 4 (see Profiling)
 
 `sys.rs` declares every entry point the backend uses in one `dl_api!` block —
 the Rust field, the exact export name, and the C prototype; the macro itself
-lives in `mod.rs` and `cupti.rs` reuses it. `Api::load` opens `libcuda.so.1`
+lives in `lib.rs` and `cupti.rs` reuses it. `Api::load` opens `libcuda.so.1`
 and resolves all of them up front, so a missing or renamed symbol fails once,
 at load, as `Error::DeviceUnavailable` (`libcuda.so.1 has no symbol ...`)
 rather than at first use. Names are the **versioned** exports that `cuda.h`
@@ -75,8 +79,10 @@ call on the device fails fast with that message, as on AMD.
 
 ## Memory
 
-A `RawBuffer::Cuda` carries a device pointer, an optional host pointer, and its
-`CudaMemory` kind, chosen from the `BufferSpec`:
+A `CudaStorage` (implementing `Storage` and `HostMapped`) carries a device
+pointer, an optional host pointer (`host_ptr`, with `HostMapped` returning
+`Error::NotCpuAccessible` when absent), and its `CudaMemory` kind, chosen from
+the `BufferSpec`:
 
 | `BufferSpec` | Kind | Driver call |
 |---|---|---|
@@ -104,8 +110,8 @@ range inside one allocation, which bounces through a temporary to keep
 storage's producers first; if the wait fails
 (poisoned context) the allocation is **quarantined** (leaked) rather than
 freed under an in-flight kernel. Like every compute allocator it sits under
-`LruAllocator`, which fences a recycled allocation on its previous owner's
-producers.
+`BufferPool` (`device/src/allocator.rs`), which fences a recycled allocation on
+its previous owner's producers.
 
 ---
 
@@ -113,23 +119,25 @@ producers.
 
 `CudaProgram::load` branches on `is_cubin` — an ELF image goes through
 `validate_cubin`, PTX text through the entry's `.param` check — and both reach
-the same `cuModuleLoadDataEx` with 16 KiB
-error and info log buffers, so a JIT failure surfaces as
-`Error::CudaJit { kernel, cause, log }` carrying `ptxas`'s own message (see
-[Debugging](./debugging.md)); the info log goes to `tracing::debug!`. It then
-binds the entry with `cuModuleGetFunction` and reads the function attributes
-`MAX_THREADS_PER_BLOCK`, `NUM_REGS`, `SHARED_SIZE_BYTES`, `LOCAL_SIZE_BYTES`.
-The module is `Arc`-shared with any graph that captured it and unloaded on the
-last drop.
+the same `cuModuleLoadDataEx` with 16 KiB error and info log buffers, so a JIT
+failure surfaces as `Error::Backend { backend: "CUDA", reason }` carrying
+`ptxas`'s own message (see [Debugging](./debugging.md)); the info log goes to
+`tracing::debug!`. It then binds the entry with `cuModuleGetFunction`, reads
+the function attributes `MAX_THREADS_PER_BLOCK`, `NUM_REGS`,
+`SHARED_SIZE_BYTES`, `LOCAL_SIZE_BYTES`, and checks whether the module exports
+`svod_dynamic_shared_bytes` (`DYNAMIC_SHARED_BYTES_SYMBOL`) — when non-zero, it
+validates the total against `shared_per_block_optin` and opts the function in
+with `cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES)`. The module is
+`Arc`-shared with any graph that captured it and unloaded on the last drop.
 
-Kernel arguments travel as **one packed blob** in `cuLaunchKernel`'s `extra`
-array (`CU_LAUNCH_PARAM_BUFFER_POINTER` / `_SIZE` / `_END`), laid out by the
-shared `ClikeKernargLayout`: 8-byte device pointers, 4-byte `i32` scalars, in
-PARAM slot order, which is exactly PTX's natural `.param` layout. `global_size`
-is the **grid in blocks** and `local_size` the **block in threads** (the
-work-group convention AMD and Metal use); a block larger than the function's
-`maxThreadsPerBlock` is rejected before launch with the register, shared and
-local memory figures in the message.
+Kernel arguments are packed into one blob by the shared `ClikeKernargLayout`
+(8-byte device pointers, 4-byte `i32` scalars, and 128-byte TMA tensor maps
+encoded via `cuTensorMapEncodeTiled` in `tensor_map.rs`, in ascending PARAM
+slot order) and passed to `cuLaunchKernel` through `kernelParams`, one pointer
+to each slot in the blob. `global_size` is the **grid in blocks** and
+`local_size` the **block in threads** (the work-group convention AMD and Metal
+use); a block larger than the function's `maxThreadsPerBlock` is rejected
+before launch with the register, shared and local memory figures in the message.
 
 `Program::execute` launches on the device's dispatch stream and optionally
 waits on it; `execute_timed` records a timing event pair around the launch and
@@ -150,7 +158,7 @@ whose `retired` is `cuEventQuery`; `synchronize` is `cuStreamSynchronize`.
 ### Scoped synchronization
 
 Lanes are not ordered against each other, so `CudaDevice` keeps three
-tables (module docs of `device/src/cuda/device.rs`):
+tables (module docs of `backends/svod-cuda/src/device.rs`):
 
 - **producers** — storage base -> the newest completion token per lane that
   read or wrote it, and whether it wrote (a host overwrite is a WAR hazard
@@ -194,9 +202,9 @@ a plan only ever waits on the host for what it actually reads.
 one `cuGraphAddKernelNode_v2` per kernel whose dependency list is exactly
 `GraphKernel::deps`, the host hazard analysis. Independent kernels may
 therefore overlap on the device (the AMD backend discards `deps` because a
-single in-order ring makes them redundant). Each node's params point at that
-kernel's kernarg blob through the same `extra` protocol as eager launches; the
-graph is instantiated with `cuGraphInstantiateWithFlags`. Capture declines
+single in-order ring makes them redundant). Each node's params point at each slot of that kernel's kernarg blob through the
+same `kernelParams` layout as eager launches; the graph is instantiated with
+`cuGraphInstantiateWithFlags`. Capture declines
 (`Ok(None)`) for an empty chain, a non-CUDA program, or a program of another
 device, and fails (`Err`) on a poisoned device or a dependency on a later
 kernel; the plan treats both as per-call dispatch.
@@ -229,7 +237,7 @@ target_architecture: nvptx64-nvidia-cuda/sm_86
 toolchain:           <clang identity>[;ptxas:path=...;version=...]
 flags:               -x ir -S -O3 --target=nvptx64-nvidia-cuda -march=sm_86 --cuda-feature=+ptx78 -Wno-override-module - -o -
                      [-arch=sm_86 -o /dev/stdout /dev/stdin]
-abi:                 ptx-kernel-abi-v1;warp-size=32
+abi:                 ptx-kernel-abi-v2;warp-size=32
 object_format:       ptx-text-v1 | cubin-v1
 ```
 

@@ -4,18 +4,17 @@ sidebar_label: Metal
 
 # Metal 后端
 
-Svod 通过 Metal 在 Apple GPU 上运行。该后端直接针对 Objective-C 运行时编写：
-`libobjc`、`Metal.framework` 和私有的 `MTLCompiler.framework` 在运行时被
-`dlopen`，每次调用都是一个带有手工声明 C 签名的 `objc_msgSend`
-（`device/src/metal/objc.rs`）。没有 `objc2` 或 `metal` crate，没有 cargo feature，
-也没有 `cfg(target_os)` 门控：该模块在每台宿主上都能编译并通过类型检查，Linux 机器
-只是 `dlopen` 失败，从不注册该设备。内核由 C 渲染器的 Metal 方言
-（`codegen/src/c/metal.rs`）渲染为 Metal Shading Language，并在进程内编译为
-metallib。
+Svod 通过 Metal 在 Apple GPU 上运行。该后端位于 `svod-metal` crate 中，直接针对
+Objective-C 运行时编写：`libobjc`、`Metal.framework` 和私有的 `MTLCompiler.framework`
+在运行时被 `dlopen`，每次调用都是一个带有手工声明 C 签名的 `objc_msgSend`
+（`backends/svod-metal/src/objc.rs`）。没有 `objc2` 或 `metal` crate，没有 cargo
+feature，也没有 `cfg(target_os)` 门控：该 crate 在每台宿主上都能编译并通过类型检查，
+Linux 机器只是 `dlopen` 失败，从不注册运行时设备工厂。内核由 `MetalDialect`
+（`backends/svod-metal/src/dialect.rs`）经由 `CDialectHooks` 接入 `CRenderer`
+渲染为 Metal Shading Language，并在进程内编译为 metallib。
 
-代码位于 `device/src/metal/`（设备、分配器、编译、程序、graph、Metal 4 性能
-分析器）、`runtime/src/devices/metal.rs`（设备工厂）以及
-`codegen/src/c/metal.rs`（方言）。
+代码位于 `backends/svod-metal/src/` 下（设备、分配器、编译、程序、graph、Metal 4
+性能分析器、MSL 方言 `dialect.rs` 以及设备工厂 `runtime.rs`）。
 
 ---
 
@@ -26,11 +25,12 @@ metallib。
 图内核：tk 的 Apple 目标只有 `simdgroup` 原子，没有内核
 （[Tile 内核](../tile-kernels/overview.md)）。为旧系统编写的路径
 （公开的 `newLibraryWithSource:` 编译回退、Apple9 之前的间接命令缓冲区变通方案、
-`metal3.x` / `metal2.0` 语言标准）已实现，但尚未在此类硬件上验证。没有 Metal 设备
-时硬件测试会自动跳过，因此 Linux CI 只运行宿主侧测试。
+`metal3.x` / `metal2.0` 语言标准）已实现，但尚未在此类硬件上验证。硬件测试位于
+`svod-metal` 的 `hw-tests` feature 门控之后（没有 Metal GPU 时会显式断言失败），
+因此 Linux CI 只运行宿主侧单元测试。
 
 只支持系统默认设备（`METAL:0`）；`MTLCopyAllDevices` 枚举是后续工作
-（`device/src/metal/device.rs`）。
+（`backends/svod-metal/src/device.rs`）。
 
 ---
 
@@ -42,13 +42,14 @@ metallib。
 （`dtype/src/default_device.rs`）。
 
 ```bash
-SVOD_DEVICE=METAL:0 cargo run --release -p svod-model --example gigaam_infer -- ./audio.wav
+SVOD_DEVICE=METAL:0 cargo run --release -p svod-examples --bin gigaam_infer -- ./audio.wav
 ```
 
-`svod_device::metal::has_devices()` 加载 Objective-C 运行时并调用
-`MTLCreateSystemDefaultDevice`；只有成功时，运行时的设备注册表才会注册 `"METAL"`
-工厂。打开设备时会记录一行包含设备名和 GPU 系列的 `info` 日志
-（`RUST_LOG=svod_device=info`）。
+`svod_metal::has_devices()` 加载 Objective-C 运行时并调用
+`MTLCreateSystemDefaultDevice`；`svod_metal::register()` 注册 `"METAL"` 设备类与
+BEAM 代码生成工厂，且仅在 `has_devices()` 成功时注册 `"METAL"` 运行时设备工厂。
+打开设备时会记录一行包含设备名和 GPU 系列的 `info` 日志
+（`RUST_LOG=svod_metal=info`）。
 
 GPU 系列通过 `supportsFamily:` 从 Apple12 向下探测到 Apple1，再探测 Mac2，并保存为
 `MetalFamily { Unknown, Mac2, Apple(n) }`。它是渲染器的 `gpu_arch`，作为目标缓存的
@@ -59,8 +60,9 @@ tensor core 需要 Apple7 或更新的系列。
 
 ## 代码生成：MSL 方言
 
-`CRenderer::metal()` 就是带 `CDialect::Metal` 的 CPU C 渲染器；它的存在不改变 Clang
-的输出。一个内核渲染为
+`svod_metal::metal_renderer()`（及 `metal_renderer_for_family(family)`）构建
+`CRenderer::with_hooks(Arc::new(MetalDialect::new()))`（`svod_codegen::c::CDialectHooks`
+的一个实现）；它的存在不改变 Clang 的输出。一个内核渲染为
 
 ```c
 #include <metal_stdlib>
@@ -90,7 +92,7 @@ kernel void r_64_32(device float* data0, device float* data1, constant int& data
 全局轴（Metal 优化器配置中的 `global_max`）。
 
 **类型。** Float64、所有 fp8 格式以及宽于 4 的向量在渲染时被拒绝
-（`reject_unsupported_metal_dtypes`，`codegen/src/c/types.rs`）；调度器事先把内部的
+（`reject_unsupported_metal_dtypes`，`backends/svod-metal/src/dialect.rs`）；调度器事先把内部的
 f64 降为 f32。bf16 算术经由 `float` 提升，bf16 收窄使用整数就近舍入到偶数的模式集。
 
 **数学函数。** `sqrt`、`exp2` 和 `log2` 是原生的；`sin` 渲染为 `precise::sin`；
@@ -103,14 +105,14 @@ f64 降为 f32。bf16 算术经由 `float` 提升，bf16 收窄使用整数就�
 `simdgroup_multiply_accumulate` 的逐形状辅助函数：只有一种形状，在 32 个线程上做
 8×8×8，每个通道两个元素，支持 f32→f32、f16→f32、f16→f16、bf16→f32 和 bf16→bf16
 （优化器配置中的 `METAL_888`）。该方言还为手写内核导出 `simd_shuffle`、
-`simd_shuffle_xor` 和 `simdgroup_barrier` 构建器（`codegen/src/c/metal.rs`）；
+`simd_shuffle_xor` 和 `simdgroup_barrier` 构建器（`backends/svod-metal/src/dialect.rs`）；
 tk 的发射器把 Apple 上的 lane 交换降低为 `simd_shuffle_xor`，但目前还没有 tk 内核在 Apple 上运行。
 
 ---
 
 ## 编译路径
 
-`compile_msl`（`device/src/metal/compile.rs`）把源码发送给 Apple 私有的
+`compile_msl`（`backends/svod-metal/src/compile.rs`）把源码发送给 Apple 私有的
 `MTLCodeGenService`——与 tinygrad 使用的路径相同——并通过一个手工构建的 Objective-C
 block 回调接收 metallib（`MTLB` 魔数，`ENDT` 尾部），超时 60 秒，每次只处理一个
 请求。标志为
@@ -170,11 +172,12 @@ object_format:       metallib-or-msl-v1
 
 ## 内存
 
-每次分配都是一个 `MTLResourceStorageModeShared` 模式的 `MTLBuffer`：Apple
-silicon 是统一内存，因此 `BufferSpec` 标志被忽略，`copyin` / `copyout` /
-`_transfer` 在 `synchronize()` 之后对 `contents` 执行宿主 `memcpy` / `memmove`。
-没有 private 或 managed 缓冲区，也没有 blit 编码器。释放前会先排空设备；若排空
-失败，该分配会被泄漏，而不是在仍有内核运行时被释放。
+每次分配都是一个封装 `MTLResourceStorageModeShared` 模式 `MTLBuffer` 的
+`MetalStorage`（`backends/svod-metal/src/allocator.rs`，实现了 `Storage` 与
+`HostMapped`）：Apple silicon 是统一内存，因此 `BufferSpec` 标志被忽略，
+`copyin` / `copyout` / `_transfer` 在 `synchronize()` 之后对 `contents` 执行宿主
+`memcpy` / `memmove`。没有 private 或 managed 缓冲区，也没有 blit 编码器。释放前会
+先排空设备；若排空失败，该分配会被泄漏，而不是在仍有内核运行时被释放。
 
 ---
 
@@ -200,7 +203,7 @@ Apple9 以下会应用 tinygrad 的 `FIX_METAL_ICB` 变通方案（每个管线�
 | 3 — 静态资源 | 部分 | `lds_bytes` 来自 `staticThreadgroupMemoryLength`，`wave_size` 来自 `threadExecutionWidth`，`occupancy` 为 `maxTotalThreadsPerThreadgroup / 1024`；没有寄存器计数 |
 | 4 — 硬件计数器 | 否 | |
 
-`Mtl4Profiler`（`device/src/metal/mtl4.rs`）只用于带性能分析的 graph 重放：它在
+`Mtl4Profiler`（`backends/svod-metal/src/mtl4.rs`）只用于带性能分析的 graph 重放：它在
 Metal 4 命令缓冲区中、于两个精确时间戳之间单独运行每条间接命令，对绑定的缓冲区
 使用驻留集，并等待一个共享事件。MTL4 编码器会静默跳过其管线未事先提供给它的间接
 命令的首次执行，因此每个管线都会先设置到编码器上。
@@ -219,15 +222,14 @@ Metal 4 命令缓冲区中、于两个精确时间戳之间单独运行每条间
 
 没有 Metal 专属的环境变量。适用的是共享变量：`SVOD_DEVICE`、
 `SVOD_OBJECT_CACHE` / `SVOD_OBJECT_CACHE_DIR`、用于模块缓存的 `XDG_CACHE_HOME`，
-以及用于 graph 捕获与放弃信息的 `RUST_LOG=svod_device=debug`。
+以及用于 graph 捕获与放弃信息的 `RUST_LOG=svod_metal=debug`。
 
 ---
 
 ## 测试
 
 ```bash
-cargo test -p svod-device metal          # host tests everywhere; hardware tests self-skip
-cargo test -p svod-codegen metal         # MSL golden tests
-SVOD_DEVICE=METAL:0 cargo test -p svod-tensor   # codegen_tests! `metal` variants
-SVOD_DEVICE=METAL:0 cargo test -p svod-onnx
+cargo test -p svod-metal                                                          # 宿主单元测试与 MSL 金标准测试
+cargo test -p svod-metal --features hw-tests                                      # 一致性测试 + metal_hardware
+cargo test -p svod-metal --features onnx-conformance --test onnx_conformance      # ONNX 一致性测试套件
 ```

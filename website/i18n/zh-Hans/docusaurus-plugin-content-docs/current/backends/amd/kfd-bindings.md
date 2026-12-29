@@ -14,15 +14,14 @@ KFD 直连而非基于 HIP 的*原因*，见 [概览](./overview.md)。
 ## 绑定是如何生成的
 
 KFD 的 ABI 是一个 C 头文件 `kfd_ioctl.h`，从内核原样 vendored 进
-`device/include/kfd_ioctl.h`（即上游 AMD 文件，连同其完整的 ABI
-版本历史；每个 vendored 头文件的来源与许可证列在 `device/include/README.md` 中）。Rust 绑定由 `bindgen` 在构建时从它生成：
+`backends/svod-amd/include/kfd_ioctl.h`（即上游 AMD 文件，连同其完整的 ABI
+版本历史；每个 vendored 头文件的来源与许可证列在 `backends/svod-amd/include/README.md` 中）。Rust 绑定由 `bindgen` 在构建时从它生成：
 
-- `device/build.rs` 在每一台 Unix 宿主上运行 `bindgen`（`bindgen` 是一个
-  `cfg(unix)` 构建依赖），没有空桩分支。它是**封闭自洽的**：它不需要
+- `backends/svod-amd/build.rs` 在每一台宿主上运行 `bindgen`，没有空桩分支。它是**封闭自洽的**：它不需要
   任何系统内核头文件。`kfd_ioctl.h` 传递性拉入的两个头文件
   （`<linux/ioctl.h>` 提供 `_IOC`/`_IO*` 宏，`<linux/types.h>` 提供
   `__uNN`/`__sNN` 别名）再加一个桩 `<drm/drm.h>`（残留——主体只用到
-  `__u32 drm_fd` 字段）本身都被 vendored 在 `device/include/` 之下，
+  `__u32 drm_fd` 字段）本身都被 vendored 在 `backends/svod-amd/include/` 之下，
   而 `build.rs` 传入 `-I<crate>/include`，使 bindgen 解析它们而非
   `/usr/include`。
   （bindgen 需要 `libclang`，在 macOS 上它随 Xcode CLT 一同发布。）
@@ -45,24 +44,28 @@ KFD 的 ABI 是一个 C 头文件 `kfd_ioctl.h`，从内核原样 vendored 进
   并带有 `.derive_default(true).layout_tests(false).generate_comments(false)`。
   输出被写入 `$OUT_DIR/kfd_sys.rs`。
 
-- `device/src/amd/sys/kfd.rs` 是一行 `include!` 生成文件的代码。
+- `backends/svod-amd/src/sys/kfd.rs` 是一行 `include!` 生成文件的代码。
 
-- **第二遍 bindgen** 覆盖 AQL/HSA 那一侧：`include/amd_hsa_wrapper.h`
+- **第二遍 bindgen** 覆盖 AQL/HSA 那一侧：`backends/svod-amd/include/amd_hsa_wrapper.h`
   拉入 vendored 的 ROCm `hsa/` 头文件，产出 `$OUT_DIR/hsa_sys.rs`
   （`hsa_kernel_dispatch_packet_t`、`hsa_queue_t`、`amd_queue_t`、`amd_signal_t`
-  及其同伴，枚举以常量形式生成），由 `device/src/amd/sys/hsa.rs` `include!`。
+  及其同伴，枚举以常量形式生成），由 `backends/svod-amd/src/sys/hsa.rs` `include!`。
   这里 `layout_tests` 被刻意**保持开启**：256 字节的 `amd_queue_t` 与 64 字节的 AQL
   数据包对布局极为敏感，因此一个尺寸不对的结构体必须让构建失败。
 
-在每一台 Unix 宿主上都编译这些绑定，正是使 AMD 后端成为一个
+- 小型的**第三遍**从 `backends/svod-amd/include/drm/amdgpu_drm.h` 绑定 `drm_amdgpu_ctx`
+  UAPI 到 `$OUT_DIR/amdgpu_drm_sys.rs`（`backends/svod-amd/src/sys/drm.rs`），
+  仅用于在 SQTT 线程追踪期间固定稳定的功耗状态。
+
+在每一台宿主上都编译这些绑定，正是使 AMD 后端成为一个
 [运行时检测的执行提供者](./overview.md) 而非编译期 feature 的原因：
 每一次 Unix 上的 `cargo check` 都对其上的 KFD 调用点做类型检查
-（面向内核的模块是 `cfg(unix)` 的；拓扑解析器和数据包构建器在所有平台上都能编译），
-而一台没有 GPU 的宿主则根本不会注册那个工厂。
+（面向内核的模块是 `cfg(unix)` 的；拓扑解析器、代码生成钩子和数据包构建器在所有平台上都能编译），
+而一台没有 GPU 的宿主则根本不会注册运行时工厂。
 
 :::note[为什么手写 ioctl 宏]
 `bindgen` 发出参数*结构体*但不发出 `_IOWR` ioctl 号宏。
-那些宏在 `device/src/amd/sys/ioctl.rs` 中使用
+那些宏在 `backends/svod-amd/src/sys/ioctl.rs` 中使用
 `nix::ioctl_readwrite!` 手工声明，类型码为 `KFD_IOCTL_BASE = b'K'`。即便头文件写的是
 `_IOR`/`_IOW`，每个 ioctl 也都声明为 `readwrite`——KFD
 把参数结构体当作输入/输出，内核两个方向都容忍。
@@ -97,7 +100,7 @@ KFD 的 ABI 是一个 C 头文件 `kfd_ioctl.h`，从内核原样 vendored 进
 
 ### 设备启动序列
 
-`KfdIface::open`（`device/src/amd/iface.rs`）按顺序发出这些调用，
+`KfdIface::open`（`backends/svod-amd/src/iface.rs`）按顺序发出这些调用，
 对应 tinygrad 的 `ops_amd.py`：
 
 ```mermaid
@@ -128,19 +131,18 @@ HDP。若 KFD 不提供该页（宿主页大于 4 KiB，或 KFD 拒绝该分配�
 ## 拓扑：找到 GPU
 
 GPU 节点是从 sysfs 枚举的，而不是通过 ioctl。
-`device/src/amd/topology.rs` 读取
+`backends/svod-amd/src/topology.rs` 读取
 `/sys/devices/virtual/kfd/kfd/topology/nodes/<N>/properties`——每行一个
 `key value` 对——外加同级的 `<N>/gpu_id`（回退到内联的 `gpu_id` 属性），
 并返回一个按节点 id 排序的 `Vec<AmdNode>`，跳过 CPU 节点（`gpu_id == 0`）。
 它从不 panic：没有该 sysfs 树的宿主会产生一个空向量。
 
 正是这同一套枚举在运行时门控了整个后端。
-`topology::has_devices()`——「任何 `gfx_target_version` 能解析为
-受支持的 `AmdArch` 的节点」——就是运行时调用、用于决定是否
-压根注册 `"AMD"` 设备工厂的那个无副作用探测（即
-[提供者模型](./overview.md)）。没有受支持的节点 ⇒ 没有 `"AMD"` 设备类型；
-而如果向工厂请求一个并不存在的节点，它会返回一个明确的
-`Err(NoAmdGpu)`。
+`svod_amd::has_devices()`（`topology::has_devices()`）——「任何 `gfx_target_version` 能解析为
+受支持的 `AmdArch` 的节点」——就是 `svod_amd::register()` 调用、用于决定是否
+压根注册 `"AMD"` 运行时设备工厂的那个无副作用探测（即
+[提供者模型](./overview.md)）。没有受支持的节点 ⇒ 没有 `"AMD"` 运行时工厂；
+而打开一个并不存在的节点会返回一个明确的 `Err(DeviceUnavailable)`。
 
 每个 `AmdNode` 携带后端其余部分所需的字段：`node_id`、
 `gpu_id`、`drm_render_minor`、`gfx_target_version`（如 `110000` → gfx1100，
@@ -193,19 +195,20 @@ sysfs 根目录可用 **`SVOD_KFD_TOPOLOGY`** 覆盖，因此解析器可针对�
 
 ### `cpu_access` 跟随复制队列
 
-分配器（`device/src/amd/allocator.rs`）计算
+分配器（`backends/svod-amd/src/allocator.rs`）生成 `AmdStorage` 分配
+（实现了 `Storage` 与 `HostMapped`）并计算
 `cpu_access = options.cpu_access || !self.dev.has_sdma_queue()`。当安装了一个
 SDMA 复制队列时（在所有型号上都是默认情形——见 [概览](./overview.md)），一个中间结果
 可以是**仅设备的** VRAM，而复制走 DMA：`_copyin`/`_copyout` 经由复制
 队列暂存，而当任一侧是仅设备缓冲区时，`_transfer` 是一次 设备→设备 DMA。当没有复制
 队列存在时，`has_sdma_queue()` 为 `false`，因此每个缓冲区都被强制为
 宿主可见，而复制回落到作用域化的 `wait_storage` 之后的普通宿主
-`memmove`。通用的 `LruAllocator`（`device/src/allocator.rs`）按
-`(size, BufferSpec)` 池化已释放的缓冲区；code object、kernarg 区、graph / linked-plan 命令缓冲区、
-EOP / CWSR 上下文保存缓冲区、环、GART 页、队列错误字、信号槽与 scratch 从不进入
-该池。code object 通过带 `nolru` 的 `AmdAllocator::alloc` 分配；其余直接调用带标签的
-入口（`alloc_submission_tagged`、`alloc_uncached_tagged`、
-`alloc_host_visible_tagged`）或 `alloc_scratch`，直达接缝。
+`memmove`。通用的 `BufferPool`（`device/src/allocator.rs`）按
+`(size, BufferSpec)` 池化已释放的用户 `AmdStorage` 缓冲区；驱动内部分配
+（`AmdAllocation`——code object、kernarg 区、graph / linked-plan 命令缓冲区、
+EOP / CWSR 上下文保存缓冲区、环、GART 页、队列错误字、信号槽与 scratch）从不进入
+`BufferPool`，而是通过 `alloc_submission_tagged`、`alloc_uncached_tagged`、
+`alloc_host_visible_tagged` 或 `alloc_scratch` 直达接缝。
 
 :::note[进程共享状态]
 `/dev/kfd` 每进程只打开一次，并由所有设备共享（事件

@@ -70,6 +70,7 @@ const sidebars: SidebarsConfig = {
         'backends/cpu',
         'backends/jit-loader',
         'backends/metal',
+        'backends/ane',
         {
           type: 'category',
           label: 'AMD Backend',

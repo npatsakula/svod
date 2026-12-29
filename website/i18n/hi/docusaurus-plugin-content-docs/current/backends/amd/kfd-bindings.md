@@ -15,15 +15,15 @@ buffer में बदल देता है। बैकएंड HIP-based �
 ## Bindings कैसे जनरेट होती हैं
 
 KFD का ABI एक C header है, `kfd_ioctl.h`, जिसे kernel से verbatim
-`device/include/kfd_ioctl.h` में vendor किया गया है (upstream AMD फ़ाइल, अपने ABI version
-history के साथ पूरी; हर vendored header का source और license `device/include/README.md` में सूचीबद्ध है)। उससे build time पर `bindgen` द्वारा Rust bindings जनरेट होती हैं:
+`backends/svod-amd/include/kfd_ioctl.h` में vendor किया गया है (upstream AMD फ़ाइल, अपने ABI version
+history के साथ पूरी; हर vendored header का source और license `backends/svod-amd/include/README.md` में सूचीबद्ध है)। उससे build time पर `bindgen` द्वारा Rust bindings जनरेट होती हैं:
 
-- `device/build.rs` `bindgen` को हर Unix host पर चलाता है (`bindgen` एक `cfg(unix)`
-  build-dependency है), बिना किसी empty-stub branch के। यह **hermetic** है: इसे किसी system
+- `backends/svod-amd/build.rs` `bindgen` को हर host पर चलाता है, बिना किसी empty-stub
+  branch के। यह **hermetic** है: इसे किसी system
   kernel headers की ज़रूरत नहीं। वे दो headers जिन्हें `kfd_ioctl.h` transitively खींचता है
   (`_IOC`/`_IO*` macros के लिए `<linux/ioctl.h>`, `__uNN`/`__sNN` aliases के लिए
   `<linux/types.h>`) plus एक stub `<drm/drm.h>` (vestigial — body केवल `__u32 drm_fd` fields
-  का उपयोग करता है) — ये ख़ुद `device/include/` के अंतर्गत vendored हैं, और `build.rs`
+  का उपयोग करता है) — ये ख़ुद `backends/svod-amd/include/` के अंतर्गत vendored हैं, और `build.rs`
   `-I<crate>/include` pass करता है ताकि bindgen इन्हें `/usr/include` के बजाय resolve करे।
   (bindgen को `libclang` चाहिए, जो
   macOS पर Xcode CLT के साथ आता है।)
@@ -46,24 +46,30 @@ history के साथ पूरी; हर vendored header का source औ�
   `.derive_default(true).layout_tests(false).generate_comments(false)` के साथ। output
   `$OUT_DIR/kfd_sys.rs` में लिखा जाता है।
 
-- `device/src/amd/sys/kfd.rs` एक one-liner है जो जनरेट की गई फ़ाइल को `include!` करता है।
+- `backends/svod-amd/src/sys/kfd.rs` एक one-liner है जो जनरेट की गई फ़ाइल को `include!` करता है।
 
-- एक **दूसरा bindgen pass** AQL/HSA side को cover करता है: `include/amd_hsa_wrapper.h`
-  vendored ROCm `hsa/` headers खींचता है और `$OUT_DIR/hsa_sys.rs` देता है
-  (`hsa_kernel_dispatch_packet_t`, `hsa_queue_t`, `amd_queue_t`, `amd_signal_t` और उनके
-  साथी, enums constants के रूप में), जिसे `device/src/amd/sys/hsa.rs` `include!` करता है। यहाँ `layout_tests` जान-बूझकर
+- एक **दूसरा bindgen pass** AQL/HSA side को cover करता है:
+  `backends/svod-amd/include/amd_hsa_wrapper.h` vendored ROCm `hsa/` headers खींचता है
+  और `$OUT_DIR/hsa_sys.rs` देता है (`hsa_kernel_dispatch_packet_t`, `hsa_queue_t`,
+  `amd_queue_t`, `amd_signal_t` और उनके साथी, enums constants के रूप में), जिसे
+  `backends/svod-amd/src/sys/hsa.rs` `include!` करता है। यहाँ `layout_tests` जान-बूझकर
   **on** छोड़ा गया है: 256-byte `amd_queue_t` और 64-byte AQL packet layout-critical हैं,
   इसलिए एक mis-sized struct को build fail करनी ही चाहिए।
 
-bindings को हर Unix host पर compile करना ही वह चीज़ है जो AMD बैकएंड को एक compile-time
+- एक छोटा **तीसरा pass** `backends/svod-amd/include/drm/amdgpu_drm.h` से
+  `drm_amdgpu_ctx` UAPI को `$OUT_DIR/amdgpu_drm_sys.rs` (`backends/svod-amd/src/sys/drm.rs`)
+  में बाइंड करता है, जिसका उपयोग केवल SQTT थ्रेड ट्रेसिंग के दौरान स्थिर पावर स्टेट पिन करने
+  के लिए होता है।
+
+bindings को हर host पर compile करना ही वह चीज़ है जो AMD बैकएंड को एक compile-time
 feature के बजाय एक [runtime-detected execution provider](./overview.md) बनाती है: हर Unix
 `cargo check` उनके ऊपर के KFD call sites को type-check करता है (kernel-facing modules
-`cfg(unix)` हैं; topology parser और packet builders हर जगह compile होते हैं), और बिना GPU
-वाला host बस कभी factory register नहीं करता।
+`cfg(unix)` हैं; topology parser, कोडजेन हुक्स और packet builders हर जगह compile होते
+हैं), और बिना GPU वाला host बस कभी रनटाइम factory register नहीं करता।
 
 :::note[hand-written ioctl macros क्यों]
 `bindgen` argument *structs* emit करता है लेकिन `_IOWR` ioctl-number macros नहीं। वे
-`device/src/amd/sys/ioctl.rs` में `nix::ioctl_readwrite!` का उपयोग करते हुए हाथ से declare
+`backends/svod-amd/src/sys/ioctl.rs` में `nix::ioctl_readwrite!` का उपयोग करते हुए हाथ से declare
 किए जाते हैं, type code `KFD_IOCTL_BASE = b'K'` के साथ। हर ioctl `readwrite` declare होता है,
 यहाँ तक कि जहाँ header `_IOR`/`_IOW` कहता है — KFD argument struct को in/out मानता है, और
 kernel दोनों दिशाओं को सहन कर लेता है।
@@ -98,7 +104,7 @@ sites हैं:
 
 ### Device bring-up sequence
 
-`KfdIface::open` (`device/src/amd/iface.rs`) इन्हें क्रम में जारी करता है, tinygrad के
+`KfdIface::open` (`backends/svod-amd/src/iface.rs`) इन्हें क्रम में जारी करता है, tinygrad के
 `ops_amd.py` को mirror करते हुए:
 
 ```mermaid
@@ -130,7 +136,7 @@ mappings के लिए `mmap` fd के रूप में। doorbell, इ�
 ## Topology: GPU ढूँढना
 
 GPU nodes को sysfs से enumerate किया जाता है, किसी ioctl के माध्यम से नहीं।
-`device/src/amd/topology.rs`
+`backends/svod-amd/src/topology.rs`
 `/sys/devices/virtual/kfd/kfd/topology/nodes/<N>/properties` पढ़ता है — प्रति line एक
 `key value` pair — साथ ही sibling `<N>/gpu_id` (जो न हो तो inline `gpu_id` property पर
 fallback), और node id के अनुसार sorted एक `Vec<AmdNode>` return करता है, CPU nodes
@@ -138,12 +144,12 @@ fallback), और node id के अनुसार sorted एक `Vec<AmdNode>`
 वह एक empty vector देता है।
 
 यही enumeration वह चीज़ है जो runtime पर पूरे बैकएंड को gate करती है।
-`topology::has_devices()` — "कोई भी ऐसा node जिसका `gfx_target_version` एक supported
-`AmdArch` में resolve होता है" — वह side-effect-free probe है जिसे runtime यह तय करने के लिए
-call करता है कि `"AMD"` device factory को register करना है या नहीं
-([provider model](./overview.md))। कोई supported node नहीं ⇒ कोई `"AMD"` device type नहीं;
-और यदि किसी ऐसे node के लिए factory माँगी जाए जो वहाँ नहीं है, तो वह एक स्पष्ट `Err(NoAmdGpu)`
-return करती है।
+`svod_amd::has_devices()` (`topology::has_devices()`) — "कोई भी ऐसा node जिसका
+`gfx_target_version` एक supported `AmdArch` में resolve होता है" — वह side-effect-free
+probe है जिसे `svod_amd::register()` यह तय करने के लिए call करता है कि `"AMD"` रनटाइम
+device factory को register करना है या नहीं ([provider model](./overview.md))। कोई
+supported node नहीं ⇒ कोई `"AMD"` रनटाइम factory नहीं; और किसी अनुपस्थित node को खोलना एक
+स्पष्ट `Err(DeviceUnavailable)` return करता है।
 
 हर `AmdNode` वे fields रखता है जिनकी बाक़ी बैकएंड को ज़रूरत होती है: `node_id`,
 `gpu_id`, `drm_render_minor`, `gfx_target_version` (जैसे `110000` → gfx1100, देखें
@@ -197,7 +203,8 @@ page (`device.rs` में `alloc_event_page`), जो वही uncached-GTT f
 
 ### `cpu_access` copy queue का अनुसरण करता है
 
-allocator (`device/src/amd/allocator.rs`)
+allocator (`backends/svod-amd/src/allocator.rs`) `AmdStorage` allocations (जो `Storage`
+और `HostMapped` लागू करते हैं) बनाता है और
 `cpu_access = options.cpu_access || !self.dev.has_sdma_queue()` compute करता है। जब एक SDMA
 copy queue install होती है (हर part पर default — देखें [अवलोकन](./overview.md)), एक
 intermediate **device-only** VRAM हो सकता है और copies DMA के माध्यम से जाती हैं:
@@ -205,12 +212,13 @@ intermediate **device-only** VRAM हो सकता है और copies DMA �
 हो तो `_transfer` एक device→device DMA है। जब कोई
 copy queue मौजूद न हो, `has_sdma_queue()` `false` होता है, इसलिए हर buffer को ज़बरन
 host-visible बना दिया जाता है और copies scoped `wait_storage` के बाद एक सादे host `memmove` पर
-वापस आ जाती हैं। generic `LruAllocator` (`device/src/allocator.rs`) freed buffers को `(size,
-BufferSpec)` के अनुसार pool करता है; code objects, kernarg arenas, graph / linked-plan command
-buffers, EOP / CWSR context-save buffers, rings, GART pages, queue error words, signal slots और
-scratch कभी उस pool में प्रवेश नहीं करते। code objects `nolru` के साथ `AmdAllocator::alloc` से
-माँगे जाते हैं; बाक़ी tagged entry points (`alloc_submission_tagged`, `alloc_uncached_tagged`,
-`alloc_host_visible_tagged`) या `alloc_scratch` को सीधे call करते हैं और सीधे seam तक जाते हैं।
+वापस आ जाती हैं। generic `BufferPool` (`device/src/allocator.rs`) freed यूज़र `AmdStorage`
+buffers को `(size, BufferSpec)` के अनुसार pool करता है; ड्राइवर-आंतरिक allocations
+(`AmdAllocation` — code objects, kernarg arenas, graph / linked-plan command buffers,
+EOP / CWSR context-save buffers, rings, GART pages, queue error words, signal slots, और
+scratch) कभी `BufferPool` में प्रवेश नहीं करते, बल्कि `alloc_submission_tagged`,
+`alloc_uncached_tagged`, `alloc_host_visible_tagged`, या `alloc_scratch` के ज़रिए सीधे
+seam तक जाते हैं।
 
 :::note[Process-shared state]
 `/dev/kfd` प्रति process एक बार खोला जाता है और सभी devices द्वारा साझा होता है (events को

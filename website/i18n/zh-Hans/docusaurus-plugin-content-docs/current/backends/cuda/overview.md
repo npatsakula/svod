@@ -9,9 +9,8 @@ Svod 通过 **CUDA 驱动 API**（`libcuda.so.1`）在 NVIDIA GPU 上运行，
 也没有 `libcudart`。内核被渲染为 NVPTX LLVM IR，由宿主的 `clang` 降低为
 PTX 文本；装了 CUDA toolkit 时由 `ptxas` 汇编成 cubin，否则在模块加载时由
 驱动 JIT 编译为 SASS。该设计遵循 tinygrad 的
-`ops_cuda.py`；代码位于 `device/src/cuda/`（驱动、内存、程序、图）、
-`runtime/src/cuda/` 与 `runtime/src/devices/cuda.rs`（编译与设备工厂），
-以及 `codegen/src/llvm/nvptx/`（渲染器）。
+`ops_cuda.py`；该后端位于 `backends/svod-cuda/` 下的 `svod-cuda` crate 中
+（驱动、内存、程序、图、CUPTI、编译、设备工厂以及 NVPTX LLVM 代码生成钩子）。
 
 ---
 
@@ -45,12 +44,12 @@ toolkit：在 `PATH`、`/opt/cuda/bin` 或 `$CUDA_PATH/bin` 中碰巧找到 `ptx
 
 后端在每一台宿主上都**始终编译**，不藏在任何 cargo feature 之后
 （旧的基于 `cudarc` 的 `cuda` feature 已经没有了）。可用性在运行时决定：
-`svod_device::cuda::has_devices()` 加载 `libcuda.so.1`，解析每一个被绑定的
-入口点，调用 `cuInit(0)` 与 `cuDeviceGetCount`，并把答案记忆下来。运行时的
-设备注册表仅在其为 `true` 时才注册 `"CUDA"` 工厂；一台没有该驱动的宿主
-干脆就没有 `CUDA` 设备类型，而硬件测试会自行跳过。版本低于 12.0 的驱动
-也落得同样结果——缺少某个 `_v2` graph 符号，于是加载失败，后端在没有任何
-警告的情况下保持未注册。
+`svod_cuda::has_devices()` 加载 `libcuda.so.1`，解析每一个被绑定的
+入口点，调用 `cuInit(0)` 与 `cuDeviceGetCount`，并把答案记忆下来。
+`svod_cuda::register()` 注册 `"CUDA"` 设备类（别名 `"GPU"`）与 BEAM 代码生成工厂，
+并仅在 `has_devices()` 为 `true` 时注册 `"CUDA"` 运行时设备工厂；一台没有该驱动的宿主
+干脆就没有活跃的 `"CUDA"` 运行时工厂。版本低于 12.0 的驱动也落得同样结果——
+缺少某个 `_v2` graph 符号，于是加载失败，运行时工厂在没有任何警告的情况下保持未注册。
 
 这与 [AMD 后端](../amd/overview.md) 是同一套约定：驱动调用点在每一次
 `cargo check` 中都会通过类型检查，因此通用的 `Program` / `PlanContext` /
@@ -64,12 +63,12 @@ toolkit：在 `PATH`、`/opt/cuda/bin` 或 `$CUDA_PATH/bin` 中碰巧找到 `ptx
 表示设备 0）。`NV` 被刻意**不**接受——这个名字留给未来的用户态驱动后端：
 
 ```bash
-SVOD_DEVICE=CUDA:0 cargo run --release -p svod-model --example gigaam_infer -- ./audio.wav
+SVOD_DEVICE=CUDA:0 cargo run --release -p svod-examples --bin gigaam_infer -- ./audio.wav
 ```
 
 打开一个设备会记录一行 `info`，其中带有它的名称、`sm_XY`、SM 数量、
 托管内存支持、驱动版本，以及带作用域的同步是否开启
-（`RUST_LOG=svod_device=info`）。
+（`RUST_LOG=svod_cuda=info`）。
 
 计算能力在打开时从驱动读取，并保存为一个开放式的
 `CudaArch { major, minor }`（`sm_86`、`sm_120`……）。它选择 `clang -march`、
@@ -107,15 +106,14 @@ flowchart LR
 
 ## 测试
 
-仅宿主的测试（符号表、结构体布局、kernarg 打包、timeline 逻辑、PTX 校验、
-黄金 NVPTX IR）在任何地方都会运行。当没有设备存在时，硬件测试会经由
-`cuda_device_or_skip()` 提前返回，因此一台 CUDA 宿主默认就会跑它们：
+仅宿主的单元测试（符号表、结构体布局、kernarg 打包、timeline 逻辑、PTX 校验、
+黄金 NVPTX IR）在任何地方都会运行。硬件测试位于 `--features hw-tests` 门控之后，
+在没有 CUDA GPU 或 NVPTX clang 目标时会显式断言失败：
 
 ```bash
-cargo test -p svod-device cuda
-cargo test -p svod-codegen nvptx
-SVOD_DEVICE=CUDA:0 cargo test -p svod-tensor            # codegen_tests! `cuda` variants
-SVOD_DEVICE=CUDA:0 cargo test -p svod-onnx              # the ONNX suite's `cuda` variants
+cargo test -p svod-cuda                                                          # 宿主单元测试与 NVPTX 代码生成测试
+cargo test -p svod-cuda --features hw-tests                                      # 一致性测试、cuda_hardware、cuda_arch_hardware
+cargo test -p svod-cuda --features onnx-conformance --test onnx_conformance      # ONNX 一致性测试套件
 ```
 
 ---

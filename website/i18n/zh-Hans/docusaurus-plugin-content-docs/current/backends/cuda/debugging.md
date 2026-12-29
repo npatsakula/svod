@@ -25,7 +25,7 @@ sidebar_label: 调试
 | `SVOD_OBJECT_CACHE_MAX_BYTES` | 1 GiB | 缓存容量预算 |
 | `CUDA_PATH` | 未设置 | 查找 `ptxas`（`$CUDA_PATH/bin`，在 `PATH` 与 `/opt/cuda/bin` 之后）与 CUPTI（`$CUDA_PATH/lib64`、`$CUDA_PATH/extras/CUPTI/lib64`）时最后搜索的地方；也用于选定 `cuda::sys` 一致性测试所绑定的工具包 `cuda.h`（`$CUDA_PATH/include`，先于 `/opt/cuda` 与 `/usr/local/cuda` 搜索） |
 | `SVOD_PROFILE_ITERS`、`SVOD_ORIGIN`、`SVOD_ORIGIN_DEPTH` | | profiler 旋钮，见[剖析](./profiling.md) |
-| `RUST_LOG` | 未设置 | `svod_device=info` 带上设备打开那一行；`svod_device=debug` 再加上 JIT 信息日志、图捕获与重放回退；`svod_runtime=debug` 记录每一次 NVPTX 编译（arch 与 IR 大小）以及不可用的 `ptxas` |
+| `RUST_LOG` | 未设置 | `svod_cuda=info` 带上设备打开那一行；`svod_cuda=debug` 再加上 JIT 信息日志、图捕获与重放回退、每一次 NVPTX 编译（arch 与 IR 大小）以及不可用的 `ptxas` |
 
 没有 CUDA 专属的调度转储；驱动 JIT 日志与 `tracing` 覆盖了
 `SVOD_DEBUG_DISPATCH` 在 AMD 上所做的事。
@@ -50,7 +50,7 @@ no CUDA GPU available: CUDA cuInit failed: ...           # driver loaded, no usa
 
 ## 读懂一次 JIT 失败
 
-一个被驱动拒绝的 PTX 会浮现为 `Error::CudaJit`，它的显示形式是原因后面跟着
+一个被驱动拒绝的 PTX 会浮现为 `Error::Backend { backend: "CUDA", reason }`，它的显示形式是原因后面跟着
 驱动的错误日志：
 
 ```text
@@ -60,7 +60,7 @@ ptxas application ptx input, line 27; error   : ...
 
 `CUDA_ERROR_UNSUPPORTED_PTX_VERSION` 意味着驱动比模块中的 PTX ISA 更老
 （锁定随算力递增：sm_88 及更早为 7.8，sm_89 与 sm_90 为 8.4，Blackwell 上为 8.6 到 8.8），见[要求](./overview.md)。信息日志
-（警告、寄存器溢出）以 `debug` 级别记录在 `svod_device` 之下。当 `ptxas` 已经把
+（警告、寄存器溢出）以 `debug` 级别记录在 `svod_cuda` 之下。当 `ptxas` 已经把
 内核预汇编过时，就根本没有驱动 JIT，同样的诊断改由 `ptxas` 自己给出，表现为
 一次失败编译的消息。
 
@@ -73,8 +73,9 @@ cached PTX targets sm_80, not sm_86                          # a corrupt or fore
 ```
 
 第一个才是要紧的陷阱：一个拼错的 `llvm.nvvm.*` intrinsic 并不是 clang 错误，
-它会变成一次外部调用。修复之处在 `codegen/src/llvm/nvptx/`，或者
-`codegen/src/llvm/text/mod.rs` 中的 intrinsic 声明表。
+它会变成一次外部调用。修复之处在 `backends/svod-cuda/src/nvptx/`（包括
+`backends/svod-cuda/src/nvptx/mod.rs` 中的 `NvptxTargetHooks::target_intrinsic_declarations`），或者
+`codegen/src/llvm/text/mod.rs` 中的共享 intrinsic 声明表。
 
 一条 cubin 缓存项则改由 `validate_cubin` 检查（一个面向 `EM_CUDA` 的小端
 ELF64，且把入口定义为代码），而它的 `.param` 列表是在汇编之前就在 PTX 文本上
@@ -90,7 +91,7 @@ ELF64，且把入口定义为代码），而它的 `.param` 列表是在汇编�
 内核——而如果它在，它的工具也可以作用于转储出来的 IR：
 
 ```bash
-SVOD_DUMP_NVPTX_IR=/tmp/nvptx SVOD_DEVICE=CUDA:0 cargo test -p svod-tensor -- some_test
+SVOD_DUMP_NVPTX_IR=/tmp/nvptx cargo test -p svod-cuda --features hw-tests --test conformance -- some_test
 
 # Reproduce the exact compile, then assemble with ptxas to see the real diagnostics
 clang -x ir -S -O3 --target=nvptx64-nvidia-cuda -march=sm_86 --cuda-feature=+ptx78 \
@@ -134,10 +135,10 @@ SVOD_DEVICE=CUDA:0 compute-sanitizer --tool memcheck \
 ```
 
 如果不是故障而是结果错了，那么图重放的回退值得一看：当一次重放的缓冲区
-别名关系与捕获时不同，`RUST_LOG=svod_device=debug` 会打印 `CUDA graph replay
+别名关系与捕获时不同，`RUST_LOG=svod_cuda=debug` 会打印 `CUDA graph replay
 with re-aliased buffers; using the capture-order chain`；而
-`SVOD_DEVICE=CUDA:0 cargo test -p svod-tensor` 会运行 `codegen_tests!` 的
-`cuda` 变体，也就是 CPU 后端所通过的那套张量级断言，一次一个内核。
+`cargo test -p svod-cuda --features hw-tests --test conformance` 会运行统一一致性测试套件——
+也就是 CPU 后端所通过的那套张量级断言，一次一个内核。
 
 :::tip[流水线调试器]
 对于编译器侧的问题（哪些 UOp 产生了哪些 IR），`/svod-debug` skill 记录了

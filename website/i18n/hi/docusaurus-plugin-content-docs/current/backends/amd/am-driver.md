@@ -4,7 +4,7 @@ sidebar_label: AM Driver
 
 # AM Driver (Userspace)
 
-**AM** `device/src/amd/am/` के अंतर्गत एक experimental, अभी तक न चुना जा सकने वाला userspace
+**AM** `backends/svod-amd/src/am/` के अंतर्गत एक experimental, अभी तक न चुना जा सकने वाला userspace
 driver है जो `amdgpu`/KFD से होकर जाने के बजाय AMD GPU के PCI BARs से सीधे बात करता है। यह
 भावना में tinygrad के AM driver का अनुसरण करता है, लेकिन एक अलग प्रकार के hardware को target
 करता है (bare metal के बजाय एक virtual function)। यह **scaffolding** है: pure-logic हिस्से
@@ -13,14 +13,15 @@ implement और unit-tested हैं, bring-up एक बार एक live GP
 
 :::caution[न चुना जा सकता है, न चलाया जा सकता है]
 `SVOD_AMD_BACKEND=am` reject होता है (`unknown SVOD_AMD_BACKEND=am (only 'kfd'
-supported)`, `device/src/amd/device.rs`): `am/` में कुछ भी [`AmdIface`](./overview.md) seam
+supported)`, `backends/svod-amd/src/device.rs`): `am/` में कुछ भी [`AmdIface`](./overview.md) seam
 implement नहीं करता, इसलिए `AmdDevice` इसका उपयोग नहीं कर सकता। code केवल standalone
-`device/examples/am_*.rs` programs के माध्यम से पहुँचा जा सकता है। नीचे के स्थिति-कथन
-बताते हैं कि इसके एकमात्र hardware run ने क्या परखा, कोई चालू गारंटी नहीं — इसके लिए कोई CI या hardware test नहीं है।
+`backends/svod-amd/examples/am_*.rs` programs (`cargo run -p svod-amd --example am_discovery`)
+के माध्यम से पहुँचा जा सकता है। नीचे के स्थिति-कथन बताते हैं कि इसके एकमात्र hardware run ने
+क्या परखा, कोई चालू गारंटी नहीं — इसके लिए कोई CI या hardware test नहीं है।
 :::
 
 module हर Unix host पर compile होता है (`cfg(unix)`, बाकी बैकएंड की तरह), इसलिए यह हमेशा
-type-checked, linted होता है, और इसका logic unit-tested है (`device/src/test/unit/amd/am/`
+type-checked, linted होता है, और इसका logic unit-tested है (`backends/svod-amd/src/test/unit/amd/am/`
 के अंतर्गत unit tests: page tables, TLSF, memory manager, register tables, discovery
 parser)।
 
@@ -30,7 +31,7 @@ parser)।
 
 `AmDev::open` केवल ऐसे GPU का **SR-IOV virtual function** स्वीकार करता है जिसका GC IP version
 9.4 (CDNA3) हो — bring-up hardware एक KVM guest में pass किया गया MI300-class VF था। non-VF
-function या कोई दूसरा GC version reject होता है (`device/src/amd/am/dev.rs`)। gfx11
+function या कोई दूसरा GC version reject होता है (`backends/svod-amd/src/am/dev.rs`)। gfx11
 page-table encoding implemented और unit-tested बनी हुई है, और इसके geometry व
 physical-range helpers वही हैं जिन्हें gfx9 path reuse करता है।
 
@@ -75,18 +76,18 @@ translate-further set करता है, और PDB1/PDB2 leaves को `PDE_P
 
 tinygrad एक कभी-कभी अनुपस्थित submodule है, इसलिए build कभी उस पर निर्भर नहीं करता।
 `device/tools/gen_am_regs.py` हाथ से चलाया जाता है: यह tinygrad का `autogen/am/regs.py`
-parse करता है और committed `am/regs_gen.rs` emit करता है। boot पर `select` उसी major वाला
+parse करता है और committed `backends/svod-amd/src/am/regs_gen.rs` emit करता है। boot पर `select` उसी major वाला
 सबसे बड़ा table version `≤ ip_ver` चुनता है। committed tables gfx9.4.3 set (`gc_9_4_3`,
 `mmhub_1_8_0`, `osssys_4_4_2`, `sdma_4_4_2`, `nbio_7_9_0`, `hdp_4_4_2`, `mp_11_0_0`,
 `mp_13_0_0`) और gfx11.5.0 set (`gc_11_5_0`, `mmhub_3_3_0`, `mp_14_0_2`, `nbio_7_11_0`,
 `hdp_6_0_0`, `osssys_6_0_0`) को cover करती हैं; gfx11 GC table वही है जिसे KFD path के
-hardware counters उपयोग करते हैं (`amd/pmc.rs`)।
+hardware counters उपयोग करते हैं (`backends/svod-amd/src/pmc.rs`)।
 
 ---
 
 ## Examples
 
-हर `device/examples/am_*.rs` program एक standalone bring-up oracle है। इसके एकमात्र hardware
+हर `backends/svod-amd/examples/am_*.rs` program एक standalone bring-up oracle है। इसके एकमात्र hardware
 run ने क्या स्थापित किया:
 
 | Example | क्या करता है | परिणाम |

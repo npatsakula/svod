@@ -20,9 +20,10 @@ sidebar_label: Introduction
 
 </div>
 
-Svod compiles lazy tensor graphs into fused kernels for CPUs, AMD and NVIDIA GPUs
-with no vendor runtime in the loop: no PyTorch, no ROCm/HIP, no CUDA toolkit.
-It follows [Tinygrad](https://github.com/tinygrad/tinygrad)'s design: a small,
+Svod compiles lazy tensor graphs into fused kernels for CPUs, AMD, NVIDIA and
+Apple GPUs—and offloads static subgraphs onto the Apple Neural Engine—with no
+vendor ML runtime in the loop: no PyTorch, no ROCm/HIP, no CUDA toolkit. It
+follows [Tinygrad](https://github.com/tinygrad/tinygrad)'s design: a small,
 verifiable IR (UOps), pattern-driven rewrites, and a straight pipeline from
 tensors to machine code.
 
@@ -34,8 +35,10 @@ PyTorch references, plus an ONNX importer for everything else.
 - **One representation, end to end.** PyTorch moves a model through seven or
   more IRs, and every boundary is a bridge a vendor has to build and a break in
   the debugging context. In Svod a single UOp graph is built, optimized,
-  scheduled and rendered. A new accelerator needs only three pieces: a code
-  generator, a buffer allocator and a kernel launcher.
+  scheduled and rendered. Every hardware backend lives in its own pluggable
+  crate—either a kernel backend (renderer, compiler, program loader, allocator)
+  or a graph-offload backend (graph planner, graph compiler, compiled graph,
+  allocator).
 - **Production Rust.** Static types and native concurrency instead of Python
   glue around the GIL. Deployment is one binary, with no LibTorch or ONNX
   Runtime bindings and no vendor SDKs.
@@ -151,18 +154,24 @@ the model code. See [Kernel origins](https://svod.vpermilp.online/docs/architect
 
 ## Backends
 
-| Device | Selector | Compilation | Runtime |
-|---|---|---|---|
-| CPU | `CPU` (default off macOS) | LLVM IR via `libLLVM` loaded at runtime, falling back to `clang`; Clang C backend | Own ELF JIT loader, multi-threaded |
-| AMD GPU | `AMD:N` | `clang --target=amdgcn-amd-amdhsa` | Direct KFD queues (AQL/PM4), no HIP or ROCm runtime |
-| NVIDIA GPU | `CUDA:N` | `clang` NVPTX → PTX → `ptxas` or the driver JIT | `libcuda.so.1` loaded at runtime, no CUDA toolkit |
-| Apple GPU | `METAL:N` (default on macOS) | MSL → metallib | Metal frameworks loaded at runtime |
+| Device | Selector | Crate | Compilation | Runtime |
+|---|---|---|---|---|
+| CPU | `CPU` (default) | [`svod-cpu`](https://github.com/npatsakula/svod/tree/main/backends/svod-cpu/) | LLVM IR via `libLLVM` loaded at runtime, falling back to `clang`; Clang C backend | Own ELF JIT loader, multi-threaded |
+| AMD GPU | `AMD:N` | [`svod-amd`](https://github.com/npatsakula/svod/tree/main/backends/svod-amd/) | `clang --target=amdgcn-amd-amdhsa` | Direct KFD queues (AQL/PM4), no HIP or ROCm runtime |
+| NVIDIA GPU | `CUDA:N` | [`svod-cuda`](https://github.com/npatsakula/svod/tree/main/backends/svod-cuda/) | `clang` NVPTX → PTX → `ptxas` or the driver JIT | `libcuda.so.1` loaded at runtime, no CUDA toolkit |
+| Apple GPU | `METAL:N` | [`svod-metal`](https://github.com/npatsakula/svod/tree/main/backends/svod-metal/) | MSL → metallib | Metal frameworks loaded at runtime |
+| Apple Neural Engine | `ANE:0` | [`svod-ane`](https://github.com/npatsakula/svod/tree/main/backends/svod-ane/) | CoreML MIL `ios18` + `BLOBFILE` weights via Espresso `e5rt` | `IOSurface` storage, `e5rt` stream batching, companion CPU fallback |
 
-Every GPU backend is compiled in and registers only when the hardware is
-present. To pick one, set `SVOD_DEVICE` or call `Tensor::to(device)`.
+Each backend is an independent pluggable crate under
+[`backends/`](https://github.com/npatsakula/svod/tree/main/backends/) that
+registers its `DeviceClass`, device factory, and (where applicable) BEAM
+codegen factory or pre-rangeify `GraphPlanner` via `register()`. Hardware
+factories register only when runtime detection (`has_devices()`) finds the
+accelerator. To pick a device, set `SVOD_DEVICE` or call `Tensor::to(device)`.
 
 CPU code is tested on x86_64, aarch64, riscv64 and ppc64le, on Linux and
-macOS. GPUs: AMD RDNA 3.5, RDNA 4 and CDNA 3, NVIDIA sm_80 and newer, and Apple M3 and newer.
+macOS. GPUs and NPUs: AMD RDNA 3.5, RDNA 4 and CDNA 3, NVIDIA sm_80 and newer,
+and Apple Silicon M3 and newer (Metal and ANE).
 
 ## Talks and writing
 
@@ -181,18 +190,21 @@ Morok was Svod's earlier name.
 
 | Crate | Role |
 |---|---|
-| [`dtype`](https://github.com/npatsakula/svod/tree/main/dtype/) | Scalar, vector, pointer and image types, including bf16 and fp8 |
-| [`ir`](https://github.com/npatsakula/svod/tree/main/ir/) | UOp graph IR with hash-consing, symbolic integers and origins |
+| [`dtype`](https://github.com/npatsakula/svod/tree/main/dtype/) | Scalar, vector, pointer and image types (including bf16 and fp8), open `DeviceId`/`DeviceSpec` |
+| [`ir`](https://github.com/npatsakula/svod/tree/main/ir/) | UOp graph IR with hash-consing, symbolic integers, `OpaqueGraph` and origins |
 | [`macros`](https://github.com/npatsakula/svod/tree/main/macros/) | `patterns!` rewrite DSL and `jit_wrapper!` |
-| [`schedule`](https://github.com/npatsakula/svod/tree/main/schedule/) | RANGEIFY, rewrite passes, heuristics and BEAM, Z3 verification |
-| [`codegen`](https://github.com/npatsakula/svod/tree/main/codegen/) | LLVM IR (CPU, AMDGPU, NVPTX), C and MSL renderers |
-| [`device`](https://github.com/npatsakula/svod/tree/main/device/) | Buffers, allocators, mmap, KFD, CUDA and Metal drivers, hardware graphs |
-| [`runtime`](https://github.com/npatsakula/svod/tree/main/runtime/) | Kernel compilation, caching, execution plans and the profiler |
-| [`tensor`](https://github.com/npatsakula/svod/tree/main/tensor/) | Lazy tensor API, `nn` modules and the memory planner |
+| [`schedule`](https://github.com/npatsakula/svod/tree/main/schedule/) | RANGEIFY, pre-rangeify graph-planner hook, rewrite passes, heuristics and BEAM, Z3 verification |
+| [`codegen`](https://github.com/npatsakula/svod/tree/main/codegen/) | Generic LLVM IR and C renderers with open `LlvmTargetHooks` and `CDialectHooks` extension points |
+| [`device`](https://github.com/npatsakula/svod/tree/main/device/) | Buffers, capability-based `Storage`/`Allocator`, `DeviceClass` registry, composable `Device` and graph-offload traits |
+| [`runtime`](https://github.com/npatsakula/svod/tree/main/runtime/) | Open `DEVICE_FACTORIES` registry, object cache, `ExecutionPlan` (kernels, copies, `CompiledGraph`) and profiler |
+| [`backends/svod-{cpu,metal,cuda,amd,ane}`](https://github.com/npatsakula/svod/tree/main/backends/) | Pluggable backend crates: CPU, Metal, CUDA, AMD (KFD/AQL/PM4) and Apple Neural Engine (MIL/`e5rt`) |
+| [`tensor`](https://github.com/npatsakula/svod/tree/main/tensor/) | Lazy tensor API, `nn` modules and memory planner (`--no-default-features` is backend-free) |
 | [`tk`](https://github.com/npatsakula/svod/tree/main/tk/) | Tile language, kernel library, planner and tuner behind the op layer |
-| [`onnx`](https://github.com/npatsakula/svod/tree/main/onnx/) | ONNX importer |
+| [`onnx`](https://github.com/npatsakula/svod/tree/main/onnx/) | ONNX importer and reusable conformance runner |
 | [`arch`](https://github.com/npatsakula/svod/tree/main/arch/) | Host-side decoders, VAD segmentation, audio and text pipelines |
-| [`model`](https://github.com/npatsakula/svod/tree/main/model/) | Pretrained models and examples |
+| [`model`](https://github.com/npatsakula/svod/tree/main/model/) | Pretrained models and Hugging Face Hub loaders |
+| [`conformance`](https://github.com/npatsakula/svod/tree/main/conformance/) | Capability-driven backend and ONNX conformance suite (`svod-conformance`) |
+| [`examples`](https://github.com/npatsakula/svod/tree/main/examples/) | Runnable model and benchmark binaries (`svod-examples`) with feature-gated backends |
 
 ## Using the library
 

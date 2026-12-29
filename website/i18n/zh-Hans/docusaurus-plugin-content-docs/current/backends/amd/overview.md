@@ -12,10 +12,10 @@ Driver）接口。
 
 该设计移植自 [tinygrad](https://github.com/tinygrad/tinygrad) 的 KFD 直连
 `ops_amd.py` 及其 HCQ（Hardware Command Queue）模型；该移植固定在
-`device/src/amd/mod.rs` 中记录的某个特定 tinygrad 提交上，数据包布局和初始化序列
+`backends/svod-amd/src/lib.rs` 中记录的某个特定 tinygrad 提交上，数据包布局和初始化序列
 都遵循该参考实现。
 
-代码位于 `svod-device` crate 的 `device/src/amd/` 之下。
+代码位于 `svod-amd` crate 的 `backends/svod-amd/` 之下。
 
 ---
 
@@ -41,13 +41,14 @@ Wave 大小随架构而定（CDNA 上为 64，其余为 32），通过 `-mcpu` �
 
 ## 一个运行时检测的执行提供者
 
-AMD 后端总是被编译，从不藏在 cargo feature 之后：`amd` 模块被无条件声明，所有接触
-内核的部分（ioctl 包装器、分配器、队列、程序、graph）都是 `cfg(unix)`，`nix`、
-`libc` 和 `bindgen` 依赖也是如此。拓扑解析器和数据包构建器在任何地方都能编译。
-可用性在**运行时**以 ORT 风格决定：设备注册表通过
-`svod_device::amd::has_devices()` 探测硬件——一次只读 sysfs、无副作用的 KFD 拓扑
-读取——并且*仅*在存在受支持 GPU 时注册 `"AMD"` 设备工厂。没有 `/dev/kfd` 的宿主
-干净利落地没有 `"AMD"` 设备类型。
+AMD 后端总是被编译，从不藏在 cargo feature 之后：`svod-amd` crate 无条件编译，所有接触
+内核的部分（ioctl 包装器、分配器、队列、程序、graph）都是 `cfg(unix)`，`nix` 与
+`libc` 依赖也是如此（`bindgen` 作为构建依赖在每台宿主上运行）。拓扑解析器、代码生成钩子、
+编译器驱动和数据包构建器在任何地方都能编译。
+可用性在**运行时**以 ORT 风格决定：`svod_amd::register()` 注册 `"AMD"` 设备类（别名 `"HIP"`）
+与 BEAM 代码生成工厂，通过 `svod_amd::has_devices()` 探测硬件——一次只读 sysfs、无副作用的
+KFD 拓扑读取——并且*仅*在存在受支持 GPU 时注册 `"AMD"` 运行时设备工厂。没有 `/dev/kfd` 的宿主
+干净利落地没有 `"AMD"` 运行时设备工厂。
 
 这样做是为了稳健：由于后端处于每次 Unix 构建的类型检查之中，通用核心中的 API 变更
 （比如某个 `Program` 或 `PlanContext` trait）会在每台开发机的 `cargo check` 时被
@@ -86,7 +87,7 @@ KFD 直连是 [ELF JIT 加载器](../jit-loader.md) 在 CPU 上所做之事的 A
 
 ## 后端接缝
 
-后端被 **`AmdIface`** trait（`device/src/amd/iface.rs`）分成两半：
+后端被 **`AmdIface`** trait（`backends/svod-amd/src/iface.rs`）分成两半：
 
 ```mermaid
 flowchart TD
@@ -119,9 +120,9 @@ flowchart TD
 | 其他任何值 | — | 被拒绝：`unknown SVOD_AMD_BACKEND=... (only 'kfd' supported)` |
 
 :::caution[AM 驱动只是脚手架]
-`device/src/amd/am/` 存放一个直接与 GPU 的 PCI BAR 对话的实验性用户态驱动。它没有
+`backends/svod-amd/src/am/` 存放一个直接与 GPU 的 PCI BAR 对话的实验性用户态驱动。它没有
 实现 `AmdIface`，不可选择，也从未执行过任何内核：它的初始化流程曾经
-通过独立的 `am_*` 示例，在一个 CDNA3 SR-IOV 虚拟功能上运行过一次，直到 GMC 上下文
+通过独立的 `am_*` 示例（`backends/svod-amd/examples/`），在一个 CDNA3 SR-IOV 虚拟功能上运行过一次，直到 GMC 上下文
 编程为止。关于究竟有哪些内容，见 [AM 驱动](./am-driver.md)。
 :::
 
@@ -150,7 +151,7 @@ flowchart TD
 部件，`AMD:0` 仍可能以 `DeviceUnavailable` 失败：
 
 ```bash
-SVOD_DEVICE=AMD:0 cargo run --release -p svod-model --example gigaam_infer -- ./audio.wav
+SVOD_DEVICE=AMD:0 cargo run --release -p svod-examples --bin gigaam_infer -- ./audio.wav
 ```
 
 除受支持的 AMD GPU 外，运行时对宿主的唯一要求是 `PATH` 上有带 `amdgcn` 目标的
@@ -178,6 +179,20 @@ flowchart LR
 
 [JIT 图](../../architecture/jit-graphs.md) 层对其进行包装，使模型图只编译一次即可
 多次重放。
+
+---
+
+## 测试
+
+宿主侧单元测试（拓扑解析器、数据包构建器、VA 注册表、AM 内存管理器、AMDGPU LLVM IR
+金标准测试）在每台宿主上均可运行。实机硬件测试位于 `--features hw-tests` 门控之后，
+在没有受支持的 AMD GPU 时会显式断言失败：
+
+```bash
+cargo test -p svod-amd                                                          # 宿主单元测试与 AMDGPU 代码生成测试
+cargo test -p svod-amd --features hw-tests                                      # 一致性测试、amd_hardware、amd_arch_hardware
+cargo test -p svod-amd --features onnx-conformance --test onnx_conformance      # ONNX 一致性测试套件
+```
 
 ---
 

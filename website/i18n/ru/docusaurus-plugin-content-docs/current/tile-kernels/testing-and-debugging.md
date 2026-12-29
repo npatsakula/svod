@@ -145,7 +145,7 @@ cargo run -p svod-tk --release --example tk_dump -- --card mi300x --op gemm --sh
 профилирует второй запуск и печатает его поядерный отчёт:
 
 ```bash
-cargo run -p svod-model --release --example nemotron_diarize -- audio_1.wav --dtype bf16 --profile
+cargo run -p svod-examples --release --bin nemotron_diarize -- audio_1.wav --dtype bf16 --profile
 ```
 
 Ядра tk появляются под своими именами (`gemm`, `conv`, `flash_attention`, `heads`,

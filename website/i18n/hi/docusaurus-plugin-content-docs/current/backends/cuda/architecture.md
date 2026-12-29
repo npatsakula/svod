@@ -5,17 +5,21 @@ sidebar_label: आर्किटेक्चर
 # आर्किटेक्चर
 
 यह पेज बैकएंड का अनुसरण करता है, driver binding से लेकर graph replay तक। नीचे जो कुछ भी है
-वह `device/src/cuda/` में है जब तक कि अन्यथा न कहा गया हो।
+वह `backends/svod-cuda/src/` में है जब तक कि अन्यथा न कहा गया हो।
 
 ```text
-mod.rs        the dl_api! runtime-binding macro and the module's re-exports
+lib.rs        the dl_api! runtime-binding macro, registration, and the crate's re-exports
 sys.rs        the bound driver entry points (libloading), CUresult, handles
 device.rs     CudaDevice: primary context, limits, lanes, base event, scoped-sync tables, poison latch
-allocator.rs  CudaAllocator: device / managed / pinned memory, staged copies
-program.rs    CudaProgram: cubin or PTX module load, cuLaunchKernel, execute_timed, resources
+allocator.rs  CudaAllocator, CudaStorage: device / managed / pinned memory, staged copies
+program.rs    CudaProgram: cubin or PTX module load, dynamic shared opt-in, cuLaunchKernel, execute_timed, resources
+tensor_map.rs cuTensorMapEncodeTiled encoding for TMA tensor-map parameters
 sync.rs       CudaPlanCtx, CudaDispatchTimestamps, CudaCompletionToken
 graph.rs      CudaGraph: a CUDA graph DAG from GraphKernel::deps, patched replays
 cupti.rs      the CUPTI range profiler behind Tier 4 (see Profiling)
+compile.rs    clang NVPTX driver, NVVM intrinsic probe, ptxas cubin assembly
+runtime.rs    create_cuda_device / create_cuda_codegen / CudaRendererWrapper / CudaCompiler
+nvptx/        NvptxTargetHooks, ops, smem, wmma, wgmma, probe (see Codegen)
 ```
 
 ---
@@ -23,7 +27,7 @@ cupti.rs      the CUPTI range profiler behind Tier 4 (see Profiling)
 ## Driver bindings
 
 `sys.rs` बैकएंड द्वारा उपयोग किए जाने वाले हर entry point को एक ही `dl_api!` block में
-declare करता है: Rust field, exact export name, और C prototype; macro ख़ुद `mod.rs` में
+declare करता है: Rust field, exact export name, और C prototype; macro ख़ुद `lib.rs` में
 रहता है और `cupti.rs` उसे फिर से उपयोग करता है। `Api::load`
 `libcuda.so.1` खोलता है और उन सबको पहले ही resolve कर लेता है, इसलिए एक ग़ायब या नाम बदला
 हुआ symbol पहले उपयोग पर नहीं, बल्कि एक ही बार, load पर, `Error::DeviceUnavailable`
@@ -73,8 +77,9 @@ AMD पर होता है।
 
 ## Memory
 
-एक `RawBuffer::Cuda` एक device pointer, एक optional host pointer, और अपनी `CudaMemory`
-kind रखता है, जिसे `BufferSpec` से चुना जाता है:
+एक `CudaStorage` (`Storage` और `HostMapped` लागू करते हुए) एक device pointer, एक optional
+host pointer (`host_ptr`, जिसके न होने पर `HostMapped` `Error::NotCpuAccessible` लौटाता
+है), और अपनी `CudaMemory` kind रखता है, जिसे `BufferSpec` से चुना जाता है:
 
 | `BufferSpec` | Kind | Driver call |
 |---|---|---|
@@ -100,8 +105,9 @@ zero-fills copy lane पर asynchronous हैं: `cuStreamWaitEvent` से p
 के free होने पर प्रतीक्षा करती है। Free करना पहले
 storage के producers की प्रतीक्षा करता है; यदि यह प्रतीक्षा fail होती है (poisoned context)
 तो allocation को एक in-flight kernel के नीचे free करने के बजाय **quarantine** (leak) कर
-दिया जाता है। हर compute allocator की तरह यह `LruAllocator` के नीचे बैठता है, जो एक
-recycle की गई allocation को उसके पिछले owner के producers पर fence करता है।
+दिया जाता है। हर compute allocator की तरह यह `BufferPool` (`device/src/allocator.rs`) के
+नीचे बैठता है, जो एक recycle की गई allocation को उसके पिछले owner के producers पर fence
+करता है।
 
 ---
 
@@ -110,20 +116,24 @@ recycle की गई allocation को उसके पिछले owner क�
 `CudaProgram::load` `is_cubin` पर branch करता है — एक ELF image `validate_cubin` से होकर
 जाती है, PTX text entry की `.param` जाँच से — और दोनों 16 KiB error और info log buffers
 के साथ उसी `cuModuleLoadDataEx` तक पहुँचते हैं, ताकि एक JIT failure
-`Error::CudaJit { kernel, cause, log }`
-के रूप में सामने आए जो `ptxas` का अपना message रखता है (देखें [Debugging](./debugging.md));
-info log `tracing::debug!` पर जाता है। फिर यह entry को `cuModuleGetFunction` से bind करता
-है और function attributes `MAX_THREADS_PER_BLOCK`, `NUM_REGS`, `SHARED_SIZE_BYTES`,
-`LOCAL_SIZE_BYTES` पढ़ता है। Module किसी भी graph के साथ `Arc`-shared होता है जिसने उसे
-capture किया, और आख़िरी drop पर unload होता है।
+`Error::Backend { backend: "CUDA", reason }` के रूप में सामने आए जो `ptxas` का अपना
+message रखता है (देखें [Debugging](./debugging.md)); info log `tracing::debug!` पर जाता
+है। फिर यह entry को `cuModuleGetFunction` से bind करता है, function attributes
+`MAX_THREADS_PER_BLOCK`, `NUM_REGS`, `SHARED_SIZE_BYTES`, `LOCAL_SIZE_BYTES` पढ़ता है, और
+जाँचता है कि क्या module `svod_dynamic_shared_bytes` (`DYNAMIC_SHARED_BYTES_SYMBOL`) को
+एक्सपोर्ट करता है — गैर-शून्य होने पर, यह कुल मान को `shared_per_block_optin` के विरुद्ध
+सत्यापित करता है और `cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES)` के साथ फ़ंक्शन
+को ऑप्ट-इन करता है। Module किसी भी graph के साथ `Arc`-shared होता है जिसने उसे capture
+किया, और आख़िरी drop पर unload होता है।
 
-Kernel arguments `cuLaunchKernel` की `extra` array में **एक packed blob** के रूप में जाते
-हैं (`CU_LAUNCH_PARAM_BUFFER_POINTER` / `_SIZE` / `_END`), जिसे साझा `ClikeKernargLayout`
-lay out करता है: 8-byte device pointers, 4-byte `i32` scalars, PARAM slot order में, जो
-ठीक-ठीक PTX का स्वाभाविक `.param` layout है। `global_size` **blocks में grid** है और
-`local_size` **threads में block** (वही work-group convention जो AMD और Metal उपयोग करते
-हैं); function के `maxThreadsPerBlock` से बड़ा block launch से पहले ही reject कर दिया जाता
-है, message में register, shared और local memory के आँकड़ों के साथ।
+Kernel arguments साझा `ClikeKernargLayout` द्वारा एक blob में pack किए जाते हैं (8-byte
+device pointers, 4-byte `i32` scalars, और `tensor_map.rs` में `cuTensorMapEncodeTiled`
+के ज़रिए एनकोड किए गए 128-byte TMA tensor maps, बढ़ते PARAM slot order में) और
+`kernelParams` के माध्यम से `cuLaunchKernel` को पास किए जाते हैं, blob में हर slot के लिए
+एक पॉइंटर। `global_size` **blocks में grid** है और `local_size` **threads में block**
+(वही work-group convention जो AMD और Metal उपयोग करते हैं); function के
+`maxThreadsPerBlock` से बड़ा block launch से पहले ही reject कर दिया जाता है, message में
+register, shared और local memory के आँकड़ों के साथ।
 
 `Program::execute` device की dispatch stream पर launch करता है और वैकल्पिक रूप से उस पर
 wait करता है; `execute_timed` launch के इर्द-गिर्द एक timing event pair record करता है और
@@ -144,7 +154,7 @@ launch करता है; `profile` सेट होने पर यह launc
 ### Scoped synchronization
 
 Lanes आपस में एक-दूसरे के विरुद्ध ordered नहीं हैं, इसलिए `CudaDevice` तीन tables रखता है
-(`device/src/cuda/device.rs` के module docs):
+(`backends/svod-cuda/src/device.rs` के module docs):
 
 - **producers** — storage base -> प्रति lane वह नवीनतम completion token जिसने उसे पढ़ा या
   लिखा, और क्या उसने लिखा (एक host overwrite in-flight readers के विरुद्ध भी एक WAR hazard
@@ -187,8 +197,8 @@ work के विरुद्ध `cuStreamWaitEvent` से order करती 
 प्रति kernel एक `cuGraphAddKernelNode_v2` जिसकी dependency list ठीक-ठीक
 `GraphKernel::deps` है, यानी host hazard analysis। इसलिए स्वतंत्र kernels device पर overlap
 कर सकते हैं (AMD बैकएंड `deps` को छोड़ देता है क्योंकि एक single in-order ring उन्हें
-अनावश्यक बना देता है)। हर node के params उसी `extra` protocol के माध्यम से उस kernel के
-kernarg blob की ओर इशारा करते हैं जो eager launches में है; graph को
+अनावश्यक बना देता है)। हर node के params उसी `kernelParams` लेआउट के माध्यम से उस kernel
+के kernarg blob के हर slot की ओर इशारा करते हैं जो eager launches में है; graph को
 `cuGraphInstantiateWithFlags` से instantiate किया जाता है। Capture एक ख़ाली chain, एक
 non-CUDA program, या किसी दूसरे device के program के लिए मना कर देता है (`Ok(None)`), और एक
 poisoned device या किसी बाद वाले kernel पर dependency होने पर fail (`Err`) होता है; plan
@@ -221,7 +231,7 @@ target_architecture: nvptx64-nvidia-cuda/sm_86
 toolchain:           <clang identity>[;ptxas:path=...;version=...]
 flags:               -x ir -S -O3 --target=nvptx64-nvidia-cuda -march=sm_86 --cuda-feature=+ptx78 -Wno-override-module - -o -
                      [-arch=sm_86 -o /dev/stdout /dev/stdin]
-abi:                 ptx-kernel-abi-v1;warp-size=32
+abi:                 ptx-kernel-abi-v2;warp-size=32
 object_format:       ptx-text-v1 | cubin-v1
 ```
 

@@ -1,12 +1,17 @@
 # svod-device
 
-The device layer of the Svod ML compiler: buffers with lazy allocation and
-zero-copy views, per-device allocators, the `Device` / `Program` / `Graph`
-traits the runtime implements, and the hardware bindings for every backend.
-All backends are compiled on every host and opened at run time: AMD through KFD
-ioctls (Linux), NVIDIA through a runtime-loaded `libcuda.so.1`, and Apple GPUs
-through runtime-loaded Metal frameworks. Opening a device whose hardware is
-absent returns an error instead of failing the build.
+The backend-agnostic device abstraction layer of the Svod ML compiler: buffers
+with lazy allocation, zero-copy views (`Buffer::view`), external storage
+wrapping (`Buffer::from_storage`), and immutability sealing
+(`Buffer::mark_immutable`); capability-based `Storage` and `HostMapped` traits;
+`Allocator` and `BufferPool`; the open `DeviceClass` registry; and the
+composable `Device` (`KernelBackend`, `GraphPlanner`, `GraphCompiler`,
+`CompiledGraph`, `GraphStreamExecutor`) and HCQ/graph traits.
+
+Hardware drivers and allocators live in separate pluggable backend crates under
+`backends/svod-{cpu,metal,cuda,amd,ane}` and register through
+`svod_device::register_device_class`. `svod-device` itself ships only the
+host-neutral `CPU` and `DISK` classes (plus the `WEBGPU` placeholder).
 
 ## Example
 
@@ -25,7 +30,9 @@ assert_eq!(half.size(), 2048);
 
 dst.copy_from(&src)?;
 
-// Device strings are case-insensitive `NAME[:N]` (or `DISK:<path>`) and cached per spec;
+// External backend crates register their DeviceClass before lookup
+// (e.g., `svod_amd::register()`, `svod_cuda::register()`, `svod_metal::register()`, `svod_ane::register()`).
+// Device strings are case-insensitive `NAME[:N]` (or `DISK:<path>`).
 // `cpu_access: false` asks for device-only memory, e.g. VRAM without a host mapping.
 let amd = registry::get_device("amd:0")?;
 let vram = Buffer::allocate(amd, DType::Float32, vec![1024], BufferSpec { cpu_access: false, ..Default::default() })?;
@@ -33,15 +40,18 @@ let vram = Buffer::allocate(amd, DType::Float32, vec![1024], BufferSpec { cpu_ac
 
 ## Allocators
 
-| Device | Allocator | Backing |
-|--------|-----------|---------|
-| `CPU` | `CpuAllocator` | 64-byte aligned host memory |
-| `AMD:N` | `AmdAllocator` | KFD: VRAM or GTT, optional host BAR mapping |
-| `CUDA:N` | `CudaAllocator` | device memory; managed or pinned host memory when host-visible |
-| `METAL:N` | `MetalAllocator` | `MTLBuffer` in shared storage mode |
-| `DISK:path` | `DiskAllocator` | read-only mmap, cannot run kernels |
+| Device | Crate | Allocator | Backing |
+|--------|-------|-----------|---------|
+| `CPU` | `svod-device` (built-in) | `CpuAllocator` | 64-byte aligned host memory (`HostMapped`) |
+| `DISK:path` | `svod-device` (built-in) | `DiskAllocator` | read-only mmap (`HostMapped`), cannot run kernels |
+| `AMD:N` | `svod-amd` | `AmdAllocator` | KFD VRAM or GTT, optional host BAR mapping |
+| `CUDA:N` | `svod-cuda` | `CudaAllocator` | device memory; managed or pinned host memory when host-visible |
+| `METAL:N` | `svod-metal` | `MetalAllocator` | `MTLBuffer` in shared storage mode (`HostMapped`) |
+| `ANE:0` | `svod-ane` | `AneAllocator` | handle-only `IOSurfaceRef` (`!supports_views()`, direct foreign copy with `CPU`/`METAL`) |
 
-Every allocator except `DISK` is wrapped in `LruAllocator`, which pools freed
-buffers by `(size, BufferSpec)` and re-zeroes reused ones on demand.
+Every compute allocator with `DeviceClass::use_buffer_pool = true` is wrapped
+in `BufferPool`, which recycles freed storage under `SVOD_POOL_BUDGET_MB`
+(default 1 GiB) and matches exact `(spec, size, shape, dtype)` for non-viewable
+handle allocators.
 
 Documentation: <https://svod.vpermilp.online/docs/backends/overview>

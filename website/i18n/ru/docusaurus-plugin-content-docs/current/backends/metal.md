@@ -4,19 +4,21 @@ sidebar_label: Metal
 
 # Metal-бэкенд
 
-Svod работает на GPU Apple через Metal. Бэкенд написан напрямую поверх
-рантайма Objective-C: `libobjc`, `Metal.framework` и приватный
-`MTLCompiler.framework` `dlopen`-ятся во время выполнения, и каждый вызов — это
-`objc_msgSend` с вручную объявленной C-сигнатурой (`device/src/metal/objc.rs`).
-Нет ни крейта `objc2` или `metal`, ни cargo-фичи, ни гейта `cfg(target_os)`:
-модуль компилируется и проходит проверку типов на любом хосте, а машина с
-Linux просто проваливает `dlopen` и никогда не регистрирует устройство. Ядра
-рендерятся в Metal Shading Language диалектом Metal C-рендерера
-(`codegen/src/c/metal.rs`) и компилируются в metallib в процессе.
+Svod работает на GPU Apple через Metal. Бэкенд находится в крейте `svod-metal`
+и написан напрямую поверх рантайма Objective-C: `libobjc`, `Metal.framework` и
+приватный `MTLCompiler.framework` `dlopen`-ятся во время выполнения, и каждый
+вызов — это `objc_msgSend` с вручную объявленной C-сигнатурой
+(`backends/svod-metal/src/objc.rs`). Нет ни крейта `objc2` или `metal`, ни
+cargo-фичи, ни гейта `cfg(target_os)`: крейт компилируется и проходит проверку
+типов на любом хосте, а машина с Linux просто проваливает `dlopen` и никогда не
+регистрирует фабрику устройств времени выполнения. Ядра рендерятся в Metal
+Shading Language с помощью `MetalDialect`
+(`backends/svod-metal/src/dialect.rs`), подключённого в `CRenderer` через
+`CDialectHooks`, и компилируются в metallib в процессе.
 
-Код находится в `device/src/metal/` (устройство, аллокатор, компиляция,
-программа, граф, профилировщик Metal 4), `runtime/src/devices/metal.rs`
-(фабрика устройства) и `codegen/src/c/metal.rs` (диалект).
+Код находится в `backends/svod-metal/src/` (устройство, аллокатор, компиляция,
+программа, граф, профилировщик Metal 4, `dialect.rs` для диалекта MSL и
+`runtime.rs` для фабрики устройства).
 
 ---
 
@@ -29,12 +31,12 @@ Linux просто проваливает `dlopen` и никогда не рег
 ядер ([Tile-ядра](../tile-kernels/overview.md)). Пути, написанные для старых систем (публичный запасной путь
 компиляции `newLibraryWithSource:`, обход для indirect command buffers до
 Apple9, языковые стандарты `metal3.x` / `metal2.0`), реализованы, но не
-проверены на таком железе. Аппаратные тесты сами себя пропускают, когда
-устройства Metal нет, поэтому CI на Linux запускает только тесты на стороне
-хоста.
+проверены на таком железе. Аппаратные тесты спрятаны за фичей `hw-tests` крейта
+`svod-metal` (и явно падают, если GPU Metal отсутствует), поэтому CI на Linux
+запускает только модульные тесты на стороне хоста.
 
 Поддерживается только системное устройство по умолчанию (`METAL:0`); перечисление
-через `MTLCopyAllDevices` — задача на будущее (`device/src/metal/device.rs`).
+через `MTLCopyAllDevices` — задача на будущее (`backends/svod-metal/src/device.rs`).
 
 ---
 
@@ -47,13 +49,15 @@ CUDA, для Metal их нет). На macOS это ещё и **платформ�
 (`dtype/src/default_device.rs`).
 
 ```bash
-SVOD_DEVICE=METAL:0 cargo run --release -p svod-model --example gigaam_infer -- ./audio.wav
+SVOD_DEVICE=METAL:0 cargo run --release -p svod-examples --bin gigaam_infer -- ./audio.wav
 ```
 
-`svod_device::metal::has_devices()` загружает рантайм Objective-C и вызывает
-`MTLCreateSystemDefaultDevice`; реестр устройств рантайма регистрирует фабрику
-`"METAL"`, только если это удалось. Открытие пишет в лог одну строку `info` с
-именем устройства и семейством GPU (`RUST_LOG=svod_device=info`).
+`svod_metal::has_devices()` загружает рантайм Objective-C и вызывает
+`MTLCreateSystemDefaultDevice`; `svod_metal::register()` регистрирует класс
+устройств `"METAL"` и фабрику кодогенерации BEAM, а фабрику устройств времени
+выполнения `"METAL"` регистрирует только тогда, когда `has_devices()` успешен.
+Открытие пишет в лог одну строку `info` с именем устройства и семейством GPU
+(`RUST_LOG=svod_metal=info`).
 
 Семейство определяется через `supportsFamily:` от Apple12 вниз до Apple1, затем
 Mac2, и хранится как `MetalFamily { Unknown, Mac2, Apple(n) }`. Это `gpu_arch`
@@ -65,8 +69,10 @@ Mac2, и хранится как `MetalFamily { Unknown, Mac2, Apple(n) }`. Эт
 
 ## Codegen: диалект MSL
 
-`CRenderer::metal()` — это C-рендерер CPU с `CDialect::Metal`; вывод Clang от
-его существования не меняется. Ядро рендерится как
+`svod_metal::metal_renderer()` (и `metal_renderer_for_family(family)`) собирает
+`CRenderer::with_hooks(Arc::new(MetalDialect::new()))` (реализацию
+`svod_codegen::c::CDialectHooks`); вывод Clang от его существования не
+меняется. Ядро рендерится как
 
 ```c
 #include <metal_stdlib>
@@ -97,10 +103,10 @@ kernel void r_64_32(device float* data0, device float* data1, constant int& data
 дополнительные глобальные оси (`global_max` в профиле оптимизатора Metal).
 
 **Типы.** Float64, все форматы fp8 и векторы шире 4 отвергаются при рендеринге
-(`reject_unsupported_metal_dtypes`, `codegen/src/c/types.rs`); планировщик
-заранее понижает внутренние f64 до f32. Арифметика bf16 повышается через
-`float`, а сужение до bf16 использует набор паттернов целочисленного округления
-к ближайшему чётному.
+(`reject_unsupported_metal_dtypes`, `backends/svod-metal/src/dialect.rs`);
+планировщик заранее понижает внутренние f64 до f32. Арифметика bf16 повышается
+через `float`, а сужение до bf16 использует набор паттернов целочисленного
+округления к ближайшему чётному.
 
 **Математика.** `sqrt`, `exp2` и `log2` нативные; `sin` рендерится как
 `precise::sin`; `exp`, `log`, `cos`, `tan` и `erf` (в MSL нет `erf`)
@@ -114,14 +120,15 @@ kernel void r_64_32(device float* data0, device float* data1, constant int& data
 потоках по два элемента на полосу, для f32→f32, f16→f32, f16→f16, bf16→f32 и
 bf16→bf16 (`METAL_888` в профиле оптимизатора). Диалект также экспортирует
 билдеры `simd_shuffle`, `simd_shuffle_xor` и `simdgroup_barrier` для ручных
-ядер (`codegen/src/c/metal.rs`); эмиттер tk опускает межлейновый обмен на Apple
-в `simd_shuffle_xor`, но ни одно ядро tk пока не работает на Apple.
+ядер (`backends/svod-metal/src/dialect.rs`); эмиттер tk опускает межлейновый
+обмен на Apple в `simd_shuffle_xor`, но ни одно ядро tk пока не работает на
+Apple.
 
 ---
 
 ## Путь компиляции
 
-`compile_msl` (`device/src/metal/compile.rs`) отправляет исходник в приватный
+`compile_msl` (`backends/svod-metal/src/compile.rs`) отправляет исходник в приватный
 `MTLCodeGenService` Apple — тот же путь, что использует tinygrad, — и получает
 metallib (magic `MTLB`, трейлер `ENDT`) через вручную собранный
 callback-блок Objective-C, с таймаутом 60 с и по одному запросу за раз. Флаги:
@@ -188,12 +195,13 @@ metallib, `newLibraryWithSource:` для MSL), связывает функцию
 
 ## Память
 
-Каждое выделение — это один `MTLBuffer` в `MTLResourceStorageModeShared`:
-Apple silicon имеет унифицированную память, поэтому флаги `BufferSpec`
-игнорируются, а `copyin` / `copyout` / `_transfer` — это `memcpy` / `memmove`
-хоста над `contents` после `synchronize()`. Нет ни private-, ни
-managed-буферов и нет blit-энкодеров. Освобождение сначала дренирует
-устройство; если дренирование не удалось, выделение утекает, а не
+Каждое выделение — это `MetalStorage` (`backends/svod-metal/src/allocator.rs`,
+реализующий `Storage` и `HostMapped`), оборачивающий один `MTLBuffer` в
+`MTLResourceStorageModeShared`: Apple silicon имеет унифицированную память,
+поэтому флаги `BufferSpec` игнорируются, а `copyin` / `copyout` / `_transfer` —
+это `memcpy` / `memmove` хоста над `contents` после `synchronize()`. Нет ни
+private-, ни managed-буферов и нет blit-энкодеров. Освобождение сначала
+дренирует устройство; если дренирование не удалось, выделение утекает, а не
 освобождается из-под работающего ядра.
 
 ---
@@ -224,7 +232,7 @@ managed-буферов и нет blit-энкодеров. Освобождени
 | 3 — статические ресурсы | частично | `lds_bytes` из `staticThreadgroupMemoryLength`, `wave_size` из `threadExecutionWidth`, `occupancy` как `maxTotalThreadsPerThreadgroup / 1024`; числа регистров нет |
 | 4 — аппаратные счётчики | нет | |
 
-`Mtl4Profiler` (`device/src/metal/mtl4.rs`) существует только для
+`Mtl4Profiler` (`backends/svod-metal/src/mtl4.rs`) существует только для
 профилированного воспроизведения графа: он выполняет каждую косвенную команду
 отдельно в command buffer Metal 4 между двумя точными временными метками, с
 residency set над связанными буферами и ожиданием shared event. Энкодер MTL4
@@ -246,7 +254,7 @@ residency set над связанными буферами и ожиданием
 
 Специфичных для Metal переменных окружения нет. Действуют общие:
 `SVOD_DEVICE`, `SVOD_OBJECT_CACHE` / `SVOD_OBJECT_CACHE_DIR`, `XDG_CACHE_HOME`
-для кэша модулей и `RUST_LOG=svod_device=debug` для сообщений о захвате графа
+для кэша модулей и `RUST_LOG=svod_metal=debug` для сообщений о захвате графа
 и отказах.
 
 ---
@@ -254,8 +262,7 @@ residency set над связанными буферами и ожиданием
 ## Тесты
 
 ```bash
-cargo test -p svod-device metal          # host tests everywhere; hardware tests self-skip
-cargo test -p svod-codegen metal         # MSL golden tests
-SVOD_DEVICE=METAL:0 cargo test -p svod-tensor   # codegen_tests! `metal` variants
-SVOD_DEVICE=METAL:0 cargo test -p svod-onnx
+cargo test -p svod-metal                                                          # host unit tests & MSL golden tests
+cargo test -p svod-metal --features hw-tests                                      # conformance + metal_hardware
+cargo test -p svod-metal --features onnx-conformance --test onnx_conformance      # ONNX conformance suite
 ```

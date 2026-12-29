@@ -15,18 +15,18 @@ KFD-direct rather than HIP-based, see the [Overview](./overview.md).
 ## How the bindings are generated
 
 KFD's ABI is a C header, `kfd_ioctl.h`, vendored verbatim from the kernel into
-`device/include/kfd_ioctl.h` (the upstream AMD file, complete with its ABI
-version history; every vendored header's source and license is listed in `device/include/README.md`). Rust bindings are generated from it at build time by
-`bindgen`:
+`backends/svod-amd/include/kfd_ioctl.h` (the upstream AMD file, complete with
+its ABI version history; every vendored header's source and license is listed in
+`backends/svod-amd/include/README.md`). Rust bindings are generated from it at
+build time by `bindgen`:
 
-- `device/build.rs` runs `bindgen` on every Unix host (`bindgen` is a
-  `cfg(unix)` build-dependency) with no empty-stub branch. It is **hermetic**:
-  it needs no system kernel headers. The two headers `kfd_ioctl.h`
-  transitively pulls (`<linux/ioctl.h>` for the `_IOC`/`_IO*` macros,
-  `<linux/types.h>` for the `__uNN`/`__sNN` aliases) plus a stub `<drm/drm.h>`
-  (vestigial — the body uses only `__u32 drm_fd` fields) are themselves vendored
-  under `device/include/`, and `build.rs` passes `-I<crate>/include` so bindgen
-  resolves them instead of `/usr/include`.
+- `backends/svod-amd/build.rs` runs `bindgen` on every host with no empty-stub
+  branch. It is **hermetic**: it needs no system kernel headers. The two headers
+  `kfd_ioctl.h` transitively pulls (`<linux/ioctl.h>` for the `_IOC`/`_IO*`
+  macros, `<linux/types.h>` for the `__uNN`/`__sNN` aliases) plus a stub
+  `<drm/drm.h>` (vestigial — the body uses only `__u32 drm_fd` fields) are
+  themselves vendored under `backends/svod-amd/include/`, and `build.rs` passes
+  `-I<crate>/include` so bindgen resolves them instead of `/usr/include`.
   (bindgen needs `libclang`, which ships with the Xcode CLT
   on macOS.)
 
@@ -48,27 +48,32 @@ version history; every vendored header's source and license is listed in `device
   with `.derive_default(true).layout_tests(false).generate_comments(false)`. The
   output is written to `$OUT_DIR/kfd_sys.rs`.
 
-- `device/src/amd/sys/kfd.rs` is a one-liner that `include!`s the generated
+- `backends/svod-amd/src/sys/kfd.rs` is a one-liner that `include!`s the generated
   file.
 
-- A **second bindgen pass** covers the AQL/HSA side: `include/amd_hsa_wrapper.h`
-  pulls the vendored ROCm `hsa/` headers and yields `$OUT_DIR/hsa_sys.rs`
-  (`hsa_kernel_dispatch_packet_t`, `hsa_queue_t`, `amd_queue_t`, `amd_signal_t`
-  and friends, enums as constants), `include!`d by `device/src/amd/sys/hsa.rs`.
-  Here `layout_tests` is deliberately left **on**: the 256-byte `amd_queue_t`
-  and the 64-byte AQL packet are layout-critical, so a mis-sized struct must
-  fail the build.
+- A **second bindgen pass** covers the AQL/HSA side:
+  `backends/svod-amd/include/amd_hsa_wrapper.h` pulls the vendored ROCm `hsa/`
+  headers and yields `$OUT_DIR/hsa_sys.rs` (`hsa_kernel_dispatch_packet_t`,
+  `hsa_queue_t`, `amd_queue_t`, `amd_signal_t` and friends, enums as constants),
+  `include!`d by `backends/svod-amd/src/sys/hsa.rs`. Here `layout_tests` is
+  deliberately left **on**: the 256-byte `amd_queue_t` and the 64-byte AQL
+  packet are layout-critical, so a mis-sized struct must fail the build.
 
-Compiling the bindings on every Unix host is what makes the AMD backend a
+- A small **third pass** binds the `drm_amdgpu_ctx` UAPI from
+  `backends/svod-amd/include/drm/amdgpu_drm.h` into `$OUT_DIR/amdgpu_drm_sys.rs`
+  (`backends/svod-amd/src/sys/drm.rs`), used only to pin a stable power state
+  during SQTT thread tracing.
+
+Compiling the bindings on every host is what makes the AMD backend a
 [runtime-detected execution provider](./overview.md) rather than a compile-time
 feature: every Unix `cargo check` type-checks the KFD call sites above them
-(the kernel-facing modules are `cfg(unix)`; the topology parser and packet
-builders compile everywhere), and a host with no GPU simply never registers
-the factory.
+(the kernel-facing modules are `cfg(unix)`; the topology parser, codegen hooks,
+and packet builders compile everywhere), and a host with no GPU simply never
+registers the runtime factory.
 
 :::note[Why hand-written ioctl macros]
 `bindgen` emits the argument *structs* but not the `_IOWR` ioctl-number macros.
-Those are declared by hand in `device/src/amd/sys/ioctl.rs` using
+Those are declared by hand in `backends/svod-amd/src/sys/ioctl.rs` using
 `nix::ioctl_readwrite!`, with the type code `KFD_IOCTL_BASE = b'K'`. Every
 ioctl is declared `readwrite` even where the header says `_IOR`/`_IOW` — KFD
 treats the argument struct as in/out, and the kernel tolerates both directions.
@@ -103,8 +108,8 @@ called.
 
 ### Device bring-up sequence
 
-`KfdIface::open` (`device/src/amd/iface.rs`) issues these in order, mirroring
-tinygrad's `ops_amd.py`:
+`KfdIface::open` (`backends/svod-amd/src/iface.rs`) issues these in order,
+mirroring tinygrad's `ops_amd.py`:
 
 ```mermaid
 flowchart TD
@@ -137,7 +142,7 @@ it and reading it back.
 ## Topology: finding the GPU
 
 GPU nodes are enumerated from sysfs, not via an ioctl.
-`device/src/amd/topology.rs` reads
+`backends/svod-amd/src/topology.rs` reads
 `/sys/devices/virtual/kfd/kfd/topology/nodes/<N>/properties` — one
 `key value` pair per line — plus the sibling `<N>/gpu_id` (falling back to an
 inline `gpu_id` property), and returns a `Vec<AmdNode>` sorted by node id,
@@ -145,12 +150,12 @@ skipping CPU nodes (`gpu_id == 0`). It never panics: a host without that sysfs
 tree yields an empty vector.
 
 This same enumeration is what gates the whole backend at runtime.
-`topology::has_devices()` — "any node whose `gfx_target_version` resolves to a
-supported `AmdArch`" — is the side-effect-free probe the runtime calls to decide
-whether to register the `"AMD"` device factory at all (the
-[provider model](./overview.md)). No supported node ⇒ no `"AMD"` device type; and
-if a factory is asked for a node that isn't there, it returns a clean
-`Err(NoAmdGpu)`.
+`svod_amd::has_devices()` (`topology::has_devices()`) — "any node whose
+`gfx_target_version` resolves to a supported `AmdArch`" — is the
+side-effect-free probe `svod_amd::register()` calls to decide whether to
+register the `"AMD"` runtime device factory at all (the
+[provider model](./overview.md)). No supported node ⇒ no `"AMD"` runtime
+factory; and opening a missing node returns a clean `Err(DeviceUnavailable)`.
 
 Each `AmdNode` carries the fields the rest of the backend needs: `node_id`,
 `gpu_id`, `drm_render_minor`, `gfx_target_version` (e.g. `110000` → gfx1100,
@@ -207,21 +212,22 @@ uncached-GTT flags with raw ioctls, and the per-device MMIO-remap page
 
 ### `cpu_access` follows the copy queue
 
-The allocator (`device/src/amd/allocator.rs`) computes
-`cpu_access = options.cpu_access || !self.dev.has_sdma_queue()`. When an SDMA copy
-queue is installed (the default on every part — see [Overview](./overview.md)),
-an intermediate can be **device-only** VRAM and copies go through DMA:
-`_copyin`/`_copyout` stage through the copy queue, and `_transfer` is a
-device→device DMA when either side is device-only. When no copy queue is
-present, `has_sdma_queue()` is `false`, so every buffer is forced host-visible
-and copies fall back to a plain host `memmove` after the scoped `wait_storage`.
-The generic `LruAllocator` (`device/src/allocator.rs`) pools freed buffers by
-`(size, BufferSpec)`; code objects, kernarg arenas, graph / linked-plan command
+The allocator (`backends/svod-amd/src/allocator.rs`) produces `AmdStorage`
+allocations (implementing `Storage` and `HostMapped`) and computes
+`cpu_access = options.cpu_access || !self.dev.has_sdma_queue()`. When an SDMA
+copy queue is installed (the default on every part — see
+[Overview](./overview.md)), an intermediate can be **device-only** VRAM and
+copies go through DMA: `_copyin`/`_copyout` stage through the copy queue, and
+`_transfer` is a device→device DMA when either side is device-only. When no copy
+queue is present, `has_sdma_queue()` is `false`, so every buffer is forced
+host-visible and copies fall back to a plain host `memmove` after the scoped
+`wait_storage`. The generic `BufferPool` (`device/src/allocator.rs`) pools freed
+user `AmdStorage` buffers by `(size, BufferSpec)`; driver-internal allocations
+(`AmdAllocation` — code objects, kernarg arenas, graph / linked-plan command
 buffers, the EOP / CWSR context-save buffers, rings, GART pages, queue error
-words, signal slots and scratch never enter that pool. Code objects ask
-`AmdAllocator::alloc` with `nolru`; the rest call the tagged entry points
-directly (`alloc_submission_tagged`, `alloc_uncached_tagged`,
-`alloc_host_visible_tagged`) or `alloc_scratch`, and go straight to the seam.
+words, signal slots, and scratch) never enter `BufferPool`, instead going
+directly to the seam via `alloc_submission_tagged`, `alloc_uncached_tagged`,
+`alloc_host_visible_tagged`, or `alloc_scratch`.
 
 :::note[Process-shared state]
 `/dev/kfd` is opened once per process and shared by all devices (events are

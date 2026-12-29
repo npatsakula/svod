@@ -126,9 +126,10 @@ after successful queue destruction is reported as a host mapping leak, but does
 not unnecessarily quarantine safe GPU backing.
 
 If `CREATE_QUEUE` succeeds but doorbell mapping and rollback destruction both
-fail, `setup_ring` returns `AmdQueueStillActive`. The caller poisons the device
-before allocation guards unwind, preventing a live KFD queue from observing
-freed ring memory.
+fail, `setup_ring` returns an `Error::Backend` carrying the
+`"AMD queue still active: "` prefix (`queue_still_active_error`). The caller
+poisons the device before allocation guards unwind, preventing a live KFD queue
+from observing freed ring memory.
 
 A panic that unwinds through a lane quarantines that lane but does not poison
 the device; only a reservation abandoned *after* its doorbell rang
@@ -202,8 +203,8 @@ A compute queue's error words are the AQL `queue_inactive_signal`, where the CP
 writes a code as it halts the queue, and the `ErrorReason` word its CWSR
 headers point at, where KFD sets the bits of a queue exception. Both raise the
 queue event. A timeline wait reads every lane's words when it wakes from
-`wait_events` and when it times out, and poisons the device with
-`Error::AmdQueueError`, which names the decoded cause (see
+`wait_events` and when it times out, and poisons the device with an
+`Error::Backend { backend: "AMD", .. }` naming the decoded cause (see
 [Debugging](./debugging.md)).
 
 `flush_hdp` flushes the host's VRAM stores out of HDP and waits for the flush
