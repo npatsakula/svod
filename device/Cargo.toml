@@ -50,8 +50,3 @@ serde_json = "1.0.151"
 default = []
 proptest = ["dep:proptest", "dep:proptest-derive", "svod-dtype/proptest"]
 testing = []
-
-# `build.rs` emits `svod_cuda_toolkit` only where a CUDA toolkit's `cuda.h`
-# is found; declared here so `unexpected_cfgs` stays quiet on the other hosts.
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(svod_cuda_toolkit)'] }

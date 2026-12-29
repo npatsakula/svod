@@ -2,7 +2,7 @@
 //! of a sampled block adds the cycles since its last stamp to the word of
 //! the statement that just ended.
 
-use svod_codegen::llvm::nvptx::{clock64, globaltimer, red_add};
+use svod_cuda::nvptx::{clock64, globaltimer, red_add};
 
 use super::*;
 use crate::trace::{BARE, COUNT, EVERY, rows};

@@ -16,6 +16,7 @@ svod-schedule = { path = "../schedule", version = "=0.6.0" }
 svod-codegen = { path = "../codegen", version = "=0.6.0" }
 svod-tensor = { path = "../tensor", version = "=0.6.0" }
 svod-device = { path = "../device", version = "=0.6.0" }
+svod-cuda = { path = "../backends/svod-cuda", version = "=0.6.0" }
 svod-metal = { path = "../backends/svod-metal", version = "=0.6.0" }
 svod-runtime = { path = "../runtime", version = "=0.6.0" }
 papaya = "0.2.3"

@@ -1,7 +1,7 @@
 //! Tile operations on registers: elementwise, products, reductions, and the
 //! lane moves a reduction or an exchange issues.
 
-use svod_codegen::llvm::nvptx::ops::{div_approx, ex2_approx, shfl_bfly, vote_any};
+use svod_cuda::nvptx::ops::{div_approx, ex2_approx, shfl_bfly, vote_any};
 use svod_dtype::GpuArch;
 use svod_ir::ConstValue;
 

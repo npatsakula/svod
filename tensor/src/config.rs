@@ -167,15 +167,6 @@ impl PrepareConfig {
         svod_device::registry::resolve_amd_arch_from_topology(device_id).ok()?;
         Some(Self::from_env())
     }
-
-    /// CUDA variant for the `codegen_tests!` macro. The test runs only when the
-    /// active default is a CUDA device the driver can open.
-    pub fn for_cuda_if_available() -> Option<Self> {
-        let dev = svod_dtype::default_device::default_device();
-        let ("CUDA", Some(device_id)) = (dev.base_type(), dev.device_id()) else { return None };
-        svod_device::registry::resolve_cuda_arch(device_id).ok()?;
-        Some(Self::from_env())
-    }
 }
 
 /// Whether a device can hold buffers of `dtype`, queried from its registered
@@ -195,24 +186,6 @@ pub fn device_supports_storage_dtype(spec: &DeviceSpec, dtype: svod_dtype::Scala
 pub fn amd_test_arch() -> Option<svod_dtype::AmdArch> {
     let nodes = svod_device::amd::topology::enumerate();
     nodes.into_iter().find_map(|n| svod_dtype::AmdArch::from_gfx_target_version(n.gfx_target_version))
-}
-
-/// The CUDA device the tests run on: the default device when it is CUDA,
-/// else device 0 when the driver reports one.
-pub fn cuda_test_device() -> Option<DeviceSpec> {
-    let default = svod_dtype::default_device::default_device();
-    let device_id = match (default.base_type(), default.device_id()) {
-        ("CUDA", Some(device_id)) => device_id,
-        _ if svod_device::cuda::has_devices() => 0,
-        _ => return None,
-    };
-    Some(DeviceSpec::cuda(device_id))
-}
-
-/// The compute capability of [`cuda_test_device`], when the driver opens it.
-pub fn cuda_test_arch() -> Option<svod_dtype::CudaArch> {
-    let device_id = cuda_test_device()?.device_id()?;
-    svod_device::registry::resolve_cuda_arch(device_id).ok()
 }
 
 impl PrepareConfig {

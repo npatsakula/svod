@@ -1,6 +1,5 @@
 mod amd;
 mod buffer;
-mod cuda;
 mod device;
 mod hcq;
 mod host_write;

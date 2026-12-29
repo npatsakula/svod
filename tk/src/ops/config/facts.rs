@@ -93,13 +93,12 @@ impl Facts {
     /// are measured ([`crate::ops::planner`]); `None` where the backend
     /// reports no architecture for it.
     pub fn for_device(spec: &DeviceSpec) -> Option<Self> {
-        use svod_device::registry as reg;
         match (spec.base_type(), spec.device_id()) {
             ("CUDA", Some(device_id)) => {
-                let limits = reg::resolve_cuda_limits(device_id).ok()?;
-                let arch = GpuArch::Cuda(reg::resolve_cuda_arch(device_id).ok()?);
+                let limits = svod_cuda::resolve_cuda_limits(device_id).ok()?;
+                let arch = GpuArch::Cuda(svod_cuda::resolve_cuda_arch(device_id).ok()?);
                 Some(Self {
-                    name: reg::resolve_cuda_name(device_id).ok()?,
+                    name: svod_cuda::resolve_cuda_name(device_id).ok()?,
                     arch,
                     sms: limits.sm_count,
                     wave: limits.warp_size,
@@ -119,7 +118,7 @@ impl Facts {
                     bus_bits: Some(limits.bus_width_bits),
                     copy_engines: Some(limits.async_engine_count),
                     xcds: 1,
-                    memory_bytes: reg::resolve_cuda_memory(device_id).ok().map(|b| b as u64),
+                    memory_bytes: svod_cuda::resolve_cuda_memory(device_id).ok().map(|b| b as u64),
                     caches: vec![],
                     table: false,
                 })

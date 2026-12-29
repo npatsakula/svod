@@ -23,7 +23,7 @@ use crate::{Error, Result};
 /// digest makes replacement unambiguous; `--version` remains in the identity
 /// for diagnostics and toolchain-version auditability.
 #[derive(Debug, Clone)]
-pub(crate) struct ClangToolchain {
+pub struct ClangToolchain {
     executable: PathBuf,
     executable_digest: [u8; 32],
     version: String,
@@ -32,7 +32,7 @@ pub(crate) struct ClangToolchain {
 }
 
 impl ClangToolchain {
-    pub(crate) fn discover(cache: Option<&ObjectCache>) -> Result<Self> {
+    pub fn discover(cache: Option<&ObjectCache>) -> Result<Self> {
         let executable = resolve_executable("clang")?;
         let executable_bytes = std::fs::read(&executable).jit("read clang executable")?;
         let executable_digest: [u8; 32] = Sha256::digest(&executable_bytes).into();
@@ -56,16 +56,16 @@ impl ClangToolchain {
     }
 
     /// The SHA-256 of the executable, which keys the probes persisted of it.
-    pub(crate) fn digest(&self) -> &[u8; 32] {
+    pub fn digest(&self) -> &[u8; 32] {
         &self.executable_digest
     }
 
-    pub(crate) fn identity(&self) -> &str {
+    pub fn identity(&self) -> &str {
         &self.identity
     }
 
     /// `clang --version`'s output, trimmed.
-    pub(crate) fn version(&self) -> &str {
+    pub fn version(&self) -> &str {
         &self.version
     }
 
@@ -108,14 +108,14 @@ impl ClangToolchain {
     /// Does this clang advertise `target` (an LLVM target name such as
     /// `amdgcn` or `nvptx64`)? Memoized per executable: an installation does
     /// not change during a run, and the probe forks a subprocess.
-    pub(crate) fn has_target(&self, target: &'static str) -> bool {
+    pub fn has_target(&self, target: &'static str) -> bool {
         cached_target(&self.executable, target)
     }
 
     /// Feed LLVM IR text to clang on stdin and return its stdout. `args` must
     /// already select `-x ir`, the target and the output form; `what` names
     /// the target in diagnostics.
-    pub(crate) fn compile_ir(&self, args: &[String], ir: &str, what: &str) -> Result<Vec<u8>> {
+    pub fn compile_ir(&self, args: &[String], ir: &str, what: &str) -> Result<Vec<u8>> {
         let mut command = self.command();
         command.args(args);
         run_piped(command, ir.as_bytes(), &format!("clang {what} compilation"))
@@ -145,7 +145,7 @@ pub fn with_compile_deadline<R>(deadline: Instant, f: impl FnOnce() -> R) -> R {
 /// status carries the stderr, and empty output is a failure too (`what`
 /// names the tool in both). Under a [`with_compile_deadline`] the process
 /// is killed at the deadline.
-pub(crate) fn run_piped(mut command: Command, input: &[u8], what: &str) -> Result<Vec<u8>> {
+pub fn run_piped(mut command: Command, input: &[u8], what: &str) -> Result<Vec<u8>> {
     let child = spawn_compiler(&mut command, "spawn the compiler")?;
     let output = wait_compiler(child, input, what)?;
     if !output.status.success() {
@@ -257,12 +257,12 @@ fn cached_target(executable: &Path, target: &'static str) -> bool {
 }
 
 /// Does the `clang` on `PATH` advertise `target`?
-pub(crate) fn path_clang_has_target(target: &'static str) -> bool {
+pub fn path_clang_has_target(target: &'static str) -> bool {
     cached_target(Path::new("clang"), target)
 }
 
 /// When `env_var` names a directory, write `ir` there as [`dump_name`]`(tag, ir, "ll")`.
-pub(crate) fn dump_ir(env_var: &str, tag: &str, ir: &str) {
+pub fn dump_ir(env_var: &str, tag: &str, ir: &str) {
     dump(env_var, &dump_name(tag, ir, "ll"), ir.as_bytes());
 }
 
@@ -303,7 +303,7 @@ pub(crate) fn dump_name(tag: &str, ir: &str, ext: &str) -> String {
 /// (`runtime/support/compiler_cpu.py:8-15`) that is baked into the cache key
 /// (`compiler_llvm.py:46`). We keep `native` and discriminate on the host
 /// instead.
-pub(crate) fn probe_key(executable_digest: &[u8; 32], flags: &[String], host: Option<&[u8; 32]>) -> Option<Vec<u8>> {
+pub fn probe_key(executable_digest: &[u8; 32], flags: &[String], host: Option<&[u8; 32]>) -> Option<Vec<u8>> {
     let mut input = Vec::with_capacity(executable_digest.len() + flags.len() * 16);
     input.extend_from_slice(executable_digest);
     for flag in flags {
@@ -472,7 +472,7 @@ fn host_endianness() -> Endianness {
     if cfg!(target_endian = "little") { Endianness::Little } else { Endianness::Big }
 }
 
-pub(crate) fn resolve_executable(name: &str) -> Result<PathBuf> {
+pub fn resolve_executable(name: &str) -> Result<PathBuf> {
     let path = std::env::var_os("PATH").ok_or_else(|| Error::JitCompilation { reason: "PATH is not set".into() })?;
     for directory in std::env::split_paths(&path) {
         let candidate = directory.join(name);
@@ -490,7 +490,7 @@ pub(crate) fn clang_major_version(version: &str) -> Option<u32> {
     rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
 }
 
-pub(crate) fn run_probe(executable: &Path, args: &[&str]) -> Result<Vec<u8>> {
+pub fn run_probe(executable: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let output = Command::new(executable).args(args).output().jit("run compiler identity probe")?;
     if !output.status.success() {
         return Err(Error::JitCompilation {

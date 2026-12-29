@@ -1,0 +1,64 @@
+[package]
+name = "svod-cuda"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "NVIDIA CUDA backend (driver runtime, allocator, CUDA graphs, CUPTI, PTX/cubin compiler, and NVPTX LLVM codegen) for Svod"
+build = "build.rs"
+
+[features]
+default = []
+hw-tests = []
+onnx-conformance = ["svod-conformance/onnx"]
+
+[dependencies]
+svod-dtype = { path = "../../dtype", version = "=0.6.0" }
+svod-ir = { path = "../../ir", version = "=0.6.0" }
+svod-schedule = { path = "../../schedule", version = "=0.6.0" }
+svod-device = { path = "../../device", version = "=0.6.0" }
+svod-codegen = { path = "../../codegen", version = "=0.6.0" }
+svod-runtime = { path = "../../runtime", version = "=0.6.0" }
+
+libloading = "0.9"
+object = { version = "0.40", default-features = false, features = ["elf", "read"] }
+parking_lot = "0.12"
+sha2 = "0.11"
+smallvec.workspace = true
+tracing = "0.1"
+
+[build-dependencies]
+bindgen = "0.73"
+
+[dev-dependencies]
+libtest-mimic = "0.8"
+ndarray.workspace = true
+svod-conformance = { path = "../../conformance" }
+svod-tensor = { path = "../../tensor" }
+tempfile = "3.27.0"
+test-case = "3.3.1"
+
+[[test]]
+name = "conformance"
+harness = false
+required-features = ["hw-tests"]
+
+[[test]]
+name = "onnx_conformance"
+harness = false
+required-features = ["onnx-conformance"]
+
+[[test]]
+name = "cuda_hardware"
+required-features = ["hw-tests"]
+
+[[test]]
+name = "cuda_arch_hardware"
+harness = false
+required-features = ["hw-tests"]
+
+# `build.rs` emits `svod_cuda_toolkit` only where a CUDA toolkit's `cuda.h`
+# is found; declared here so `unexpected_cfgs` stays quiet on the other hosts.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(svod_cuda_toolkit)'] }

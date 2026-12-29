@@ -8,5 +8,5 @@ pub mod target;
 pub mod types;
 
 pub use ctx::RenderContext;
-pub use target::{LlvmTarget, addr_space_num as target_addr_space_num};
+pub use target::{LlvmTarget, LlvmTargetHooks, addr_space_num as target_addr_space_num};
 pub use types::{addr_space_num, lcast, lconst, ldt};

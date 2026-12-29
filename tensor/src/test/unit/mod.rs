@@ -21,7 +21,6 @@ pub mod nn;
 pub mod operand;
 pub mod origin;
 pub mod origin_carriage;
-pub mod profile;
 pub mod rand;
 pub mod rangeify_kernel_count;
 pub mod readme_examples;

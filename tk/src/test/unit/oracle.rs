@@ -12,7 +12,7 @@ use svod_dtype::ScalarDType;
 /// assembles are subprocesses, so they fan out.
 #[test]
 fn oracle_verdicts_match_the_tables_and_gate() {
-    let (cuda, amd) = (svod_runtime::cuda::has_ptxas(), svod_runtime::amd::has_amdgpu_target());
+    let (cuda, amd) = (svod_cuda::has_ptxas(), svod_runtime::amd::has_amdgpu_target());
     if !cuda && !amd {
         eprintln!("skipped: neither ptxas nor an amdgcn clang is installed");
         return;

@@ -213,19 +213,6 @@ fn register_builtin_factories(registry: &DeviceFactoryRegistry) {
             }),
         );
     }
-
-    // CUDA factory. Always compiled; registered only when `libcuda.so.1` loads
-    // and reports a device.
-    if svod_device::cuda::has_devices() {
-        registry.register_factory(
-            "CUDA",
-            Arc::new(|spec, alloc_reg| {
-                let device_id = require_indexed(spec, "CUDA")?;
-                let arch = svod_device::registry::resolve_cuda_arch(device_id)?;
-                crate::devices::cuda::create_cuda_device(alloc_reg, device_id, arch)
-            }),
-        );
-    }
 }
 
 fn register_builtin_codegen_factories(registry: &DeviceFactoryRegistry) {
@@ -257,22 +244,6 @@ fn register_builtin_codegen_factories(registry: &DeviceFactoryRegistry) {
                 }
             })?;
             crate::create_amd_codegen(device_id, arch)
-        }),
-    );
-
-    registry.register_codegen_factory(
-        "CUDA",
-        Arc::new(|spec, target_arch, _compiler_key| {
-            let device_id = require_indexed(spec, "CUDA")?;
-            let arch = target_arch.and_then(|s| s.parse::<svod_dtype::CudaArch>().ok()).ok_or_else(|| {
-                svod_device::Error::DeviceUnavailable {
-                    reason: match target_arch {
-                        Some(raw) => format!("unrecognized CUDA target architecture: {raw:?}"),
-                        None => "CUDA codegen initialization has no target architecture".into(),
-                    },
-                }
-            })?;
-            crate::create_cuda_codegen(device_id, arch)
         }),
     );
 }

@@ -267,12 +267,6 @@ fn fp8_storage_dtypes() -> HashSet<ScalarDType> {
     ret
 }
 
-fn pre_bf16_storage_dtypes() -> HashSet<ScalarDType> {
-    let mut ret = common_storage_dtypes();
-    ret.remove(&ScalarDType::BFloat16);
-    ret
-}
-
 fn webgpu_storage_dtypes() -> HashSet<ScalarDType> {
     use ScalarDType::*;
     [Bool, Int8, UInt8, Int16, UInt16, Int32, UInt32, Float32].into_iter().collect()
@@ -291,39 +285,6 @@ fn register_builtin_classes(reg: &DeviceRegistry) {
         has_kernel_backend: true,
         supported_storage_dtypes: Some(Arc::new(|_| common_storage_dtypes())),
         preferred_compute_dtype: Some(Arc::clone(&bf16_compute)),
-    });
-
-    reg.register_class(DeviceClass {
-        name: "CUDA",
-        aliases: &["GPU"],
-        max_buffers: Some(128),
-        parse_instance: None,
-        create_allocator: Arc::new(|spec| {
-            let device_id = spec.device_id().with_context(|| InvalidDeviceSnafu { device: spec.canonicalize() })?;
-            Ok(Arc::new(crate::cuda::CudaAllocator::new(device_id)?))
-        }),
-        use_buffer_pool: true,
-        has_kernel_backend: true,
-        supported_storage_dtypes: Some(Arc::new(|spec| {
-            if let Some(device_id) = spec.device_id()
-                && let Ok(arch) = resolve_cuda_arch(device_id)
-                && !arch.has_bf16_mma()
-            {
-                pre_bf16_storage_dtypes()
-            } else {
-                common_storage_dtypes()
-            }
-        })),
-        preferred_compute_dtype: Some(Arc::new(|spec| {
-            if let Some(device_id) = spec.device_id() {
-                match resolve_cuda_arch(device_id) {
-                    Ok(arch) if arch.has_bf16_mma() => DType::BFloat16,
-                    _ => DType::Float32,
-                }
-            } else {
-                DType::BFloat16
-            }
-        })),
     });
 
     reg.register_class(DeviceClass {
@@ -458,28 +419,4 @@ pub fn resolve_amd_arch_from_topology(device_id: usize) -> Result<svod_dtype::Am
             reason: format!("unsupported gfx_target_version {} on AMD device {device_id}", node.gfx_target_version),
         }
     })
-}
-
-/// The compute capability of CUDA device `device_id`, read from the opened
-/// (cached) device; the CUDA counterpart of [`resolve_amd_arch_from_topology`].
-pub fn resolve_cuda_arch(device_id: usize) -> Result<svod_dtype::CudaArch> {
-    Ok(crate::cuda::CudaDevice::open(device_id)?.arch())
-}
-
-/// The bytes of memory CUDA device `device_id` holds in all, read from the
-/// opened (cached) device.
-pub fn resolve_cuda_memory(device_id: usize) -> Result<usize> {
-    Ok(crate::cuda::CudaDevice::open(device_id)?.memory_info()?.1)
-}
-
-/// The static limits of CUDA device `device_id`, read from the opened
-/// (cached) device.
-pub fn resolve_cuda_limits(device_id: usize) -> Result<crate::cuda::CudaLimits> {
-    Ok(*crate::cuda::CudaDevice::open(device_id)?.limits())
-}
-
-/// The driver's name for CUDA device `device_id`, read from the opened
-/// (cached) device.
-pub fn resolve_cuda_name(device_id: usize) -> Result<String> {
-    Ok(crate::cuda::CudaDevice::open(device_id)?.name().to_string())
 }

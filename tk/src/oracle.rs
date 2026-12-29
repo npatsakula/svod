@@ -66,7 +66,7 @@ fn capabilities(target: &Target) -> Vec<Capability> {
 }
 
 fn cuda(target: &Target, c: CudaArch) -> Vec<Capability> {
-    use svod_codegen::llvm::nvptx::{march, ptx_isa};
+    use svod_cuda::nvptx::{march, ptx_isa};
     let isa = ptx_isa(c);
     // The skeleton every module shares: the ISA floor and `-march` the build
     // itself compiles with, so the assembler answers for the target kernels
@@ -149,10 +149,10 @@ fn amd(target: &Target, a: AmdArch) -> Vec<Capability> {
 fn assemble(target: &Target, module: &str) -> Option<bool> {
     match target.arch {
         GpuArch::Cuda(c) => {
-            if !svod_runtime::cuda::has_ptxas() {
+            if !svod_cuda::has_ptxas() {
                 return None;
             }
-            Some(svod_runtime::cuda::assemble_ptx(module, c).is_ok())
+            Some(svod_cuda::assemble_ptx(module, c).is_ok())
         }
         GpuArch::Amd(a) => {
             if !svod_runtime::amd::has_amdgpu_target() {

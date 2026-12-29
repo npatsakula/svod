@@ -121,3 +121,96 @@ pub fn specific_ptr(ptr: &Arc<UOp>, space: AddrSpace) -> Arc<UOp> {
     let dtype = DType::Void.ptr(None, space).expect("void is not a pointer");
     UOp::custom(smallvec![ptr.clone()], format!("addrspacecast ptr {{0}} to ptr addrspace({num})"), dtype)
 }
+
+/// GPU backends turn `arcp`/`afn` division into an unrefined reciprocal
+/// (`v_rcp_f32` on AMDGPU, `rcp.approx.f32` on NVPTX), whereas plain `contract`
+/// preserves exact division. Strip the approximate flags from rendered lines.
+pub fn strip_approx_fdiv_flags(kernel: &mut [String]) {
+    for line in kernel {
+        *line = line.replace(" nsz arcp contract afn ", " contract ");
+    }
+}
+
+/// Synthesize deduplicated `declare` lines for matrix-core call sites matching
+/// any prefix in `prefixes` (e.g. `@llvm.amdgcn.wmma.`, `@llvm.amdgcn.mfma.`,
+/// `@llvm.nvvm.mma.`) by echoing each call site's return and argument types.
+pub fn synthesize_call_declarations(kernel: &[String], prefixes: &[&str], decls: &mut Vec<String>) {
+    for line in kernel {
+        if let Some(decl) = wmma_declaration_from_call(line, prefixes)
+            && !decls.contains(&decl)
+        {
+            decls.push(decl);
+        }
+    }
+}
+
+/// Synthesize a `declare` line for a matrix-core intrinsic call matching one of
+/// `prefixes` by echoing the call's return and argument types. Returns `None`
+/// if `line` is not a matching call site.
+fn wmma_declaration_from_call(line: &str, prefixes: &[&str]) -> Option<String> {
+    let needle = prefixes.iter().copied().find(|needle| line.contains(needle))?;
+    // `  %vN = call <ret_ty> @<intrinsic>(<args>)`; return type may be an
+    // aggregate (`{ float, float, float, float }`).
+    let call_start = line.find("call ")?;
+    let after_call = &line[call_start + "call ".len()..];
+    let ret_end = after_call.find(" @")?;
+    let ret_ty = &after_call[..ret_end];
+    let name_start = call_start + "call ".len() + ret_end + 2; // skip " @"
+    let paren = line[name_start..].find('(')?;
+    let intrinsic_name = &line[name_start..name_start + paren];
+    if !intrinsic_name.starts_with(&needle[1..]) {
+        return None;
+    }
+    let args_start = name_start + paren + 1;
+    let args_end = line[args_start..].rfind(')')?;
+    let args_chunk = &line[args_start..args_start + args_end];
+    let mut param_types: Vec<String> = Vec::new();
+    let mut depth = 0;
+    let mut current = String::new();
+    let mut parts: Vec<String> = Vec::new();
+    for ch in args_chunk.chars() {
+        match ch {
+            '<' => {
+                depth += 1;
+                current.push(ch);
+            }
+            '>' => {
+                depth -= 1;
+                current.push(ch);
+            }
+            ',' if depth == 0 => {
+                parts.push(current.trim().to_string());
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.trim().is_empty() {
+        parts.push(current.trim().to_string());
+    }
+    for part in parts {
+        let trimmed = part.trim();
+        let ty = if trimmed.starts_with('<') {
+            let mut depth = 0usize;
+            let mut end = trimmed.len();
+            for (i, ch) in trimmed.char_indices() {
+                match ch {
+                    '<' => depth += 1,
+                    '>' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = i + 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            &trimmed[..end]
+        } else {
+            trimmed.split_whitespace().next().unwrap_or(trimmed)
+        };
+        param_types.push(ty.to_string());
+    }
+    Some(format!("declare {ret_ty} @{intrinsic_name}({})", param_types.join(", ")))
+}

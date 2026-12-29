@@ -85,9 +85,6 @@ fn device_spec_parses_aliases_and_round_trips_through_canonicalize() {
         ("AMD", DeviceSpec::amd(0), "AMD:0"),
         ("AMD:1", DeviceSpec::amd(1), "AMD:1"),
         ("hip:2", DeviceSpec::amd(2), "AMD:2"),
-        ("cuda", DeviceSpec::cuda(0), "CUDA:0"),
-        ("CUDA:1", DeviceSpec::cuda(1), "CUDA:1"),
-        ("GPU:2", DeviceSpec::cuda(2), "CUDA:2"),
         ("webgpu", DeviceSpec::webgpu(), "WebGPU"),
     ];
     for (text, spec, canonical) in cases {
@@ -118,25 +115,6 @@ fn device_spec_parse_keeps_the_disk_path_as_written() {
     assert!(DeviceSpec::parse("DISK").is_err());
     let empty_disk = DeviceSpec::parse("DISK:").unwrap();
     assert_eq!(empty_disk.disk_path(), None);
-}
-
-/// Opening CUDA must never panic: without the driver library, without a GPU,
-/// or on a driver failure it returns a typed error; with a GPU it succeeds
-/// and `has_devices` agrees.
-#[test]
-fn cuda_allocator_open_returns_a_clean_result_on_every_host() {
-    use crate::error::Error;
-    match crate::registry::registry().get(&DeviceSpec::cuda(0)) {
-        Ok(allocator) => {
-            assert_eq!(allocator.name(), "CUDA");
-            assert!(crate::cuda::has_devices());
-        }
-        Err(error @ (Error::DeviceUnavailable { .. } | Error::NoCudaGpu { .. })) => {
-            assert!(!crate::cuda::has_devices(), "{error:?}");
-        }
-        Err(Error::CudaDriver { .. }) => {}
-        Err(other) => panic!("unexpected CUDA open error: {other:?}"),
-    }
 }
 
 /// Opening AMD must never panic: without a GPU, on an unsupported arch (e.g.
