@@ -21,7 +21,7 @@ svod-codegen = { path = "../../codegen", version = "=0.6.0" }
 svod-runtime = { path = "../../runtime", version = "=0.6.0" }
 
 libloading = "0.9"
-parking_lot = "0.12"
+parking_lot = "0.13"
 smallvec.workspace = true
 tracing = "0.1"
 

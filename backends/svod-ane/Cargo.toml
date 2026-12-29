@@ -15,7 +15,7 @@ onnx-conformance = ["svod-conformance/onnx"]
 
 [dependencies]
 libloading = "0.9"
-parking_lot = "0.12"
+parking_lot = "0.13"
 sha2 = "0.11"
 smallvec = { workspace = true }
 svod-device = { path = "../../device", version = "=0.6.0" }

@@ -21,8 +21,8 @@ svod-device = { path = "../../device", version = "=0.6.0" }
 svod-codegen = { path = "../../codegen", version = "=0.6.0" }
 svod-runtime = { path = "../../runtime", version = "=0.6.0" }
 
-object = { version = "0.40", default-features = false, features = ["elf", "read"] }
-parking_lot = "0.12"
+object = { version = "0.41", default-features = false, features = ["elf", "read"] }
+parking_lot = "0.13"
 serde = { version = "1", features = ["derive"] }
 smallvec.workspace = true
 snafu = "0.9"
@@ -30,7 +30,7 @@ tracing = "0.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-nix = { version = "0.31", features = ["ioctl", "fs"] }
+nix = { version = "0.32", features = ["ioctl", "fs"] }
 
 [build-dependencies]
 bindgen = "0.73"
