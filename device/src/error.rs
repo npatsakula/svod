@@ -66,6 +66,10 @@ pub enum Error {
     #[snafu(display("runtime error: {message}"))]
     Runtime { message: String },
 
+    /// Backend-specific error reported by a backend crate.
+    #[snafu(display("{backend} backend error: {reason}"))]
+    Backend { backend: &'static str, reason: String },
+
     /// A backend command stream cannot fit its hardware field or queue budget.
     #[snafu(display("{kind} command stream is too large: {actual} (limit {limit})"))]
     CommandStreamTooLarge { kind: &'static str, actual: usize, limit: usize },

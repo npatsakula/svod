@@ -10,8 +10,8 @@ use std::sync::Arc;
 use svod_dtype::{DType, ScalarDType};
 use svod_ir::{BinaryOp, Op, ReduceOp, TernaryOp, UnaryOp, prelude::*};
 
-use super::dialect::{CDialect, addr_qualifier};
-use super::types::{MathFn, c_cast, c_dtype, math_fn, pointer_type, vector_literal};
+use super::dialect::CDialectHooks;
+use super::types::{MathFn, c_cast_with, c_dtype_with, pointer_type_with};
 use crate::common::{access_dtype, format_custom_template_strict, shaped_dtype};
 use svod_ir::ops;
 
@@ -36,11 +36,11 @@ pub struct CContext {
     /// a typed [`crate::Error`].
     pending_error: Option<crate::Error>,
     /// Which C-family language is being emitted.
-    pub dialect: CDialect,
+    pub dialect: Arc<dyn CDialectHooks>,
 }
 
 impl CContext {
-    pub fn new(ref_counts: HashMap<u64, usize>, scope_escaping: HashSet<u64>, dialect: CDialect) -> Self {
+    pub fn new(ref_counts: HashMap<u64, usize>, scope_escaping: HashSet<u64>, dialect: Arc<dyn CDialectHooks>) -> Self {
         Self {
             dialect,
             names: HashMap::new(),
@@ -160,9 +160,9 @@ impl CContext {
                 DType::Ptr { base, .. } => base.as_ref(),
                 other => other,
             };
-            pointer_type(elem, uop.addrspace(), self.dialect)
+            pointer_type_with(elem, uop.addrspace(), self.dialect.as_ref())
         } else {
-            c_dtype(&shaped_dtype(uop), self.dialect)
+            c_dtype_with(&shaped_dtype(uop), self.dialect.as_ref())
         };
         let name = self.next_name("bidx");
         let indent = self.indent();
@@ -172,7 +172,7 @@ impl CContext {
         name
     }
 
-    pub(super) fn emit_expr_dtype(
+    pub fn emit_expr_dtype(
         &mut self,
         uop: &Arc<UOp>,
         expr: String,
@@ -193,7 +193,7 @@ impl CContext {
     /// Declare `name` with `dtype` at the current depth (hoisted to function
     /// scope when the value escapes). The name is fixed by the caller — SPECIAL
     /// axes keep their IR name.
-    pub(super) fn emit_named(
+    pub fn emit_named(
         &mut self,
         uop: &Arc<UOp>,
         expr: String,
@@ -201,7 +201,7 @@ impl CContext {
         dtype: &DType,
         kernel: &mut Vec<String>,
     ) -> String {
-        let dtype = c_dtype(dtype, self.dialect);
+        let dtype = c_dtype_with(dtype, self.dialect.as_ref());
         let indent = self.indent();
         if self.scope_escaping.contains(&uop.id) {
             // Hoist: declare at function scope, assign at current depth
@@ -220,17 +220,17 @@ impl CContext {
 /// Returns `Some(())` if code was emitted, `None` for meta-ops.
 pub fn render_uop(uop: &Arc<UOp>, ctx: &mut CContext, kernel: &mut Vec<String>) -> Option<()> {
     match uop.op() {
-        Op::Special(ops::Special { name, .. }) if ctx.dialect.is_metal() => {
-            super::metal::render_special(uop, name, ctx, kernel)
+        Op::Special(ops::Special { name, .. }) => {
+            let dialect = Arc::clone(&ctx.dialect);
+            dialect.render_special(uop, name, ctx, kernel)
         }
-        Op::Barrier(..) if ctx.dialect.is_metal() => {
-            let indent = ctx.indent();
-            kernel.push(format!("{indent}threadgroup_barrier(mem_flags::mem_threadgroup);"));
-            ctx.register(uop.id, String::new());
-            Some(())
+        Op::Barrier(..) => {
+            let dialect = Arc::clone(&ctx.dialect);
+            dialect.render_barrier(uop, ctx, kernel)
         }
-        Op::Wmma(ops::Wmma { a, b, c, metadata }) if ctx.dialect.is_metal() => {
-            super::metal::render_wmma(uop, a, b, c, metadata, ctx, kernel)
+        Op::Wmma(ops::Wmma { a, b, c, metadata }) => {
+            let dialect = Arc::clone(&ctx.dialect);
+            dialect.render_wmma(uop, a, b, c, metadata, ctx, kernel)
         }
 
         // Meta-ops: no code emitted
@@ -242,15 +242,14 @@ pub fn render_uop(uop: &Arc<UOp>, ctx: &mut CContext, kernel: &mut Vec<String>) 
         | Op::Sink(..)
         | Op::Group(..)
         | Op::Unique(_)
-        | Op::Call(..)
-        | Op::Barrier(..) => None,
+        | Op::Call(..) => None,
 
         Op::Buffer(ops::Buffer { arg, .. }) if arg.addrspace == Some(svod_ir::AddrSpace::Reg) => {
             let base_dtype = arg.dtype.clone();
             let alloc_size = uop.buffer_size().unwrap_or(1);
             let name = ctx.next_name("reg");
             let indent = ctx.indent();
-            kernel.push(format!("{indent}{} {name}[{alloc_size}];", c_dtype(&base_dtype, ctx.dialect)));
+            kernel.push(format!("{indent}{} {name}[{alloc_size}];", c_dtype_with(&base_dtype, ctx.dialect.as_ref())));
             ctx.register(uop.id, name);
             Some(())
         }
@@ -312,7 +311,7 @@ pub fn render_uop(uop: &Arc<UOp>, ctx: &mut CContext, kernel: &mut Vec<String>) 
             }
             let idx = ctx.get(index).to_string();
             let load_dtype = shaped_dtype(uop);
-            let deref_expr = render_access(index, &load_dtype, &idx, ctx.dialect);
+            let deref_expr = render_access(index, &load_dtype, &idx, ctx.dialect.as_ref());
             let expr = match (alt, gate) {
                 (None, None) => deref_expr,
                 (Some(alt), Some(gate)) => {
@@ -346,21 +345,21 @@ pub fn render_uop(uop: &Arc<UOp>, ctx: &mut CContext, kernel: &mut Vec<String>) 
             let val = ctx.get(value).to_string();
             let indent = ctx.indent();
             let val_dtype = access_dtype(index, value);
-            kernel.push(format!("{indent}{} = {val};", render_access(index, &val_dtype, &idx, ctx.dialect)));
+            kernel.push(format!("{indent}{} = {val};", render_access(index, &val_dtype, &idx, ctx.dialect.as_ref())));
             Some(())
         }
 
         Op::Binary(op, lhs, rhs) => {
             let l = ctx.get(lhs).to_string();
             let r = ctx.get(rhs).to_string();
-            let expr = render_binary(*op, &l, &r, &lhs.dtype(), ctx.dialect);
+            let expr = render_binary(*op, &l, &r, &lhs.dtype(), ctx.dialect.as_ref());
             ctx.emit_expr(uop, expr, "alu", kernel);
             Some(())
         }
 
         Op::Unary(op, src) => {
             let s = ctx.get(src).to_string();
-            let expr = render_unary(*op, &s, &src.dtype(), ctx.dialect);
+            let expr = render_unary(*op, &s, &src.dtype(), ctx.dialect.as_ref());
             ctx.emit_expr(uop, expr, "alu", kernel);
             Some(())
         }
@@ -383,10 +382,10 @@ pub fn render_uop(uop: &Arc<UOp>, ctx: &mut CContext, kernel: &mut Vec<String>) 
             let cv = ctx.get(c).to_string();
             let expr = if a.dtype().is_float() {
                 let dtype = a.dtype();
-                let d = ctx.dialect;
+                let d = ctx.dialect.as_ref();
                 let args = [av, bv, cv].map(|arg| bf16_arg(&arg, &dtype, d));
                 narrow_float(
-                    format!("{}({}, {}, {})", math_fn(MathFn::Fma, &dtype, d), args[0], args[1], args[2]),
+                    format!("{}({}, {}, {})", d.math_fn(MathFn::Fma, &dtype), args[0], args[1], args[2]),
                     &dtype,
                     d,
                 )
@@ -404,7 +403,7 @@ pub fn render_uop(uop: &Arc<UOp>, ctx: &mut CContext, kernel: &mut Vec<String>) 
                     DType::Ptr { base, .. } => base.as_ref(),
                     other => other,
                 };
-                let expr = format!("(({})({s}))", pointer_type(elem, uop.addrspace(), ctx.dialect));
+                let expr = format!("(({})({s}))", pointer_type_with(elem, uop.addrspace(), ctx.dialect.as_ref()));
                 ctx.emit_address(uop, expr, kernel);
                 return Some(());
             }
@@ -413,9 +412,9 @@ pub fn render_uop(uop: &Arc<UOp>, ctx: &mut CContext, kernel: &mut Vec<String>) 
             // Vector casts use __builtin_convertvector for element-wise conversion
             // (a plain C cast would reinterpret bits, not convert values)
             let expr = if rendered_dtype.vcount() > 1 && !matches!(rendered_dtype, DType::Ptr { .. }) {
-                format!("__builtin_convertvector({s}, {})", c_dtype(&rendered_dtype, ctx.dialect))
+                format!("__builtin_convertvector({s}, {})", c_dtype_with(&rendered_dtype, ctx.dialect.as_ref()))
             } else {
-                c_cast(&s, &src.dtype(), dtype, ctx.dialect)
+                c_cast_with(&s, &src.dtype(), dtype, ctx.dialect.as_ref())
             };
             let allow_inline = rendered_dtype.vcount() == 1;
             ctx.emit_expr_dtype(uop, expr, "cast", kernel, &rendered_dtype, allow_inline);
@@ -424,16 +423,13 @@ pub fn render_uop(uop: &Arc<UOp>, ctx: &mut CContext, kernel: &mut Vec<String>) 
 
         Op::BitCast(ops::BitCast { src, dtype: _ }) => {
             let s = ctx.get(src).to_string();
-            let from_type = c_dtype(&shaped_dtype(src), ctx.dialect);
+            let from_type = c_dtype_with(&shaped_dtype(src), ctx.dialect.as_ref());
             let rendered_dtype = shaped_dtype(uop);
-            let to_type = c_dtype(&rendered_dtype, ctx.dialect);
+            let to_type = c_dtype_with(&rendered_dtype, ctx.dialect.as_ref());
             if from_type == to_type {
                 ctx.register(uop.id, s);
             } else {
-                let expr = match ctx.dialect {
-                    CDialect::Clang => format!("__builtin_bit_cast({to_type}, ({from_type})({s}))"),
-                    CDialect::Metal => format!("as_type<{to_type}>(({from_type})({s}))"),
-                };
+                let expr = ctx.dialect.bitcast_expr(&to_type, &from_type, &s);
                 ctx.emit_expr(uop, expr, "cast", kernel);
             }
             Some(())
@@ -448,7 +444,7 @@ pub fn render_uop(uop: &Arc<UOp>, ctx: &mut CContext, kernel: &mut Vec<String>) 
         Op::Range(ops::Range { end, axis_id, .. }) => {
             let end_val = ctx.get(end).to_string();
             let id = axis_id.name();
-            let range_dtype = c_dtype(&uop.dtype(), ctx.dialect);
+            let range_dtype = c_dtype_with(&uop.dtype(), ctx.dialect.as_ref());
             let var_name = format!("ridx{id}");
             let indent = ctx.indent();
             kernel.push(format!("{indent}for ({range_dtype} {var_name} = 0; {var_name} < {end_val}; {var_name}++) {{"));
@@ -490,7 +486,7 @@ pub fn render_uop(uop: &Arc<UOp>, ctx: &mut CContext, kernel: &mut Vec<String>) 
                 let acc_name = ctx.get(uop).to_string();
                 let indent = ctx.indent();
 
-                let acc_expr = render_reduce_accumulate(*reduce_op, &acc_name, &src_val, dtype, ctx.dialect);
+                let acc_expr = render_reduce_accumulate(*reduce_op, &acc_name, &src_val, dtype, ctx.dialect.as_ref());
                 kernel.push(format!("{indent}{acc_expr}"));
 
                 // Register pending for End to emit the final value
@@ -510,8 +506,8 @@ pub fn render_uop(uop: &Arc<UOp>, ctx: &mut CContext, kernel: &mut Vec<String>) 
                 ctx.emit_expr(uop, vals[0].clone(), "vec", kernel);
             } else {
                 let packed_dtype = uop.dtype().scalar_dtype().vec(sources.len()).expect("STACK source dtype is scalar");
-                let out_dtype = c_dtype(&packed_dtype, ctx.dialect);
-                let expr = vector_literal(&out_dtype, &vals.join(", "), ctx.dialect);
+                let out_dtype = c_dtype_with(&packed_dtype, ctx.dialect.as_ref());
+                let expr = ctx.dialect.vector_literal(&out_dtype, &vals.join(", "));
                 ctx.emit_expr_dtype(uop, expr, "vec", kernel, &packed_dtype, true);
             }
             Some(())
@@ -521,8 +517,8 @@ pub fn render_uop(uop: &Arc<UOp>, ctx: &mut CContext, kernel: &mut Vec<String>) 
             let s = ctx.get(src).to_string();
             let lanes: Vec<String> = mask.iter().map(|lane| format!("{s}[{lane}]")).collect();
             let packed_dtype = uop.dtype().scalar_dtype().vec(mask.len()).expect("a SHUFFLE takes a vector");
-            let out_dtype = c_dtype(&packed_dtype, ctx.dialect);
-            let expr = vector_literal(&out_dtype, &lanes.join(", "), ctx.dialect);
+            let out_dtype = c_dtype_with(&packed_dtype, ctx.dialect.as_ref());
+            let expr = ctx.dialect.vector_literal(&out_dtype, &lanes.join(", "));
             ctx.emit_expr_dtype(uop, expr, "shuf", kernel, &packed_dtype, true);
             Some(())
         }
@@ -564,7 +560,7 @@ pub fn render_uop(uop: &Arc<UOp>, ctx: &mut CContext, kernel: &mut Vec<String>) 
                 ctx.register(uop.id, String::new());
             } else {
                 let name = ctx.next_name("custom");
-                let dtype = c_dtype(&uop.dtype(), ctx.dialect);
+                let dtype = c_dtype_with(&uop.dtype(), ctx.dialect.as_ref());
                 if ctx.scope_escaping.contains(&uop.id) {
                     ctx.hoisted_declarations.push(format!("  {dtype} {name};"));
                     kernel.push(format!("{indent}{name} = {rendered};"));
@@ -626,7 +622,7 @@ pub fn render_uop(uop: &Arc<UOp>, ctx: &mut CContext, kernel: &mut Vec<String>) 
 }
 
 /// Direct equivalent of Tinygrad CStyleLanguage.render_access.
-fn render_access(index: &Arc<UOp>, access_dtype: &DType, address: &str, d: CDialect) -> String {
+fn render_access(index: &Arc<UOp>, access_dtype: &DType, address: &str, d: &dyn CDialectHooks) -> String {
     let source_dtype = match index.op() {
         Op::Index(ops::Index { buffer, .. }) => buffer.dtype(),
         Op::Shrink(ops::Shrink { src, .. }) => src.dtype(),
@@ -634,7 +630,7 @@ fn render_access(index: &Arc<UOp>, access_dtype: &DType, address: &str, d: CDial
         _ => index.dtype(),
     };
     if access_dtype.vcount() > 1 || *access_dtype != source_dtype {
-        format!("*(({}{}*)({address}))", addr_qualifier(d, index.addrspace()), c_dtype(access_dtype, d))
+        format!("*(({}{}*)({address}))", d.addr_qualifier(index.addrspace()), c_dtype_with(access_dtype, d))
     } else {
         format!("*({address})")
     }
@@ -643,17 +639,17 @@ fn render_access(index: &Arc<UOp>, access_dtype: &DType, address: &str, d: CDial
 /// C evaluates scalar arithmetic on types narrower than `int` at `int` width,
 /// and an inlined expression never rounds back down. Cast such results to the
 /// IR dtype so `int8` wraps like every other backend.
-fn narrow_int(expr: String, dtype: &DType, d: CDialect) -> String {
+fn narrow_int(expr: String, dtype: &DType, d: &dyn CDialectHooks) -> String {
     let narrow =
         matches!(dtype.base(), ScalarDType::Int8 | ScalarDType::UInt8 | ScalarDType::Int16 | ScalarDType::UInt16);
-    if narrow && dtype.vcount() == 1 { format!("(({}){expr})", c_dtype(dtype, d)) } else { expr }
+    if narrow && dtype.vcount() == 1 { format!("(({}){expr})", c_dtype_with(dtype, d)) } else { expr }
 }
 
 /// The `f`-suffixed builtins compute at f32; round a half or bfloat16 result
 /// back to its own width so the C backend matches the native-width backends.
-fn narrow_float(expr: String, dtype: &DType, d: CDialect) -> String {
+fn narrow_float(expr: String, dtype: &DType, d: &dyn CDialectHooks) -> String {
     if matches!(dtype.base(), ScalarDType::Float16 | ScalarDType::BFloat16) && dtype.vcount() == 1 {
-        format!("(({}){expr})", c_dtype(dtype, d))
+        format!("(({}){expr})", c_dtype_with(dtype, d))
     } else {
         expr
     }
@@ -662,18 +658,22 @@ fn narrow_float(expr: String, dtype: &DType, d: CDialect) -> String {
 /// MSL has no `bfloat` overloads of the math functions; promote the operand
 /// (`narrow_float` rounds the result back). Identity for clang, whose
 /// `__builtin_*f` promote implicitly.
-fn bf16_arg(s: &str, dtype: &DType, d: CDialect) -> String {
-    if d.is_metal() && dtype.base() == ScalarDType::BFloat16 { format!("(float){s}") } else { s.to_string() }
+fn bf16_arg(s: &str, dtype: &DType, d: &dyn CDialectHooks) -> String {
+    if d.promote_bf16_math_arg() && dtype.base() == ScalarDType::BFloat16 {
+        format!("(float){s}")
+    } else {
+        s.to_string()
+    }
 }
 
 /// `fn(args...)` through the dialect's math function, with bf16 promotion.
-fn math_call(f: MathFn, args: &[&str], dtype: &DType, d: CDialect) -> String {
+fn math_call(f: MathFn, args: &[&str], dtype: &DType, d: &dyn CDialectHooks) -> String {
     let args: Vec<String> = args.iter().map(|arg| bf16_arg(arg, dtype, d)).collect();
-    narrow_float(format!("{}({})", math_fn(f, dtype, d), args.join(", ")), dtype, d)
+    narrow_float(format!("{}({})", d.math_fn(f, dtype), args.join(", ")), dtype, d)
 }
 
 /// Render a binary operation as a C expression.
-fn render_binary(op: BinaryOp, l: &str, r: &str, dtype: &DType, d: CDialect) -> String {
+fn render_binary(op: BinaryOp, l: &str, r: &str, dtype: &DType, d: &dyn CDialectHooks) -> String {
     match op {
         BinaryOp::FloorDiv | BinaryOp::FloorMod => unreachable!("floor div/mod must be decomposed before C rendering"),
         BinaryOp::Add => narrow_int(format!("({l} + {r})"), dtype, d),
@@ -711,11 +711,8 @@ fn render_binary(op: BinaryOp, l: &str, r: &str, dtype: &DType, d: CDialect) -> 
                 math_call(MathFn::Pow, &[l, r], dtype, d)
             } else {
                 // Integer pow through the widest float the dialect has.
-                let (wide, pow) = match d {
-                    CDialect::Clang => ("double", "__builtin_pow"),
-                    CDialect::Metal => ("float", "pow"),
-                };
-                format!("(({}){pow}(({wide}){l}, ({wide}){r}))", c_dtype(&DType::Scalar(dtype.base()), d))
+                let (wide, pow) = d.int_pow_fn();
+                format!("(({}){pow}(({wide}){l}, ({wide}){r}))", c_dtype_with(&DType::Scalar(dtype.base()), d))
             }
         }
         BinaryOp::Threefry => narrow_int(format!("({l} ^ {r})"), dtype, d),
@@ -723,7 +720,7 @@ fn render_binary(op: BinaryOp, l: &str, r: &str, dtype: &DType, d: CDialect) -> 
 }
 
 /// Render a unary operation as a C expression.
-fn render_unary(op: UnaryOp, s: &str, dtype: &DType, d: CDialect) -> String {
+fn render_unary(op: UnaryOp, s: &str, dtype: &DType, d: &dyn CDialectHooks) -> String {
     let one = if matches!(dtype.base(), ScalarDType::Float64) { "1.0" } else { "1.0f" };
     match op {
         UnaryOp::Neg => narrow_int(format!("(-{s})"), dtype, d),
@@ -743,7 +740,7 @@ fn render_unary(op: UnaryOp, s: &str, dtype: &DType, d: CDialect) -> String {
         }
         UnaryOp::Sqrt => math_call(MathFn::Sqrt, &[s], dtype, d),
         UnaryOp::Rsqrt => {
-            narrow_float(format!("({one} / {}({}))", math_fn(MathFn::Sqrt, dtype, d), bf16_arg(s, dtype, d)), dtype, d)
+            narrow_float(format!("({one} / {}({}))", d.math_fn(MathFn::Sqrt, dtype), bf16_arg(s, dtype, d)), dtype, d)
         }
         UnaryOp::Reciprocal => format!("({one} / {s})"),
         UnaryOp::Exp => math_call(MathFn::Exp, &[s], dtype, d),
@@ -771,9 +768,9 @@ fn render_unary(op: UnaryOp, s: &str, dtype: &DType, d: CDialect) -> String {
 }
 
 /// Render a reduce accumulation statement.
-fn render_reduce_accumulate(op: ReduceOp, acc: &str, val: &str, dtype: &DType, d: CDialect) -> String {
+fn render_reduce_accumulate(op: ReduceOp, acc: &str, val: &str, dtype: &DType, d: &dyn CDialectHooks) -> String {
     let float_fn = |f: MathFn| {
-        format!("{acc} = {}({}, {});", math_fn(f, dtype, d), bf16_arg(acc, dtype, d), bf16_arg(val, dtype, d))
+        format!("{acc} = {}({}, {});", d.math_fn(f, dtype), bf16_arg(acc, dtype, d), bf16_arg(val, dtype, d))
     };
     match op {
         ReduceOp::Add => format!("{acc} += {val};"),

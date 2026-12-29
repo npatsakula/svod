@@ -218,6 +218,10 @@ impl Renderer for ClangRendererWrapper {
     fn supported_ops(&self) -> svod_ir::RendererOps {
         renderer_supported_ops()
     }
+
+    fn optimizer_spec(&self) -> Option<svod_device::OptimizerSpec> {
+        svod_codegen::Renderer::optimizer_spec(&svod_codegen::c::CRenderer::new())
+    }
 }
 
 /// Clang compiler. Unlike LLVM JIT, this boundary emits reusable object bytes;
@@ -362,6 +366,10 @@ impl Renderer for LlvmRendererWrapper {
 
     fn extra_matcher(&self) -> Option<svod_ir::pattern::TypedPatternMatcher<()>> {
         Some(svod_codegen::llvm::cpu_extra_matcher())
+    }
+
+    fn optimizer_spec(&self) -> Option<svod_device::OptimizerSpec> {
+        svod_codegen::Renderer::optimizer_spec(&svod_codegen::llvm::LlvmTextRenderer::new())
     }
 }
 

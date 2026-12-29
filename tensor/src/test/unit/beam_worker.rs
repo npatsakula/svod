@@ -176,8 +176,9 @@ fn cpu_worker_init() -> Option<WorkerInit> {
             protocol_version: BEAM_WORKER_PROTOCOL_VERSION,
             graph: svod_ir::OptimizerWireGraph::from_root(&svod_ir::UOp::sink(vec![])).ok()?,
             device: DeviceSpec::cpu(),
-            gpu_arch: None,
+            target_arch: None,
             compiler_key: compiler.cache_key().to_string(),
+            register_symbol: svod_runtime::DEVICE_FACTORIES.worker_init_symbol(&DeviceSpec::cpu()).map(str::to_string),
             renderer_fingerprint: profile.cache_fingerprint(),
             base_opt_count: 0,
             beam: BeamConfig { compile_timeout_secs: 30, ..BeamConfig::default() },
@@ -317,13 +318,14 @@ fn worker_misorder_is_a_distinguishable_variant() {
     assert!(misorder.to_string().contains("expected Some(1)"), "{misorder}");
 }
 
-fn cuda_worker_init(gpu_arch: Option<GpuArch>, compiler_key: &str) -> WorkerInit {
+fn cuda_worker_init(target_arch: Option<String>, compiler_key: &str) -> WorkerInit {
     WorkerInit {
         protocol_version: BEAM_WORKER_PROTOCOL_VERSION,
         graph: svod_ir::OptimizerWireGraph::from_root(&svod_ir::UOp::sink(vec![])).unwrap(),
         device: DeviceSpec::cuda(0),
-        gpu_arch,
+        target_arch,
         compiler_key: compiler_key.to_string(),
+        register_symbol: None,
         renderer_fingerprint: 0,
         base_opt_count: 0,
         beam: BeamConfig::default(),
@@ -358,7 +360,7 @@ fn cuda_worker_codegen_reproduces_the_parent_identity() {
         eprintln!("skipped: no CUDA toolchain");
         return;
     };
-    let codegen = worker_codegen(&cuda_worker_init(Some(GpuArch::Cuda(arch)), parent.cache_key())).unwrap();
+    let codegen = worker_codegen(&cuda_worker_init(Some(arch.to_string()), parent.cache_key())).unwrap();
     assert_eq!(codegen.compiler.cache_key(), parent.cache_key());
     let parent_profile =
         svod_schedule::OptimizerRenderer::for_cuda_arch(arch).with_codegen_renderer(parent_renderer.as_ref());

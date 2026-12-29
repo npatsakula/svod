@@ -48,10 +48,19 @@ fn registry_registers_custom_device_and_codegen_factories() {
     let d3 = factories.device(&stub0, &alloc_reg).expect("re-registered custom device");
     assert!(!Arc::ptr_eq(&d1, &d3));
 
-    // Registering a custom codegen factory works through the same API.
-    factories.register_codegen_factory("stub_accel", Arc::new(|_, _, _| crate::create_cpu_codegen(CpuBackend::Llvm)));
-    let (_ren, comp) = factories.codegen(&stub0, None, "ignored").expect("custom codegen resolves");
+    // Registering a custom codegen factory works through the same API and receives opaque target_arch.
+    let seen_arch = Arc::new(parking_lot::Mutex::new(None::<String>));
+    let seen_arch_ref = Arc::clone(&seen_arch);
+    factories.register_codegen_factory(
+        "stub_accel",
+        Arc::new(move |_, arch, _| {
+            *seen_arch_ref.lock() = arch.map(str::to_string);
+            crate::create_cpu_codegen(CpuBackend::Llvm)
+        }),
+    );
+    let (_ren, comp) = factories.codegen(&stub0, Some("stub_v3"), "ignored").expect("custom codegen resolves");
     assert!(!comp.cache_key().is_empty());
+    assert_eq!(seen_arch.lock().as_deref(), Some("stub_v3"));
 }
 
 #[test]

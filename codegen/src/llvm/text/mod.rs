@@ -370,6 +370,23 @@ attributes #0 = {{ {attrs} }}
     fn decompositor(&self) -> Option<TypedPatternMatcher<()>> {
         None
     }
+
+    fn target_arch(&self) -> Option<String> {
+        match self.target {
+            LlvmTarget::Cpu => None,
+            LlvmTarget::Amd(arch) => Some(arch.to_string()),
+            LlvmTarget::Nvptx(arch) => Some(arch.to_string()),
+        }
+    }
+
+    fn optimizer_spec(&self) -> Option<svod_device::OptimizerSpec> {
+        let (renderer, parallel_beam_compile) = match self.target {
+            LlvmTarget::Cpu => (svod_schedule::OptimizerRenderer::cpu(), false),
+            LlvmTarget::Amd(arch) => (svod_schedule::OptimizerRenderer::for_amd_arch(arch), true),
+            LlvmTarget::Nvptx(arch) => (svod_schedule::OptimizerRenderer::for_cuda_arch(arch), true),
+        };
+        Some(renderer.to_spec(parallel_beam_compile))
+    }
 }
 
 /// Whether `line` of a function body is an instruction by LLVM's grammar:

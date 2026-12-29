@@ -448,3 +448,70 @@ fn optimizer_profile_drives_renderer_behavior_and_cache_fingerprint() {
         "changing OptimizerProfile fields must invalidate optimizer cache fingerprints"
     );
 }
+
+#[test]
+fn from_spec_round_trips_every_builtin_preset() {
+    let presets = [
+        (Renderer::cpu(), false),
+        (Renderer::cuda_sm75(), true),
+        (Renderer::cuda_sm80(false), true),
+        (Renderer::cuda_sm80(true), true),
+        (Renderer::cuda_sm89(false), true),
+        (Renderer::for_cuda_arch(CudaArch::from_compute_capability(8, 6)), true),
+        (Renderer::metal(), true),
+        (Renderer::for_metal_family(MetalFamily::Apple(9)), true),
+        (Renderer::for_metal_family(MetalFamily::Mac2), true),
+        (Renderer::for_amd_arch(AmdArch::Gfx942), true),
+        (Renderer::for_amd_arch(AmdArch::Gfx950), true),
+        (Renderer::for_amd_arch(AmdArch::Gfx1100), true),
+        (Renderer::for_amd_arch(AmdArch::Gfx1151), true),
+        (Renderer::for_amd_arch(AmdArch::Gfx1201), true),
+    ];
+
+    for (preset, parallel) in presets {
+        let spec = preset.to_spec(parallel);
+        assert_eq!(spec.parallel_beam_compile, parallel);
+        let rebuilt = Renderer::from_spec(spec);
+        assert_eq!(rebuilt.cache_fingerprint(), preset.cache_fingerprint(), "preset {:?}", preset.device);
+        assert_eq!(rebuilt.tensor_cores, preset.tensor_cores);
+        assert_eq!(rebuilt.supported_dtypes, preset.supported_dtypes);
+        assert_eq!(rebuilt.profile, preset.profile);
+        assert_eq!(rebuilt.target, preset.target);
+    }
+}
+
+#[test]
+fn with_codegen_renderer_accepts_opaque_target_arch_without_gpu_arch() {
+    struct CustomArchRenderer;
+    impl svod_device::device::Renderer for CustomArchRenderer {
+        fn render(
+            &self,
+            ast: &std::sync::Arc<UOp>,
+            name: Option<&str>,
+        ) -> svod_device::Result<svod_device::device::ProgramSpec> {
+            Ok(svod_device::device::ProgramSpec::new(
+                name.unwrap_or("kernel").to_string(),
+                String::new(),
+                svod_dtype::DeviceSpec::indexed("CUSTOM", 0),
+                ast.clone(),
+            ))
+        }
+
+        fn device(&self) -> &svod_dtype::DeviceSpec {
+            static DEVICE: std::sync::LazyLock<svod_dtype::DeviceSpec> =
+                std::sync::LazyLock::new(|| svod_dtype::DeviceSpec::indexed("CUSTOM", 0));
+            &DEVICE
+        }
+
+        fn target_arch(&self) -> Option<String> {
+            Some("custom_v2".to_string())
+        }
+
+        fn supported_ops(&self) -> RendererOps {
+            RendererOps::all()
+        }
+    }
+
+    let bound = Renderer::cpu().with_codegen_renderer(&CustomArchRenderer);
+    assert_eq!(bound.target.as_deref(), Some("custom_v2"));
+}

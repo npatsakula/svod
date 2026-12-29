@@ -50,7 +50,7 @@ pub mod testing;
 pub use buffer::{Buffer, BufferId, HostWrite, StorageWeak};
 pub use device::{
     CopyEndpoint, Graph, GraphFactory, GraphKernel, KernelBackend, NativeReplayDecline, NativeReplayOutcome,
-    OptimizerProfile, PlanCall, PlanContext, Program, TcTilePolicy,
+    OptimizerProfile, OptimizerSpec, PlanCall, PlanContext, Program, SwizzleAxis, TcOpt, TcTilePolicy, TensorCoreSpec,
 };
 pub use error::{Error, Result};
 pub use graph_offload::{
@@ -67,6 +67,7 @@ mod test;
 // Re-export commonly used types
 pub use allocator::{AllocSpec, Allocator, BufferSpec, CpuAllocator, CpuStorage, HostMapped, MmapStorage, Storage};
 pub use registry::{
-    AllocatorFactory, DeviceClass, DeviceSpec, DeviceSpecExt, InstanceParser, cpu, device_class, get_device,
-    has_kernel_backend, register_allocator, register_device_class,
+    AllocatorFactory, DeviceClass, DeviceSpec, DeviceSpecExt, InstanceParser, PreferredComputeDTypeHook,
+    StorageDTypesHook, cpu, device_class, get_device, has_kernel_backend, preferred_compute_dtype, register_allocator,
+    register_device_class, supported_storage_dtypes,
 };

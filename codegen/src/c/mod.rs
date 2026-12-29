@@ -34,42 +34,65 @@ use svod_ir::{Op, prelude::*};
 use crate::common::{collect_abi_params, is_output_buffer, validate_custom_template_strict};
 use crate::{BufferArg, Error, RenderedKernel, Result};
 
-pub use self::dialect::CDialect;
+pub use self::dialect::{CDialect, CDialectHooks, ClangDialect};
+pub use self::metal::MetalDialect;
 use self::ops::{CContext, count_references, render_uop};
-use self::types::{
-    c_const, c_dtype, c_reduce_identity, c_vconst, collect_vector_typedefs, reject_unsupported_metal_dtypes,
-};
+use self::types::{c_const_with, c_dtype_with, c_reduce_identity_with, c_vconst_with};
 
-/// C-family source renderer.
-#[derive(Debug, Clone, Copy, Default)]
+/// C-family source renderer parameterized by open [`CDialectHooks`].
+#[derive(Clone)]
 pub struct CRenderer {
-    dialect: CDialect,
+    dialect: Arc<dyn CDialectHooks>,
+}
+
+impl std::fmt::Debug for CRenderer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CRenderer").field("backend", &self.dialect.backend_name()).finish()
+    }
+}
+
+impl Default for CRenderer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CRenderer {
     /// Clang C for CPU execution.
     pub fn new() -> Self {
-        Self::with_dialect(CDialect::Clang)
+        Self::with_hooks(Arc::new(ClangDialect))
     }
 
-    /// Metal Shading Language for Apple GPUs.
+    /// Metal Shading Language for Apple GPUs (family-agnostic).
     pub fn metal() -> Self {
-        Self::with_dialect(CDialect::Metal)
+        Self::with_hooks(Arc::new(MetalDialect::new()))
     }
 
+    /// Metal Shading Language for a concrete Apple GPU family.
+    pub fn metal_for_family(family: svod_dtype::MetalFamily) -> Self {
+        Self::with_hooks(Arc::new(MetalDialect::for_family(family)))
+    }
+
+    /// Construct with a built-in [`CDialect`].
     pub fn with_dialect(dialect: CDialect) -> Self {
+        Self::with_hooks(dialect.into_hooks())
+    }
+
+    /// Construct with custom open [`CDialectHooks`].
+    pub fn with_hooks(dialect: Arc<dyn CDialectHooks>) -> Self {
         Self { dialect }
     }
 
-    pub fn dialect(&self) -> CDialect {
-        self.dialect
+    /// Access this renderer's dialect hooks.
+    pub fn hooks(&self) -> &dyn CDialectHooks {
+        self.dialect.as_ref()
     }
 }
 
 impl crate::Renderer for CRenderer {
     fn render(&self, uop: &Arc<UOp>, name: Option<&str>) -> Result<RenderedKernel> {
         let kernel_name = name.unwrap_or("kernel");
-        let d = self.dialect;
+        let d = self.dialect.as_ref();
 
         let nodes: Vec<Arc<UOp>> = match uop.op() {
             Op::Linear(svod_ir::ops::Linear { ops }) => ops.iter().cloned().collect(),
@@ -77,13 +100,7 @@ impl crate::Renderer for CRenderer {
                 return Err(Error::InvalidGraph { reason: format!("C renderer expects LINEAR input, got {other:?}") });
             }
         };
-        match d {
-            CDialect::Clang => crate::common::reject_unsupported_fnuz(&nodes, "C")?,
-            CDialect::Metal => {
-                crate::common::reject_unsupported_fnuz(&nodes, "Metal")?;
-                reject_unsupported_metal_dtypes(&nodes)?;
-            }
-        }
+        d.validate_nodes(&nodes)?;
 
         for (i, node) in nodes.iter().enumerate() {
             tracing::trace!(position = i, op = node.op().as_ref(), id = node.id, "c linearized node");
@@ -131,35 +148,11 @@ impl crate::Renderer for CRenderer {
         // Count references for SSA inlining decisions
         let ref_counts = count_references(&nodes);
         let scope_escaping = find_scope_escaping_vars(&nodes, &ref_counts);
-        let mut ctx = CContext::new(ref_counts, scope_escaping, d);
+        let mut ctx = CContext::new(ref_counts, scope_escaping, Arc::clone(&self.dialect));
 
         // === Build source ===
         let mut code_lines: Vec<String> = Vec::new();
-
-        match d {
-            CDialect::Clang => {
-                code_lines.push("#include <stdbool.h>".to_string());
-                code_lines.push("".to_string());
-
-                // Vector typedefs (MSL vectors are native)
-                let typedefs = collect_vector_typedefs(&nodes);
-                for td in &typedefs {
-                    code_lines.push(td.clone());
-                }
-                if !typedefs.is_empty() {
-                    code_lines.push("".to_string());
-                }
-            }
-            CDialect::Metal => {
-                code_lines.push("#include <metal_stdlib>".to_string());
-                code_lines.push("using namespace metal;".to_string());
-                code_lines.push("".to_string());
-                for helper in metal::wmma_helper_prefix(&nodes) {
-                    code_lines.push(helper);
-                    code_lines.push("".to_string());
-                }
-            }
-        }
+        d.emit_prefix(&nodes, &mut code_lines);
 
         // Build typed function params
         let mut params: Vec<String> = Vec::new();
@@ -170,53 +163,34 @@ impl crate::Renderer for CRenderer {
             };
             let source_name = format!("data{}", arg.slot);
             if arg.tensor_map.is_some() {
-                return Err(Error::UnsupportedTensorMapParam { slot: arg.slot, target: format!("{d:?}") });
+                return Err(Error::UnsupportedTensorMapParam { slot: arg.slot, target: d.backend_name().to_string() });
             }
             if arg.addrspace.is_some() {
                 let dtype = param.dtype();
                 let elem_type = match &dtype {
-                    DType::Ptr { base, .. } => c_dtype(base, d),
-                    _ => c_dtype(&dtype, d),
+                    DType::Ptr { base, .. } => c_dtype_with(base, d),
+                    _ => c_dtype_with(&dtype, d),
                 };
-                let volatile = if arg.volatile { "volatile " } else { "" };
-                params.push(match d {
-                    CDialect::Clang => format!("{volatile}{elem_type}* restrict {source_name}"),
-                    CDialect::Metal => format!("{volatile}device {elem_type}* {source_name}"),
-                });
+                params.push(d.format_buffer_param(arg.volatile, &elem_type, &source_name));
             } else {
-                let scalar_type = c_dtype(&param.dtype(), d);
-                params.push(match d {
-                    CDialect::Clang => format!("const {scalar_type} {source_name}"),
-                    CDialect::Metal => format!("constant {scalar_type}& {source_name}"),
-                });
+                let scalar_type = c_dtype_with(&param.dtype(), d);
+                params.push(d.format_scalar_param(&scalar_type, &source_name));
             }
             ctx.register(param.id, source_name);
         }
 
         // Function signature
-        match d {
-            CDialect::Clang => code_lines.push(format!("void {kernel_name}({}) {{", params.join(", "))),
-            CDialect::Metal => {
-                // Launch ids are not ABI params: appended after the PARAM list so
-                // positional buffer indices stay equal to slots.
-                params.push("uint3 gid [[threadgroup_position_in_grid]]".to_string());
-                params.push("uint3 lid [[thread_position_in_threadgroup]]".to_string());
-                code_lines.push(format!("kernel void {kernel_name}({}) {{", params.join(", ")));
-            }
-        }
+        code_lines.push(d.format_kernel_signature(kernel_name, &mut params));
 
         // Local memory allocations: stack arrays on CPU, threadgroup memory on Metal
         for node in &nodes {
             if let Op::Buffer(svod_ir::ops::Buffer { arg, .. }) = node.op()
                 && arg.addrspace == Some(svod_ir::AddrSpace::Local)
             {
-                let base = c_dtype(&arg.dtype, d);
+                let base = c_dtype_with(&arg.dtype, d);
                 let size = node.buffer_size().unwrap_or(1);
                 let name = format!("local{}", arg.slot);
-                code_lines.push(match d {
-                    CDialect::Clang => format!("  {base} {name}[{size}];"),
-                    CDialect::Metal => format!("  threadgroup __attribute__((aligned(16))) {base} {name}[{size}];"),
-                });
+                code_lines.push(d.format_local_buffer(&base, &name, size));
                 ctx.register(node.id, name);
             }
         }
@@ -230,8 +204,8 @@ impl crate::Renderer for CRenderer {
                     continue;
                 }
                 let dtype = &node.dtype();
-                let c_type = c_dtype(dtype, d);
-                let identity = c_reduce_identity(*reduce_op, dtype, d);
+                let c_type = c_dtype_with(dtype, d);
+                let identity = c_reduce_identity_with(*reduce_op, dtype, d);
                 let acc_name = format!("acc{}", node.id);
                 code_lines.push(format!("  {c_type} {acc_name} = {identity};"));
                 // Pre-register so the ops.rs render_uop finds it
@@ -243,11 +217,11 @@ impl crate::Renderer for CRenderer {
         for node in &nodes {
             match node.op() {
                 Op::Const(cv) => {
-                    let val = c_const(&cv.0, &node.dtype(), d);
+                    let val = c_const_with(&cv.0, &node.dtype(), d);
                     ctx.register(node.id, val);
                 }
                 Op::VConst(svod_ir::ops::VConst { values }) => {
-                    let val = c_vconst(values, &node.dtype(), d);
+                    let val = c_vconst_with(values, &node.dtype(), d);
                     ctx.register(node.id, val);
                 }
                 _ => {}
@@ -305,16 +279,21 @@ impl crate::Renderer for CRenderer {
     }
 
     fn backend_name(&self) -> &str {
-        match self.dialect {
-            CDialect::Clang => "clang",
-            CDialect::Metal => "metal",
-        }
+        self.dialect.backend_name()
     }
 
     fn decompositor(&self) -> Option<TypedPatternMatcher<()>> {
         // Both dialects call the platform math functions directly; the
         // device-level wrapper supplies the transcendental decompositions.
         None
+    }
+
+    fn target_arch(&self) -> Option<String> {
+        self.dialect.target_arch()
+    }
+
+    fn optimizer_spec(&self) -> Option<svod_device::OptimizerSpec> {
+        self.dialect.optimizer_spec()
     }
 }
 

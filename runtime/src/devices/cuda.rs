@@ -132,6 +132,14 @@ impl Renderer for CudaRendererWrapper {
         Some(GpuArch::Cuda(self.arch))
     }
 
+    fn target_arch(&self) -> Option<String> {
+        Some(self.arch.to_string())
+    }
+
+    fn optimizer_spec(&self) -> Option<svod_device::OptimizerSpec> {
+        svod_codegen::Renderer::optimizer_spec(&LlvmTextRenderer::nvptx(self.arch))
+    }
+
     fn supported_ops(&self) -> svod_ir::RendererOps {
         // AMD's table plus `Log2`: `sqrt.rn` and `ex2.approx` stay native, while
         // `lg2.approx.f32` is a 2^-22.6 approximation where AMD's `v_log_f32` is

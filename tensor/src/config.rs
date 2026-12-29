@@ -188,26 +188,14 @@ impl PrepareConfig {
     }
 }
 
-/// Whether a device can hold buffers of `dtype`, per its optimizer profile
-/// (Metal and WebGPU have no `double`; CUDA below sm_80 has no bf16; AMD fp8
-/// is per gfx family). The GPU arch is resolved from the device (CUDA's
-/// compute capability, AMD's KFD topology), falling back to the family
-/// profile when it cannot be.
+/// Whether a device can hold buffers of `dtype`, queried from its registered
+/// [`svod_device::DeviceClass`] capability hook (falling back to the default
+/// CPU storage dtype set for unregistered/hookless classes).
 pub fn device_supports_storage_dtype(spec: &DeviceSpec, dtype: svod_dtype::ScalarDType) -> bool {
-    use svod_schedule::OptimizerRenderer;
-    let profile = match (spec.base_type(), spec.device_id()) {
-        ("CPU" | "DISK", _) => OptimizerRenderer::cpu(),
-        ("CUDA", Some(device_id)) => svod_device::registry::resolve_cuda_arch(device_id)
-            .map(OptimizerRenderer::for_cuda_arch)
-            .unwrap_or_else(|_| OptimizerRenderer::cuda()),
-        ("AMD", Some(device_id)) => svod_device::registry::resolve_amd_arch_from_topology(device_id)
-            .map(OptimizerRenderer::for_amd_arch)
-            .unwrap_or_else(|_| OptimizerRenderer::amd_rdna3()),
-        ("METAL", _) => OptimizerRenderer::metal(),
-        ("WEBGPU", _) => OptimizerRenderer::webgpu(),
-        _ => OptimizerRenderer::cpu(),
-    };
-    profile.supports_storage_dtype(dtype)
+    if let Some(dtypes) = svod_device::registry::supported_storage_dtypes(spec) {
+        return dtypes.contains(&dtype);
+    }
+    svod_schedule::OptimizerRenderer::cpu().supports_storage_dtype(dtype)
 }
 
 /// Detect a supported AMD GPU on this host. Returns the gfx-family arch of

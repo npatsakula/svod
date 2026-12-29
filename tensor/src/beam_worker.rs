@@ -19,7 +19,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use svod_device::device::AbiParamDescriptor;
-use svod_dtype::{DeviceSpec, GpuArch};
+use svod_dtype::DeviceSpec;
 use svod_ir::{BinaryStageIdentity, Op, OptimizerWireGraph};
 use svod_schedule::optimizer::{BeamConfig, Opt};
 
@@ -28,7 +28,7 @@ use svod_ir::ops;
 
 type Result<T> = std::result::Result<T, BeamWorker>;
 
-pub const BEAM_WORKER_PROTOCOL_VERSION: u32 = 3;
+pub const BEAM_WORKER_PROTOCOL_VERSION: u32 = 5;
 
 /// Names the Unix socket a started worker serves. Set only on a worker.
 pub const WORKER_SOCKET_ENV: &str = "SVOD_BEAM_WORKER_SOCKET";
@@ -244,8 +244,9 @@ pub struct WorkerInit {
     pub protocol_version: u32,
     pub graph: OptimizerWireGraph,
     pub device: DeviceSpec,
-    pub gpu_arch: Option<GpuArch>,
+    pub target_arch: Option<String>,
     pub compiler_key: String,
+    pub register_symbol: Option<String>,
     pub renderer_fingerprint: u64,
     pub base_opt_count: usize,
     pub beam: BeamConfig,
@@ -316,9 +317,32 @@ struct WorkerCodegen {
     optimizer_renderer: svod_schedule::OptimizerRenderer,
 }
 
+#[cfg(unix)]
+fn try_invoke_worker_init_symbol(symbol: &str) {
+    let Ok(c_sym) = std::ffi::CString::new(symbol) else {
+        return;
+    };
+    // SAFETY: `dlsym(RTLD_DEFAULT, c_sym)` only looks up an exported C-ABI
+    // registration symbol provided by a backend crate linked into this binary;
+    // the contract of `register_worker_init_symbol` is `extern "C" fn()`.
+    unsafe {
+        let ptr = libc::dlsym(libc::RTLD_DEFAULT, c_sym.as_ptr());
+        if !ptr.is_null() {
+            let init_fn: extern "C" fn() = std::mem::transmute(ptr);
+            init_fn();
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn try_invoke_worker_init_symbol(_symbol: &str) {}
+
 fn worker_codegen(init: &WorkerInit) -> Result<WorkerCodegen> {
+    if let Some(sym) = init.register_symbol.as_deref() {
+        try_invoke_worker_init_symbol(sym);
+    }
     let (renderer, compiler) = svod_runtime::DEVICE_FACTORIES
-        .codegen(&init.device, init.gpu_arch, &init.compiler_key)
+        .codegen(&init.device, init.target_arch.as_deref(), &init.compiler_key)
         .map_err(|err| BeamWorker::WorkerUnavailable { reason: err.to_string() })?;
     if compiler.cache_key() != init.compiler_key {
         return Err(BeamWorker::WorkerUnavailable {
@@ -329,32 +353,10 @@ fn worker_codegen(init: &WorkerInit) -> Result<WorkerCodegen> {
             ),
         });
     }
-    let optimizer_renderer = match init.device.base_type() {
-        "CPU" => svod_schedule::OptimizerRenderer::cpu(),
-        "AMD" => init.gpu_arch.and_then(GpuArch::amd).map(svod_schedule::OptimizerRenderer::for_amd_arch).ok_or_else(
-            || BeamWorker::WorkerUnavailable {
-                reason: "AMD BEAM worker initialization has no optimizer profile".into(),
-            },
-        )?,
-        "METAL" => init
-            .gpu_arch
-            .and_then(GpuArch::metal)
-            .map(svod_schedule::OptimizerRenderer::for_metal_family)
-            .unwrap_or_else(svod_schedule::OptimizerRenderer::metal),
-        "CUDA" => {
-            init.gpu_arch.and_then(GpuArch::cuda).map(svod_schedule::OptimizerRenderer::for_cuda_arch).ok_or_else(
-                || BeamWorker::WorkerUnavailable {
-                    reason: "CUDA BEAM worker initialization has no optimizer profile".into(),
-                },
-            )?
-        }
-        _ => {
-            return Err(BeamWorker::WorkerUnavailable {
-                reason: format!("{} has no BEAM optimizer profile", init.device),
-            });
-        }
-    }
-    .with_codegen_renderer(renderer.as_ref());
+    let spec = renderer.optimizer_spec().ok_or_else(|| BeamWorker::WorkerUnavailable {
+        reason: format!("{} has no BEAM optimizer profile", init.device),
+    })?;
+    let optimizer_renderer = svod_schedule::OptimizerRenderer::from_spec(spec).with_codegen_renderer(renderer.as_ref());
     Ok(WorkerCodegen { renderer, compiler, optimizer_renderer })
 }
 

@@ -450,6 +450,8 @@ fn ensure_graph_only_test_class() -> DeviceSpec {
             create_allocator: Arc::new(|s| Ok(mock_npu_alloc(*s))),
             use_buffer_pool: false,
             has_kernel_backend: false,
+            supported_storage_dtypes: None,
+            preferred_compute_dtype: None,
         });
     });
     spec
