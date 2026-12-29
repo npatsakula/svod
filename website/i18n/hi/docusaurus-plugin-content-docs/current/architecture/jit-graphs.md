@@ -169,7 +169,13 @@ Macro दो public structs emit करता है — `FooJitBuilder` (unprep
 
 ज़्यादातर callers को इनकी ज़रूरत नहीं होती। `prepare()` से पहले कोई भी per-step method call करना compile error है, क्योंकि वे methods सिर्फ़ `FooJit` पर मौजूद होते हैं।
 
-`replicate()` compiled kernels और weights साझा करता है (`prepare()` के बाद कोई `Arc<Model>` नहीं रखा जाता), हर input और state buffer के bytes का snapshot लेता है, plan जिस storage में लिखता है (intermediates, outputs) उसे copy किए बिना fork करता है, arena views को फिर से mint करता है ताकि aliasing बनी रहे, और replica को नई queue, graph और timelines देता है। Replicate तब करें जब source plan idle हो: snapshot चल रहे काम के साथ synchronized नहीं है।
+`replicate()` compiled kernels, compiled offloaded graphs और weights साझा करता है
+(`prepare()` के बाद कोई `Arc<Model>` नहीं रखा जाता), हर input और state buffer के
+bytes का snapshot लेता है, plan जिस storage में लिखता है (intermediates, outputs) उसे
+copy किए बिना fork करता है, arena views को फिर से mint करता है ताकि aliasing बनी रहे,
+और replica को नई queue, graph, timelines और प्रति-रेप्लिका `GraphReplayState` /
+`GraphStreamExecutor` देता है। Replicate तब करें जब source plan idle हो: snapshot चल
+रहे काम के साथ synchronized नहीं है।
 
 ---
 
@@ -212,6 +218,7 @@ Plan तभी capture होता है जब हर op plan के device �
 | CUDA | `cuGraphAddKernelNode` DAG, `cuGraphInstantiate`, `cuGraphLaunch` | default में चालू; `cuGraphExecKernelNodeSetParams` सिर्फ़ उन nodes को patch करता है जिनके arguments बदले; जिस replay में buffers capture से अलग तरह alias करते हैं, वह DAG की जगह capture-order chain चलाता है |
 | AMD | graph-owned kernarg storage वाली एक linked HCQ command stream (AQL packets या PM4), एक ही doorbell से replay | AQL queues (multi-XCC parts, या `SVOD_AMD_AQL=1`) default में capture करती हैं; PM4 capture `SVOD_PM4_GRAPH=1` से opt-in है |
 | Metal | per-command barriers वाला `MTLIndirectCommandBuffer`, हर replay पर एक `executeCommandsInBuffer` | किसी kernel के scalar arguments लेने पर या virtualized GPU पर मना कर देता है; rebind से पहले पिछले replay का इंतज़ार करता है |
+| ANE | `GraphStreamExecutor` के ज़रिए `e5rt_execution_stream` | लगातार `CompiledGraph` ऑप्स को ऑन-चिप इंटरमीडिएट `IOSurface` फ़ॉरवर्डिंग के साथ एक कैश्ड स्ट्रीम पर बैच करता है |
 | CPU | — | कोई graph factory नहीं; kernels सीधे call होते हैं |
 
 **Fallbacks.** जब कोई graph इस्तेमाल नहीं होता, तो AMD plan — dynamic-shape वाले भी — तब तक *linked plan* के रूप में replay होता है जब तक हर kernel argument और copy endpoint plan के device पर हो: एक command stream जिसके kernel arguments और launch dimensions हर replay पर फिर से pack किए जाते हैं। वरना plan अपने levels पर क्रम से चलता है और हर kernel को plan की अपनी queue में submit करता है (GPUs पर asynchronously; `wait` सिर्फ़ अंत में)। `execute_profiled` graph का profiled variant इस्तेमाल करता है अगर वह मौजूद हो, वरना per-dispatch timestamps।
@@ -316,7 +323,7 @@ Wrapper graph को एक बार compile करता है और उस�
 - Dynamic var की क़ीमत graph replay है: plan per-call dispatch (या AMD के linked plan) पर लौट आता है। जब deployment में vars कभी नहीं बदलते तो उन्हें `with_<var>_fixed` से pin करें।
 :::
 
-Contract तोड़ने से दो में से एक failure mode होता है: ग़लत नतीजे, क्योंकि cached plan किसी ऐसी value के बारे में पुरानी धारणा के साथ replay करता है जो बाद में बदलती निकली; या चुपचाप धीमापन, क्योंकि हर call recompile path में जा पहुँचता है। इनका निदान build closure को फिर से पढ़कर करें; kernel output शायद ही कभी मदद करता है।
+Contract तोड़ने से दो में से एक failure mode होता है: ग़लत नतीजे, क्योंकि cached plan किसी ऐसी value के बारे में पुरानी धारणा के साथ replay करता है जो बाद में बदलती निकली; या चुपचाप धीमापन, क्योंकि हर call recompile path में जा पहुँचता है। इनका निदान build closure को फिर से पढ़कर करें; kernel output शायद ही कभी मदद करता है। जो मॉडल पैरामीटर टेंसर रीप्लेज़ के बीच कभी नहीं बदलते, उनके लिए `Tensor::mark_immutable()` (या `Buffer::mark_immutable()`) कॉल करने से स्टोरेज होस्ट राइट्स के विरुद्ध सील हो जाता है और ग्राफ़-ऑफ़लोड प्लानर (जैसे `ANE:0`) उन्हें स्थिर weights के रूप में बेक कर सकते हैं; बाहर से आवंटित हैंडल्स (`IOSurface`, DMA-BUF) को `Buffer::from_storage` के ज़रिए ज़ीरो-कॉपी रैप किया जा सकता है।
 
 ---
 

@@ -24,7 +24,7 @@ faulting `va`, failure flags (`NotPresent`, `ReadOnly`, `NoExecute`, `imprecise`
 
 ## VA registry
 
-`device/src/amd/va_registry.rs` एक diagnostic side-table है जो हर live GPU VA range को वापस
+`backends/svod-amd/src/va_registry.rs` एक diagnostic side-table है जो हर live GPU VA range को वापस
 उसके मालिक allocation से map करता है। यह विशुद्ध bookkeeping है — कोई GPU dependency नहीं —
 इसलिए classification logic को किसी भी host पर unit- और property-test किया जाता है। एक
 `VaRegistry` `KfdIface` पर रहता है (एक fault पूरे VM को corrupt कर देता है, इसलिए per-device
@@ -92,7 +92,7 @@ Unmapped: va is in NO tracked allocation; nearest live below: VRAM buffer
 
 ## एक fault कैसे report होता है
 
-`KfdIface::wait_events` (`device/src/amd/iface.rs`) में, जब memory-fault event fire हो चुका
+`KfdIface::wait_events` (`backends/svod-amd/src/iface.rs`) में, जब memory-fault event fire हो चुका
 हो (`gpu_id != 0`), तो fields को bindgen union payload से locals में copy किया जाता है, VA को
 classify किया जाता है, और एक enriched message बनाया जाता है:
 
@@ -104,9 +104,10 @@ Imprecise=false ErrorType=…) — va is at offset +0x40 within a LIVE scratch �
 इसे एक `fault_logged: AtomicBool` latch और एक `tracing::error!` के माध्यम से **एक बार** log
 किया जाता है। one-shot मायने रखता है: memory-fault event auto-reset नहीं होता, इसलिए बाद की
 poll-fault calls (`wait_events(0)`) वही fault फिर से observe करती हैं — हर बार log करना spam
-करता। फिर इसे एक typed `Error::GpuFault` के रूप में return किया जाता है, जिसका `Display` ऊपर
-वाली string ही है; poison latch उस text को record करता है और हर बाद के entry point पर उसे एक
-`Error::Runtime` (prefix `runtime error: ` के साथ) के रूप में फिर से throw करता है। बिना fault और बिना
+करता। फिर इसे एक `Error::Backend { backend: "AMD", reason }` के रूप में return किया जाता
+है, जिसका `reason` ऊपर वाली string ही है; poison latch उस text को record करता है और हर बाद
+के entry point पर उसे एक `Error::Runtime` (prefix `runtime error: ` के साथ) के रूप में फिर
+से throw करता है। बिना fault और बिना
 queue error के expire होने वाला wait एक अलग `Error::TimelineTimeout` है। (एक hardware-exception event, slot `[2]`, इसके बजाय
 `reset_type`/`reset_cause`/`memory_lost` report करता है — उनके पास classify करने के लिए कोई
 faulting VA नहीं होती।)
@@ -124,8 +125,8 @@ allocation (`QueueInactive`) होता है जिसमें दो words
 PM4 queues केवल `ErrorReason` का उपयोग करती हैं। दोनों words device का queue event raise
 करते हैं, इसलिए `WAIT_EVENTS` में सोया waiter जाग जाता है। एक wait हर lane के words तब पढ़ता
 है जब वह `WAIT_EVENTS` से जागता है और जब उसका timeout होता है। उसे मिली पहली error device
-को poison करती है और `Error::AmdQueueError` के रूप में लौटती है, जिसमें queue id, उसे report
-करने वाला word, raw code और decoded cause होते हैं:
+को poison करती है और `Error::Backend { backend: "AMD", reason }` के रूप में लौटती है,
+जिसमें queue id, उसे report करने वाला word, raw code और decoded cause होते हैं:
 
 ```text
 AMD compute queue 3 stopped: insufficient scratch (queue_inactive_signal 0x401)
@@ -136,7 +137,7 @@ AMD compute queue 3 stopped: insufficient scratch (queue_inactive_signal 0x401)
 ## Poison latch
 
 एक memory fault पूरे per-VM page table को corrupt कर देता है, इसलिए एक के बाद device मर जाता
-है। `AmdDeviceCore` (`device/src/amd/device.rs`) एक poison latch रखता है —
+है। `AmdDeviceCore` (`backends/svod-amd/src/device.rs`) एक poison latch रखता है —
 `poisoned: AtomicBool` + `error_msg: OnceLock<String>` — जो हर dispatch और synchronize entry
 point पर check होता है:
 
@@ -158,7 +159,7 @@ fail-fast होता है — GPU state और cached mappings अब भर
 ## Dispatch instrumentation: `SVOD_DEBUG_DISPATCH`
 
 `SVOD_DEBUG_DISPATCH` (किसी भी चीज़ पर) सेट करना दो बिंदुओं पर `eprintln` dumps चालू कर देता
-है, दोनों `device/src/amd/program.rs` में:
+है, दोनों `backends/svod-amd/src/program.rs` में:
 
 - **`[program-load]`** — प्रति program: kernarg/private/group sizes,
   `kernel_code_properties` (bit-by-bit decoded), user-SGPR count, `wave32`, और raw
@@ -184,9 +185,9 @@ one-shot fault `error!` केवल तभी दिखती हैं जब 
 
 ```bash
 # Surface the alloc/free debug lines and the fault error from gigaam_infer:
-RUST_LOG=svod_device=debug \
+RUST_LOG=svod_amd=debug \
 SVOD_DEVICE=AMD:0 \
-  cargo run --release -p svod-model --example gigaam_infer -- ./audio.wav
+  cargo run --release -p svod-examples --bin gigaam_infer -- ./audio.wav
 ```
 
 :::tip[Pipeline debugger]
@@ -207,7 +208,7 @@ driver के बजाय *compiler*-side issues (IR extraction, LLVM IR, UOp t
    तब free हुआ जब एक kernel अब भी उसे reference कर रहा था; एक पास के neighbour के साथ "NO
    tracked allocation" एक overrun है (gap आपको बताता है कि कितने से)।
 2. faulting dispatch की exact VAs देखने के लिए `SVOD_DEBUG_DISPATCH` सेट करके re-run करें, और
-   उस तक ले जाने वाली alloc/free history देखने के लिए `RUST_LOG=svod_device=debug`।
+   उस तक ले जाने वाली alloc/free history देखने के लिए `RUST_LOG=svod_amd=debug`।
 3. faulting VA को dumped scratch और buffer VAs के विरुद्ध cross-reference करें।
 
 `NotPresent` के लिए प्रमुख संदिग्ध **scratch** है (`Scratch` tag के अनुसार) — एकमात्र shared,

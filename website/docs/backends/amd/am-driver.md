@@ -5,8 +5,8 @@ sidebar_label: AM Driver
 # The AM Driver (Userspace)
 
 **AM** is an experimental, not-yet-selectable userspace driver under
-`device/src/amd/am/` that talks to an AMD GPU's PCI BARs directly instead of
-going through `amdgpu`/KFD. It follows tinygrad's AM driver in spirit, but
+`backends/svod-amd/src/am/` that talks to an AMD GPU's PCI BARs directly instead
+of going through `amdgpu`/KFD. It follows tinygrad's AM driver in spirit, but
 targets a different flavor of hardware (a virtual function rather than bare
 metal). It is **scaffolding**: the pure-logic parts are implemented and
 unit-tested, the bring-up was exercised once on a live GPU, and no kernel has
@@ -14,16 +14,17 @@ ever executed through it.
 
 :::caution[Not selectable, not runnable]
 `SVOD_AMD_BACKEND=am` is rejected (`unknown SVOD_AMD_BACKEND=am (only 'kfd'
-supported)`, `device/src/amd/device.rs`): nothing in `am/` implements the
+supported)`, `backends/svod-amd/src/device.rs`): nothing in `am/` implements the
 [`AmdIface`](./overview.md) seam, so `AmdDevice` cannot use it. The code is
-reachable only through the standalone `device/examples/am_*.rs` programs. The
-status statements below describe what its one hardware run exercised, not an
-ongoing guarantee — there is no CI or hardware test for it.
+reachable only through the standalone `backends/svod-amd/examples/am_*.rs`
+programs (`cargo run -p svod-amd --example am_discovery`). The status statements
+below describe what its one hardware run exercised, not an ongoing guarantee —
+there is no CI or hardware test for it.
 :::
 
 The module compiles on every Unix host (`cfg(unix)`, like the rest of the
 backend), so it is always type-checked, linted, and its logic unit-tested
-(unit tests under `device/src/test/unit/amd/am/`: page tables, TLSF,
+(unit tests under `backends/svod-amd/src/test/unit/am/`: page tables, TLSF,
 memory manager, register tables, discovery parser).
 
 ---
@@ -33,9 +34,9 @@ memory manager, register tables, discovery parser).
 `AmDev::open` accepts only an **SR-IOV virtual function** of a GPU whose GC IP
 version is 9.4 (CDNA3) — the bring-up hardware was an MI300-class VF passed
 into a KVM guest. A non-VF function or another GC version is rejected
-(`device/src/amd/am/dev.rs`). The gfx11 page-table encoding remains implemented
-and unit-tested, and its geometry and physical-range helpers are what the gfx9
-path reuses.
+(`backends/svod-amd/src/am/dev.rs`). The gfx11 page-table encoding remains
+implemented and unit-tested, and its geometry and physical-range helpers are
+what the gfx9 path reuses.
 
 Being a VF rather than bare metal shapes the whole driver:
 
@@ -81,20 +82,20 @@ asserts the panic).
 
 tinygrad is a sometimes-absent submodule, so the build never depends on it.
 `device/tools/gen_am_regs.py` is run manually: it parses tinygrad's
-`autogen/am/regs.py` and emits the committed `am/regs_gen.rs`. At boot
-`select` picks the greatest table version `≤ ip_ver` with the same major. The
-committed tables cover the gfx9.4.3 set (`gc_9_4_3`, `mmhub_1_8_0`,
+`autogen/am/regs.py` and emits the committed `backends/svod-amd/src/am/regs_gen.rs`.
+At boot `select` picks the greatest table version `≤ ip_ver` with the same
+major. The committed tables cover the gfx9.4.3 set (`gc_9_4_3`, `mmhub_1_8_0`,
 `osssys_4_4_2`, `sdma_4_4_2`, `nbio_7_9_0`, `hdp_4_4_2`, `mp_11_0_0`,
 `mp_13_0_0`) and the gfx11.5.0 set (`gc_11_5_0`, `mmhub_3_3_0`, `mp_14_0_2`,
 `nbio_7_11_0`, `hdp_6_0_0`, `osssys_6_0_0`); the gfx11 GC table is also what
-the KFD path's hardware counters use (`amd/pmc.rs`).
+the KFD path's hardware counters use (`backends/svod-amd/src/pmc.rs`).
 
 ---
 
 ## The examples
 
-Each `device/examples/am_*.rs` program is a standalone bring-up oracle. What
-its one hardware run established:
+Each `backends/svod-amd/examples/am_*.rs` program is a standalone bring-up
+oracle. What its one hardware run established:
 
 | Example | What it does | Outcome |
 |---|---|---|

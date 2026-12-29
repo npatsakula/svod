@@ -12,7 +12,8 @@ CTC / RN-T decoders, VAD chunking और long-form ऑडियो पाइप�
 
 | क्षेत्र | मॉडल | मॉड्यूल | Weights |
 |---|---|---|---|
-| स्पीच रिकग्निशन | GigaAM v3 (CTC, RN-T) | `gigaam` | `vpermilp/GigaAM-v3` |
+| स्पीच रिकग्निशन | GigaAM v4 (CTC या RN-T, एक `e2e` और एक `raw` हेड) | `gigaam` | `ai-sage/GigaAM-v4` |
+| स्पीच रिकग्निशन | GigaAM Multilingual v2 (RN-T, 21 भाषाएँ) | `gigaam` | `ai-sage/GigaAM-Multilingual-v2` |
 | स्पीच रिकग्निशन | Whisper (tiny … large-v3, turbo) | `whisper` | `vpermilp/whisper` |
 | वॉइस एक्टिविटी | FireRedVAD (batch, streaming) | `firered_vad` | `vpermilp/firered_vad` |
 | वॉइस एक्टिविटी | Silero VAD 16k | `silero_vad` | `vpermilp/silero-vad` |
@@ -47,8 +48,8 @@ GPU बैकएंड कंपाइल होकर शामिल रहत
 — `SVOD_DEVICE` से एक चुनें:
 
 ```bash
-SVOD_DEVICE=CUDA:0 cargo run --release -p svod-model --example whisper_infer -- audio.wav
-SVOD_DEVICE=AMD:0  cargo run --release -p svod-model --example gigaam_infer -- audio.wav
+SVOD_DEVICE=CUDA:0 cargo run --release -p svod-examples --bin whisper_infer -- audio.wav
+SVOD_DEVICE=AMD:0  cargo run --release -p svod-examples --bin gigaam_infer -- audio.wav
 ```
 
 Weights Hugging Face कैश में जाते हैं (`HF_HUB_CACHE`, या डिफ़ॉल्ट रूप से `~/.cache/huggingface`;
@@ -60,20 +61,20 @@ gated रिपॉज़िटरी के लिए `HF_TOKEN`)। कंप�
 ## उदाहरण
 
 हर उदाहरण
-[`model/examples`](https://github.com/npatsakula/svod/tree/main/model/examples)
+[`examples/src/bin`](https://github.com/npatsakula/svod/tree/main/examples/src/bin)
 के अंतर्गत एक पूरा प्रोग्राम है और जिस मॉडल को वह चलाता है उसके लिए सबसे अच्छा शुरुआती बिंदु है। सभी ऑडियो उदाहरण
 16 kHz mono WAV की अपेक्षा करते हैं।
 
 ```bash
-cargo run -p svod-model --release --example gigaam_infer   -- audio.wav [--rnnt] [--timestamps]
-cargo run -p svod-model --release --example whisper_infer  -- audio.wav [--size base] [--language auto] [--timestamps]
-cargo run -p svod-model --release --example vad_stream     -- audio.wav                # streaming VAD events
-cargo run -p svod-model --release --example vad_bench      -- audio.wav                # Silero vs FireRedVAD
-cargo run -p svod-model --release --example gtcrn_enhance  -- --in noisy.wav --out clean.wav --hub
-cargo run -p svod-model --release --example nemotron_diarize -- audio.wav [--stream low|very-low|ultra-low]
-cargo run -p svod-model --release --example qwen3_embed    -- --texts texts.txt --batches 1,8,32 --max-len 512
-cargo run -p svod-model --release --example resnet_classify -- --hub --image dog.bin --side 224
-cargo run -p svod-model --release --example yolo_detect    -- --hub --scale small --image photo.bin --side 640
+cargo run -p svod-examples --release --bin gigaam_infer   -- audio.wav [--revision rnnt|ctc] [--language ru] [--timestamps]
+cargo run -p svod-examples --release --bin whisper_infer  -- audio.wav [--size base] [--language auto] [--timestamps]
+cargo run -p svod-examples --release --bin vad_stream     -- audio.wav                # streaming VAD events
+cargo run -p svod-examples --release --bin vad_bench      -- audio.wav                # Silero vs FireRedVAD
+cargo run -p svod-examples --release --bin gtcrn_enhance  -- --in noisy.wav --out clean.wav --hub
+cargo run -p svod-examples --release --bin nemotron_diarize -- audio.wav [--stream low|very-low|ultra-low]
+cargo run -p svod-examples --release --bin qwen3_embed    -- --texts texts.txt --batches 1,8,32 --max-len 512
+cargo run -p svod-examples --release --bin resnet_classify -- --hub --image dog.bin --side 224
+cargo run -p svod-examples --release --bin yolo_detect    -- --hub --scale small --image photo.bin --side 640
 ```
 
 इमेज इनपुट raw `f32` NCHW फ़ाइलें हैं (`3 × side × side × 4` बाइट, 0–1 पर
@@ -86,7 +87,7 @@ normalized); `--image` न देने पर उदाहरण एक पै�
 `--origin-depth N` रिपोर्ट को मॉड्यूल गहराई `N` तक समेटता है:
 
 ```bash
-SVOD_ORIGIN=1 cargo run -p svod-model --release --example gigaam_infer -- \
+SVOD_ORIGIN=1 cargo run -p svod-examples --release --bin gigaam_infer -- \
     audio.wav --profile --origin-depth 3 --profile-json profile.json
 ```
 
@@ -96,46 +97,63 @@ SVOD_ORIGIN=1 cargo run -p svod-model --release --example gigaam_infer -- \
 
 ### GigaAM
 
+GigaAM v4 दो हेड्स के नीचे एक ही एनकोडर है: `e2e`, जिसका टेक्स्ट विराम-चिह्नित और
+कैपिटलाइज़्ड होता है, और `raw`, जो बिना विराम-चिह्नों के लोअरकेस में नॉर्मलाइज़्ड होता है।
+एक चेकपॉइंट में दोनों होते हैं, इसलिए एनकोडर पर एक पास दोनों ट्रांसक्रिप्ट देता है — `e2e`
+प्राथमिक ट्रांसक्रिप्ट है और `raw` उसके साथ `"raw"` नामक विकल्प के रूप में चलता है। हेड का
+*प्रकार* वेट्स रिवीज़न (`rnnt`, डिफ़ॉल्ट, या `ctc`) का अनुसरण करता है; 21 भाषाओं वाला
+Multilingual-v2 चेकपॉइंट एक भाषा टैग लेता है। v4 पूरे चंक्स पर ऑफ़लाइन ट्रांसक्राइब करता है;
+v3 स्ट्रीमर आगे नहीं ले जाया गया है।
+
 Long-form ट्रांसक्रिप्शन एक पाइपलाइन है: एक VAD waveform को encoder के आकार के
 स्पीच chunks में बाँटता है, हर chunk ट्रांसक्राइब होता है, और टुकड़ों को
 timestamps के साथ वापस जोड़ा जाता है। `Asr::assemble` दोनों हिस्सों को जोड़ता है ताकि
 transcriber का JIT उसी chunk size पर एक बार prepare हो जिसे splitter दे सकता है:
 
 ```rust
-use svod_arch::pipelines::audio::{Asr, RunOptions};
-use svod_model::audio::EncoderBounds;
+use svod_arch::pipelines::audio::{Asr, RunOptions, Transcribed};
 use svod_model::firered_vad::FireRedVadSplitter;
-use svod_model::gigaam::{GigaAm, GigaAmTranscriber, TranscribeOpts};
+use svod_model::gigaam::{GigaAm, GigaAmTranscriber, HeadName, TranscribeOpts};
 
-let model = GigaAm::from_hub_with_revision("vpermilp/GigaAM-v3", "ctc")?;   // "e2e_rnnt" for RN-T
-let bounds = EncoderBounds {
-    sample_rate: model.config.sample_rate as u32,
-    hop_length: model.config.hop_length,
-    subsampling_factor: model.config.subsampling_factor,
-    max_mel_frames: model.config.max_mel_frames,
-    recommended_target_secs: model.recommended_chunk_secs(),
-};
+// "ctc" loads the CTC revision; the Multilingual checkpoint takes a language:
+// GigaAm::from_hub_with_revision("ai-sage/GigaAM-Multilingual-v2", "rnnt")?.with_language("ru")?
+let model = GigaAm::from_hub_with_revision("ai-sage/GigaAM-v4", "rnnt")?;
+let bounds = model.encoder_bounds();
 let splitter = FireRedVadSplitter::from_hub(&bounds)?;
 let opts = TranscribeOpts::default();
 let mut asr = Asr::assemble(splitter, |max_chunk| GigaAmTranscriber::new(model, opts, max_chunk))?;
 
 let result = asr.transcribe(&waveform, RunOptions { words: true, ..Default::default() })?;
-println!("{}", result.text);
-for chunk in &result.chunks {
-    for word in chunk.words.iter().flatten() {
-        println!("[{:.2} - {:.2}] {}", chunk.start_sec + word.start, chunk.start_sec + word.end, word.text);
+println!("{}", result.text());                                    // the e2e head
+println!("{}", result.alternative(HeadName::Raw).unwrap().text()); // the raw head
+for chunk in result.chunks() {
+    for word in chunk.words() {
+        println!("[{:.2} - {:.2}] {}", chunk.start_sec() + word.start, chunk.start_sec() + word.end, word.text);
     }
 }
 ```
 
-Head (CTC या RN-T) weights revision के अनुसार तय होता है। `TranscribeOpts`
-संरचनात्मक विकल्प रखता है — `beam_decode` और SDPA scores बजट
+`TranscribeOpts` संरचनात्मक विकल्प रखता है — `beam_decode` और SDPA scores बजट
 `max_scores_mib` — जबकि `RunOptions` (`words`, `segments`, `profile`) हर कॉल का
 स्विच है, इसलिए एक `Asr` हर मोड को सर्व करता है। `FireRedVadSplitter::builder()`
 chunking के नियंत्रण देता है (`threshold`, `min_duration`, `max_duration`,
 `target_duration`, …); `SVOD_VAD_THRESHOLD` और `SVOD_VAD_TARGET_CHUNK_SECS`
 environment से डिफ़ॉल्ट बदलते हैं। transcriber को छुए बिना `FixedLengthSplitter` या
 `SileroVadSplitter` लगा सकते हैं।
+
+कॉलर-नियंत्रित बैचिंग के लिए, विंडो ज्यामिति बनाएँ, उन्हें एक साथ डिकोड करें, लौटाई गई
+संख्या जाँचें, और चंक्स को स्वयं पूरा करें:
+
+```rust
+use svod_arch::pipelines::audio::{ChunkWindow, Transcription, Transcriber, WindowDecodes};
+
+let metas: Vec<_> = chunks.iter().map(|chunk| ChunkWindow::new(chunk, waveform.len(), transcriber.sample_rate())).collect();
+let windows: Vec<_> = metas.iter().map(|meta| &waveform[meta.decode_range()]).collect();
+let (decodes, profile) = transcriber.transcribe_windows(&windows, RunOptions::default())?;
+let decodes = WindowDecodes::parse(metas.len(), decodes)?;
+let chunks = decodes.into_iter().zip(&metas).map(|(decode, meta)| meta.finish(decode)).collect();
+let result = Transcription::from_chunks(chunks, profile);
+```
 
 ### Whisper
 
@@ -144,7 +162,8 @@ Whisper निश्चित 30-सेकंड windows डिकोड कर�
 decoding चलाता है, फिर अनुरोध पर DTW word alignment:
 
 ```rust
-use svod_arch::pipelines::audio::{Asr, FixedLengthSplitter, RunOptions};
+use std::num::NonZeroUsize;
+use svod_arch::pipelines::audio::{Asr, FixedLengthSplitter, RunOptions, Transcribed};
 use svod_model::whisper::{
     CHUNK_LENGTH, DecodeOptions, DecodeStrategy, ModelDimensions, SAMPLE_RATE, Whisper,
     WhisperAlignedTranscriber, WhisperSize, WhisperTokenizer,
@@ -162,10 +181,11 @@ let options = DecodeOptions {
 };
 let window = CHUNK_LENGTH * SAMPLE_RATE;
 let transcriber = WhisperAlignedTranscriber::new(model, tokenizer, options, size, window)?;
-let mut asr = Asr::new(FixedLengthSplitter::new(window, SAMPLE_RATE), transcriber);
+let splitter = FixedLengthSplitter::new(NonZeroUsize::new(window).unwrap(), NonZeroUsize::new(SAMPLE_RATE).unwrap());
+let mut asr = Asr::new(splitter, transcriber);
 
 let result = asr.transcribe(&waveform, RunOptions::default())?;
-println!("{}", result.text);
+println!("{}", result.text());
 ```
 
 `WhisperSize::from_name("large-v3")` CLI वाली वर्तनी पार्स करता है, और

@@ -121,7 +121,7 @@ fn shapes() -> Result<(), Box<dyn std::error::Error>> {
 символьное значение); `dim_const(axis)` возвращает `usize` или `NonConstDim`;
 `shape()` — это вся `Shape`. `dtype()` и `device()` не могут завершиться
 ошибкой. `Tensor` реализует `Debug` и выводит только метаданные —
-`Tensor { shape: [4], dtype: Scalar(Float32), device: Cpu, realized: false }` —
+`Tensor { shape: [4], dtype: Scalar(Float32), device: DeviceId("CPU"), realized: false }` —
 и никогда не выводит данные, так как это потребовало бы чтения с устройства.
 
 **Broadcasting** работает как в NumPy: формы выравниваются справа, и каждая ось
@@ -356,23 +356,49 @@ fn stream(frames: &[Vec<f32>]) -> Result<(), Box<dyn std::error::Error>> {
 ## Устройства
 
 Тензоры создаются на устройстве по умолчанию: `SVOD_DEVICE`, если переменная
-задана, иначе `METAL:0` на macOS и `CPU` на остальных системах. Формат —
-`NAME[:index]`, без учёта регистра:
+задана (разбирается по зарегистрированным классам устройств и явно падает при
+неизвестном или некорректном значении), иначе `CPU`, если через
+`set_platform_default` не установлен провайдер платформенного значения по
+умолчанию. Формат — `NAME[:index]`, без учёта регистра:
 
-| `SVOD_DEVICE` | Бэкенд |
-|---|---|
-| `CPU` | LLVM IR, компилируемый внутри процесса (`SVOD_CPU_BACKEND=clang` выбирает C-бэкенд) |
-| `CUDA:0` (псевдоним `GPU`) | NVIDIA, `libcuda.so.1` загружается во время выполнения |
-| `AMD:0` (псевдоним `HIP`) | AMD, прямые очереди KFD |
-| `METAL:0` | GPU Apple |
+| `SVOD_DEVICE` | Крейт бэкенда | Описание |
+|---|---|---|
+| `CPU` | `svod-cpu` | LLVM IR, компилируемый внутри процесса (`SVOD_CPU_BACKEND=clang` выбирает C-бэкенд) |
+| `CUDA:0` (псевдоним `GPU`) | `svod-cuda` | NVIDIA, `libcuda.so.1` загружается во время выполнения |
+| `AMD:0` (псевдоним `HIP`) | `svod-amd` | AMD, прямые очереди KFD |
+| `METAL:0` | `svod-metal` | GPU Apple, фреймворки Metal загружаются во время выполнения |
+| `ANE:0` | `svod-ane` | Apple Neural Engine, CoreML MIL `ios18` через Espresso `e5rt` с откатом на вспомогательный CPU |
 
 ```rust
 use svod_dtype::DeviceSpec;
 use svod_tensor::{Tensor, set_default_device, with_default_device};
 
-let on_gpu = cpu_tensor.to(DeviceSpec::Cuda { device_id: 0 });   // lazy COPY node
-set_default_device(DeviceSpec::Cuda { device_id: 0 });            // this thread, from now on
-with_default_device(DeviceSpec::Cpu, || Tensor::zeros(&[4], DType::Float32));  // scoped
+let on_gpu = cpu_tensor.to(DeviceSpec::cuda(0));                 // lazy COPY node
+let on_ane = cpu_tensor.to(DeviceSpec::indexed("ANE", 0));       // open DeviceId for any backend
+set_default_device(DeviceSpec::cuda(0));                         // this thread, from now on
+with_default_device(DeviceSpec::cpu(), || Tensor::zeros(&[4], DType::Float32));  // scoped
+```
+
+`svod-tensor` по умолчанию включает фичу `cpu` (регистрируя `svod-cpu`); для
+ядра без бэкендов подключите `svod-tensor` с `default-features = false` и при
+старте вызовите `<backend>::register()` для каждого подключённого крейта
+бэкенда. На бэкендах выгрузки графов вроде `ANE:0` вызывайте
+`weight.mark_immutable()?` на реализованных тензорах параметров, чтобы запретить
+запись с хоста и сообщить, что буфер можно запечь в скомпилированные константные
+блоки весов.
+
+### Запускаемые примеры (`svod-examples`)
+
+Полноценные бинарники моделей и бенчмарков находятся в крейте рабочего
+пространства `svod-examples` (`examples/src/bin/*`). Его Cargo-фичи управляют
+пятью крейтами бэкендов (`cpu`, `metal`, `cuda`, `amd`, `ane` — все включены по
+умолчанию), и каждый бинарник вызывает `svod_examples::init()` в начале `main()`,
+чтобы зарегистрировать все включённые бэкенды до разбора `SVOD_DEVICE`:
+
+```bash
+SVOD_DEVICE=METAL:0 cargo run -p svod-examples --release --bin gigaam_infer -- audio.wav
+SVOD_DEVICE=ANE:0   cargo run -p svod-examples --release --bin gigaam_infer -- audio.wav
+cargo run -p svod-examples --no-default-features --features cpu --release --bin resnet_classify -- --hub
 ```
 
 Скомпилированные ядра кешируются на диске (`~/.cache/svod/objects` или
@@ -558,7 +584,7 @@ assert_eq!(mel.dims()?, vec![80, 101]);
 | Выполнить несколько тензоров | `Tensor::realize_batch([&a, &b])?` |
 | Скомпилировать один раз | `let plan = t.prepare()?; plan.execute()?` |
 | Извлечь данные | `t.to_vec::<f32>()?`, `t.to_ndarray::<f32>()?`, `t.item::<f32>()?` |
-| Выбрать устройство | `SVOD_DEVICE=CUDA:0`, `t.to(DeviceSpec::Cuda { device_id: 0 })` |
+| Выбрать устройство | `SVOD_DEVICE=CUDA:0`, `t.to(DeviceSpec::cuda(0))` |
 
 **Что дальше:**
 

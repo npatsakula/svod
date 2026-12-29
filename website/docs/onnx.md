@@ -13,7 +13,7 @@ runs on every backend. There is no ONNX Runtime underneath.
 |---|---|
 | Forward inference | Supported |
 | Operators | 162 / 200 standard ops ([parity table](https://github.com/npatsakula/svod/blob/main/onnx/PARITY.md)) |
-| Conformance | 1357 ONNX backend node tests pass on both CPU backends (Clang, LLVM); the suite also runs on AMD and CUDA when `SVOD_DEVICE` selects one |
+| Conformance | 1357 ONNX backend node tests plus `light/` models via the pluggable `svod-conformance/onnx` suite across CPU, AMD, CUDA, Metal, and ANE |
 | Dynamic dimensions | Bound at import time (see [Dynamic dimensions](#dynamic-dimensions)) |
 | Microsoft contrib ops | `Attention`, `RotaryEmbedding`, `SkipLayerNormalization`, `EmbedLayerNormalization`, `BiasGelu`, `FastGelu` |
 | Training / backward pass | Not supported |
@@ -317,6 +317,34 @@ node as its origin, so the profiler reports device time per node — see
 
 ---
 
+## Pluggable ONNX conformance
+
+`svod_onnx::conformance` exposes reusable discovery and execution helpers for
+the official ONNX backend test dataset (`node/` operator tests and `light/`
+end-to-end models, discovered via `ONNX_TEST_DATA` or
+`submodules/onnx/onnx/backend/test/data`). The `svod-conformance` crate wraps
+these under its `onnx` feature (`svod_conformance::run_onnx`) so every in-tree
+or out-of-tree backend runs the exact same suite with capability-driven dtype
+filtering, per-dtype tolerances, and explicit `ignored` reporting for
+unsupported cases:
+
+```bash
+# Run the full ONNX conformance suite (light/ + node/) on a specific backend
+cargo test -p svod-cpu   --features onnx-conformance --test onnx_conformance
+cargo test -p svod-metal --features onnx-conformance --test onnx_conformance
+cargo test -p svod-ane   --features onnx-conformance --test onnx_conformance
+cargo test -p svod-cuda  --features onnx-conformance --test onnx_conformance
+cargo test -p svod-amd   --features onnx-conformance --test onnx_conformance
+
+# Filter to light/ vision models or a single node test
+cargo test -p svod-ane --features onnx-conformance --test onnx_conformance -- onnx::light::
+
+# Auto-detect all available backends on this host and run hardware + ONNX light/ suites
+scripts/test-hw.sh --onnx
+```
+
+---
+
 ## Summary
 
 | Aspect | Detail |
@@ -325,7 +353,7 @@ node as its origin, so the profiler reports device time per node — see
 | **Runtime inputs** | Build the tensors, pass them to `import_model_with_inputs`, write through `with_host_write` between runs |
 | **Dynamic dims** | Bind at import: `&[("batch", 8)]`; one import per batch size |
 | **Operators** | 162 / 200 ([parity table](https://github.com/npatsakula/svod/blob/main/onnx/PARITY.md)) |
-| **Conformance** | 1357 node tests on Clang and LLVM; AMD and CUDA via `SVOD_DEVICE` |
+| **Conformance** | Pluggable `svod-conformance/onnx` (`light/` + `node/`) across CPU, AMD, CUDA, Metal, and ANE |
 | **Extensions** | com.microsoft `Attention`, `RotaryEmbedding`, `SkipLayerNormalization`, `EmbedLayerNormalization`, `BiasGelu`, `FastGelu` |
 | **Limitations** | No training, no `Loop` / `Scan`, no shape-polymorphic `If`, no runtime rebinding of dynamic dims |
 

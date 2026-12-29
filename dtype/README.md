@@ -6,10 +6,12 @@ formats `FP8E4M3`/`FP8E5M2` and their `FNUZ` variants, `Float16`, `BFloat16`,
 `Float32`, `Float64`, `Index`, `Void`, and the weak literal types), vectors,
 pointers tagged with an address space (`Global`, `Local`, `Reg`) and image types,
 together with Tinygrad's promotion lattice (`DType::least_upper_dtype`) and
-safe-cast rules. It also defines `DeviceSpec`, the GPU arch enums (`AmdArch`,
-`CudaArch`, `MetalFamily`) and the process default device
-(`default_device::default_device`: `SVOD_DEVICE`, else `METAL:0` on macOS and
-`CPU` elsewhere).
+safe-cast rules. It also defines the open, interned `DeviceId` (aliased as
+`DeviceSpec` — e.g. `DeviceSpec::cpu()`, `DeviceSpec::cuda(0)`,
+`DeviceSpec::indexed("ANE", 0)`), the GPU arch enums (`AmdArch`, `CudaArch`,
+`MetalFamily`), and the process default device (`default_device::default_device`:
+thread-local override, then `SVOD_DEVICE` parsed against registered device
+classes, else `platform_default()` which defaults to `CPU`).
 
 ## Example
 

@@ -16,7 +16,7 @@ sidebar_label: 剖析
 | **4 — 硬件计数器** | 有 | CUPTI range profiler（`libcupti.so.13`） |
 
 ```bash
-SVOD_DEVICE=CUDA:0 cargo run --release -p svod-model --example gigaam_infer -- --profile ./audio.wav
+SVOD_DEVICE=CUDA:0 cargo run --release -p svod-examples --bin gigaam_infer -- --profile ./audio.wav
 ```
 
 ---
@@ -58,7 +58,7 @@ BEAM 所用的 `Program::execute_timed` 是调度流上的同一对 event，以
 |---|---|---|
 | `VGPR` | `vgprs` | `CU_FUNC_ATTRIBUTE_NUM_REGS`（每线程寄存器数） |
 | `SGPR` | `sgprs` | `-`（NVIDIA 上没有标量寄存器堆） |
-| `LDS` | `lds_bytes` | `CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES`（静态 `.shared`） |
+| `LDS` | `lds_bytes` | `CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES` + 导出的动态共享内存字节数（`svod_dynamic_shared_bytes`） |
 | `scratch` | `scratch_bytes` | `CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES`（每线程的 `.local`） |
 | `occ%` | `occupancy` | `cuOccupancyMaxActiveBlocksPerMultiprocessor(block) × block / 每 SM 最大线程数`，上限截断为 1 |
 
@@ -74,7 +74,7 @@ BEAM 所用的 `Program::execute_timed` 是调度流上的同一对 event，以
 计数器来自 CUPTI 的 range profiler，运行期从唯一一个 soname —— `libcupti.so.13`
 —— 绑定：先在加载器路径上查找，再到 `/opt/cuda/lib64`、
 `/usr/local/cuda/extras/CUPTI/lib64` 和 `$CUDA_PATH/{lib64,extras/CUPTI/lib64}`
-里找（`device/src/cuda/cupti.rs`）。CUDA 13 把 PerfWorks 的 host API 并入了 CUPTI，
+里找（`backends/svod-cuda/src/cupti.rs`）。CUDA 13 把 PerfWorks 的 host API 并入了 CUPTI，
 因此整条调用序列由这一个库承载 —— CUPTI 自己会 `dlopen`
 `libnvperf_host.so`，所以它必须能被动态链接器解析到，而解析不到时的样子就是一个
 `CUPTI_ERROR_NOT_INITIALIZED`。这个绑定和 `ptxas` 一样是
@@ -111,7 +111,7 @@ SVOD_PMC: 2 of 5 requested counters are not collected on this backend
 限制的内核和受发射限制的内核区分开。
 
 ```bash
-SVOD_DEVICE=CUDA:0 SVOD_PMC=1 cargo run --release -p svod-model --example gigaam_infer -- --profile ./audio.wav
+SVOD_DEVICE=CUDA:0 SVOD_PMC=1 cargo run --release -p svod-examples --bin gigaam_infer -- --profile ./audio.wav
 ```
 
 `tk_bench` 示例只为手写内核计时。它读取事件时间戳，而不是计数器（[调优](../../tile-kernels/tuning.md#benchmarks)）：
@@ -154,5 +154,5 @@ echo 'options nvidia NVreg_RestrictProfilingToAdminUsers=0' \
 回读由主机驱动，且一个 session 不能与下一个重叠，所以带计数器的 dispatch 会就地
 同步。任何 CUPTI 失败都只会让该次 dispatch 退化为仅有计时，而不会让整个运行失败。
 
-若要做内核内的计时实验，`svod_codegen::llvm::nvptx::globaltimer()` 会构建一个
+若要做内核内的计时实验，`svod_cuda::nvptx::globaltimer()` 会构建一个
 读取 `%globaltimer` 的 `CUSTOM` 节点，那是纳秒级的 GPU 时钟。

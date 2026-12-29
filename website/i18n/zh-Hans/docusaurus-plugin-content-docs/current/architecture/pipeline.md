@@ -130,8 +130,9 @@ pub fn realize(&self) -> Result<()> {
 | 步骤 | 代码 | 用途 |
 |------|------|---------|
 | 多设备 | `multi_pm()`, `lower_allreduce_pm()` | 解析多设备张量的分片，降低 `ALLREDUCE` |
+| 图规划器 | `apply_graph_planners()` | 调用已注册的 rangeify 前 `GraphPlanner`（位于 `resolve_calls()` 之前），使图卸载后端能看到完整的语义 `"svod.*"` `Op::Function` 并将静态子图认领为 `Op::Call(Op::OpaqueGraph)`；将纯图设备（`has_kernel_backend == false`）上未被认领的操作通过 `Op::Copy` 路由到 `companion_device` |
 | 标签 | `add_tags_patterns()` | 给每个节点编号，使张量身份在重写后得以保留 |
-| 调用 | `resolve_calls()` | 内联非预编译的 `FUNCTION`，折叠 `GETTUPLE(TUPLE)` |
+| 调用 | `resolve_calls()` | 内联未被认领的 `FUNCTION`（保留被认领的 `OpaqueGraph` 体不展开），折叠 `GETTUPLE(TUPLE)` |
 | 早期重写 | `movement_op_patterns() + early_rewrites() + split_reduceop_patterns()` | 清理变换操作；将大型归约拆成两个阶段 |
 | 范围分配 | `indexing::run_rangeify` | 决定哪些值物化（`pm_generate_realize_map`），为每个输出轴分配一个 `RANGE`，然后降低 `REDUCE_AXIS` → `REDUCE`、`PAD` → `WHERE`、`STACK` → `WHERE`，并在值物化处插入 `STAGE` + `INDEX` |
 | 大合并 pass | `symbolic() + pm_reduce_simplify() + movement_op_patterns() + buffer_folding() + dead_axis_removal() + pm_remove_bufferize()` | 一个不动点循环：代数化简、归约化简、buffer 折叠、死轴消除、移除可融合的 `STAGE` |
@@ -225,11 +226,11 @@ pub struct ScheduleItem {
 
 | `SVOD_MEMORY_PLANNER` | 模式 | 效果 |
 |---|---|---|
-| 未设置、`1`、`arena` | `Arena`（默认） | 将可规划的 buffer 打包进每个设备一个的 TLSF arena；每个逻辑 buffer 成为其中的一个 `Buffer::view` |
-| `remap`、`pool` | `Remap` | 按 `(device, dtype, size rounded to 256 B)` 池化整个 buffer，并交换 `Arc<Buffer>` |
+| 未设置、`1`、`arena` | `Arena`（默认） | 将可规划且支持视图的 buffer 打包进每个设备一个的 TLSF arena；每个逻辑 buffer 成为其中的一个 `Buffer::view`（不支持视图的纯句柄存储，即 `!supports_views()`，如 ANE `IOSurface`，会被跳过） |
+| `remap`、`pool` | `Remap` | 按 `(device, dtype, size rounded to 256 B)`（对 `!supports_views()` 的句柄分配器则按精确的 `(size, shape)`）池化整个 buffer，并交换 `Arc<Buffer>` |
 | `0`、`off`、`none`、`disabled` | `Disabled` | 每个 buffer 保留自己的分配 |
 
-输入、输出、别名存储、磁盘 buffer 以及拷贝/自定义函数的操作数从不参与规划。
+输入、输出、不可变权重（`Buffer::is_immutable()`）、别名存储、磁盘 buffer 以及拷贝/自定义函数的操作数从不参与规划。
 
 ### 逐内核编译与缓存
 
@@ -261,7 +262,7 @@ ast ──► apply_pre_optimization ──► heuristics | BEAM ──► post-
 
 ```rust
 pub struct ExecutionPlan {
-    ops: Vec<PreparedOp>,               // CompiledProgram | BufferCopy | CustomFunction
+    ops: Vec<PreparedOp>,               // CompiledProgram | BufferCopy | CustomFunction | CompiledGraph
     op_order: Vec<usize>,               // topological order
     op_levels: Vec<Vec<usize>>,         // Kahn levels: ops in one level are independent
     buffers: Vec<Buffer>,
@@ -271,7 +272,7 @@ pub struct ExecutionPlan {
     runtime_var_vals: HashMap<String, i64>,
     graph: OnceLock<Option<Box<dyn Graph>>>,          // captured on first execute (GPU)
     plan_ctx: OnceLock<Option<Box<dyn PlanContext>>>, // the plan's own queue
-    // ... HCQ executor state elided
+    // ... HCQ and GraphStreamExecutor state elided
 }
 ```
 
@@ -289,14 +290,15 @@ pub struct ExecutionPlan {
 
 ## 代码生成
 
-两个渲染器（`svod_codegen::Renderer`）覆盖四个设备后端，由设备决定使用哪个：
+`svod-codegen` 提供两个通用渲染器（`LlvmTextRenderer` 与 `CRenderer`）以及开放的钩子 trait（`LlvmTargetHooks` 与 `CDialectHooks`），供可插拔后端 crate 特化；图卸载后端则绕过逐内核渲染，改由 `GraphCompiler` 编译被认领的 `Op::OpaqueGraph` 子图：
 
-| 设备后端 | 渲染器 | 输出 |
-|----------------|----------|--------|
-| **CPU** | `LlvmTextRenderer`（默认）或 `CRenderer`（`SVOD_CPU_BACKEND=clang`） | LLVM IR 文本，或 C 源码 |
-| **CUDA** | `LlvmTextRenderer::nvptx(arch)` | LLVM IR，`ptx_kernel` ABI |
-| **AMD** | `LlvmTextRenderer::amd(arch)` | LLVM IR，`amdgpu_kernel` ABI |
-| **Metal** | `CRenderer::metal()` | Metal Shading Language |
+| 后端 crate | 设备 | 路径 | 输出 |
+|---|---|---|---|
+| `svod-cpu` | **CPU** | `LlvmTextRenderer`（默认）或 `CRenderer`（`SVOD_CPU_BACKEND=clang`） | LLVM IR 文本，或 C 源码 |
+| `svod-cuda` | **CUDA** | `LlvmTextRenderer::with_hooks(NvptxTargetHooks)` | LLVM IR，`ptx_kernel` ABI |
+| `svod-amd` | **AMD** | `LlvmTextRenderer::with_hooks(AmdTargetHooks)` | LLVM IR，`amdgpu_kernel` ABI |
+| `svod-metal` | **Metal** | `CRenderer::with_hooks(MetalDialect)` | Metal Shading Language |
+| `svod-ane` | **ANE** | `AneGraphPlanner`（`Op::OpaqueGraph`，`resolve_calls()` 之前）→ `AneGraphCompiler` | CoreML MIL `ios18` + `BLOBFILE` 权重（`e5rt`） |
 
 ```rust
 pub trait Renderer {
@@ -352,7 +354,7 @@ GPU 后端则把同样的 LLVM IR 交给驱动：PTX 由 CUDA 驱动 JIT 编译�
 
 1. **图回放。** 如果每个操作都是计划设备上的已编译内核、没有未绑定的符号变量，并且设备具有图工厂（CUDA Graphs、AMD PM4/AQL 图、Metal 间接命令缓冲区），计划会在第一次 `execute()` 时捕获整个分发序列，之后进行回放，只修补发生变化的内核参数。[JIT 图](./jit-graphs.md#graph-capture-and-replay)页面记录了各后端及其开关。
 2. **原生链接计划**（AMD）。图无法捕获的计划——包含运行时变量、拷贝或自定义函数的计划——被捕获为一条链接的 HCQ 命令流，每次回放时重新打包其内核参数。
-3. **逐操作分发。** 否则，计划按层级遍历 `op_levels`，将每个操作提交到计划自己的队列（`PlanContext::dispatch`，在 GPU 上是异步的），或直接调用 CPU 程序。
+3. **逐操作分发与图流批处理。** 否则，计划按层级遍历 `op_levels`，将每个操作提交到计划自己的队列（`PlanContext::dispatch`，在 GPU 上是异步的），直接调用 CPU 程序，或者通过后端的 `GraphStreamExecutor`（例如 `svod-ane` 的 `e5rt_execution_stream`）批处理连续的同设备 `CompiledGraph` 操作。
 
 在同一个计划内，同一层级的操作*不会*在不同的主机线程上运行：层级既是内存规划器的复用屏障，也是图捕获的顺序。CPU 并行发生在内核内部（`Thread` 轴分布到 rayon 线程池上）以及不同计划之间。每个 `PreparedKernel` 携带自己的设备，因此一个计划可以跨越多个设备，由 `BufferCopy` 操作在它们之间移动数据。
 
@@ -469,7 +471,7 @@ loop_k.end:
 
 | 变量 | 效果 |
 |----------|--------|
-| `SVOD_DEVICE` | 默认设备（`CPU`、`CUDA:0`、`AMD:0`、`METAL`）；未设置时 macOS 上为 Metal，其他平台为 CPU |
+| `SVOD_DEVICE` | 默认设备（`CPU`、`CUDA:0`、`AMD:0`、`METAL:0`、`ANE:0`……）；未设置时为 `CPU`，除非通过 `set_platform_default` 覆盖 |
 | `SVOD_CPU_BACKEND` | `llvm`（默认）或 `clang` |
 | `SVOD_THREADS` | 编译与 CPU 内核的线程预算（默认：可用并行度） |
 | `SVOD_NOOPT`, `BEAM=N` | 优化器策略：不优化，或宽度为 N 的 beam 搜索（默认：启发式） |

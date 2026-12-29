@@ -25,7 +25,7 @@ VA→выделение, который классифицирует сбойн�
 
 ## Реестр VA
 
-`device/src/amd/va_registry.rs` — это диагностическая вспомогательная таблица,
+`backends/svod-amd/src/va_registry.rs` — это диагностическая вспомогательная таблица,
 которая отображает каждый живой диапазон GPU VA обратно на владеющее им
 выделение. Это чистый учёт — без зависимости от GPU — так что логика
 классификации покрыта unit- и property-тестами на любом хосте. Один `VaRegistry`
@@ -97,7 +97,7 @@ Unmapped: va is in NO tracked allocation; nearest live below: VRAM buffer
 
 ## Как сообщается о сбое
 
-В `KfdIface::wait_events` (`device/src/amd/iface.rs`), когда событие
+В `KfdIface::wait_events` (`backends/svod-amd/src/iface.rs`), когда событие
 memory-fault сработало (`gpu_id != 0`), поля копируются из bindgen-объединения
 (union) с полезной нагрузкой в локальные переменные, VA классифицируется и
 строится обогащённое сообщение:
@@ -111,8 +111,8 @@ Imprecise=false ErrorType=…) — va is at offset +0x40 within a LIVE scratch �
 `tracing::error!`. Однократность важна: событие memory-fault не сбрасывается
 автоматически, так что последующие poll-fault вызовы (`wait_events(0)`) снова
 обнаруживают тот же сбой — логировать каждый раз значило бы спамить. Затем оно
-возвращается как типизированная `Error::GpuFault`, чей `Display` — это строка
-выше; poison-защёлка записывает этот текст и повторно выбрасывает его как
+возвращается как `Error::Backend { backend: "AMD", reason }`, где `reason` — это
+строка выше; poison-защёлка записывает этот текст и повторно выбрасывает его как
 `Error::Runtime` (с префиксом `runtime error: `) на каждой последующей точке
 входа. Ожидание, истёкшее без сбоя и без ошибки очереди, — это отдельная
 `Error::TimelineTimeout`.
@@ -135,8 +135,8 @@ PM4-очереди используют только `ErrorReason`. Оба сл�
 очереди устройства, так что ожидающий, уснувший в `WAIT_EVENTS`, просыпается.
 Ожидание читает слова всех полос, когда просыпается из `WAIT_EVENTS` и когда
 истекает его таймаут. Первая найденная ошибка отравляет устройство и
-возвращается как `Error::AmdQueueError` с номером очереди, словом, сообщившим
-об ошибке, сырым кодом и расшифрованной причиной:
+возвращается как `Error::Backend { backend: "AMD", reason }` с номером очереди,
+словом, сообщившим об ошибке, сырым кодом и расшифрованной причиной:
 
 ```text
 AMD compute queue 3 stopped: insufficient scratch (queue_inactive_signal 0x401)
@@ -147,7 +147,7 @@ AMD compute queue 3 stopped: insufficient scratch (queue_inactive_signal 0x401)
 ## Poison-защёлка
 
 Memory-fault портит всю per-VM таблицу страниц, так что после первого же сбоя
-устройство мертво. `AmdDeviceCore` (`device/src/amd/device.rs`) держит
+устройство мертво. `AmdDeviceCore` (`backends/svod-amd/src/device.rs`) держит
 poison-защёлку — `poisoned: AtomicBool` + `error_msg: OnceLock<String>` — которая
 проверяется на каждой точке входа диспетчеризации и синхронизации:
 
@@ -169,7 +169,7 @@ poison-защёлку — `poisoned: AtomicBool` + `error_msg: OnceLock<String>`
 ## Инструментация диспетчеризации: `SVOD_DEBUG_DISPATCH`
 
 Установка `SVOD_DEBUG_DISPATCH` (в любое значение) включает дампы `eprintln` в
-двух точках, обе — в `device/src/amd/program.rs`:
+двух точках, обе — в `backends/svod-amd/src/program.rs`:
 
 - **`[program-load]`** — на каждую программу: размеры kernarg/private/group,
   `kernel_code_properties` (декодированные бит за битом), число user-SGPR,
@@ -197,9 +197,9 @@ poison-защёлку — `poisoned: AtomicBool` + `error_msg: OnceLock<String>`
 
 ```bash
 # Показать отладочные строки alloc/free и ошибку сбоя из gigaam_infer:
-RUST_LOG=svod_device=debug \
+RUST_LOG=svod_amd=debug \
 SVOD_DEVICE=AMD:0 \
-  cargo run --release -p svod-model --example gigaam_infer -- ./audio.wav
+  cargo run --release -p svod-examples --bin gigaam_infer -- ./audio.wav
 ```
 
 :::tip[Отладчик пайплайна]
@@ -223,7 +223,7 @@ SVOD_DEVICE=AMD:0 \
    «NO tracked allocation» с близким соседом — это переполнение (зазор
    подсказывает, насколько большое).
 2. Перезапустите с заданной `SVOD_DEBUG_DISPATCH`, чтобы увидеть точные VA
-   сбойной диспетчеризации, и с `RUST_LOG=svod_device=debug`, чтобы увидеть
+   сбойной диспетчеризации, и с `RUST_LOG=svod_amd=debug`, чтобы увидеть
    историю alloc/free, которая к нему привела.
 3. Сопоставьте сбойный VA с выгруженными VA scratch и буферов.
 

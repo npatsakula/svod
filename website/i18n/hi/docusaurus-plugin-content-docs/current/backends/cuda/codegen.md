@@ -4,9 +4,10 @@ sidebar_label: Codegen
 
 # Codegen: NVPTX target
 
-CUDA बैकएंड LLVM text renderer को एक तीसरे target, `LlvmTarget::Nvptx(CudaArch)`
-(`LlvmTextRenderer::nvptx(arch)`) के साथ फिर से उपयोग करता है। AMD emitter की तरह,
-`codegen/src/llvm/nvptx/` CPU emitter के ऊपर compose करता है: यह उन ops को intercept करता है
+CUDA बैकएंड साझा LLVM text renderer (`svod_codegen::llvm::LlvmTextRenderer`) में
+`NvptxTargetHooks` (`svod_cuda::nvptx_renderer(arch)` →
+`LlvmTextRenderer::with_hooks(Arc::new(NvptxTargetHooks::new(arch)))`) को प्लग करता है।
+AMD emitter की तरह, `backends/svod-cuda/src/nvptx/` CPU emitter के ऊपर compose करता है: यह उन ops को intercept करता है
 जिनके generic LLVM रूप को NVPTX backend select नहीं कर सकता (`Special`, `Barrier`, LOCAL
 buffers, `Log2`, `Wmma`, fp8 casts) और बाक़ी सब कुछ (ALU, INDEX, LOAD, STORE, CAST, RANGE)
 बिना बदले गुज़र जाने देता है। Lowering table को clang 22 और `ptxas` 13.3 के साथ `sm_86` पर
@@ -53,7 +54,7 @@ attributes #0 = { nounwind "no-builtins" "no-trapping-math"="true" "nvvm.maxntid
 | work ids | `llvm.amdgcn.workgroup.id.*` / `workitem.id.*` | `llvm.nvvm.read.ptx.sreg.ctaid.{x,y,z}` / `tid.{x,y,z}` |
 | barrier | `fence syncscope("workgroup")` + `s.barrier` | `fence syncscope("block") release; llvm.nvvm.barrier0; fence syncscope("block") acquire` (`bar.sync 0`) |
 | address spaces | global 1, LDS 3, private 5 | `cp.async` / `ldmatrix` casts में shared 3, global 1; kernel parameters generic pointers हैं और REG buffers एक सादे `alloca` ही रहते हैं |
-| shared memory | `addrspace(3)` module globals | वही |
+| shared memory | `addrspace(3)` module globals | `MAX_STATIC_SHARED_BYTES` तक `addrspace(3)` module globals; इससे ऊपर, `addrspace(4)` में एक्सपोर्टेड `@svod_dynamic_shared_bytes` के साथ `@svod_dynamic_shared` के स्लाइस |
 | launch bound | `"amdgpu-flat-work-group-size"` | `"nvvm.maxntid"` |
 
 NVPTX work-group scope को `"block"` नाम देता है; `syncscope("workgroup")` reject हो जाता है।
@@ -76,7 +77,7 @@ Renderer GPU targets पर ` nsz arcp contract afn ` को घटाकर ` c
 NVPTX के पास generic `@llvm.{exp,log,sin,cos,pow}` intrinsics के लिए **कोई lowering नहीं**
 है (instruction selection fail हो जाती है) और वह `@llvm.erf` को एक external call के रूप में
 emit करता है जो केवल `ptxas` के अंदर fail होती है। इसलिए CUDA renderer wrapper
-(`runtime/src/devices/cuda.rs`) `Exp`, `Log`, `Log2`, `Sin`, `Cos`, `Tan`, `Erf`, `Pow`, `Max`
+(`backends/svod-cuda/src/runtime.rs`) `Exp`, `Log`, `Log2`, `Sin`, `Cos`, `Tan`, `Erf`, `Pow`, `Max`
 और `Threefry` को अपने `supported_ops` से हटा देता है, और scheduler उन्हें rendering से पहले
 decompose करता है। इसका `decompositor` `nvptx_decomposition_patterns()` है: AMD वाला set
 (native `exp2`/`log2` के ऊपर polynomial `exp`/`log`/`cos`/`tan`/`pow`, integer-domain bf16
@@ -108,11 +109,14 @@ record करता है ताकि ये विकल्प किसी �
 
 ---
 
-## Tensor cores: `mma.sync`
+## Tensor cores: `mma.sync` और `wgmma`
 
 `Wmma` एक `@llvm.nvvm.mma.*` intrinsic में lower होता है जिसे
-`resolve_mma(arch, in_dtype, acc_dtype, (N, M, K))` चुनता है। हर CUDA profile एक `m16n8kK`
-shape है; PTX ISA प्रति row न्यूनतम capability तय करता है:
+`resolve_mma(arch, in_dtype, acc_dtype, (N, M, K))`
+(`backends/svod-cuda/src/nvptx/wmma.rs`) चुनता है, या जब कर्नेल `wgmma.*` प्रोडक्ट
+माँगता है तो Hopper (`sm_90a`) पर एक warpgroup `wgmma.mma_async` इनलाइन-PTX ब्लॉक
+(`backends/svod-cuda/src/nvptx/wgmma.rs`) में। हर `mma.sync` profile एक `m16n8kK` shape
+है; PTX ISA प्रति row न्यूनतम capability तय करता है:
 
 | Inputs → accumulator | K | Intrinsic suffix | Min |
 |---|---|---|---|
@@ -137,20 +141,22 @@ Typed `CUSTOM` nodes के दो और परिवार इस set को �
 butterfly step), `shfl_idx`, `shfl_up` और `shfl_down` — तथा `globaltimer()`
 (`llvm.nvvm.read.ptx.sreg.globaltimer`, nanosecond GPU clock)।
 
-Shared-memory builders (`codegen/src/llvm/nvptx/smem.rs`) वही हैं जो एक tile kernel को `.shared`
-से होकर stage करने देते हैं, ठीक जैसे AMD पर: `ldmatrix` (sm_75+) एक matrix fragment को उसी
-register layout में load करता है जिसकी `mma.sync` अपेक्षा करता है, और `cp_async` / `cp_async_16`
-(sm_80+) global → shared copy को registers से बचाकर करते हैं, जिन्हें `cp_async_commit`,
-`cp_async_wait` और `cp_async_wait_all` से commit और await किया जाता है। `CpAsyncCache` उसी copy
-की cache policy है — `.cg` (केवल L2, 16 bytes) या `.ca` (L1 और L2, 4, 8 या 16)। हर builder अपना
-`declare` ख़ुद साथ लाता है; `dedup_declares` प्रति function name पहला वाला रखता है, इसलिए
-`cp.async` से भरा एक kernel उस intrinsic को एक ही बार declare करता है।
+Shared-memory builders (`backends/svod-cuda/src/nvptx/smem.rs`) वही हैं जो एक tile kernel
+को `.shared` से होकर stage करने देते हैं, ठीक जैसे AMD पर: `ldmatrix` (sm_75+) एक matrix
+fragment को उसी register layout में load करता है जिसकी `mma.sync` अपेक्षा करता है,
+`cp_async` / `cp_async_16` (sm_80+) global → shared copy को registers से बचाकर करते हैं
+(`cp_async_commit`, `cp_async_wait` और `cp_async_wait_all` से commit व await; `CpAsyncCache`
+`.cg` या `.ca` चुनता है), और Hopper (`sm_90`) mbarriers तथा TMA बल्क टेंसर कॉपीज़
+(`bulk_tensor_load`, `bulk_tensor_store`, `mbarrier_*`, `proxy_fence`) PTX ISA 8.x पर
+पिन किए गए इनलाइन PTX के रूप में उत्सर्जित होती हैं। हर builder अपना `declare` ख़ुद साथ
+लाता है; `dedup_declares` प्रति function name पहला वाला रखता है, इसलिए `cp.async` से भरा
+एक kernel उस intrinsic को एक ही बार declare करता है।
 
 ---
 
 ## PTX में compile करना
 
-`compile_ir_to_ptx` (`runtime/src/cuda/compile.rs`) IR को host clang के माध्यम से pipe करता
+`compile_ir_to_ptx` (`backends/svod-cuda/src/compile.rs`) IR को host clang के माध्यम से pipe करता
 है, stdin से stdout तक, ठीक वैसे ही जैसे AMD और CPU paths करते हैं:
 
 ```text
@@ -176,8 +182,9 @@ little-endian ELF64, `EM_CUDA` के लिए, जो entry को code के
 PTX ISA version arch के अनुसार pin है, clang पर नहीं छोड़ा जाता, जिसका default उस CUDA
 toolkit पर निर्भर है जो उसे मिलता है (CUDA 13 के साथ clang 22: `.version 8.8`, जिसे एक
 CUDA 12.9 driver चाहिए; बिना toolkit: किसी भी tensor core के लिए बहुत पुराना version)।
-`ptx_isa` (`codegen/src/llvm/nvptx/mod.rs`) capability को उस सबसे पुराने ISA से map करता है
+`ptx_isa` (`backends/svod-cuda/src/nvptx/mod.rs`) capability को उस सबसे पुराने ISA से map करता है
 जो उस part को जानता है: sm_88 तक `+ptx78`, sm_89 से लेकर हर 9.x तक `+ptx84` (fp8 `mma.sync`
-shapes 8.4 से मौजूद हैं), sm_100 से sm_102 पर `+ptx86`, sm_120 पर `+ptx87`, और हर दूसरे 10.x
-तथा नए part पर `+ptx88` (sm_103, sm_110, sm_121, ...)। Clang इससे पुराने को मना कर देता है:
+shapes 8.4 से मौजूद हैं; `march` warpgroup `wgmma` के लिए sm_90 पर `sm_90a` चुनता है),
+sm_100 से sm_102 पर `+ptx86`, sm_120 पर `+ptx87`, और हर दूसरे 10.x तथा नए part पर `+ptx88`
+(sm_103, sm_110, sm_121, ...)। Clang इससे पुराने को मना कर देता है:
 `PTX version 8.4 does not support target 'sm_120'. Minimum required PTX version is 8.7`।

@@ -5,17 +5,21 @@ sidebar_label: 架构
 # 架构
 
 本页跟随后端从驱动绑定一路走到图重放。除非另有说明，下面的一切
-都在 `device/src/cuda/` 中。
+都在 `backends/svod-cuda/src/` 中。
 
 ```text
-mod.rs        the dl_api! runtime-binding macro and the module's re-exports
+lib.rs        the dl_api! runtime-binding macro, registration, and the crate's re-exports
 sys.rs        the bound driver entry points (libloading), CUresult, handles
 device.rs     CudaDevice: primary context, limits, lanes, base event, scoped-sync tables, poison latch
-allocator.rs  CudaAllocator: device / managed / pinned memory, staged copies
-program.rs    CudaProgram: cubin or PTX module load, cuLaunchKernel, execute_timed, resources
+allocator.rs  CudaAllocator, CudaStorage: device / managed / pinned memory, staged copies
+program.rs    CudaProgram: cubin or PTX module load, dynamic shared opt-in, cuLaunchKernel, execute_timed, resources
+tensor_map.rs cuTensorMapEncodeTiled encoding for TMA tensor-map parameters
 sync.rs       CudaPlanCtx, CudaDispatchTimestamps, CudaCompletionToken
 graph.rs      CudaGraph: a CUDA graph DAG from GraphKernel::deps, patched replays
 cupti.rs      the CUPTI range profiler behind Tier 4 (see Profiling)
+compile.rs    clang NVPTX driver, NVVM intrinsic probe, ptxas cubin assembly
+runtime.rs    create_cuda_device / create_cuda_codegen / CudaRendererWrapper / CudaCompiler
+nvptx/        NvptxTargetHooks, ops, smem, wmma, wgmma, probe (see Codegen)
 ```
 
 ---
@@ -23,7 +27,7 @@ cupti.rs      the CUPTI range profiler behind Tier 4 (see Profiling)
 ## 驱动绑定
 
 `sys.rs` 在一个 `dl_api!` 块里声明了后端用到的每一个入口点：Rust 字段、
-确切的导出名，以及 C 原型；宏本身住在 `mod.rs` 里，`cupti.rs` 也复用它。
+确切的导出名，以及 C 原型；宏本身住在 `lib.rs` 里，`cupti.rs` 也复用它。
 `Api::load` 打开 `libcuda.so.1` 并预先把它们全部解析出来，因此一个缺失或
 被改名的符号会在加载时一次性失败，表现为
 `Error::DeviceUnavailable`（`libcuda.so.1 has no symbol ...`），而不是在首次
@@ -72,8 +76,9 @@ CUDA cuLaunchKernel failed: CUDA_ERROR_INVALID_VALUE (1): invalid argument
 
 ## 内存
 
-一个 `RawBuffer::Cuda` 携带一个设备指针、一个可选的宿主指针，以及它的
-`CudaMemory` 种类，后者依据 `BufferSpec` 选出：
+一个 `CudaStorage`（实现了 `Storage` 与 `HostMapped`）携带一个设备指针、
+一个可选的宿主指针（`host_ptr`，缺失时 `HostMapped` 返回
+`Error::NotCpuAccessible`），以及它的 `CudaMemory` 种类，后者依据 `BufferSpec` 选出：
 
 | `BufferSpec` | 种类 | 驱动调用 |
 |---|---|---|
@@ -96,7 +101,7 @@ CUDA cuLaunchKernel failed: CUDA_ERROR_INVALID_VALUE (1): invalid argument
 启动等待，因此它们不会阻塞宿主——例外是一次分配内部相互重叠的范围：它会经由一个临时
 缓冲区中转以保持 `memmove` 语义，并在释放该临时缓冲区时等待。释放会先等待该存储的生产者；若等待失败
 （上下文已被毒化），该分配会被**隔离**（泄漏），而不是在一个仍在飞行中的
-内核之下被释放。与每个计算分配器一样，它坐落在 `LruAllocator` 之下，而后者
+内核之下被释放。与每个计算分配器一样，它坐落在 `BufferPool`（`device/src/allocator.rs`）之下，而后者
 会把一个被回收的分配栅栏在其上一位所有者的生产者上。
 
 ---
@@ -106,16 +111,19 @@ CUDA cuLaunchKernel failed: CUDA_ERROR_INVALID_VALUE (1): invalid argument
 `CudaProgram::load` 按 `is_cubin` 分支——一个 ELF 映像走 `validate_cubin`，
 PTX 文本走入口的 `.param` 检查——两者都抵达同一个 `cuModuleLoadDataEx`，
 带着 16 KiB 的错误与信息日志缓冲区，因此一次 JIT 失败会浮现为
-`Error::CudaJit { kernel, cause, log }`，其中携带 `ptxas` 自己的消息（见
+`Error::Backend { backend: "CUDA", reason }`，其中携带 `ptxas` 自己的消息（见
 [调试](./debugging.md)）；信息日志则走 `tracing::debug!`。随后它用
-`cuModuleGetFunction` 绑定入口，并读取函数属性
-`MAX_THREADS_PER_BLOCK`、`NUM_REGS`、`SHARED_SIZE_BYTES`、`LOCAL_SIZE_BYTES`。
+`cuModuleGetFunction` 绑定入口，读取函数属性
+`MAX_THREADS_PER_BLOCK`、`NUM_REGS`、`SHARED_SIZE_BYTES`、`LOCAL_SIZE_BYTES`，
+并检查模块是否导出 `svod_dynamic_shared_bytes`（`DYNAMIC_SHARED_BYTES_SYMBOL`）——
+非零时对照 `shared_per_block_optin` 校验总大小，并通过
+`cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES)` 为函数启用动态共享内存。
 模块与任何捕获了它的图以 `Arc` 共享，并在最后一次 drop 时卸载。
 
-内核参数作为**一整块打包的 blob** 经由 `cuLaunchKernel` 的 `extra` 数组
-（`CU_LAUNCH_PARAM_BUFFER_POINTER` / `_SIZE` / `_END`）传递，由共享的
-`ClikeKernargLayout` 布置：8 字节的设备指针、4 字节的 `i32` 标量，按 PARAM
-槽顺序排列，这恰好就是 PTX 天然的 `.param` 布局。`global_size` 是**以 block
+内核参数由共享的 `ClikeKernargLayout` 打包进一整块 blob（8 字节设备指针、
+4 字节 `i32` 标量，以及在 `tensor_map.rs` 中经由 `cuTensorMapEncodeTiled` 编码的
+128 字节 TMA tensor map，按递增的 PARAM 槽顺序排列），并通过 `kernelParams`
+传给 `cuLaunchKernel`，每个条目指向 blob 中的对应槽位。`global_size` 是**以 block
 为单位的 grid**，`local_size` 是**以线程为单位的 block**（AMD 与 Metal 所用的
 工作组约定）；一个大于函数 `maxThreadsPerBlock` 的 block 会在启动前被拒绝，
 消息中带上寄存器、共享内存与局部内存的数字。
@@ -139,7 +147,7 @@ PTX 文本走入口的 `.param` 检查——两者都抵达同一个 `cuModuleLo
 ### 带作用域的同步
 
 各条车道之间并不相互定序，因此 `CudaDevice` 维护三张表
-（`device/src/cuda/device.rs` 的模块文档）：
+（`backends/svod-cuda/src/device.rs` 的模块文档）：
 
 - **producers**——存储基址 -> 每条车道上读过或写过它的最新完成令牌，以及它是否写过
   （一次宿主覆写对在飞行中的读者也是一个 WAR 冒险）。执行 plan 在每次 execute
@@ -175,7 +183,7 @@ CUDA 也不例外；并没有它自己的 `TimelineSignal` 实现。把这个宿
 每个内核一个 `cuGraphAddKernelNode_v2`，其依赖列表恰好就是
 `GraphKernel::deps`，即宿主侧的冒险分析。因此相互独立的内核可以在设备上
 重叠执行（AMD 后端丢弃 `deps`，因为单条顺序环让它们变得多余）。每个节点的
-params 经由与即时启动相同的 `extra` 协议指向该内核的 kernarg blob；图用
+params 经由与即时启动相同的 `kernelParams` 布局指向该内核 kernarg blob 的各个槽位；图用
 `cuGraphInstantiateWithFlags` 实例化。对于空链、非 CUDA 程序，或另一个设备的
 程序，捕获会谢绝（`Ok(None)`）；在设备已被毒化或依赖于一个更靠后的内核时，
 捕获会失败（`Err`）；plan 对这两种情况都按每调用调度处理。
@@ -206,7 +214,7 @@ target_architecture: nvptx64-nvidia-cuda/sm_86
 toolchain:           <clang identity>[;ptxas:path=...;version=...]
 flags:               -x ir -S -O3 --target=nvptx64-nvidia-cuda -march=sm_86 --cuda-feature=+ptx78 -Wno-override-module - -o -
                      [-arch=sm_86 -o /dev/stdout /dev/stdin]
-abi:                 ptx-kernel-abi-v1;warp-size=32
+abi:                 ptx-kernel-abi-v2;warp-size=32
 object_format:       ptx-text-v1 | cubin-v1
 ```
 

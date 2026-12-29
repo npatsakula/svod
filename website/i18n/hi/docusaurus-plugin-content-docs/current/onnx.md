@@ -13,7 +13,7 @@ sidebar_label: ONNX इन्फ़रेंस
 |---|---|
 | फ़ॉरवर्ड इन्फ़रेंस | समर्थित |
 | ऑपरेटर | 200 में से 162 मानक ऑप ([पैरिटी तालिका](https://github.com/npatsakula/svod/blob/main/onnx/PARITY.md)) |
-| अनुरूपता | 1357 ONNX backend node टेस्ट दोनों CPU बैकएंड (Clang, LLVM) पर पास होते हैं; जब `SVOD_DEVICE` AMD या CUDA चुनता है तो सूट उन पर भी चलता है |
+| अनुरूपता | CPU, AMD, CUDA, Metal और ANE पर प्लगेबल `svod-conformance/onnx` सूट के ज़रिए 1357 ONNX backend node टेस्ट तथा `light/` मॉडल |
 | डायनामिक आयाम | इम्पोर्ट के समय बाँधे जाते हैं (देखें [डायनामिक आयाम](#dynamic-dimensions)) |
 | Microsoft contrib ऑप | `Attention`, `RotaryEmbedding`, `SkipLayerNormalization`, `EmbedLayerNormalization`, `BiasGelu`, `FastGelu` |
 | ट्रेनिंग / बैकवर्ड पास | समर्थित नहीं |
@@ -316,6 +316,33 @@ println!("variables: {:?}", model.variables);
 
 ---
 
+## प्लगेबल ONNX अनुरूपता
+
+`svod_onnx::conformance` आधिकारिक ONNX बैकएंड टेस्ट डेटासेट (`node/` ऑपरेटर टेस्ट्स
+और `light/` एंड-टू-एंड मॉडल, जो `ONNX_TEST_DATA` या
+`submodules/onnx/onnx/backend/test/data` के ज़रिए खोजे जाते हैं) के लिए पुनः प्रयोज्य
+डिस्कवरी और एक्ज़ीक्यूशन हेल्पर्स उजागर करता है। `svod-conformance` क्रेट इन्हें अपने
+`onnx` फ़ीचर (`svod_conformance::run_onnx`) के अंतर्गत लपेटता है ताकि हर इन-ट्री या
+आउट-ऑफ़-ट्री बैकएंड क्षमता-संचालित dtype फ़िल्टरिंग, प्रति-dtype सहनशीलताओं, और असमर्थित
+केसों के लिए स्पष्ट `ignored` रिपोर्टिंग के साथ ठीक वही सूट चला सके:
+
+```bash
+# किसी विशिष्ट बैकएंड पर पूर्ण ONNX अनुरूपता सूट (light/ + node/) चलाएँ
+cargo test -p svod-cpu   --features onnx-conformance --test onnx_conformance
+cargo test -p svod-metal --features onnx-conformance --test onnx_conformance
+cargo test -p svod-ane   --features onnx-conformance --test onnx_conformance
+cargo test -p svod-cuda  --features onnx-conformance --test onnx_conformance
+cargo test -p svod-amd   --features onnx-conformance --test onnx_conformance
+
+# light/ विज़न मॉडलों या किसी एक node टेस्ट पर फ़िल्टर करें
+cargo test -p svod-ane --features onnx-conformance --test onnx_conformance -- onnx::light::
+
+# इस होस्ट पर उपलब्ध सभी बैकएंड्स का स्वतः पता लगाएँ और हार्डवेयर + ONNX light/ सूट चलाएँ
+scripts/test-hw.sh --onnx
+```
+
+---
+
 ## सारांश
 
 | पहलू | विवरण |
@@ -324,7 +351,7 @@ println!("variables: {:?}", model.variables);
 | **रनटाइम इनपुट** | टेंसर बनाएँ, उन्हें `import_model_with_inputs` को दें, रनों के बीच `with_host_write` के ज़रिए लिखें |
 | **डायनामिक आयाम** | इम्पोर्ट पर बाँधें: `&[("batch", 8)]`; हर batch size के लिए एक इम्पोर्ट |
 | **ऑपरेटर** | 200 में से 162 ([पैरिटी तालिका](https://github.com/npatsakula/svod/blob/main/onnx/PARITY.md)) |
-| **अनुरूपता** | Clang और LLVM पर 1357 node टेस्ट; `SVOD_DEVICE` के ज़रिए AMD और CUDA |
+| **अनुरूपता** | CPU, AMD, CUDA, Metal और ANE पर प्लगेबल `svod-conformance/onnx` (`light/` + `node/`) |
 | **एक्सटेंशन** | com.microsoft `Attention`, `RotaryEmbedding`, `SkipLayerNormalization`, `EmbedLayerNormalization`, `BiasGelu`, `FastGelu` |
 | **सीमाएँ** | ट्रेनिंग नहीं, `Loop` / `Scan` नहीं, shape-polymorphic `If` नहीं, डायनामिक आयामों का रनटाइम पर फिर से बाँधना नहीं |
 

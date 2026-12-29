@@ -17,12 +17,16 @@ CPU-бэкенд компилирует каждое ядро в нативны�
 (`CpuBackend::parse`); всё остальное пишет предупреждение в лог и выбирает
 LLVM. Оба пути выдают перемещаемый ELF-объект, который
 [JIT-загрузчик](./jit-loader.md) отображает и релоцирует в памяти; ни один из
-них не пишет временный файл и не `dlopen`-ит разделяемую библиотеку. Связка
-находится в `runtime/src/devices/cpu.rs`.
+них не пишет временный файл и не `dlopen`-ит разделяемую библиотеку. Бэкенд
+находится в крейте `svod-cpu`, связка — в `backends/svod-cpu/src/runtime.rs`.
 
-Фабрика устройства `"CPU"` регистрируется безусловно, и CPU является
-устройством по умолчанию везде, кроме macOS, где им является `METAL:0`
-(см. [Бэкенды](./overview.md)).
+Вызов `svod_cpu::register()` регистрирует фабрику устройств времени выполнения
+`"CPU"` и фабрику кодогенерации для BEAM. Вызывающий код также может программно
+зафиксировать конкретный путь кодогенерации CPU через
+`PrepareConfig::for_cpu_backend(CpuBackend::Llvm)` или
+`PrepareConfig::for_cpu_backend(CpuBackend::Clang)`, не меняя
+`SVOD_CPU_BACKEND`. CPU является устройством по умолчанию везде, кроме macOS,
+где им является `METAL:0` (см. [Бэкенды](./overview.md)).
 
 ---
 
@@ -42,8 +46,9 @@ entry:
 
 ### libLLVM в процессе
 
-`runtime/src/llvm_inprocess.rs` привязывает LLVM-C API из разделяемой libLLVM
-через `libloading`. Библиотека ищется один раз за процесс в таком порядке:
+`backends/svod-cpu/src/llvm_inprocess.rs` привязывает LLVM-C API из разделяемой
+libLLVM через `libloading`. Библиотека ищется один раз за процесс в таком
+порядке:
 
 1. `SVOD_LLVM_LIB=<path>` — тогда этот файл единственный кандидат;
 2. `llvm-config --libdir`, соединённый с каждым именем-кандидатом;
@@ -82,7 +87,8 @@ CPU-бэкенд и [Metal](./metal.md)-бэкенд разыгрывают од
 
 ### Запасной путь через clang
 
-`compile_ir_to_object_with` прогоняет IR через clang, из stdin в stdout:
+`compile_ir_to_object_with` (`backends/svod-cpu/src/llvm.rs`) прогоняет IR через
+clang, из stdin в stdout:
 
 ```text
 clang -x ir -c -O2 -march=native -fPIC -fno-math-errno -fno-stack-protector \
@@ -111,20 +117,24 @@ clang -c -x c -O2 <cpu flag> -fPIC -ffreestanding -fno-math-errno -fno-stack-pro
 только семейство ISA). Исходник читаем, ради этого путь и существует: можно
 посмотреть, что делает ядро, не читая LLVM IR.
 
-`clang` ищется только в `PATH` (`ClangToolchain::discover`); переопределения
-через `SVOD_CLANG` или `CC` нет. Его идентичность для кэша объектов —
+`clang` ищется только в `PATH` (`svod_runtime::clang::ClangToolchain::discover`
+в `runtime/src/clang.rs`); переопределения через `SVOD_CLANG` или `CC` нет.
+Компиляция C и проверка объектов на стороне CPU находятся в
+`backends/svod-cpu/src/clang.rs`. Его идентичность для кэша объектов —
 `path=...;sha256=<binary digest>;version=<clang --version>`, а путь C
 дополнительно записывает разрешённые `-target-cpu` и фичи из `clang -###`
 (с отпечатком `/proc/cpuinfo`, когда флаг говорит `native`), поэтому объект,
 скомпилированный на одной машине, не переиспользуется на другом CPU.
 
 :::tip[Запасной путь через dlopen]
-Cargo-фича `dlopen-fallback` крейта `svod-runtime` заменяет ELF-загрузчик
-**только для пути C**: `clang -shared ... -lm` пишет `kernel.so` во временный
-каталог, который открывает `libloading`. Это медленнее и существует для
-платформ, где загрузчик в памяти не работает; кэш объектов записывает его как
-`elf-shared-dlopen-v1`, а CI прогоняет его как проверку `test-dlopen-fallback`.
-Путь LLVM всегда использует загрузчик в памяти.
+Cargo-фича `dlopen-fallback` крейта `svod-cpu` заменяет ELF-загрузчик
+**только для пути C**: `clang -shared ... -lm` пишет разделяемую библиотеку во
+временный каталог, который открывает `libloading`. Это медленнее и существует
+для платформ, где загрузчик в памяти не работает; кэш объектов записывает его
+как `elf-shared-dlopen-v1` на ELF-хостах и `macho-shared-dlopen-v1` на macOS
+(где валидатор объектов ожидает динамический Mach-O-бинарник и допускает
+символы точек входа с префиксом `_`), а CI прогоняет его как проверку
+`test-dlopen-fallback`. Путь LLVM всегда использует загрузчик в памяти.
 :::
 
 ---
@@ -177,7 +187,7 @@ Cargo-фича `dlopen-fallback` крейта `svod-runtime` заменяет EL
 имена переменных и `KernelCif`. ABI — `void kernel(ptr..., i32...)` в порядке
 слотов ABI: параметры хранилища — `Type::pointer()`, скаляры — `Type::i32()`, а
 значения `i64`, которые несёт исполнитель, усекаются до `i32`. Сам вызов идёт
-через **libffi** (`cif.call(CodePtr(fn_ptr), &args)`, `runtime/src/dispatch.rs`),
+через **libffi** (`cif.call(CodePtr(fn_ptr), &args)`, `backends/svod-cpu/src/dispatch.rs`),
 и поэтому сигнатура может меняться от ядра к ядру без transmute на каждую
 арность.
 
@@ -217,4 +227,15 @@ Cargo-фича `dlopen-fallback` крейта `svod-runtime` заменяет EL
 | `SVOD_OBJECT_CACHE_MAX_BYTES` | 1 GiB | Бюджет кэша |
 | `SVOD_DUMP_LLVM_IR` | не задана | Каталог, куда пишется отрендеренный LLVM IR каждого ядра |
 | `SVOD_DUMP_POST_O2_IR` | не задана | Каталог, куда пишется IR после конвейера `-O2` clang |
-| `RUST_LOG` | не задана | `svod_runtime=debug` сообщает, какой продюсер компилирует (libLLVM или clang), и логирует каждую компиляцию и загрузку ядра; непреднамеренный откат на clang — это `warn` |
+| `RUST_LOG` | не задана | `svod_cpu=debug` сообщает, какой продюсер компилирует (libLLVM или clang), и логирует каждую компиляцию и загрузку ядра; непреднамеренный откат на clang — это `warn` |
+
+---
+
+## Тесты
+
+```bash
+cargo test -p svod-cpu --lib                                                     # CPU compiler, JIT loader, and dispatch unit tests
+cargo test -p svod-cpu --test conformance                                        # unified conformance suite (both clang and llvm)
+cargo test -p svod-cpu --features onnx-conformance --test onnx_conformance       # ONNX conformance suite
+cargo test -p svod-cpu --features dlopen-fallback --lib                          # C path via dlopen-fallback (ELF / macOS Mach-O)
+```

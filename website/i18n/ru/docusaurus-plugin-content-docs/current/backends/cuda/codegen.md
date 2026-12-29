@@ -4,9 +4,10 @@ sidebar_label: Кодген
 
 # Кодген: таргет NVPTX
 
-CUDA-бэкенд переиспользует текстовый LLVM-рендерер с третьим таргетом —
-`LlvmTarget::Nvptx(CudaArch)` (`LlvmTextRenderer::nvptx(arch)`). Как и
-AMD-эмиттер, `codegen/src/llvm/nvptx/` надстраивается над CPU-эмиттером: он
+CUDA-бэкенд подключает `NvptxTargetHooks` (`svod_cuda::nvptx_renderer(arch)` →
+`LlvmTextRenderer::with_hooks(Arc::new(NvptxTargetHooks::new(arch)))`) к общему
+текстовому LLVM-рендереру (`svod_codegen::llvm::LlvmTextRenderer`). Как и
+AMD-эмиттер, `backends/svod-cuda/src/nvptx/` надстраивается над CPU-эмиттером: он
 перехватывает операции, обобщённую LLVM-форму которых NVPTX-бэкенд не может
 выбрать (`Special`, `Barrier`, LOCAL-буферы, `Log2`, `Wmma`, fp8-касты), и
 пропускает всё остальное (ALU, INDEX, LOAD, STORE, CAST, RANGE) без изменений.
@@ -56,7 +57,7 @@ attributes #0 = { nounwind "no-builtins" "no-trapping-math"="true" "nvvm.maxntid
 | идентификаторы работы | `llvm.amdgcn.workgroup.id.*` / `workitem.id.*` | `llvm.nvvm.read.ptx.sreg.ctaid.{x,y,z}` / `tid.{x,y,z}` |
 | барьер | `fence syncscope("workgroup")` + `s.barrier` | `fence syncscope("block") release; llvm.nvvm.barrier0; fence syncscope("block") acquire` (`bar.sync 0`) |
 | адресные пространства | global 1, LDS 3, private 5 | shared 3, global 1 в кастах `cp.async` / `ldmatrix`; параметры ядра — generic-указатели, а REG-буферы остаются обычной `alloca` |
-| разделяемая память | глобалы модуля в `addrspace(3)` | то же |
+| разделяемая память | глобалы модуля в `addrspace(3)` | глобалы модуля в `addrspace(3)` до `MAX_STATIC_SHARED_BYTES`; выше — срезы `@svod_dynamic_shared` с `@svod_dynamic_shared_bytes`, экспортируемым в `addrspace(4)` |
 | launch bound | `"amdgpu-flat-work-group-size"` | `"nvvm.maxntid"` |
 
 NVPTX называет скоуп рабочей группы `"block"`; `syncscope("workgroup")`
@@ -79,7 +80,7 @@ NVPTX опускает `fdiv ... arcp afn` в `rcp.approx.f32`, тогда ка�
 У NVPTX **нет опускания** для обобщённых интринсиков
 `@llvm.{exp,log,sin,cos,pow}` (выбор инструкций падает), а `@llvm.erf` он выдаёт
 как внешний вызов, который падает только внутри `ptxas`. Поэтому обёртка
-CUDA-рендерера (`runtime/src/devices/cuda.rs`) убирает `Exp`, `Log`, `Log2`,
+CUDA-рендерера (`backends/svod-cuda/src/runtime.rs`) убирает `Exp`, `Log`, `Log2`,
 `Sin`, `Cos`, `Tan`, `Erf`, `Pow`, `Max` и `Threefry` из своих `supported_ops`,
 а планировщик декомпозирует их до рендеринга. Её `decompositor` — это
 `nvptx_decomposition_patterns()`: набор AMD (полиномиальные
@@ -116,11 +117,15 @@ AMD-шный `v_log_f32` и libm точны. Рендерер сохраняет
 
 ---
 
-## Tensor cores: `mma.sync`
+## Tensor cores: `mma.sync` и `wgmma`
 
 `Wmma` опускается в один интринсик `@llvm.nvvm.mma.*`, выбираемый функцией
-`resolve_mma(arch, in_dtype, acc_dtype, (N, M, K))`. Каждый CUDA-профиль имеет
-форму `m16n8kK`; PTX ISA фиксирует минимальную capability для каждой строки:
+`resolve_mma(arch, in_dtype, acc_dtype, (N, M, K))`
+(`backends/svod-cuda/src/nvptx/wmma.rs`), либо на Hopper (`sm_90a`) — во
+встроенный PTX-блок warpgroup `wgmma.mma_async`
+(`backends/svod-cuda/src/nvptx/wgmma.rs`), когда ядро запрашивает произведение
+`wgmma.*`. Каждый профиль `mma.sync` имеет форму `m16n8kK`; PTX ISA фиксирует
+минимальную capability для каждой строки:
 
 | Входы → аккумулятор | K | Суффикс интринсика | Мин. |
 |---|---|---|---|
@@ -147,23 +152,25 @@ WMMA. Соответствующие строки `declare` синтезирую
 `shfl_up` и `shfl_down`, — плюс `globaltimer()`
 (`llvm.nvvm.read.ptx.sreg.globaltimer`, наносекундные часы GPU).
 
-Билдеры разделяемой памяти (`codegen/src/llvm/nvptx/smem.rs`) — это то, что
-позволяет tile-ядру гонять данные через `.shared` так же, как на AMD:
+Билдеры разделяемой памяти (`backends/svod-cuda/src/nvptx/smem.rs`) — это то,
+что позволяет tile-ядру гонять данные через `.shared` так же, как на AMD:
 `ldmatrix` (sm_75+) загружает фрагмент матрицы сразу в регистровой раскладке,
-которую ждёт `mma.sync`, а `cp_async` / `cp_async_16` (sm_80+) копируют
-global → shared, минуя регистры; фиксация и ожидание — через
-`cp_async_commit`, `cp_async_wait` и `cp_async_wait_all`. `CpAsyncCache` — это
-политика кэша этого копирования: `.cg` (только L2, 16 байт) или `.ca` (L1 и L2,
-4, 8 или 16). Каждый билдер несёт собственный `declare`; `dedup_declares`
-оставляет первый на каждое имя функции, так что ядро, полное `cp.async`,
-объявляет интринсик один раз.
+которую ждёт `mma.sync`, `cp_async` / `cp_async_16` (sm_80+) копируют
+global → shared, минуя регистры (фиксация и ожидание — через
+`cp_async_commit`, `cp_async_wait` и `cp_async_wait_all`; `CpAsyncCache`
+выбирает `.cg` или `.ca`), а mbarrier'ы и блочные тензорные копирования TMA для
+Hopper (`sm_90`) (`bulk_tensor_load`, `bulk_tensor_store`, `mbarrier_*`,
+`proxy_fence`) выдаются в виде встроенного PTX, привязанного к PTX ISA 8.x.
+Каждый билдер несёт собственный `declare`; `dedup_declares` оставляет первый на
+каждое имя функции, так что ядро, полное `cp.async`, объявляет интринсик один
+раз.
 
 ---
 
 ## Компиляция в PTX
 
-`compile_ir_to_ptx` (`runtime/src/cuda/compile.rs`) прогоняет IR через хостовый
-clang, со stdin на stdout, ровно так же, как пути AMD и CPU:
+`compile_ir_to_ptx` (`backends/svod-cuda/src/compile.rs`) прогоняет IR через
+хостовый clang, со stdin на stdout, ровно так же, как пути AMD и CPU:
 
 ```text
 clang -x ir -S -O3 --target=nvptx64-nvidia-cuda -march=sm_86 --cuda-feature=+ptx78 -Wno-override-module - -o -
@@ -190,9 +197,10 @@ IR каждого ядра как `sm_XY_<module>_<digest>.ll`.
 по умолчанию зависит от найденного CUDA toolkit (clang 22 с CUDA 13:
 `.version 8.8`, для которого нужен драйвер CUDA 12.9; без toolkit — версия,
 слишком старая для любых тензорных ядер). `ptx_isa`
-(`codegen/src/llvm/nvptx/mod.rs`) отображает вычислительную способность на
+(`backends/svod-cuda/src/nvptx/mod.rs`) отображает вычислительную способность на
 самую старую ISA, которая знает этот чип: `+ptx78` вплоть до sm_88, `+ptx84` от
-sm_89 и по всем 9.x (fp8-формы `mma.sync` существуют с 8.4), `+ptx86` на sm_100
-— sm_102, `+ptx87` на sm_120 и `+ptx88` на всех остальных чипах 10.x и новее
-(sm_103, sm_110, sm_121, ...). Более старую clang отвергает:
+sm_89 и по всем 9.x (fp8-формы `mma.sync` существуют с 8.4; `march` выбирает
+`sm_90a` на sm_90 для warpgroup `wgmma`), `+ptx86` на sm_100 — sm_102, `+ptx87`
+на sm_120 и `+ptx88` на всех остальных чипах 10.x и новее (sm_103, sm_110,
+sm_121, ...). Более старую clang отвергает:
 `PTX version 8.4 does not support target 'sm_120'. Minimum required PTX version is 8.7`.

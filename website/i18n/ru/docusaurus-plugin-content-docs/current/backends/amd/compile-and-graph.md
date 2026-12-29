@@ -15,20 +15,23 @@ sidebar_label: Компиляция и граф
 ## От IR до загруженной программы
 
 Путь компиляции — это **текст AMD LLVM IR → `clang` → ELF code object →
-загрузка в VRAM**. Совместно работают три крейта, связанные вместе в
-`runtime/src/devices/amd.rs`:
+загрузка в VRAM**. Всё специфичное для AMD живёт в `svod-amd` и связано вместе в
+`backends/svod-amd/src/runtime.rs` (подключаясь к `LlvmTextRenderer` из
+`svod-codegen` и общему тулчейну и кэшу объектов из `svod-runtime`):
 
 ```mermaid
 flowchart TD
-  A["UOp IR"] -->|"LlvmTextRenderer::amd(arch) (svod-codegen)"| B["AMD LLVM IR (text)"]
-  B -->|"compile_ir_to_amd_object (svod-runtime)"| C["AMDGPU ELF code object"]
-  C -->|"AmdProgram::load (svod-device)"| D["resident in VRAM, kernel descriptor decoded"]
+  A["UOp IR"] -->|"AmdTargetHooks + LlvmTextRenderer (svod-amd + svod-codegen)"| B["AMD LLVM IR (text)"]
+  B -->|"compile_ir_to_amd_object (svod-amd)"| C["AMDGPU ELF code object"]
+  C -->|"AmdProgram::load (svod-amd)"| D["resident in VRAM, kernel descriptor decoded"]
 ```
 
 ### Рендеринг
 
-`AmdRendererWrapper` (`runtime/src/devices/amd.rs`) рендерит через
-`LlvmTextRenderer::amd(arch)`. Его `supported_ops` исключает `Exp`, `Log`,
+`AmdRendererWrapper` (`backends/svod-amd/src/runtime.rs`) рендерит через
+`svod_amd::amd_renderer(arch)`, который собирает
+`LlvmTextRenderer::with_hooks(Arc::new(AmdTargetHooks::new(arch)))`
+(`backends/svod-amd/src/codegen/mod.rs`). Его `supported_ops` исключает `Exp`, `Log`,
 `Sin`, `Cos`, `Tan` и `Erf` (а также `Pow`, `Max` и `Threefry`, как у любого
 GPU-рендерера), так что планировщик декомпозирует их до рендеринга: его
 `decompositor` — это `svod_ir::decompositions::amd_decomposition_patterns()`,
@@ -45,7 +48,7 @@ GPU-рендерера), так что планировщик декомпози
 
 ### Компиляция
 
-`compile_ir_to_amd_object` (`runtime/src/amd/compile.rs`) запускает `clang`,
+`compile_ir_to_amd_object` (`backends/svod-amd/src/compile.rs`) запускает `clang`,
 подавая IR на stdin и читая ELF обратно со stdout — без временных файлов, в том
 же in-memory стиле, что и [JIT-загрузчик CPU](../jit-loader.md):
 
@@ -85,7 +88,7 @@ clang -x ir -c -O3 --target=amdgcn-amd-amdhsa -mcpu=<arch> \
 
 ### Загрузка и разбор дескриптора
 
-`AmdProgram::load` (`device/src/amd/program.rs`) парсит ELF крейтом `object` и
+`AmdProgram::load` (`backends/svod-amd/src/program.rs`) парсит ELF крейтом `object` и
 раскладывает образ так, как это делает `elf_loader` из tinygrad: секции
 `SHF_ALLOC` с ненулевым адресом идут по своему адресу; секции с адресом 0
 дописываются с выравниванием. Он проверяет ELF64-LE + `EM_AMDGPU`, применяет
@@ -106,11 +109,11 @@ clang -x ir -c -O3 --target=amdgcn-amd-amdhsa -mcpu=<arch> \
 | размеры kernarg / scratch / group | `kernarg_size`, `private_segment_fixed_size`, `group_segment_fixed_size` |
 
 При загрузке выполняются две проверки безопасности: слишком большой
-group-сегмент (LDS) сразу падает с `GroupSegmentTooLarge`, а ядро,
-выставляющее `ENABLE_SGPR_DISPATCH_PTR` (которому потребовался бы HSA
+group-сегмент (LDS) сразу падает с `Error::Backend` (`group_segment too large: ...`),
+а ядро, выставляющее `ENABLE_SGPR_DISPATCH_PTR` (которому потребовался бы HSA
 dispatch-пакет рядом с kernarg'ами — ещё не подключено), отклоняется. Code
-object копируется в видимый хосту `nolru` VRAM-буфер, удерживаемый на время
-жизни программы.
+object копируется в видимый хосту приватный `AmdAllocation` VRAM-буфер,
+удерживаемый на время жизни программы.
 
 ---
 
@@ -172,7 +175,7 @@ wait, profile)` — это ограниченный полосой путь ди
 Когда одна и та же цепочка ядер выполняется многократно (стриминговый
 инференс), платить за круговой обход
 `wait → barrier → exec → signal → doorbell` на каждое ядро N раз —
-расточительство. `AmdGraph` (`device/src/amd/graph.rs`) — построенный по образцу
+расточительство. `AmdGraph` (`backends/svod-amd/src/graph.rs`) — построенный по образцу
 `HCQGraph` из tinygrad, но с одним барьером и без межъядерных сигналов —
 захватывает всю цепочку в **один командный поток** (PM4
 или AQL, смотря какой использует очередь), привязывает его к командному

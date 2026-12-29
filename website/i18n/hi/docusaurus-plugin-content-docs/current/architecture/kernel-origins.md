@@ -27,7 +27,7 @@ switches:
 | `SVOD_ORIGIN_DEPTH=<n>` | rollups पहले `n` path segments रखते हैं (unset या `0` = पूरा path, `depth leaf` के रूप में छपता है) |
 
 ```bash
-SVOD_DEVICE=AMD:0 SVOD_ORIGIN=1 cargo run --release -p svod-model --example gigaam_infer -- \
+SVOD_DEVICE=AMD:0 SVOD_ORIGIN=1 cargo run --release -p svod-examples --bin gigaam_infer -- \
     audio.wav --profile --origin-depth 3 --profile-json profile.json
 ```
 

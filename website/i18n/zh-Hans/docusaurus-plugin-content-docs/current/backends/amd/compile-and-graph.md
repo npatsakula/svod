@@ -14,20 +14,23 @@ sidebar_label: 编译与图
 ## 从 IR 到一个已加载的程序
 
 编译路径是 **AMD LLVM IR 文本 → `clang` → ELF code object → VRAM 内
-加载**。三个 crate 协作，在
-`runtime/src/devices/amd.rs` 中接线在一起：
+加载**。所有 AMD 专属部分都位于 `svod-amd` 中，在
+`backends/svod-amd/src/runtime.rs` 中接线在一起（接入 `svod-codegen` 的
+`LlvmTextRenderer` 以及 `svod-runtime` 共享的工具链与目标缓存）：
 
 ```mermaid
 flowchart TD
-  A["UOp IR"] -->|"LlvmTextRenderer::amd(arch) (svod-codegen)"| B["AMD LLVM IR (text)"]
-  B -->|"compile_ir_to_amd_object (svod-runtime)"| C["AMDGPU ELF code object"]
-  C -->|"AmdProgram::load (svod-device)"| D["resident in VRAM, kernel descriptor decoded"]
+  A["UOp IR"] -->|"AmdTargetHooks + LlvmTextRenderer (svod-amd + svod-codegen)"| B["AMD LLVM IR (text)"]
+  B -->|"compile_ir_to_amd_object (svod-amd)"| C["AMDGPU ELF code object"]
+  C -->|"AmdProgram::load (svod-amd)"| D["resident in VRAM, kernel descriptor decoded"]
 ```
 
 ### 渲染
 
-`AmdRendererWrapper`（`runtime/src/devices/amd.rs`）使用
-`LlvmTextRenderer::amd(arch)` 进行渲染。它的 `supported_ops` 移除了 `Exp`、`Log`、
+`AmdRendererWrapper`（`backends/svod-amd/src/runtime.rs`）使用
+`svod_amd::amd_renderer(arch)` 进行渲染，后者构建
+`LlvmTextRenderer::with_hooks(Arc::new(AmdTargetHooks::new(arch)))`
+（`backends/svod-amd/src/codegen/mod.rs`）。它的 `supported_ops` 移除了 `Exp`、`Log`、
 `Sin`、`Cos`、`Tan` 与 `Erf`（外加 `Pow`、`Max` 与 `Threefry`，与每一个
 GPU 渲染器相同），因此调度器会在渲染之前分解它们：其
 `decompositor` 是 `svod_ir::decompositions::amd_decomposition_patterns()`，
@@ -42,7 +45,7 @@ decompositor 还会把 f32→bf16 转换改写为整数的 round-to-nearest-even
 
 ### 编译
 
-`compile_ir_to_amd_object`（`runtime/src/amd/compile.rs`）外部调用 `clang`，
+`compile_ir_to_amd_object`（`backends/svod-amd/src/compile.rs`）外部调用 `clang`，
 在 stdin 上灌入 IR，在 stdout 上读回 ELF——没有临时文件，
 与 [CPU JIT 加载器](../jit-loader.md) 相同的内存内风格：
 
@@ -78,7 +81,7 @@ object；clang 版本同样是键的一部分。低于 22 的 clang 会被拒绝
 
 ### 加载与描述符解析
 
-`AmdProgram::load`（`device/src/amd/program.rs`）用 `object` crate 解析 ELF，
+`AmdProgram::load`（`backends/svod-amd/src/program.rs`）用 `object` crate 解析 ELF，
 并按 tinygrad 的 `elf_loader` 那样布置镜像：
 带有非零地址的 `SHF_ALLOC` section 放在其地址处；地址为 0 的
 section 对齐追加。它校验 ELF64-LE + `EM_AMDGPU`，应用 clang 发出的
@@ -97,10 +100,10 @@ section 对齐追加。它校验 ELF64-LE + `EM_AMDGPU`，应用 clang 发出的
 | `target_major` | 9 / 11 / 12，来自设备 arch |
 | kernarg / scratch / group 尺寸 | `kernarg_size`、`private_segment_fixed_size`、`group_segment_fixed_size` |
 
-加载时会发生两项安全检查：一个过大的 group（LDS）段会以
-`GroupSegmentTooLarge` 快速失败，而一个设置了 `ENABLE_SGPR_DISPATCH_PTR`
+加载时会发生两项安全检查：一个过大的 group（LDS）段会以 `Error::Backend`
+（`group_segment too large: ...`）快速失败，而一个设置了 `ENABLE_SGPR_DISPATCH_PTR`
 （它会需要在 kernargs 旁边再带一个 HSA 调度数据包——尚未接线）的
-内核会被拒绝。code object 被复制进一个宿主可见的 `nolru` VRAM 缓冲区，
+内核会被拒绝。code object 被复制进一个宿主可见的私有 `AmdAllocation` VRAM 缓冲区，
 在程序的整个生命周期中持有。
 
 ---
@@ -151,7 +154,7 @@ wait, profile)` 是 plan 与图使用的、以通道为范围的调度路径—�
 
 当同一条内核链反复运行时（流式推理），把
 每内核的 `wait → barrier → exec → signal → doorbell` 往返付出 N 次是
-浪费。`AmdGraph`（`device/src/amd/graph.rs`）——以 tinygrad 的
+浪费。`AmdGraph`（`backends/svod-amd/src/graph.rs`）——以 tinygrad 的
 `HCQGraph` 为蓝本，但只有一个 barrier 且没有内核间信号——把整条链捕获进**一个命令流**（PM4 或 AQL，
 取决于队列用的是哪一种），将其绑定进一个命令缓冲区（多 XCC 部件上位于
 VRAM，其余位于 uncached GTT），并用

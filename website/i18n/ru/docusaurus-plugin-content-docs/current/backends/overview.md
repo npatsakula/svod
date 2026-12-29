@@ -4,145 +4,238 @@ sidebar_label: Обзор
 
 # Бэкенды
 
-Бэкенд — это всё, что лежит ниже отрендеренного ядра: рендерер, превращающий
-UOp IR в исходный код, компилятор, превращающий исходник в объект, загрузчик,
-превращающий объект в вызываемую `Program`, аллокатор и, опционально, граф.
-Svod поставляет четыре бэкенда, все в одном бинарнике; какие из них существуют
-на конкретном хосте, решается во время выполнения.
+Svod отделяет базовую компиляцию и выполнение от аппаратных драйверов с помощью
+подключаемой (pluggable) архитектуры бэкендов. Все пять поставляемых бэкендов
+живут в независимых крейтах в `backends/`:
 
-| Устройство | Железо | Рендерер | Путь компиляции | Воспроизведение графа | Статус |
-|---|---|---|---|---|---|
-| [`CPU`](./cpu.md) | x86_64, aarch64, riscv64, loongarch64, ppc64le | Текст LLVM IR (по умолчанию) или C | libLLVM в процессе, иначе `clang -c`; [ELF-загрузчик в памяти](./jit-loader.md) | нет (синхронные вызовы) | в эксплуатации |
-| [`AMD:N`](./amd/overview.md) | CDNA3, RDNA3, RDNA3.5, RDNA4 (Linux, KFD) | Текст LLVM IR, таргет AMDGPU | `clang` с таргетом `amdgcn` → ELF code object, загружаемый в VRAM | командный поток AQL (PM4 по запросу) | в эксплуатации |
-| [`CUDA:N`](./cuda/overview.md) | NVIDIA, драйвер CUDA 12.0+ | Текст LLVM IR, таргет NVPTX | `clang` с таргетом NVPTX → PTX, `ptxas`, если установлен, иначе JIT драйвера | CUDA-графы | в эксплуатации |
-| [`METAL:N`](./metal.md) | GPU Apple | C, диалект Metal | Apple `MTLCodeGenService` в процессе → metallib | indirect command buffers | проверен на Apple9 / macOS 26 |
+| Устройство | Крейт | Железо | Модель выполнения | Путь компиляции | Воспроизведение графа / пакетирование | Статус |
+|---|---|---|---|---|---|---|
+| [`CPU`](./cpu.md) | `svod-cpu` | x86_64, aarch64, riscv64, loongarch64, ppc64le | Ядра (`KernelBackend`) | LLVM IR через `libLLVM` в процессе (иначе `clang -x ir`) или C через `clang -c`; [ELF-загрузчик в памяти](./jit-loader.md) | нет (синхронные вызовы) | в эксплуатации |
+| [`AMD:N`](./amd/overview.md) | `svod-amd` | CDNA3, RDNA3, RDNA3.5, RDNA4 (Linux, KFD) | Ядра (`KernelBackend`) | AMDGPU LLVM IR (`LlvmTargetHooks`) → `clang --target=amdgcn-amd-amdhsa` → ELF code object | командный поток AQL (PM4 по запросу) | в эксплуатации |
+| [`CUDA:N`](./cuda/overview.md) | `svod-cuda` | NVIDIA, драйвер CUDA 12.0+ | Ядра (`KernelBackend`) | NVPTX LLVM IR (`LlvmTargetHooks`) → `clang` → PTX → `ptxas` или JIT драйвера | CUDA-графы | в эксплуатации |
+| [`METAL:N`](./metal.md) | `svod-metal` | GPU Apple | Ядра (`KernelBackend`) | MSL (`CDialectHooks`) → `MTLCodeGenService` в процессе → metallib | indirect command buffers | проверен на Apple9 / macOS 26 |
+| [`ANE:0`](./ane.md) | `svod-ane` | Apple Neural Engine (macOS Apple Silicon) | Выгрузка графа (`GraphPlanner` + `GraphCompiler`, откат на вспомогательный CPU) | CoreML MIL `ios18` + веса `BLOBFILE` → Espresso `e5rt` (`mask = 0x4`) | пакетирование `e5rt_execution_stream` (`GraphStreamExecutor`) | проверен на macOS Apple Silicon |
 
-Скомпилированные объекты всех бэкендов проходят через один дисковый кэш
-объектов с ключом из исходника и `CompilerIdentity` конкретного бэкенда
-([страница CPU](./cpu.md)).
+Базовые крейты (`svod-dtype`, `svod-ir`, `svod-schedule`, `svod-codegen`,
+`svod-device`, `svod-runtime`) не содержат вендорского кода бэкендов. Сборка
+`svod-tensor --no-default-features` полностью свободна от бэкендов (фича `cpu`
+по умолчанию подключает `svod-cpu`). Скомпилированные объекты ядер всех
+SIMT-бэкендов используют один общий дисковый кэш с ключом из исходника и
+`CompilerIdentity` ([страница CPU](./cpu.md)); `svod-ane` кэширует
+скомпилированные бандлы E5 в собственном каталоге с контентной адресацией.
 
 ---
 
-## Выбор устройства
+## Открытый `DeviceId` / `DeviceSpec` и выбор устройства
 
-`SVOD_DEVICE` задаёт устройство по умолчанию для тензоров и ядер. Значение
-разбирается без учёта регистра как `NAME[:N]` (`dtype/src/default_device.rs`):
+Идентификатор устройства (`dtype/src/device_id.rs`) — это открытый интернируемый
+`DeviceId` (с псевдонимом `DeviceSpec`), а не закрытое перечисление, поэтому
+внешние бэкенды вводят новые семейства устройств без редактирования `svod-dtype`:
 
-| Значение | Устройство |
+- Встроенные удобные конструкторы: `DeviceSpec::cpu()`, `DeviceSpec::metal(0)`,
+  `DeviceSpec::cuda(0)`, `DeviceSpec::amd(0)`, `DeviceSpec::disk(path)`,
+  `DeviceSpec::webgpu()`.
+- Универсальные конструкторы для любого бэкенда: `DeviceSpec::indexed("ANE", 0)`,
+  `DeviceSpec::singleton("ASCEND")`, `DeviceSpec::named("MYNPU", "Core/A")`.
+
+`SVOD_DEVICE` выбирает устройство по умолчанию для процесса и разбирается без
+учёта регистра как `NAME[:N]` по зарегистрированным `DeviceClass` в
+`svod-device`:
+
+| Написание | Канонический `DeviceSpec` |
 |---|---|
-| `CPU` | `DeviceSpec::Cpu` |
-| `AMD[:N]`, `HIP[:N]` | `DeviceSpec::Amd { device_id }` — N-й GPU-узел топологии KFD |
-| `CUDA[:N]`, `GPU[:N]` | `DeviceSpec::Cuda { device_id }` |
-| `METAL[:N]` | `DeviceSpec::Metal { device_id }` (существует только `0`) |
+| `CPU`, `CPU:0` | `DeviceSpec::cpu()` |
+| `AMD[:N]`, `HIP[:N]` | `DeviceSpec::amd(N)` |
+| `CUDA[:N]`, `GPU[:N]` | `DeviceSpec::cuda(N)` |
+| `METAL[:N]` | `DeviceSpec::metal(N)` |
+| `ANE[:0]` | `DeviceSpec::indexed("ANE", 0)` |
+| `DISK:<path>` | `DeviceSpec::disk(path)` (read-only mmap; не умеет запускать ядра) |
 
-`NAME` без номера — это устройство 0. `NV` зарезервировано для будущего
-userspace-драйвера NVIDIA: `DeviceSpecExt::parse` его отвергает, а
-`SVOD_DEVICE` игнорирует, как и любое значение, которое не удаётся разобрать, и
-откатывается к платформенному значению по умолчанию. Если устройство ничем
-не выбрано, действует платформенное значение по умолчанию: **`METAL:0` на
-macOS, `CPU` везде остальном**. Полный порядок приоритета: область
+`NAME` без индекса соответствует `0`. Полный порядок приоритета: область
 `with_default_device`, затем thread-local `set_default_device`, затем
-`SVOD_DEVICE` (читается один раз за процесс), затем платформенное значение по
-умолчанию. Архитектура GPU никогда не входит в спецификацию: это свойство
-открытого устройства, поэтому у одного физического GPU одна идентичность, а
-кэш ядер ключуется тем, что сообщает устройство.
-
-`DeviceSpecExt::parse` в `svod-device` принимает те же написания, а также
-`DISK:<path>` (read-only устройство над файлом, отображённым в память, которое
-не умеет запускать ядра) и `WEBGPU`, у которого пока нет аллокатора и который
-завершается ошибкой `DeviceUnavailable`.
+`SVOD_DEVICE` (читается один раз за процесс; неизвестные или некорректные
+значения приводят к явной ошибке вместо молчаливого отката), затем
+`platform_default()` (по умолчанию **`CPU`**, можно переопределить до первого
+чтения через `set_platform_default`). Аппаратная архитектура (например, `sm_89`,
+`gfx1201`, `Apple9`) — это свойство открытого устройства и никогда не входит в
+`DeviceSpec`.
 
 ---
 
-## Регистрация, определяемая во время выполнения
+## Регистрация и обнаружение железа во время выполнения
 
-Каждый бэкенд компилируется на каждом хосте — нет cargo-фичи ни для AMD, ни для
-CUDA, ни для Metal. Привязки CUDA и Metal — обычный Rust поверх `libloading`
-и компилируются везде; модули AMD, работающие с ядром ОС, находятся под
-`cfg(unix)`. Поэтому `cargo check` на Linux или macOS проверяет типы во всех
-них. Будет ли бэкенд *доступен*, решается при первом обращении к
-реестру фабрик устройств (`runtime/src/device_registry.rs`):
+Каждый крейт бэкенда компилируется на любом хосте (`svod-metal`, `svod-cuda` и
+`svod-ane` привязывают системные библиотеки во время выполнения через
+`libloading`; привязки KFD в `svod-amd` помечены `cfg(unix)`). Каждый крейт
+предоставляет идемпотентную точку входа `register()` (вызываемую приложениями,
+тестами или `svod_examples::init()`):
 
-```rust
-registry.register_factory("CPU", ...);                        // always
-if svod_device::amd::has_devices()   { registry.register_factory("AMD", ...); }
-if svod_device::metal::has_devices() { registry.register_factory("METAL", ...); }
-if svod_device::cuda::has_devices()  { registry.register_factory("CUDA", ...); }
-```
+1. Регистрирует свой [`DeviceClass`](https://github.com/npatsakula/svod/blob/main/device/src/registry.rs)
+   через `svod_device::register_device_class` (каноническое имя, псевдонимы,
+   `max_buffers`, фабрика аллокатора, `use_buffer_pool`, `has_kernel_backend` и
+   хуки типов хранения/вычислений).
+2. Вызывает мемоизированную пробу `has_devices()` без побочных эффектов; если
+   оборудование присутствует, регистрирует `DeviceFactory` через
+   `DEVICE_FACTORIES.register_factory`.
+3. Для SIMT-бэкендов регистрирует `CodegenFactory`, работающую без открытия
+   устройства (и `unsafe fn register_worker_init_symbol` для порождаемых
+   воркеров BEAM), а для бэкендов выгрузки графов — планировщик `GraphPlanner`
+   до rangeify через `DEVICE_FACTORIES.register_graph_planner`.
 
-Каждая проба не имеет побочных эффектов и мемоизируется: AMD читает топологию
-KFD из sysfs и проверяет, есть ли узел поддерживаемой архитектуры; Metal
-`dlopen`-ит фреймворки Apple и запрашивает системное устройство по умолчанию;
-CUDA загружает `libcuda.so.1`, привязывает все используемые точки входа,
-вызывает `cuInit` и считает устройства. У хоста без соответствующего железа
-такого типа устройства просто нет, и запрос его завершается ошибкой
-`UnsupportedDevice`. Смысл компиляции всего везде в том, что изменение общих
-трейтов `Program` / `PlanContext` / `Graph` ломает сборку на любой машине
-разработчика, а не только на той, где есть GPU.
-
-Реестр кэширует один `Device` на `DeviceSpec` (`DEVICE_FACTORIES`);
-конструирование — открытие KFD, проба тулчейна — выполняется вне блокировок
-карты, сериализованно для каждой спецификации, а неудачное конструирование
-оставляет слот пустым для повторной попытки. Аллокаторы живут в отдельном
-реестре в `svod-device` (`registry::registry()`), где каждый вычислительный
-аллокатор обёрнут в `LruAllocator`, который пулит освобождённые буферы по
-размеру и спецификации.
+`svod-device` поставляет только хост-нейтральные классы `CPU` и `DISK` (плюс
+заглушку `WEBGPU`). Попытка открыть недоступное или незарегистрированное
+устройство завершается ошибкой `UnsupportedDevice` или `DeviceUnavailable`.
 
 ---
 
-## Что реализует бэкенд
+## `Storage` и `Allocator` на основе возможностей
 
-`Device` (`device/src/device.rs`) состоит из пяти частей:
+Каждый аллокатор возвращает `Box<dyn Storage>` на основе возможностей
+(`device/src/allocator.rs`), предоставляющий опциональные аппаратные функции:
+
+| Возможность | Метод | Роль |
+|---|---|---|
+| Линейный адрес | `Storage::device_address(offset) -> Result<u64>` | Плоский виртуальный адрес устройства или хоста, передаваемый в ABI ядер `&[u64]`. Хранилище только по дескриптору (например, `IOSurface` в ANE) возвращает `Err(Error::Unsupported { op: "device_address" })` |
+| Под-представления буфера | `Storage::supports_views() -> bool` | Допустимы ли `Buffer::view` и упаковка в TLSF-арену (`false` для дескрипторов без смещения) |
+| Отображение на хост | `Storage::host_mapped() -> Option<&dyn HostMapped>` | Чтение и запись на хосте без копирования (`host_read_ptr`, `host_write_ptr`, `finish_host_write`) для CPU, mmap, Metal shared, CUDA managed/pinned и буферов с BAR-отображением |
+| Жизненный цикл пула | `fence_reuse`, `try_zero_in_place`, `record_completion` | Освобождение живёт в `Drop`; `BufferPool` переиспользует освобождённые хранилища в рамках `SVOD_POOL_BUDGET_MB` (по умолчанию 1 ГиБ), требуя точного совпадения `(spec, size, shape, dtype)` при `!supports_views()` |
+| Обёртка внешнего хранилища | `Buffer::from_storage` | Обёртывание без копирования внешне выделенного хранилища (`IOSurface`, DMA-BUF и т. д.) |
+| Неизменяемость | `Buffer::mark_immutable` / `Tensor::mark_immutable` | Односторонняя блокировка, запрещающая запись с хоста и сигнализирующая `GraphPlanner` о константных весах |
+| Прямое / унифицированное копирование | `Allocator::supports_foreign_copy_{from,to}`, `try_copy_{from,to}_foreign` | Передача между аллокаторами за одно копирование (например, `IOSurface <-> CPU/Metal`) без промежуточного `Vec` |
+
+---
+
+## Компонуемая архитектура `Device`
+
+`Device` (`device/src/device.rs`) объединяет `Allocator` с опциональными
+возможностями выполнения на уровне ядер и/или графов:
 
 ```rust
 pub struct Device {
     pub device: DeviceSpec,
     pub allocator: Arc<dyn Allocator>,
-    pub compilers: Vec<CompilerPair>,     // (Arc<dyn Renderer>, Arc<dyn Compiler>)
-    pub renderer: Arc<dyn Renderer>,
-    pub compiler: Arc<dyn Compiler>,
-    pub runtime: RuntimeFactory,          // Fn(&CompiledSpec) -> Result<Box<dyn Program>>
-    pub graph: Option<GraphFactory>,      // Fn(&[GraphKernel]) -> Result<Option<Box<dyn Graph>>>
+    pub kernel: Option<KernelBackend>,
+    pub graph_planner: Option<Arc<dyn GraphPlanner>>,
+    pub graph_compiler: Option<Arc<dyn GraphCompiler>>,
 }
 ```
 
-| Трейт | Обязательные | Роль |
+За одним интерфейсом поддерживаются три вида ускорителей:
+
+- **SIMT- и векторные устройства** (`CPU`, `AMD`, `CUDA`, `METAL`): `kernel: Some(KernelBackend)`.
+- **Гибридные устройства**: `kernel: Some(KernelBackend)` плюс `graph_planner` / `graph_compiler`.
+- **Графовые NPU** (`ANE`): `kernel: None` (`Device::without_kernel`) плюс `graph_planner` и `graph_compiler`. Когда `DeviceClass::has_kernel_backend == false`, базовый планировщик Svod автоматически маршрутизирует незанятые операции на `companion_device` с явными границами `Op::Copy`.
+
+### Выполнение ядер (`KernelBackend`)
+
+| Компонент | Роль |
+|---|---|
+| `Renderer` | Понижает AST ядра UOp в `ProgramSpec` (исходник, точка входа, ABI, размеры запуска) и предоставляет `supported_ops`, `decompositor`, `extra_matcher`, `target_arch` и `optimizer_spec() -> Option<OptimizerSpec>` |
+| `Compiler` | Компилирует `ProgramSpec` → байты `CompiledSpec`; `cache_key` (`CompilerIdentity`) ключует кэш объектов |
+| `RuntimeFactory` | Загружает `CompiledSpec` в `Box<dyn Program>` после проверки его семантической идентичности стадии |
+| `Program` | Выполняет ядро с адресами буферов `&[u64]` и скалярными переменными `&[i64]` (`execute`, `execute_timed`, `owns_storage`, `new_exec_context`, `resource_usage`) |
+| `PlanContext` | Состояние плана для асинхронных очередей, токенов завершения, временных меток, профилирования PMC/SQTT и нативного связанного воспроизведения |
+| `GraphFactory` / `Graph` | Опциональный захват и воспроизведение статических цепочек ядер (CUDA Graphs, AMD AQL/PM4, Metal ICB) |
+
+### Выгрузка графов (`device/src/graph_offload.rs`)
+
+| Трейт | Этап | Роль |
 |---|---|---|
-| `Renderer` | `render`, `device`, `supported_ops` | граф UOp → `ProgramSpec` (исходник, точка входа, ABI, размеры запуска). `gpu_arch` выбирает профиль оптимизатора; `decompositor` и `extra_matcher` понижают то, что таргет не умеет выбрать |
-| `Compiler` | `compile`, `cache_key` | `ProgramSpec` → байты `CompiledSpec`; `cache_key` — это `CompilerIdentity`, ключующий кэш объектов |
-| `RuntimeFactory` | — | загружает `CompiledSpec` в `Program`; `Device::new` оборачивает её так, чтобы идентичность стадии каждой спецификации сначала проверялась |
-| `Program` | `execute`, `name` | один запуск ядра; `execute_timed` (длительность по часам GPU для BEAM), `new_exec_context`, `resource_usage` и `as_any` опциональны |
-| `PlanContext` | `dispatch`, `synchronize` | состояние плана, создаваемое `Program::new_exec_context`: полосы, токены завершения, временные метки, счётчики (`set_pmc`), нативное связанное воспроизведение (`replay_linked_plan`) |
-| `Allocator` | `_alloc`, `name`, `device_spec` | остальные опциональны: `_copyin` / `_copyout` / `_transfer` по умолчанию возвращают ошибку `Unsupported`, `_free` просто отпускает буфер, `synchronize` ничего не делает, а `supports_device_local` равно `false` |
-| `Graph` | `replay` | захваченная цепочка ядер, воспроизводимая одной отправкой; `completion_token`, `replay_profiled` опциональны |
-| `CompletionToken`, `TimelineSignal`, `DispatchTimestamps` | | дескрипторы синхронизации и профилирования, которые потребляет исполнитель (`device/src/sync.rs`) |
+| `GraphPlanner` | До rangeify (до `resolve_calls()`) | Анализирует структурный граф (с нетронутыми семантическими `Op::Function` вида `"svod.*"`) и транзакционно забирает подходящие подграфы в `Op::Call(Op::OpaqueGraph)` |
+| `GraphCompiler` / `GraphCompileSession` | Подготовка плана | Компилирует каждый `Op::OpaqueGraph` с конкретными буферами (`input_slots`, `weight_slots`, `output_slots`) в `Arc<dyn CompiledGraph>`; метод сессии `finish()` поддерживает упаковку весов для нескольких графов |
+| `CompiledGraph` / `GraphReplayState` | Выполнение | Работает с типизированными дескрипторами `&[&Buffer]` (никогда не сырые `&[u64]`) и пересоздаваемым для каждой реплики изменяемым состоянием воспроизведения в `ExecutionPlan::replicate()` |
+| `GraphStreamExecutor` | Выполнение | Опциональный пакетировщик на план, отправляющий смежные запуски `CompiledGraph` на одном устройстве в единый аппаратный поток |
 
-Соглашение о запуске общее для всех GPU-бэкендов: `global_size` — это сетка в
-рабочих группах, `local_size` — рабочая группа в потоках; CPU использует
-`global_size[0]` как разбиение по `core_id`. Аргументы ядра — это слоты `PARAM`
-ABI по порядку — сначала указатели, затем скаляры `i32`, — и каждый загрузчик
-упаковывает их одинаково (`ClikeKernargLayout` на AMD и CUDA, позиционные
-`setBuffer`/`setBytes` на Metal, CIF libffi на CPU).
+### Открытые точки расширения
 
-### Добавление бэкенда
+Бэкенды подключаются к общей инфраструктуре компилятора без изменений в базовых
+крейтах:
 
-Четыре фабрики в `runtime/src/devices/` служат шаблоном. Каждая
-`create_*_device` делает одни и те же пять вещей:
+- **`OptimizerSpec` и `OptimizerProfile`** (`device/src/device.rs`): чистая
+  спецификация данных таргета (размер волны, ширина векторного доступа, формы
+  тензорных ядер, лимиты local/shared, политика тайлинга, флаг параллельной
+  компиляции BEAM), возвращаемая из `Renderer::optimizer_spec()`.
+- **`CDialectHooks`** (`codegen/src/c/dialect.rs`): специализирует `CRenderer`
+  через `CRenderer::with_hooks` (используется в `svod-metal` для MSL).
+- **`LlvmTargetHooks`** (`codegen/src/llvm/common/target.rs`): специализирует
+  `LlvmTextRenderer` через `LlvmTextRenderer::with_hooks` (используется в
+  `svod-amd` и `svod-cuda`).
+- **`CodegenFactory` и `unsafe fn register_worker_init_symbol`**
+  (`runtime/src/device_registry.rs`): позволяют порождённым воркерам BEAM
+  регистрировать бэкенд через `dlsym` до `main()` и компилировать кандидатов без
+  открытия аппаратных контекстов.
 
-1. получает аллокатор из реестра для своего `DeviceSpec`;
-2. строит обёртку рендерера вокруг точки входа codegen
-   (`LlvmTextRenderer::amd(arch)`, `LlvmTextRenderer::nvptx(arch)`,
-   `CRenderer::metal()` или рендереры CPU), объявляя `supported_ops`,
-   паттерны декомпозиции и `gpu_arch`;
-3. строит компилятор с `CompilerIdentity` и `ObjectCache`, выдающий байты,
-   которые загрузчик может проверить (`validate_amd_object`, `validate_ptx` /
-   `validate_cubin`, `validate_metallib`, ELF-проверки на CPU);
-4. устанавливает `RuntimeFactory`, загружающую эти байты в `Program` бэкенда;
-5. опционально вызывает `with_graph(...)` для захвата/воспроизведения.
+---
 
-Затем фабрика регистрируется под строкой своего типа устройства, с проверкой
-пробой `has_devices()`, а планировщику нужен профиль оптимизатора для нового
-таргета (`OptimizerRenderer::for_*`: размер волны, формы тензорных ядер,
-лимиты разделяемой памяти и local). `create_*_codegen` существует отдельно у
-каждого бэкенда, чтобы воркеры BEAM могли рендерить и компилировать, не
-открывая устройство.
+## Тестирование соответствия и аппаратные тесты
+
+`svod-conformance` (`conformance/`) предоставляет общий тест-раннер, управляемый
+возможностями бэкенда (`libtest-mimic`), для всех встроенных и внешних бэкендов.
+Бэкенд реализует `ConformanceTarget`, возвращающий `BackendCapabilities`
+(поддерживаемый `DTypeSet`, `FeatureFlags`, численные допуски и явный список
+`unsupported_cases`), и экспортирует интеграционные тесты с `harness = false`:
+
+- `svod_conformance::run(target)` — тесты тензоров, редукций, перемещений,
+  слияния, профилирования, репликации и контрактов бэкенда (`--features hw-tests`
+  в аппаратных крейтах).
+- `svod_conformance::run_onnx(target)` — полное соответствие ONNX `light/` и
+  `node/` (`--features onnx-conformance` на базе `svod-conformance/onnx` и
+  `svod_onnx::conformance`).
+
+```bash
+# Auto-detect and test all available backends on this host
+scripts/test-hw.sh
+scripts/test-hw.sh --list
+scripts/test-hw.sh --onnx --require metal --require ane
+
+# Run one backend directly
+cargo test -p svod-cpu --lib --test conformance
+cargo test -p svod-metal --features hw-tests --lib --test conformance --test metal_hardware
+cargo test -p svod-ane --features onnx-conformance --test onnx_conformance
+```
+
+---
+
+## Добавление бэкенда
+
+Создайте отдельный крейт, зависящий от `svod-dtype`, `svod-ir`, `svod-device` и
+`svod-runtime` (плюс `svod-codegen` для SIMT-бэкендов).
+
+### SIMT- / ядерный бэкенд
+
+1. **Хранилище и аллокатор**: реализуйте `Storage` (с `device_address` и при
+   возможности `HostMapped`) и `Allocator`; зарегистрируйте `DeviceClass`
+   (`has_kernel_backend: true`) через `svod_device::register_device_class`.
+2. **Рендерер**: реализуйте `CDialectHooks` или `LlvmTargetHooks` (или свой
+   `svod_device::device::Renderer`) и верните `OptimizerSpec`, описывающий размер
+   волны, лимиты и тензорные ядра.
+3. **Компилятор и загрузчик**: реализуйте `Compiler` (с ключом кэша
+   `CompilerIdentity` и `ObjectCache`) и `RuntimeFactory`, возвращающую
+   `Box<dyn Program>` (опционально `PlanContext` и `GraphFactory`).
+4. **Регистрация**: предоставьте `has_devices()` и `register()`, регистрирующие
+   фабрику устройства (под проверкой `has_devices()`), `CodegenFactory` и
+   `register_worker_init_symbol` для BEAM.
+5. **Соответствие**: подключите `tests/conformance.rs` и `tests/onnx_conformance.rs`
+   к `svod-conformance`.
+
+### Бэкенд выгрузки графов (NPU / ускоритель)
+
+1. **Хранилище и аллокатор**: реализуйте `Storage` (указав
+   `supports_views() -> false` для handle-only памяти) и `Allocator` (с
+   опциональным прямым копированием между аллокаторами); зарегистрируйте
+   `DeviceClass` с `has_kernel_backend: false`, если незанятые операции должны
+   откатываться на вспомогательный CPU.
+2. **Планировщик**: реализуйте `GraphPlanner`, который забирает статические
+   подграфы (и поддерживаемые семантические `Op::Function` вида `"svod.*"`) в
+   `Op::Call(Op::OpaqueGraph)` с помощью `GraphPlanContext::new_output_buffer` и
+   `wrap_output`.
+3. **Компилятор и рантайм**: реализуйте `GraphCompiler`, `GraphCompileSession`,
+   `CompiledGraph` (с `GraphReplayState` на реплику) и опционально
+   `GraphStreamExecutor` для пакетирования потоков.
+4. **Регистрация**: предоставьте `has_devices()` и `register()`, регистрирующие
+   `DeviceClass`, `DEVICE_FACTORIES.register_graph_planner` и фабрику
+   `Device::without_kernel(...)` (или `Device::new(...)` для гибридного
+   ускорителя).
+5. **Соответствие**: реализуйте `ConformanceTarget` (с флагами
+   `FeatureFlags::COMPANION_FALLBACK` / `BAKED_WEIGHTS` по необходимости) и
+   запустите `svod-conformance` + соответствие ONNX.

@@ -9,9 +9,9 @@ stack से और कुछ नहीं: कोई toolkit नहीं, क�
 नहीं। Kernels NVPTX LLVM IR के रूप में render होते हैं, host `clang` द्वारा PTX text में
 lower किए जाते हैं, CUDA toolkit installed होने पर `ptxas` द्वारा cubin में assemble किए
 जाते हैं, और अन्यथा module load पर driver द्वारा SASS में JIT-compile होते हैं। यह
-design tinygrad के `ops_cuda.py` का अनुसरण करता है; कोड `device/src/cuda/` (driver,
-memory, programs, graphs), `runtime/src/cuda/` और `runtime/src/devices/cuda.rs` (compile
-और device factory), और `codegen/src/llvm/nvptx/` (renderer) में रहता है।
+design tinygrad के `ops_cuda.py` का अनुसरण करता है; बैकएंड `backends/svod-cuda/` के
+अंतर्गत `svod-cuda` क्रेट में रहता है (driver, memory, programs, graphs, CUPTI, compile,
+device factory, और NVPTX LLVM codegen hooks)।
 
 ---
 
@@ -46,13 +46,14 @@ NVPTX के बिना एक clang एक साफ़ `JitCompilation` erro
 
 बैकएंड **हमेशा compile होता है**, हर host पर, किसी cargo feature के पीछे नहीं (पुराना
 `cudarc`-आधारित `cuda` feature हटा दिया गया है)। उपलब्धता runtime पर तय होती है:
-`svod_device::cuda::has_devices()` `libcuda.so.1` load करता है, हर bound entry point
-resolve करता है, `cuInit(0)` और `cuDeviceGetCount` call करता है, और उत्तर को memoize करता
-है। Runtime की device registry `"CUDA"` factory को केवल तभी register करती है जब वह `true`
-हो; बिना driver वाले host पर स्वाभाविक रूप से कोई `CUDA` device type नहीं होता और hardware
-tests ख़ुद को skip कर देते हैं। 12.0 से पुराने driver का भी यही हाल होता है — `_v2` graph
-symbols में से एक ग़ायब होता है, इसलिए load fail होता है और बैकएंड बिना किसी warning के
-unregistered रह जाता है।
+`svod_cuda::has_devices()` `libcuda.so.1` load करता है, हर bound entry point resolve करता
+है, `cuInit(0)` और `cuDeviceGetCount` call करता है, और उत्तर को memoize करता है।
+`svod_cuda::register()` `"CUDA"` डिवाइस क्लास (उपनाम `"GPU"` के साथ) और BEAM कोडजेन
+फ़ैक्टरी पंजीकृत करता है, और `"CUDA"` रनटाइम device factory को केवल तभी पंजीकृत करता है
+जब `has_devices()` `true` हो; बिना driver वाले host पर स्वाभाविक रूप से कोई लाइव `"CUDA"`
+रनटाइम फ़ैक्टरी नहीं होती। 12.0 से पुराने driver का भी यही हाल होता है — `_v2` graph
+symbols में से एक ग़ायब होता है, इसलिए load fail होता है और रनटाइम फ़ैक्टरी बिना किसी
+warning के unregistered रह जाती है।
 
 यह वही contract है जो [AMD बैकएंड](../amd/overview.md) का है: driver call sites हर
 `cargo check` में type-check होते हैं, इसलिए generic `Program` / `PlanContext` / `Graph`
@@ -67,12 +68,12 @@ GPU को `SVOD_DEVICE` से चुनें (`CUDA:N`, case-insensitive; `GP
 driver बैकएंड के लिए सुरक्षित रखा गया है:
 
 ```bash
-SVOD_DEVICE=CUDA:0 cargo run --release -p svod-model --example gigaam_infer -- ./audio.wav
+SVOD_DEVICE=CUDA:0 cargo run --release -p svod-examples --bin gigaam_infer -- ./audio.wav
 ```
 
 एक device खोलना उसके name, `sm_XY`, SM count, managed-memory support, driver version और
 इस बात के साथ एक `info` line log करता है कि scoped synchronization चालू है या नहीं
-(`RUST_LOG=svod_device=info`)।
+(`RUST_LOG=svod_cuda=info`)।
 
 Compute capability को open पर driver से पढ़ा जाता है और एक open-ended
 `CudaArch { major, minor }` (`sm_86`, `sm_120`, ...) के रूप में रखा जाता है। यह
@@ -110,16 +111,15 @@ warm start clang को और आमतौर पर JIT को भी छो�
 
 ## टेस्ट
 
-Host-only tests (symbol table, struct layouts, kernarg packing, timeline logic, PTX
-validation, golden NVPTX IR) हर जगह चलते हैं। Hardware tests कोई device मौजूद न होने पर
-`cuda_device_or_skip()` के माध्यम से जल्दी return कर जाते हैं, इसलिए एक CUDA host उन्हें
-default रूप से चलाता है:
+Host-only यूनिट टेस्ट्स (symbol table, struct layouts, kernarg packing, timeline logic,
+PTX validation, golden NVPTX IR) हर जगह चलते हैं। हार्डवेयर टेस्ट्स `--features hw-tests`
+के पीछे गेटेड हैं और कोई CUDA GPU या NVPTX clang target न होने पर स्पष्ट रूप से assert
+करते हैं:
 
 ```bash
-cargo test -p svod-device cuda
-cargo test -p svod-codegen nvptx
-SVOD_DEVICE=CUDA:0 cargo test -p svod-tensor            # codegen_tests! `cuda` variants
-SVOD_DEVICE=CUDA:0 cargo test -p svod-onnx              # the ONNX suite's `cuda` variants
+cargo test -p svod-cuda                                                          # होस्ट यूनिट टेस्ट्स और NVPTX कोडजेन टेस्ट्स
+cargo test -p svod-cuda --features hw-tests                                      # अनुरूपता, cuda_hardware, cuda_arch_hardware
+cargo test -p svod-cuda --features onnx-conformance --test onnx_conformance      # ONNX अनुरूपता सूट
 ```
 
 ---

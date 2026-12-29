@@ -15,10 +15,14 @@ CPU बैकएंड हर कर्नेल को run time पर native m
 केवल ये दो spellings और उनके upper-case रूप स्वीकार होते हैं (`CpuBackend::parse`); कुछ भी
 और एक warning log करता है और LLVM चुनता है। दोनों paths एक relocatable ELF object बनाते हैं,
 जिसे [JIT loader](./jit-loader.md) memory में map और relocate करता है; कोई भी temporary file
-नहीं लिखता या shared library को `dlopen` नहीं करता। wiring `runtime/src/devices/cpu.rs` में है।
+नहीं लिखता या shared library को `dlopen` नहीं करता। बैकएंड `svod-cpu` क्रेट में रहता है,
+जिसकी wiring `backends/svod-cpu/src/runtime.rs` में है।
 
-`"CPU"` device factory बिना शर्त register होती है, और CPU macOS को छोड़कर हर जगह default
-डिवाइस है; macOS पर default `METAL:0` है ([बैकएंड](./overview.md) देखें)।
+`svod_cpu::register()` कॉल करने से `"CPU"` रनटाइम डिवाइस फ़ैक्टरी और BEAM कोडजेन फ़ैक्टरी
+पंजीकृत होती हैं। कॉलर `SVOD_CPU_BACKEND` को बदले बिना `PrepareConfig::for_cpu_backend(CpuBackend::Llvm)`
+या `PrepareConfig::for_cpu_backend(CpuBackend::Clang)` के साथ प्रोग्रामेटिकली किसी विशिष्ट
+CPU कोडजेन पथ को पिन भी कर सकते हैं। CPU macOS को छोड़कर हर जगह default डिवाइस है; macOS
+पर default `METAL:0` है ([बैकएंड](./overview.md) देखें)।
 
 ---
 
@@ -38,7 +42,7 @@ entry:
 
 ### In-process libLLVM
 
-`runtime/src/llvm_inprocess.rs` `libloading` के साथ एक shared libLLVM से LLVM-C API bind
+`backends/svod-cpu/src/llvm_inprocess.rs` `libloading` के साथ एक shared libLLVM से LLVM-C API bind
 करता है। library प्रति process एक बार, इस क्रम में खोजी जाती है:
 
 1. `SVOD_LLVM_LIB=<path>` — तब वही file एकमात्र candidate है;
@@ -75,7 +79,7 @@ Apple का Metal compiler framework अपना libLLVM `RTLD_GLOBAL` load �
 
 ### clang fallback
 
-`compile_ir_to_object_with` IR को clang से pipe करता है, stdin से stdout:
+`compile_ir_to_object_with` (`backends/svod-cpu/src/llvm.rs`) IR को clang से pipe करता है, stdin से stdout:
 
 ```text
 clang -x ir -c -O2 -march=native -fPIC -fno-math-errno -fno-stack-protector \
@@ -103,18 +107,21 @@ clang -c -x c -O2 <cpu flag> -fPIC -ffreestanding -fno-math-errno -fno-stack-pro
 पढ़ने योग्य है, और यही इस path का उद्देश्य है: LLVM IR पढ़े बिना यह देखना कि कर्नेल क्या
 करता है।
 
-`clang` केवल `PATH` पर resolve होता है (`ClangToolchain::discover`); कोई `SVOD_CLANG` या
-`CC` override नहीं है। object cache के लिए इसकी identity
-`path=...;sha256=<binary digest>;version=<clang --version>` है, और C path अतिरिक्त रूप से
-`clang -###` से resolved `-target-cpu` और features record करता है (जब कोई flag `native`
-कहता है तो `/proc/cpuinfo` से fingerprint किया गया), इसलिए एक machine पर compiled object
-दूसरे CPU पर reuse नहीं होता।
+`clang` केवल `PATH` पर resolve होता है (`svod_runtime::clang::ClangToolchain::discover`,
+`runtime/src/clang.rs` में); कोई `SVOD_CLANG` या `CC` override नहीं है। CPU-साइड C
+कंपाइल और ऑब्जेक्ट वैलिडेशन `backends/svod-cpu/src/clang.rs` में रहते हैं। object cache
+के लिए इसकी identity `path=...;sha256=<binary digest>;version=<clang --version>` है, और C
+path अतिरिक्त रूप से `clang -###` से resolved `-target-cpu` और features record करता है
+(जब कोई flag `native` कहता है तो `/proc/cpuinfo` से fingerprint किया गया), इसलिए एक
+machine पर compiled object दूसरे CPU पर reuse नहीं होता।
 
 :::tip[dlopen fallback]
-`svod-runtime` का `dlopen-fallback` cargo feature **केवल C path** के लिए ELF loader को
-बदलता है: `clang -shared ... -lm` एक temporary directory में `kernel.so` लिखता है, जिसे
-`libloading` खोलता है। यह धीमा है और उन platforms के लिए है जहाँ in-memory loader काम नहीं
-करता; object cache इसे `elf-shared-dlopen-v1` के रूप में record करता है, और CI इसे
+`svod-cpu` का `dlopen-fallback` cargo feature **केवल C path** के लिए ELF loader को
+बदलता है: `clang -shared ... -lm` एक temporary directory में एक shared library लिखता है,
+जिसे `libloading` खोलता है। यह धीमा है और उन platforms के लिए है जहाँ in-memory loader
+काम नहीं करता; object cache इसे ELF होस्ट्स पर `elf-shared-dlopen-v1` और macOS पर
+`macho-shared-dlopen-v1` (जहाँ ऑब्जेक्ट वैलिडेटर डायनामिक Mach-O बाइनरी की अपेक्षा करता है
+और `_`-प्रीफ़िक्स्ड एंट्री सिम्बल्स स्वीकार करता है) के रूप में record करता है, और CI इसे
 `test-dlopen-fallback` check के रूप में चलाता है। LLVM path हमेशा in-memory loader उपयोग
 करता है।
 :::
@@ -164,7 +171,7 @@ compile करता है और CPU कर्नेल चलाता है
 `LlvmKernel` है: mapped object, entry pointer, var names और एक `KernelCif`। ABI ABI slot
 क्रम में `void kernel(ptr..., i32...)` है: storage parameters `Type::pointer()` हैं, scalars
 `Type::i32()`, और executor जो `i64` values रखता है वे `i32` में truncate होती हैं। call ख़ुद
-**libffi** से होकर जाता है (`cif.call(CodePtr(fn_ptr), &args)`, `runtime/src/dispatch.rs`),
+**libffi** से होकर जाता है (`cif.call(CodePtr(fn_ptr), &args)`, `backends/svod-cpu/src/dispatch.rs`),
 इसीलिए कर्नेल signature प्रति arity transmute के बिना प्रति कर्नेल बदल सकता है।
 
 CPU के पास कोई graph factory, कोई plan context और कोई timestamps नहीं हैं: हर कर्नेल एक
@@ -200,4 +207,15 @@ oldest-first eviction)। एक entry की key source का SHA-256 और �
 | `SVOD_OBJECT_CACHE_MAX_BYTES` | 1 GiB | cache budget |
 | `SVOD_DUMP_LLVM_IR` | unset | वह directory जो हर कर्नेल का rendered LLVM IR प्राप्त करती है |
 | `SVOD_DUMP_POST_O2_IR` | unset | वह directory जो clang की `-O2` pipeline के बाद का IR प्राप्त करती है |
-| `RUST_LOG` | unset | `svod_runtime=debug` बताता है कि कौन-सा producer compile करता है (libLLVM या clang) और हर कर्नेल compile और load log करता है; clang पर अनचाहा fallback एक `warn` है |
+| `RUST_LOG` | unset | `svod_cpu=debug` बताता है कि कौन-सा producer compile करता है (libLLVM या clang) और हर कर्नेल compile और load log करता है; clang पर अनचाहा fallback एक `warn` है |
+
+---
+
+## Tests
+
+```bash
+cargo test -p svod-cpu --lib                                                     # CPU कंपाइलर, JIT लोडर, और डिस्पैच यूनिट टेस्ट्स
+cargo test -p svod-cpu --test conformance                                        # एकीकृत अनुरूपता सूट (clang और llvm दोनों)
+cargo test -p svod-cpu --features onnx-conformance --test onnx_conformance       # ONNX अनुरूपता सूट
+cargo test -p svod-cpu --features dlopen-fallback --lib                          # dlopen-fallback के ज़रिए C पथ (ELF / macOS Mach-O)
+```

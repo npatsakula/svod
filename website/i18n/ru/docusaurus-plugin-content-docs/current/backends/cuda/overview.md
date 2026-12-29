@@ -9,9 +9,9 @@ Svod работает на GPU NVIDIA через **CUDA driver API** (`libcuda.s
 Ядра рендерятся в NVPTX LLVM IR, опускаются в текст PTX хостовым `clang`,
 ассемблируются в cubin через `ptxas`, когда установлен CUDA-тулкит, и иначе
 JIT-компилируются в SASS драйвером при загрузке модуля. Дизайн следует
-`ops_cuda.py` из tinygrad; код живёт в `device/src/cuda/` (драйвер, память,
-программы, графы), `runtime/src/cuda/` и `runtime/src/devices/cuda.rs`
-(компиляция и фабрика устройств) и `codegen/src/llvm/nvptx/` (рендерер).
+`ops_cuda.py` из tinygrad; бэкенд живёт в крейте `svod-cuda` в
+`backends/svod-cuda/` (драйвер, память, программы, графы, CUPTI, компиляция,
+фабрика устройств и хуки кодогенерации NVPTX LLVM).
 
 ---
 
@@ -47,14 +47,15 @@ CUDA-тулкит не нужен: `ptxas`, найденный в `PATH`, в `/o
 
 Бэкенд **всегда компилируется**, на каждом хосте, и не прячется ни за какой
 cargo-фичей (старой фичи `cuda` на основе `cudarc` больше нет). Доступность
-решается во время выполнения: `svod_device::cuda::has_devices()` загружает
+решается во время выполнения: `svod_cuda::has_devices()` загружает
 `libcuda.so.1`, разрешает каждую привязанную точку входа, вызывает `cuInit(0)`
-и `cuDeviceGetCount` и мемоизирует ответ. Реестр устройств рантайма
-регистрирует фабрику `"CUDA"` только тогда, когда это `true`; на хосте без
-драйвера тип устройства `CUDA` просто не появляется, а аппаратные тесты сами
-себя пропускают. Драйвер старше 12.0 приводит к тому же результату — одного из
-`_v2`-символов графов нет, так что загрузка не удаётся и бэкенд остаётся
-незарегистрированным без предупреждения.
+и `cuDeviceGetCount` и мемоизирует ответ. `svod_cuda::register()` регистрирует
+класс устройств `"CUDA"` (с псевдонимом `"GPU"`) и фабрику кодогенерации BEAM,
+а фабрику устройств времени выполнения `"CUDA"` регистрирует только тогда, когда
+`has_devices()` возвращает `true`; на хосте без драйвера живой фабрики времени
+выполнения `"CUDA"` просто нет. Драйвер старше 12.0 приводит к тому же
+результату — одного из `_v2`-символов графов нет, так что загрузка не удаётся и
+фабрика времени выполнения остаётся незарегистрированной без предупреждения.
 
 Это тот же контракт, что и у [AMD-бэкенда](../amd/overview.md): места вызова
 драйвера проходят проверку типов в каждом `cargo check`, так что изменение API в
@@ -70,12 +71,12 @@ cargo-фичей (старой фичи `cuda` на основе `cudarc` бол
 остаётся зарезервированным под будущий бэкенд с userspace-драйвером:
 
 ```bash
-SVOD_DEVICE=CUDA:0 cargo run --release -p svod-model --example gigaam_infer -- ./audio.wav
+SVOD_DEVICE=CUDA:0 cargo run --release -p svod-examples --bin gigaam_infer -- ./audio.wav
 ```
 
 Открытие устройства логирует одну строку уровня `info` с его именем, `sm_XY`,
 числом SM, поддержкой managed-памяти, версией драйвера и тем, включена ли
-синхронизация с областью видимости (`RUST_LOG=svod_device=info`).
+синхронизация с областью видимости (`RUST_LOG=svod_cuda=info`).
 
 Compute capability читается у драйвера при открытии и хранится как открытый
 `CudaArch { major, minor }` (`sm_86`, `sm_120`, ...). Она выбирает
@@ -113,17 +114,15 @@ flowchart LR
 
 ## Тесты
 
-Тесты, работающие только на хосте (таблица символов, раскладки структур,
-упаковка kernarg, логика таймлайна, валидация PTX, эталонный NVPTX IR),
-выполняются везде. Аппаратные тесты досрочно возвращаются через
-`cuda_device_or_skip()`, когда устройства нет, так что на CUDA-хосте они
-прогоняются по умолчанию:
+Модульные тесты, работающие только на хосте (таблица символов, раскладки
+структур, упаковка kernarg, логика таймлайна, валидация PTX, эталонный NVPTX
+IR), выполняются везде. Аппаратные тесты спрятаны за `--features hw-tests` и
+явно падают, если GPU CUDA или таргет NVPTX у clang отсутствуют:
 
 ```bash
-cargo test -p svod-device cuda
-cargo test -p svod-codegen nvptx
-SVOD_DEVICE=CUDA:0 cargo test -p svod-tensor            # варианты `cuda` из codegen_tests!
-SVOD_DEVICE=CUDA:0 cargo test -p svod-onnx              # варианты `cuda` из набора ONNX
+cargo test -p svod-cuda                                                          # host unit tests & NVPTX codegen tests
+cargo test -p svod-cuda --features hw-tests                                      # conformance, cuda_hardware, cuda_arch_hardware
+cargo test -p svod-cuda --features onnx-conformance --test onnx_conformance      # ONNX conformance suite
 ```
 
 ---

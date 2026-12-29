@@ -65,13 +65,14 @@ pub enum Op {
     Unary(UnaryOp, Arc<UOp>),              // Sqrt, Exp, etc.
     Ternary(TernaryOp, Arc<UOp>, Arc<UOp>, Arc<UOp>),  // Where, MulAcc, etc.
 
-    // Compilation stages are nodes too
+    // Compilation stages and graph offload are nodes too
     Program { sink: Arc<UOp>, info: Box<ProgramInfo>, linear: Option<Arc<UOp>>, source: Option<Arc<UOp>>, binary: Option<Arc<UOp>> },
-    // ... 60 variants in all
+    OpaqueGraph { subgraph: Arc<UOp>, info: Box<OpaqueGraphInfo> },
+    // ... 62 variants in all
 }
 ```
 
-The enum has 60 variants organized by abstraction level (about 100 operations once the individual `UnaryOp`/`BinaryOp`/`TernaryOp` kinds are counted); the [op bestiary](./op-bestiary.md) documents each:
+The enum has 62 variants organized by abstraction level (about 100 operations once the individual `UnaryOp`/`BinaryOp`/`TernaryOp` kinds are counted); the [op bestiary](./op-bestiary.md) documents each:
 
 | Category | Examples | What It Represents |
 |----------|----------|-------------------|
@@ -80,7 +81,7 @@ The enum has 60 variants organized by abstraction level (about 100 operations on
 | **Control** | `RANGE`, `END`, `IF`, `BARRIER` | Loop and branch structure |
 | **Memory** | `LOAD`, `STORE`, `INDEX`, `BUFFER` | Hardware memory access |
 | **ALU** | `ADD`, `MUL`, `SQRT`, `EXP`, `WHERE` | CPU/GPU instructions |
-| **Callable** | `CALL`, `FUNCTION`, `PROGRAM`, `LINEAR`, `SOURCE` | Kernels and their compilation stages |
+| **Callable** | `CALL`, `FUNCTION`, `PROGRAM`, `OPAQUE_GRAPH`, `LINEAR`, `SOURCE` | Kernels, offloaded subgraphs and compilation stages |
 | **Advanced** | `WMMA` | Tensor cores and their expansion metadata |
 
 When you print a UOp graph with `uop.tree()`, you see its structure as an ASCII tree:
@@ -347,11 +348,11 @@ Different IRs make different tradeoffs. Here's how they stack up:
 | Aspect | ONNX | XLA HLO | Triton | **Svod** |
 |--------|------|---------|--------|-----------|
 | **Purpose** | Model interchange | Backend optimization | GPU kernel DSL | Full compilation |
-| **Operators** | ~200 high-level | ~100–150 high-level | Tile operations | 60 multi-level |
+| **Operators** | ~200 high-level | ~100–150 high-level | Tile operations | 62 multi-level |
 | **Loop model** | Implicit | Implicit | Tile-based | **Explicit `RANGE`** |
 | **Memory** | Pure values | Pure values → buffers | Explicit pointers | **Explicit `LOAD`/`STORE`** |
 | **Optimization** | None | Specialized passes | MLIR patterns | **Unified rewriting** |
-| **Targets** | Runtime engines | CPU/GPU/TPU | GPU only | CPU/GPU |
+| **Targets** | Runtime engines | CPU/GPU/TPU | GPU only | CPU/GPU/NPU |
 
 **ONNX** maximizes portability. Operations like `Conv` and `MatMul` hide all implementation details. Great for model exchange, but you can't optimize what you can't see.
 

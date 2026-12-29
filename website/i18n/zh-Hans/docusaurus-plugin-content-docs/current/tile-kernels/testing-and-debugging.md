@@ -98,7 +98,7 @@ cargo run -p svod-tk --release --example tk_dump -- --card mi300x --op gemm --sh
 Nemotron 示例先预热一次（同时填充调优存储），然后对第二次运行计时并剖析，打印其逐内核报告：
 
 ```bash
-cargo run -p svod-model --release --example nemotron_diarize -- audio_1.wav --dtype bf16 --profile
+cargo run -p svod-examples --release --bin nemotron_diarize -- audio_1.wav --dtype bf16 --profile
 ```
 
 tk 内核以其内核名称（`gemm`、`conv`、`flash_attention`、`heads`、`layer_norm`……）与图内核并列出现，并以相同方式计时。

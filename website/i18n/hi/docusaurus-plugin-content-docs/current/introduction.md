@@ -20,9 +20,10 @@ sidebar_label: परिचय
 
 </div>
 
-Svod लेज़ी टेंसर ग्राफ़ को CPU, AMD और NVIDIA GPU के लिए फ़्यूज़्ड कर्नेल में कंपाइल
-करता है, और बीच में कोई वेंडर रनटाइम नहीं होता: न PyTorch, न ROCm/HIP, न CUDA toolkit।
-यह [Tinygrad](https://github.com/tinygrad/tinygrad) के डिज़ाइन पर चलता है: एक छोटा,
+Svod लेज़ी टेंसर ग्राफ़ को CPU, AMD, NVIDIA और Apple GPU के लिए फ़्यूज़्ड कर्नेल में
+कंपाइल करता है—और स्टैटिक सबग्राफ़ को Apple Neural Engine पर ऑफ़लोड करता है—और बीच में
+कोई वेंडर ML रनटाइम नहीं होता: न PyTorch, न ROCm/HIP, न CUDA toolkit। यह
+[Tinygrad](https://github.com/tinygrad/tinygrad) के डिज़ाइन पर चलता है: एक छोटा,
 सत्यापन-योग्य IR (UOps), पैटर्न-आधारित रीराइट, और टेंसर से मशीन कोड तक एक सीधी
 पाइपलाइन।
 
@@ -34,8 +35,9 @@ Svod के साथ स्पीच, टेक्स्ट और विज़
 - **शुरू से अंत तक एक ही प्रतिनिधित्व।** PyTorch एक मॉडल को सात या उससे अधिक IR से
   गुज़ारता है, और हर सीमा एक पुल है जिसे वेंडर को बनाना पड़ता है और डिबगिंग संदर्भ में एक
   दरार है। Svod में एक ही UOp ग्राफ़ बनता है, ऑप्टिमाइज़ होता है, शेड्यूल होता है और
-  रेंडर होता है। नए एक्सेलेरेटर के लिए सिर्फ़ तीन चीज़ें चाहिए: एक कोड जनरेटर, एक बफ़र
-  एलोकेटर और एक कर्नेल लॉन्चर।
+  रेंडर होता है। हर हार्डवेयर बैकएंड अपने अलग प्लगेबल क्रेट में रहता है—या तो एक कर्नेल
+  बैकएंड (रेंडरर, कंपाइलर, प्रोग्राम लोडर, एलोकेटर) या एक ग्राफ़-ऑफ़लोड बैकएंड (ग्राफ़
+  प्लानर, ग्राफ़ कंपाइलर, कंपाइल्ड ग्राफ़, एलोकेटर)।
 - **प्रोडक्शन Rust।** GIL के इर्द-गिर्द Python ग्लू की जगह स्टैटिक टाइप और नेटिव
   कॉन्करेंसी। डिप्लॉयमेंट एक बाइनरी है, बिना LibTorch या ONNX Runtime बाइंडिंग और बिना
   वेंडर SDK के।
@@ -52,7 +54,7 @@ Svod के साथ स्पीच, टेक्स्ट और विज़
 
 | क्षेत्र | मॉडल |
 |---|---|
-| स्पीच रिकग्निशन | Whisper, GigaAM v3 (CTC, RN-T) |
+| स्पीच रिकग्निशन | Whisper, GigaAM v4 (CTC या RN-T, एक `e2e` और एक `raw` हेड), GigaAM Multilingual v2 |
 | वॉइस एक्टिविटी | FireRedVAD, Silero VAD |
 | स्पीच एन्हांसमेंट | GTCRN |
 | स्पीकर विश्लेषण | Nemotron-3-Diarization, DiariZen, WeSpeaker |
@@ -147,18 +149,24 @@ RANGEIFY शेड्यूलर एलिमेंटवाइज़, रि�
 
 ## बैकएंड
 
-| डिवाइस | सिलेक्टर | कंपाइलेशन | रनटाइम |
-|---|---|---|---|
-| CPU | `CPU` (macOS के बाहर डिफ़ॉल्ट) | रनटाइम पर लोड होने वाली `libLLVM` से LLVM IR, न मिलने पर `clang`; Clang C बैकएंड | अपना ELF JIT लोडर, मल्टी-थ्रेडेड |
-| AMD GPU | `AMD:N` | `clang --target=amdgcn-amd-amdhsa` | सीधी KFD क्यू (AQL/PM4), बिना HIP या ROCm रनटाइम |
-| NVIDIA GPU | `CUDA:N` | `clang` NVPTX → PTX → `ptxas` या ड्राइवर JIT | रनटाइम पर लोड `libcuda.so.1`, बिना CUDA toolkit |
-| Apple GPU | `METAL:N` (macOS पर डिफ़ॉल्ट) | MSL → metallib | रनटाइम पर लोड Metal फ़्रेमवर्क |
+| डिवाइस | सिलेक्टर | क्रेट | कंपाइलेशन | रनटाइम |
+|---|---|---|---|---|
+| CPU | `CPU` (डिफ़ॉल्ट) | [`svod-cpu`](https://github.com/npatsakula/svod/tree/main/backends/svod-cpu/) | रनटाइम पर लोड होने वाली `libLLVM` से LLVM IR, न मिलने पर `clang`; Clang C बैकएंड | अपना ELF JIT लोडर, मल्टी-थ्रेडेड |
+| AMD GPU | `AMD:N` | [`svod-amd`](https://github.com/npatsakula/svod/tree/main/backends/svod-amd/) | `clang --target=amdgcn-amd-amdhsa` | सीधी KFD क्यू (AQL/PM4), बिना HIP या ROCm रनटाइम |
+| NVIDIA GPU | `CUDA:N` | [`svod-cuda`](https://github.com/npatsakula/svod/tree/main/backends/svod-cuda/) | `clang` NVPTX → PTX → `ptxas` या ड्राइवर JIT | रनटाइम पर लोड `libcuda.so.1`, बिना CUDA toolkit |
+| Apple GPU | `METAL:N` | [`svod-metal`](https://github.com/npatsakula/svod/tree/main/backends/svod-metal/) | MSL → metallib | रनटाइम पर लोड Metal फ़्रेमवर्क |
+| Apple Neural Engine | `ANE:0` | [`svod-ane`](https://github.com/npatsakula/svod/tree/main/backends/svod-ane/) | Espresso `e5rt` के ज़रिए CoreML MIL `ios18` + `BLOBFILE` weights | `IOSurface` स्टोरेज, `e5rt` स्ट्रीम बैचिंग, साथी CPU फ़ॉलबैक |
 
-हर GPU बैकएंड कंपाइल में शामिल है और केवल हार्डवेयर मौजूद होने पर पंजीकृत होता है।
-किसी एक को चुनने के लिए `SVOD_DEVICE` सेट करें या `Tensor::to(device)` कॉल करें।
+प्रत्येक बैकएंड [`backends/`](https://github.com/npatsakula/svod/tree/main/backends/)
+के अंतर्गत एक स्वतंत्र प्लगेबल क्रेट है जो `register()` के ज़रिए अपना `DeviceClass`,
+डिवाइस फ़ैक्टरी, और (जहाँ लागू हो) BEAM कोडजेन फ़ैक्टरी या pre-rangeify `GraphPlanner`
+पंजीकृत करता है। हार्डवेयर फ़ैक्टरी केवल तभी पंजीकृत होती हैं जब रनटाइम पहचान
+(`has_devices()`) एक्सेलेरेटर का पता लगाती है। डिवाइस चुनने के लिए `SVOD_DEVICE` सेट
+करें या `Tensor::to(device)` कॉल करें।
 
-CPU कोड x86_64, aarch64, riscv64 और ppc64le पर, Linux और macOS पर टेस्ट होता है। GPU:
-AMD RDNA 3.5, RDNA 4 और CDNA 3, NVIDIA sm_80 व उससे नए, और Apple M3 व उससे नए।
+CPU कोड x86_64, aarch64, riscv64 और ppc64le पर, Linux और macOS पर टेस्ट होता है। GPU
+और NPU: AMD RDNA 3.5, RDNA 4 और CDNA 3, NVIDIA sm_80 व उससे नए, और Apple Silicon M3 व
+उससे नए (Metal और ANE)।
 
 ## व्याख्यान और लेख
 
@@ -177,18 +185,21 @@ Morok Svod का पुराना नाम था।
 
 | क्रेट | भूमिका |
 |---|---|
-| [`dtype`](https://github.com/npatsakula/svod/tree/main/dtype/) | स्केलर, वेक्टर, पॉइंटर और इमेज टाइप, जिनमें bf16 और fp8 शामिल हैं |
-| [`ir`](https://github.com/npatsakula/svod/tree/main/ir/) | हैश-कॉन्सिंग, सिम्बॉलिक पूर्णांक और ऑरिजिन वाला UOp ग्राफ़ IR |
+| [`dtype`](https://github.com/npatsakula/svod/tree/main/dtype/) | स्केलर, वेक्टर, पॉइंटर और इमेज टाइप (bf16 और fp8 सहित), ओपन `DeviceId`/`DeviceSpec` |
+| [`ir`](https://github.com/npatsakula/svod/tree/main/ir/) | हैश-कॉन्सिंग, सिम्बॉलिक पूर्णांक, `OpaqueGraph` और ऑरिजिन वाला UOp ग्राफ़ IR |
 | [`macros`](https://github.com/npatsakula/svod/tree/main/macros/) | `patterns!` रीराइट DSL और `jit_wrapper!` |
-| [`schedule`](https://github.com/npatsakula/svod/tree/main/schedule/) | RANGEIFY, रीराइट पास, ह्यूरिस्टिक और BEAM, Z3 सत्यापन |
-| [`codegen`](https://github.com/npatsakula/svod/tree/main/codegen/) | LLVM IR (CPU, AMDGPU, NVPTX), C और MSL रेंडरर |
-| [`device`](https://github.com/npatsakula/svod/tree/main/device/) | बफ़र, एलोकेटर, mmap, KFD, CUDA और Metal ड्राइवर, हार्डवेयर ग्राफ़ |
-| [`runtime`](https://github.com/npatsakula/svod/tree/main/runtime/) | कर्नेल कंपाइलेशन, कैशिंग, एक्ज़ीक्यूशन प्लान और प्रोफ़ाइलर |
-| [`tensor`](https://github.com/npatsakula/svod/tree/main/tensor/) | लेज़ी टेंसर API, `nn` मॉड्यूल और मेमोरी प्लानर |
+| [`schedule`](https://github.com/npatsakula/svod/tree/main/schedule/) | RANGEIFY, pre-rangeify ग्राफ़-प्लानर हुक, रीराइट पास, ह्यूरिस्टिक और BEAM, Z3 सत्यापन |
+| [`codegen`](https://github.com/npatsakula/svod/tree/main/codegen/) | ओपन `LlvmTargetHooks` और `CDialectHooks` एक्सटेंशन पॉइंट्स के साथ सामान्य LLVM IR और C रेंडरर |
+| [`device`](https://github.com/npatsakula/svod/tree/main/device/) | बफ़र, क्षमता-आधारित `Storage`/`Allocator`, `DeviceClass` रजिस्ट्री, संयोज्य `Device` और ग्राफ़-ऑफ़लोड ट्रेट्स |
+| [`runtime`](https://github.com/npatsakula/svod/tree/main/runtime/) | ओपन `DEVICE_FACTORIES` रजिस्ट्री, ऑब्जेक्ट कैश, `ExecutionPlan` (कर्नेल, कॉपीज़, `CompiledGraph`) और प्रोफ़ाइलर |
+| [`backends/svod-{cpu,metal,cuda,amd,ane}`](https://github.com/npatsakula/svod/tree/main/backends/) | प्लगेबल बैकएंड क्रेट्स: CPU, Metal, CUDA, AMD (KFD/AQL/PM4) और Apple Neural Engine (MIL/`e5rt`) |
+| [`tensor`](https://github.com/npatsakula/svod/tree/main/tensor/) | लेज़ी टेंसर API, `nn` मॉड्यूल और मेमोरी प्लानर (`--no-default-features` बैकएंड-मुक्त है) |
 | [`tk`](https://github.com/npatsakula/svod/tree/main/tk/) | op layer के पीछे की टाइल लैंग्वेज, कर्नेल लाइब्रेरी, प्लानर और ट्यूनर |
-| [`onnx`](https://github.com/npatsakula/svod/tree/main/onnx/) | ONNX इम्पोर्टर |
+| [`onnx`](https://github.com/npatsakula/svod/tree/main/onnx/) | ONNX इम्पोर्टर और पुनः प्रयोज्य अनुरूपता रनर |
 | [`arch`](https://github.com/npatsakula/svod/tree/main/arch/) | होस्ट-साइड डिकोडर, VAD सेगमेंटेशन, ऑडियो और टेक्स्ट पाइपलाइन |
-| [`model`](https://github.com/npatsakula/svod/tree/main/model/) | प्रीट्रेन्ड मॉडल और उदाहरण |
+| [`model`](https://github.com/npatsakula/svod/tree/main/model/) | प्रीट्रेन्ड मॉडल और Hugging Face Hub लोडर |
+| [`conformance`](https://github.com/npatsakula/svod/tree/main/conformance/) | क्षमता-संचालित बैकएंड और ONNX अनुरूपता सूट (`svod-conformance`) |
+| [`examples`](https://github.com/npatsakula/svod/tree/main/examples/) | फ़ीचर-गेटेड बैकएंड्स के साथ चलाने योग्य मॉडल और बेंचमार्क बाइनरी (`svod-examples`) |
 
 ## लाइब्रेरी का उपयोग
 
@@ -196,17 +207,12 @@ Morok Svod का पुराना नाम था।
 FireRedVAD सेगमेंट करता है:
 
 ```rust
-let model = GigaAm::from_hub_with_revision("vpermilp/GigaAM-v3", "ctc")?;
-let bounds = EncoderBounds {
-    sample_rate: model.config.sample_rate as u32,
-    hop_length: model.config.hop_length,
-    subsampling_factor: model.config.subsampling_factor,
-    max_mel_frames: model.config.max_mel_frames,
-    recommended_target_secs: model.recommended_chunk_secs(),
-};
+let model = GigaAm::from_hub_with_revision("ai-sage/GigaAM-v4", "rnnt")?;   // "ctc" for the CTC revision
+let bounds = model.encoder_bounds();
 let splitter = FireRedVadSplitter::from_hub(&bounds)?;
 let mut asr = Asr::assemble(splitter, |max_chunk| GigaAmTranscriber::new(model, opts, max_chunk))?;
-let result = asr.transcribe_default(&waveform)?;
+let result = asr.transcribe(&waveform, RunOptions::default())?;
+// result.text() is the `e2e` head; result.alternatives() holds the `raw` one.
 ```
 
 किसी भी ONNX मॉडल को एक बार कंपाइल करके रीप्ले किया जा सकता है। ग्राफ़ आपके इनपुट टेंसर पर

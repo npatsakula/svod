@@ -16,7 +16,7 @@ handles में क्या डालता है, और कौन-से t
 | **4 — hardware counters** | हाँ | CUPTI range profiler (`libcupti.so.13`) |
 
 ```bash
-SVOD_DEVICE=CUDA:0 cargo run --release -p svod-model --example gigaam_infer -- --profile ./audio.wav
+SVOD_DEVICE=CUDA:0 cargo run --release -p svod-examples --bin gigaam_infer -- --profile ./audio.wav
 ```
 
 ---
@@ -59,7 +59,7 @@ captured kernel एक handle return करता है ([Architecture](./archi
 |---|---|---|
 | `VGPR` | `vgprs` | `CU_FUNC_ATTRIBUTE_NUM_REGS` (प्रति thread registers) |
 | `SGPR` | `sgprs` | `-` (NVIDIA पर कोई scalar register file नहीं) |
-| `LDS` | `lds_bytes` | `CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES` (static `.shared`) |
+| `LDS` | `lds_bytes` | `CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES` + एक्सपोर्टेड डायनामिक शेयर्ड बाइट्स (`svod_dynamic_shared_bytes`) |
 | `scratch` | `scratch_bytes` | `CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES` (प्रति thread `.local`) |
 | `occ%` | `occupancy` | `cuOccupancyMaxActiveBlocksPerMultiprocessor(block) × block / max threads per SM`, 1 पर clamp किया गया |
 
@@ -75,7 +75,7 @@ driver की गिनती में registers, shared memory और per-SM b
 Counters CUPTI के range profiler से आते हैं, जो runtime पर एक ही soname,
 `libcupti.so.13`, से bind होता है — पहले loader path पर और फिर `/opt/cuda/lib64`,
 `/usr/local/cuda/extras/CUPTI/lib64` तथा `$CUDA_PATH/{lib64,extras/CUPTI/lib64}`
-में खोजा जाता है (`device/src/cuda/cupti.rs`)। CUDA 13 ने PerfWorks का host API
+में खोजा जाता है (`backends/svod-cuda/src/cupti.rs`)। CUDA 13 ने PerfWorks का host API
 CUPTI में ही समेट दिया, इसलिए पूरी sequence यही एक library उठाती है — और
 `libnvperf_host.so` को CUPTI खुद `dlopen` करता है, तो वह loader को मिलनी चाहिए;
 न मिलने पर यह `CUPTI_ERROR_NOT_INITIALIZED` की तरह दिखता है। यह binding उतना ही
@@ -114,7 +114,7 @@ SVOD_PMC: 2 of 5 requested counters are not collected on this backend
 utilization है; और `dram` bandwidth-bound kernel को issue-bound से अलग कर देता है।
 
 ```bash
-SVOD_DEVICE=CUDA:0 SVOD_PMC=1 cargo run --release -p svod-model --example gigaam_infer -- --profile ./audio.wav
+SVOD_DEVICE=CUDA:0 SVOD_PMC=1 cargo run --release -p svod-examples --bin gigaam_infer -- --profile ./audio.wav
 ```
 
 `tk_bench` example सिर्फ़ hand kernels का समय मापता है। यह event timestamps पढ़ता है,
@@ -164,5 +164,5 @@ Readback host-driven है और एक session अगली से overlap �
 वाला dispatch वहीं synchronize करता है। कोई भी CUPTI failure उस dispatch को सिर्फ़
 timing तक घटा देता है, पूरा run fail नहीं करता।
 
-In-kernel timing प्रयोगों के लिए, `svod_codegen::llvm::nvptx::globaltimer()` एक `CUSTOM`
+In-kernel timing प्रयोगों के लिए, `svod_cuda::nvptx::globaltimer()` एक `CUSTOM`
 node बनाता है जो `%globaltimer`, यानी nanosecond GPU clock, पढ़ता है।

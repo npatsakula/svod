@@ -130,8 +130,9 @@ Cache miss क्रम से चलाता है: `rangeify_with_map` → `
 | कदम | कोड | उद्देश्य |
 |------|------|---------|
 | Multi-device | `multi_pm()`, `lower_allreduce_pm()` | multi-device tensors की sharding resolve करना, `ALLREDUCE` lower करना |
+| Graph planners | `apply_graph_planners()` | पंजीकृत pre-rangeify `GraphPlanner`s को (`resolve_calls()` से पहले) बुलाना ताकि ग्राफ़-ऑफ़लोड बैकएंड सिमैंटिक `"svod.*"` `Op::Function`s को अक्षुण्ण देख सकें और स्टैटिक सबग्राफ़ को `Op::Call(Op::OpaqueGraph)` में क्लेम कर सकें; केवल-ग्राफ़ डिवाइसों (`has_kernel_backend == false`) पर अनक्लेम्ड ऑप्स को `Op::Copy` के साथ `companion_device` पर रूट करना |
 | Tags | `add_tags_patterns()` | हर node को नंबर देना ताकि rewrites के पार tensor identity बची रहे |
-| Calls | `resolve_calls()` | non-precompiled `FUNCTION`s को inline करना, `GETTUPLE(TUPLE)` fold करना |
+| Calls | `resolve_calls()` | अनक्लेम्ड `FUNCTION`s को inline करना (क्लेम की गई `OpaqueGraph` बॉडीज़ को अपारदर्शी छोड़ते हुए), `GETTUPLE(TUPLE)` fold करना |
 | शुरुआती rewrites | `movement_op_patterns() + early_rewrites() + split_reduceop_patterns()` | movement ops साफ़ करना; बड़े reductions को दो स्टेज में बाँटना |
 | Range assignment | `indexing::run_rangeify` | तय करना कि क्या materialize होगा (`pm_generate_realize_map`), हर output axis को एक `RANGE` देना, फिर `REDUCE_AXIS` → `REDUCE`, `PAD` → `WHERE`, `STACK` → `WHERE` lower करना, और जहाँ values materialize होती हैं वहाँ `STAGE` + `INDEX` डालना |
 | Mega-pass | `symbolic() + pm_reduce_simplify() + movement_op_patterns() + buffer_folding() + dead_axis_removal() + pm_remove_bufferize()` | एक fixpoint loop: algebra, reduction simplification, buffer folding, dead-axis removal, fuse हो सकने वाले `STAGE`s को हटाना |
@@ -225,11 +226,12 @@ pub struct ScheduleItem {
 
 | `SVOD_MEMORY_PLANNER` | Mode | असर |
 |---|---|---|
-| unset, `1`, `arena` | `Arena` (default) | प्लान होने लायक बफ़रों को हर device के एक TLSF arena में pack करना; हर logical बफ़र उसमें एक `Buffer::view` बन जाता है |
-| `remap`, `pool` | `Remap` | पूरे बफ़रों को `(device, dtype, size rounded to 256 B)` से pool करना और `Arc<Buffer>`s बदलना |
+| unset, `1`, `arena` | `Arena` (default) | प्लान होने लायक viewable बफ़रों को हर device के एक TLSF arena में pack करना; हर logical बफ़र उसमें एक `Buffer::view` बन जाता है (`!supports_views()` वाले non-viewable हैंडल स्टोरेज, जैसे ANE `IOSurface`, छोड़ दिए जाते हैं) |
+| `remap`, `pool` | `Remap` | पूरे बफ़रों को `(device, dtype, size rounded to 256 B)` (या `!supports_views()` हैंडल एलोकेटरों के लिए सटीक `(size, shape)`) से pool करना और `Arc<Buffer>`s बदलना |
 | `0`, `off`, `none`, `disabled` | `Disabled` | हर बफ़र अपना अलग allocation रखता है |
 
-Inputs, outputs, aliased storage, disk बफ़र और copy/custom-function operands कभी प्लान नहीं होते।
+Inputs, outputs, अपरिवर्तनीय weights (`Buffer::is_immutable()`), aliased storage,
+disk बफ़र और copy/custom-function operands कभी प्लान नहीं होते।
 
 ### Per-kernel कम्पाइलेशन और कैश {#per-kernel-compilation-and-the-caches}
 
@@ -261,7 +263,7 @@ ast ──► apply_pre_optimization ──► heuristics | BEAM ──► post-
 
 ```rust
 pub struct ExecutionPlan {
-    ops: Vec<PreparedOp>,               // CompiledProgram | BufferCopy | CustomFunction
+    ops: Vec<PreparedOp>,               // CompiledProgram | BufferCopy | CustomFunction | CompiledGraph
     op_order: Vec<usize>,               // topological order
     op_levels: Vec<Vec<usize>>,         // Kahn levels: ops in one level are independent
     buffers: Vec<Buffer>,
@@ -271,7 +273,7 @@ pub struct ExecutionPlan {
     runtime_var_vals: HashMap<String, i64>,
     graph: OnceLock<Option<Box<dyn Graph>>>,          // captured on first execute (GPU)
     plan_ctx: OnceLock<Option<Box<dyn PlanContext>>>, // the plan's own queue
-    // ... HCQ executor state elided
+    // ... HCQ and GraphStreamExecutor state elided
 }
 ```
 
@@ -289,14 +291,19 @@ pub struct ExecutionPlan {
 
 ## कोड जनरेशन {#code-generation}
 
-दो renderers (`svod_codegen::Renderer`) चारों device backends को कवर करते हैं; device चुनता है:
+`svod-codegen` ओपन हुक ट्रेट्स (`LlvmTargetHooks` और `CDialectHooks`) के साथ दो
+जेनेरिक रेंडरर (`LlvmTextRenderer` और `CRenderer`) प्रदान करता है जिन्हें प्लगेबल बैकएंड
+क्रेट्स विशेषीकृत करते हैं; ग्राफ़-ऑफ़लोड बैकएंड प्रति-कर्नेल रेंडरिंग को बाईपास करते हैं
+और इसके बजाय `GraphCompiler` के ज़रिए क्लेम किए गए `Op::OpaqueGraph` सबग्राफ़ कंपाइल
+करते हैं:
 
-| Device backend | Renderer | Output |
-|----------------|----------|--------|
-| **CPU** | `LlvmTextRenderer` (default) या `CRenderer` (`SVOD_CPU_BACKEND=clang`) | LLVM IR text, या C source |
-| **CUDA** | `LlvmTextRenderer::nvptx(arch)` | LLVM IR, `ptx_kernel` ABI |
-| **AMD** | `LlvmTextRenderer::amd(arch)` | LLVM IR, `amdgpu_kernel` ABI |
-| **Metal** | `CRenderer::metal()` | Metal Shading Language |
+| बैकएंड क्रेट | डिवाइस | पथ | आउटपुट |
+|---|---|---|---|
+| `svod-cpu` | **CPU** | `LlvmTextRenderer` (डिफ़ॉल्ट) या `CRenderer` (`SVOD_CPU_BACKEND=clang`) | LLVM IR टेक्स्ट, या C सोर्स |
+| `svod-cuda` | **CUDA** | `LlvmTextRenderer::with_hooks(NvptxTargetHooks)` | LLVM IR, `ptx_kernel` ABI |
+| `svod-amd` | **AMD** | `LlvmTextRenderer::with_hooks(AmdTargetHooks)` | LLVM IR, `amdgpu_kernel` ABI |
+| `svod-metal` | **Metal** | `CRenderer::with_hooks(MetalDialect)` | Metal Shading Language |
+| `svod-ane` | **ANE** | `AneGraphPlanner` (`Op::OpaqueGraph`, `resolve_calls()` से पहले) → `AneGraphCompiler` | CoreML MIL `ios18` + `BLOBFILE` weights (`e5rt`) |
 
 ```rust
 pub trait Renderer {
@@ -352,7 +359,7 @@ GPU backends वही LLVM IR driver को सौंपते हैं: PTX �
 
 1. **Graph replay।** अगर हर op प्लान के device पर बिना unbound symbolic variable वाला compiled kernel है, और device के पास graph factory है (CUDA Graphs, AMD PM4/AQL graph, Metal indirect command buffer), तो प्लान पहले `execute()` पर पूरी dispatch sequence capture करता है और उसके बाद उसे replay करता है, सिर्फ़ बदले हुए kernel arguments patch करते हुए। [JIT ग्राफ़](./jit-graphs.md#graph-capture-and-replay) पेज backends और उनके switches को दर्ज करता है।
 2. **Native linked plan** (AMD)। जिन प्लान को graph capture नहीं कर सकता — runtime variables, copies या custom functions वाले — वे एक linked HCQ command stream के रूप में capture होते हैं जिसके kernel arguments हर replay पर फिर से pack होते हैं।
-3. **Per-op dispatch।** वरना प्लान `op_levels` पर level-दर-level चलता है और हर op को प्लान की अपनी queue में submit करता है (`PlanContext::dispatch`, GPUs पर asynchronous) या CPU program को सीधे call करता है।
+3. **Per-op dispatch और ग्राफ़-स्ट्रीम बैचिंग।** वरना प्लान `op_levels` पर level-दर-level चलता है और हर op को प्लान की अपनी queue में submit करता है (`PlanContext::dispatch`, GPUs पर asynchronous), CPU program को सीधे call करता है, या बैकएंड के `GraphStreamExecutor` (जैसे `svod-ane` के `e5rt_execution_stream`) के ज़रिए एक ही डिवाइस के लगातार `CompiledGraph` ऑप्स को बैच करता है।
 
 एक प्लान के अंदर, एक level के ops अलग host threads पर *नहीं* चलते: levels मेमोरी प्लानर का reuse barrier और graph capture का क्रम हैं। CPU parallelism kernel के अंदर है (`Thread` axes rayon pool पर बँटते हैं) और अलग-अलग प्लानों के बीच। हर `PreparedKernel` अपना device रखता है, इसलिए एक प्लान कई devices पर फैल सकता है, और `BufferCopy` ops उनके बीच डेटा ले जाते हैं।
 
@@ -469,7 +476,7 @@ loop_k.end:
 
 | Variable | असर |
 |----------|--------|
-| `SVOD_DEVICE` | default device (`CPU`, `CUDA:0`, `AMD:0`, `METAL`); unset हो तो macOS पर Metal, बाक़ी जगह CPU |
+| `SVOD_DEVICE` | default device (`CPU`, `CUDA:0`, `AMD:0`, `METAL:0`, `ANE:0`, …); unset हो तो `CPU` जब तक `set_platform_default` से बदला न गया हो |
 | `SVOD_CPU_BACKEND` | `llvm` (default) या `clang` |
 | `SVOD_THREADS` | compile और CPU-kernel thread budget (default: उपलब्ध parallelism) |
 | `SVOD_NOOPT`, `BEAM=N` | ऑप्टिमाइज़र strategy: कोई नहीं, या width N का beam search (default: heuristics) |

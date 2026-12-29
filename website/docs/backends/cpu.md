@@ -16,11 +16,15 @@ Only those two spellings and their upper-case forms are accepted
 (`CpuBackend::parse`); anything else logs a warning and selects LLVM. Both
 paths produce a relocatable ELF object, which the [JIT loader](./jit-loader.md)
 maps and relocates in memory; neither writes a temporary file or `dlopen`s a
-shared library. The wiring is in `runtime/src/devices/cpu.rs`.
+shared library. The backend lives in the `svod-cpu` crate, wired in
+`backends/svod-cpu/src/runtime.rs`.
 
-The `"CPU"` device factory is registered unconditionally, and the CPU is the
-default device everywhere except macOS, where it is `METAL:0`
-(see [Backends](./overview.md)).
+Calling `svod_cpu::register()` registers the `"CPU"` runtime device factory and
+BEAM codegen factory. Callers can also pin a specific CPU codegen path
+programmatically with `PrepareConfig::for_cpu_backend(CpuBackend::Llvm)` or
+`PrepareConfig::for_cpu_backend(CpuBackend::Clang)` without changing
+`SVOD_CPU_BACKEND`. The CPU is the default device everywhere except macOS,
+where it is `METAL:0` (see [Backends](./overview.md)).
 
 ---
 
@@ -40,8 +44,8 @@ entry:
 
 ### In-process libLLVM
 
-`runtime/src/llvm_inprocess.rs` binds the LLVM-C API from a shared libLLVM with
-`libloading`. The library is found once per process, in this order:
+`backends/svod-cpu/src/llvm_inprocess.rs` binds the LLVM-C API from a shared
+libLLVM with `libloading`. The library is found once per process, in this order:
 
 1. `SVOD_LLVM_LIB=<path>` — then that file is the only candidate;
 2. `llvm-config --libdir` joined with each candidate name;
@@ -80,7 +84,8 @@ public-API fallback.
 
 ### The clang fallback
 
-`compile_ir_to_object_with` pipes the IR through clang, stdin to stdout:
+`compile_ir_to_object_with` (`backends/svod-cpu/src/llvm.rs`) pipes the IR
+through clang, stdin to stdout:
 
 ```text
 clang -x ir -c -O2 -march=native -fPIC -fno-math-errno -fno-stack-protector \
@@ -109,19 +114,23 @@ on riscv64, and `-mcpu=native` elsewhere (on ARM `-march=native` sets only the
 ISA family). The source is readable, which is what the path is for: inspecting
 what a kernel does without reading LLVM IR.
 
-`clang` is resolved on `PATH` only (`ClangToolchain::discover`); there is no
-`SVOD_CLANG` or `CC` override. Its identity for the object cache is
+`clang` is resolved on `PATH` only (`svod_runtime::clang::ClangToolchain::discover`
+in `runtime/src/clang.rs`); there is no `SVOD_CLANG` or `CC` override. The
+CPU-side C compile and object validation live in `backends/svod-cpu/src/clang.rs`.
+Its identity for the object cache is
 `path=...;sha256=<binary digest>;version=<clang --version>`, and the C path
 additionally records the resolved `-target-cpu` and features from `clang -###`
 (fingerprinted with `/proc/cpuinfo` when a flag says `native`), so an object
 compiled on one machine is not reused on another CPU.
 
 :::tip[dlopen fallback]
-The `dlopen-fallback` cargo feature of `svod-runtime` replaces the ELF loader
-for the **C path only**: `clang -shared ... -lm` writes `kernel.so` into a
+The `dlopen-fallback` cargo feature of `svod-cpu` replaces the ELF loader
+for the **C path only**: `clang -shared ... -lm` writes a shared library into a
 temporary directory, which `libloading` opens. It is slower and exists for
 platforms where the in-memory loader does not work; the object cache records
-it as `elf-shared-dlopen-v1`, and CI runs it as the `test-dlopen-fallback`
+it as `elf-shared-dlopen-v1` on ELF hosts and `macho-shared-dlopen-v1` on macOS
+(where the object validator expects a dynamic Mach-O binary and accepts
+`_`-prefixed entry symbols), and CI runs it as the `test-dlopen-fallback`
 check. The LLVM path always uses the in-memory loader.
 :::
 
@@ -174,7 +183,7 @@ A loaded kernel is a `JitKernel` (C path, re-exported as `ClangKernel`) or
 `KernelCif`. The ABI is `void kernel(ptr..., i32...)` in ABI slot order:
 storage parameters are `Type::pointer()`, scalars `Type::i32()`, and the `i64`
 values the executor carries are truncated to `i32`. The call itself goes through
-**libffi** (`cif.call(CodePtr(fn_ptr), &args)`, `runtime/src/dispatch.rs`),
+**libffi** (`cif.call(CodePtr(fn_ptr), &args)`, `backends/svod-cpu/src/dispatch.rs`),
 which is why the kernel signature can vary per kernel without a transmute per
 arity.
 
@@ -213,4 +222,15 @@ holds the AMD, CUDA and Metal objects under their own identities.
 | `SVOD_OBJECT_CACHE_MAX_BYTES` | 1 GiB | Cache budget |
 | `SVOD_DUMP_LLVM_IR` | unset | Directory receiving each kernel's rendered LLVM IR |
 | `SVOD_DUMP_POST_O2_IR` | unset | Directory receiving the IR after clang's `-O2` pipeline |
-| `RUST_LOG` | unset | `svod_runtime=debug` says which producer compiles (libLLVM or clang) and logs each kernel compile and load; an unintended fallback to clang is a `warn` |
+| `RUST_LOG` | unset | `svod_cpu=debug` says which producer compiles (libLLVM or clang) and logs each kernel compile and load; an unintended fallback to clang is a `warn` |
+
+---
+
+## Tests
+
+```bash
+cargo test -p svod-cpu --lib                                                     # CPU compiler, JIT loader, and dispatch unit tests
+cargo test -p svod-cpu --test conformance                                        # unified conformance suite (both clang and llvm)
+cargo test -p svod-cpu --features onnx-conformance --test onnx_conformance       # ONNX conformance suite
+cargo test -p svod-cpu --features dlopen-fallback --lib                          # C path via dlopen-fallback (ELF / macOS Mach-O)
+```

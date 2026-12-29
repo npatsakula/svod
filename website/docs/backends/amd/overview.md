@@ -13,10 +13,10 @@ Fusion Driver) interface that ships inside the `amdgpu` kernel module.
 
 The design is a port of [tinygrad](https://github.com/tinygrad/tinygrad)'s
 KFD-direct `ops_amd.py` and its HCQ (Hardware Command Queue) model; the port is
-pinned to a specific tinygrad commit in `device/src/amd/mod.rs`, and the
+pinned to a specific tinygrad commit in `backends/svod-amd/src/lib.rs`, and the
 packet layouts and bring-up sequence follow that reference.
 
-The code lives in the `svod-device` crate under `device/src/amd/`.
+The code lives in the `svod-amd` crate under `backends/svod-amd/`.
 
 ---
 
@@ -45,15 +45,17 @@ naming the supported families.
 ## A runtime-detected execution provider
 
 The AMD backend is always compiled, never gated behind a cargo feature: the
-`amd` module is declared unconditionally, and everything that touches the
+`svod-amd` crate compiles unconditionally, and everything that touches the
 kernel (the ioctl wrappers, allocator, queues, programs, graphs) is `cfg(unix)`,
-as are the `nix`, `libc` and `bindgen` dependencies. The topology parser and
-the packet builders compile everywhere. Availability is decided **at runtime**,
-ORT-style: the device registry probes for hardware with
-`svod_device::amd::has_devices()` — a sysfs-only, side-effect-free read of the
-KFD topology — and registers the `"AMD"` device factory *only* when a
+as are the `nix` and `libc` dependencies (`bindgen` runs as a build-dependency
+on every host). The topology parser, codegen hooks, compiler driver, and packet
+builders compile everywhere. Availability is decided **at runtime**,
+ORT-style: `svod_amd::register()` registers the `"AMD"` device class (with
+alias `"HIP"`) and BEAM codegen factory, probes for hardware with
+`svod_amd::has_devices()` — a sysfs-only, side-effect-free read of the KFD
+topology — and registers the `"AMD"` runtime device factory *only* when a
 supported GPU is present. A host with no `/dev/kfd` cleanly has no `"AMD"`
-device type.
+runtime device factory.
 
 The point is robustness: because the backend is in every Unix build's
 type-check, an API change in the generic core (a `Program` or `PlanContext`
@@ -100,7 +102,7 @@ backend loads a code object into VRAM and dispatches it over a KFD ring.
 ## The backend seam
 
 The backend is split into two halves by the **`AmdIface`** trait
-(`device/src/amd/iface.rs`):
+(`backends/svod-amd/src/iface.rs`):
 
 ```mermaid
 flowchart TD
@@ -138,12 +140,12 @@ environment variable:
 | anything else | — | Rejected: `unknown SVOD_AMD_BACKEND=... (only 'kfd' supported)` |
 
 :::caution[The AM driver is scaffolding]
-`device/src/amd/am/` holds an experimental userspace driver that talks to the
-GPU's PCI BARs directly. It implements no `AmdIface`, is not selectable, and
-has never executed a kernel: its bring-up was exercised once on a
-CDNA3 SR-IOV virtual function up to GMC context programming, through the
-standalone `am_*` examples. See [The AM Driver](./am-driver.md) for exactly
-what exists.
+`backends/svod-amd/src/am/` holds an experimental userspace driver that talks
+to the GPU's PCI BARs directly. It implements no `AmdIface`, is not selectable,
+and has never executed a kernel: its bring-up was exercised once on a CDNA3
+SR-IOV virtual function up to GMC context programming, through the standalone
+`am_*` examples (`backends/svod-amd/examples/`). See
+[The AM Driver](./am-driver.md) for exactly what exists.
 :::
 
 ---
@@ -205,6 +207,21 @@ flowchart LR
 
 The [JIT Graphs](../../architecture/jit-graphs.md) layer wraps this so a model graph compiles
 once and replays many times.
+
+---
+
+## Tests
+
+Host-side unit tests (topology parser, packet builders, VA registry, AM memory
+manager, AMDGPU LLVM IR golden tests) run on every host. Live hardware tests
+are gated behind `--features hw-tests` and assert loudly when no supported AMD
+GPU is present:
+
+```bash
+cargo test -p svod-amd                                                          # host unit tests & AMDGPU codegen tests
+cargo test -p svod-amd --features hw-tests                                      # conformance, amd_hardware, amd_arch_hardware
+cargo test -p svod-amd --features onnx-conformance --test onnx_conformance      # ONNX conformance suite
+```
 
 ---
 

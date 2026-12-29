@@ -6,10 +6,10 @@ sidebar_label: ELF JIT Loader
 
 Both [CPU](./cpu.md) code paths end in a relocatable ELF object in memory — from
 libLLVM in process, or from a `clang -c` subprocess on stdin/stdout. The loader
-(`runtime/src/jit_loader.rs`) turns those bytes into a callable function
-without touching the disk: it parses the sections, copies them into an anonymous
-mapping, applies relocations, flips the pages to executable and hands back the
-entry pointer. No temporary file, no `dlopen`, no linker.
+(`backends/svod-cpu/src/jit_loader.rs`) turns those bytes into a callable
+function without touching the disk: it parses the sections, copies them into an
+anonymous mapping, applies relocations, flips the pages to executable and hands
+back the entry pointer. No temporary file, no `dlopen`, no linker.
 
 ```mermaid
 flowchart TD
@@ -26,11 +26,12 @@ symbol is `name` or `_name`. The mapping lives as long as the `JitKernel` /
 `LlvmKernel` that owns it.
 
 :::tip[Fallback mode]
-The `dlopen-fallback` cargo feature of `svod-runtime` bypasses the loader for
-the C path: `clang -shared` writes a `.so` into a temporary directory, which
-`libloading` opens. It is slower (disk I/O, the dynamic linker) but portable,
-and CI runs it as the `test-dlopen-fallback` check. The LLVM path always uses
-the in-memory loader.
+The `dlopen-fallback` cargo feature of `svod-cpu` bypasses the loader for the C
+path (`backends/svod-cpu/src/clang.rs`): `clang -shared` writes a shared library
+(ELF on Linux, Mach-O on macOS) into a temporary directory, which `libloading`
+opens. It is slower (disk I/O, the dynamic linker) but portable, and CI runs it
+as the `test-dlopen-fallback` check. The LLVM path always uses the in-memory
+loader.
 :::
 
 ## Supported Architectures
@@ -128,16 +129,16 @@ the instruction cache sees the new code.
 ## Calling the kernel
 
 The entry pointer is called through **libffi** with a `KernelCif`
-(`runtime/src/dispatch.rs`) built from the kernel's ABI descriptors: a pointer
-per storage parameter, an `i32` per scalar, `void` return. The executor's `i64`
-values are truncated to `i32` at the call. One CIF per kernel is what lets each
-kernel have its own arity without a transmute per signature.
+(`backends/svod-cpu/src/dispatch.rs`) built from the kernel's ABI descriptors: a
+pointer per storage parameter, an `i32` per scalar, `void` return. The
+executor's `i64` values are truncated to `i32` at the call. One CIF per kernel
+is what lets each kernel have its own arity without a transmute per signature.
 
 ## Tests
 
-`runtime/src/test/unit/jit_loader.rs` compiles small C kernels through clang on
-any host (a no-op, buffers and vars, `__builtin_sqrtf`). The veneer tests —
-routing past 2 GiB, a shared veneer, the error on an out-of-range non-branch
-relocation — are x86_64 only, and the far-call execution test additionally
-requires Linux. The other relocators have no dedicated tests beyond running the
-suite on that hardware.
+`backends/svod-cpu/src/test/unit/jit_loader.rs` compiles small C kernels through
+clang on any host (a no-op, buffers and vars, `__builtin_sqrtf`). The veneer
+tests — routing past 2 GiB, a shared veneer, the error on an out-of-range
+non-branch relocation — are x86_64 only, and the far-call execution test
+additionally requires Linux. The other relocators have no dedicated tests beyond
+running the suite on that hardware.

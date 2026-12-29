@@ -12,11 +12,11 @@ Svod सीधे kernel driver से बात करके AMD GPUs पर �
 होता है।
 
 design [tinygrad](https://github.com/tinygrad/tinygrad) के KFD-direct `ops_amd.py` और उसके
-HCQ (Hardware Command Queue) model का port है; port `device/src/amd/mod.rs` में एक विशिष्ट
+HCQ (Hardware Command Queue) model का port है; port `backends/svod-amd/src/lib.rs` में एक विशिष्ट
 tinygrad commit पर pinned है, और packet layouts व bring-up sequence उसी reference का अनुसरण
 करते हैं।
 
-code `svod-device` crate में `device/src/amd/` के अंतर्गत रहता है।
+कोड `svod-amd` crate में `backends/svod-amd/` के अंतर्गत रहता है।
 
 ---
 
@@ -43,14 +43,16 @@ node उसे खोलने को `DeviceUnavailable` के साथ fail 
 
 ## Runtime-detected execution provider
 
-AMD बैकएंड हमेशा compile होता है, कभी किसी cargo feature के पीछे gated नहीं: `amd` module
-बिना शर्त declare होता है, और kernel को छूने वाली हर चीज़ (ioctl wrappers, allocator, queues,
-programs, graphs) `cfg(unix)` है, जैसे कि `nix`, `libc` और `bindgen` dependencies। topology
-parser और packet builders हर जगह compile होते हैं। उपलब्धता **runtime पर** तय होती है,
-ORT-style: device registry `svod_device::amd::has_devices()` से hardware के लिए probe करती
-है — KFD topology का sysfs-only, side-effect-free read — और `"AMD"` device factory को *केवल*
-तब register करती है जब कोई supported GPU मौजूद हो। बिना `/dev/kfd` वाले host पर साफ़ तौर पर कोई
-`"AMD"` device type नहीं होता।
+AMD बैकएंड हमेशा compile होता है, कभी किसी cargo feature के पीछे gated नहीं: `svod-amd`
+क्रेट बिना शर्त compile होता है, और kernel को छूने वाली हर चीज़ (ioctl wrappers, allocator,
+queues, programs, graphs) `cfg(unix)` है, जैसे कि `nix` और `libc` dependencies (`bindgen`
+हर होस्ट पर build-dependency के रूप में चलता है)। topology parser, कोडजेन हुक्स, कंपाइलर
+ड्राइवर और packet builders हर जगह compile होते हैं। उपलब्धता **runtime पर** तय होती है,
+ORT-style: `svod_amd::register()` `"AMD"` डिवाइस क्लास (उपनाम `"HIP"` के साथ) और BEAM
+कोडजेन फ़ैक्टरी पंजीकृत करता है, `svod_amd::has_devices()` से hardware के लिए probe करता
+है — KFD topology का sysfs-only, side-effect-free read — और `"AMD"` रनटाइम device factory
+को *केवल* तब register करता है जब कोई supported GPU मौजूद हो। बिना `/dev/kfd` वाले host पर
+साफ़ तौर पर कोई `"AMD"` रनटाइम device factory नहीं होती।
 
 मकसद robustness है: चूँकि बैकएंड हर Unix build के type-check में है, generic core में API
 बदलाव (मान लीजिए एक `Program` या `PlanContext` trait) हर dev box पर `cargo check` पर पकड़ा
@@ -94,7 +96,7 @@ ring पर dispatch करता है।
 
 ## बैकएंड seam
 
-बैकएंड **`AmdIface`** trait (`device/src/amd/iface.rs`) द्वारा दो हिस्सों में बँटा है:
+बैकएंड **`AmdIface`** trait (`backends/svod-amd/src/iface.rs`) द्वारा दो हिस्सों में बँटा है:
 
 ```mermaid
 flowchart TD
@@ -128,10 +130,10 @@ implementor device-open time पर `SVOD_AMD_BACKEND` environment variable स�
 | कुछ भी और | — | Rejected: `unknown SVOD_AMD_BACKEND=... (only 'kfd' supported)` |
 
 :::caution[AM driver scaffolding है]
-`device/src/amd/am/` में एक experimental userspace driver है जो GPU के PCI BARs से सीधे बात
+`backends/svod-amd/src/am/` में एक experimental userspace driver है जो GPU के PCI BARs से सीधे बात
 करता है। यह कोई `AmdIface` implement नहीं करता, चुना नहीं जा सकता, और इसने कभी कोई कर्नेल
 execute नहीं किया: इसका bring-up एक बार एक CDNA3 SR-IOV virtual function पर GMC
-context programming तक, standalone `am_*` examples के माध्यम से परखा गया। ठीक-ठीक क्या मौजूद
+context programming तक, standalone `am_*` examples (`backends/svod-amd/examples/`) के माध्यम से परखा गया। ठीक-ठीक क्या मौजूद
 है, इसके लिए [AM Driver](./am-driver.md) देखें।
 :::
 
@@ -162,7 +164,7 @@ supported हो, इसलिए यदि node 0 ख़ुद unsupported part
 `DeviceUnavailable` के साथ fail हो सकता है:
 
 ```bash
-SVOD_DEVICE=AMD:0 cargo run --release -p svod-model --example gigaam_infer -- ./audio.wav
+SVOD_DEVICE=AMD:0 cargo run --release -p svod-examples --bin gigaam_infer -- ./audio.wav
 ```
 
 एक supported AMD GPU के अलावा एकमात्र run-time host आवश्यकता `PATH` पर `amdgcn` target वाला
@@ -191,6 +193,21 @@ flowchart LR
 
 [JIT Graphs](../../architecture/jit-graphs.md) layer इसे wrap करती है ताकि एक model graph एक बार
 compile हो और कई बार replay हो।
+
+---
+
+## Tests
+
+होस्ट-साइड यूनिट टेस्ट्स (topology parser, packet builders, VA registry, AM memory
+manager, AMDGPU LLVM IR गोल्डन टेस्ट्स) हर होस्ट पर चलते हैं। लाइव हार्डवेयर टेस्ट्स
+`--features hw-tests` के पीछे गेटेड हैं और कोई समर्थित AMD GPU न होने पर स्पष्ट रूप से
+assert करते हैं:
+
+```bash
+cargo test -p svod-amd                                                          # होस्ट यूनिट टेस्ट्स और AMDGPU कोडजेन टेस्ट्स
+cargo test -p svod-amd --features hw-tests                                      # अनुरूपता, amd_hardware, amd_arch_hardware
+cargo test -p svod-amd --features onnx-conformance --test onnx_conformance      # ONNX अनुरूपता सूट
+```
 
 ---
 

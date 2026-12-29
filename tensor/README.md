@@ -31,7 +31,10 @@ for frame in frames {
 
 `Tensor::prepare_batch([&a, &b])` compiles several outputs into one plan.
 `SVOD_THREADS` (default: host parallelism) bounds both kernel compilation and
-CPU kernel execution.
+CPU kernel execution. The default `cpu` Cargo feature links and registers
+`svod-cpu`; compiling with `--no-default-features` keeps `svod-tensor`
+completely backend-free so applications can register only the backend crates
+they need.
 
 ## Reading and writing data
 

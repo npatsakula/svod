@@ -28,7 +28,7 @@ sidebar_label: Происхождение ядер
 | `SVOD_ORIGIN_DEPTH=<n>` | сводки оставляют первые `n` сегментов пути (не задано или `0` — полный путь, выводится как `depth leaf`) |
 
 ```bash
-SVOD_DEVICE=AMD:0 SVOD_ORIGIN=1 cargo run --release -p svod-model --example gigaam_infer -- \
+SVOD_DEVICE=AMD:0 SVOD_ORIGIN=1 cargo run --release -p svod-examples --bin gigaam_infer -- \
     audio.wav --profile --origin-depth 3 --profile-json profile.json
 ```
 

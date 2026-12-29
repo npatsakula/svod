@@ -26,7 +26,7 @@ sidebar_label: Отладка
 | `SVOD_OBJECT_CACHE_MAX_BYTES` | 1 ГиБ | Бюджет кэша |
 | `CUDA_PATH` | не задана | Последнее место, где ищутся `ptxas` (`$CUDA_PATH/bin`, после `PATH` и `/opt/cuda/bin`) и CUPTI (`$CUDA_PATH/lib64`, `$CUDA_PATH/extras/CUPTI/lib64`); также задаёт `cuda.h` инструментария, с которым сверяется тест на совпадение `cuda::sys` (`$CUDA_PATH/include`, ищется раньше `/opt/cuda` и `/usr/local/cuda`) |
 | `SVOD_PROFILE_ITERS`, `SVOD_ORIGIN`, `SVOD_ORIGIN_DEPTH` | | Рычаги профайлера, см. [Профилирование](./profiling.md) |
-| `RUST_LOG` | не задана | `svod_device=info` несёт строку открытия устройства; `svod_device=debug` добавляет информационный лог JIT, захват графа и откаты переигрывания; `svod_runtime=debug` логирует каждую компиляцию NVPTX (арку и размер IR) и непригодный `ptxas` |
+| `RUST_LOG` | не задана | `svod_cuda=info` несёт строку открытия устройства; `svod_cuda=debug` добавляет информационный лог JIT, захват графа и откаты переигрывания, каждую компиляцию NVPTX (арку и размер IR) и непригодный `ptxas` |
 
 CUDA-специфичного дампа диспетчеризации нет; лог JIT драйвера и `tracing`
 покрывают то, что на AMD делает `SVOD_DEBUG_DISPATCH`.
@@ -52,8 +52,9 @@ no CUDA GPU available: CUDA cuInit failed: ...           # драйвер заг
 
 ## Чтение сбоя JIT
 
-PTX, который драйвер отвергает, всплывает как `Error::CudaJit`, чей вывод — это
-причина, за которой следует лог ошибок драйвера:
+PTX, который драйвер отвергает, всплывает как
+`Error::Backend { backend: "CUDA", reason }`, чей вывод несёт причину, за
+которой следует лог ошибок драйвера:
 
 ```text
 CUDA JIT of kernel "r_64_32" failed: CUDA_ERROR_INVALID_PTX: a PTX JIT compilation failed
@@ -64,7 +65,7 @@ ptxas application ptx input, line 27; error   : ...
 модуля (фиксация следует вычислительной способности: 7.8 вплоть до sm_88, 8.4
 на sm_89 и sm_90, от 8.6 до 8.8 по линейке Blackwell), см.
 [требования](./overview.md). Информационный лог (предупреждения, спиллы
-регистров) логируется на уровне `debug` под `svod_device`. Когда ядро
+регистров) логируется на уровне `debug` под `svod_cuda`. Когда ядро
 предассемблировал `ptxas`, JIT драйвера не происходит, и та же диагностика
 приходит от самого `ptxas` — как сообщение неудавшейся компиляции.
 
@@ -79,8 +80,10 @@ cached PTX targets sm_80, not sm_86                          # испорчен�
 
 Первая — важная ловушка: опечатка в интринсике `llvm.nvvm.*` не является ошибкой
 clang, она становится внешним вызовом. Исправление — в
-`codegen/src/llvm/nvptx/` или в таблице объявлений интринсиков в
-`codegen/src/llvm/text/mod.rs`.
+`backends/svod-cuda/src/nvptx/` (включая
+`NvptxTargetHooks::target_intrinsic_declarations` в
+`backends/svod-cuda/src/nvptx/mod.rs`) или в общей таблице объявлений
+интринсиков в `codegen/src/llvm/text/mod.rs`.
 
 Запись cubin проверяется иначе — через `validate_cubin` (little-endian ELF64 для
 `EM_CUDA`, определяющий точку входа как код), а её список `.param` сверяется с
@@ -99,7 +102,7 @@ ABI на тексте PTX до ассемблирования, поскольк�
 инструменты работают и с выгруженным IR:
 
 ```bash
-SVOD_DUMP_NVPTX_IR=/tmp/nvptx SVOD_DEVICE=CUDA:0 cargo test -p svod-tensor -- some_test
+SVOD_DUMP_NVPTX_IR=/tmp/nvptx cargo test -p svod-cuda --features hw-tests --test conformance -- some_test
 
 # Воспроизвести ту же компиляцию, затем ассемблировать через ptxas, чтобы увидеть настоящую диагностику
 clang -x ir -S -O3 --target=nvptx64-nvidia-cuda -march=sm_86 --cuda-feature=+ptx78 \
@@ -147,12 +150,12 @@ SVOD_DEVICE=CUDA:0 compute-sanitizer --tool memcheck \
 ```
 
 Если результат неверный, а не произошёл сбой, стоит посмотреть на откат
-переигрывания графа: `RUST_LOG=svod_device=debug` печатает `CUDA graph replay
+переигрывания графа: `RUST_LOG=svod_cuda=debug` печатает `CUDA graph replay
 with re-aliased buffers; using the capture-order chain`, когда алиасинг буферов
 при переигрывании отличается от захвата, а
-`SVOD_DEVICE=CUDA:0 cargo test -p svod-tensor` прогоняет варианты `cuda` из
-`codegen_tests!` — те же утверждения на уровне тензоров, которые проходят
-CPU-бэкенды, по одному ядру за раз.
+`cargo test -p svod-cuda --features hw-tests --test conformance` прогоняет
+единый набор тестов соответствия — те же утверждения на уровне тензоров,
+которые проходят CPU-бэкенды, по одному ядру за раз.
 
 :::tip[Отладчик пайплайна]
 Для проблем на стороне компилятора (какие UOp-ы породили какой IR) команда

@@ -24,7 +24,7 @@ poison 闩锁，以及调度/追踪插桩。
 
 ## VA 注册表
 
-`device/src/amd/va_registry.rs` 是一张诊断旁表，它把每个活跃的
+`backends/svod-amd/src/va_registry.rs` 是一张诊断旁表，它把每个活跃的
 GPU VA 范围映射回其所属的分配。它是纯记账——没有 GPU
 依赖——因此分类逻辑可在任何宿主上进行单元与属性测试。一个 `VaRegistry`
 存在于 `KfdIface` 上（一次故障会损坏整个 VM，所以每设备是
@@ -92,7 +92,7 @@ Unmapped: va is in NO tracked allocation; nearest live below: VRAM buffer
 
 ## 一次故障是如何被报告的
 
-在 `KfdIface::wait_events`（`device/src/amd/iface.rs`）中，当内存故障
+在 `KfdIface::wait_events`（`backends/svod-amd/src/iface.rs`）中，当内存故障
 事件已触发（`gpu_id != 0`），字段会从 bindgen 生成的 union 载荷中被
 复制进局部变量，VA 被分类，并构建出一条丰富化的消息：
 
@@ -104,8 +104,8 @@ Imprecise=false ErrorType=…) — va is at offset +0x40 within a LIVE scratch �
 它通过一个 `fault_logged: AtomicBool` 闩锁和一个
 `tracing::error!` **只记录一次**。这一点很要紧：内存故障事件不会
 自动重置，因此后续的 poll-fault 调用（`wait_events(0)`）会重新观测到同一个
-故障——每次都记录会刷屏。它随后作为一个有类型的
-`Error::GpuFault` 返回，其 `Display` 就是上面那个字符串；poison 闩锁
+故障——每次都记录会刷屏。它随后作为一个
+`Error::Backend { backend: "AMD", reason }` 返回，其 `reason` 就是上面那个字符串；poison 闩锁
 则会记录该文本，并在此后的每一个入口点把它重抛为 `Error::Runtime`（带有
 `runtime error: ` 前缀）。一次既未遇故障也未遇队列错误而超时的等待则是另一个不同的错误
 `Error::TimelineTimeout`。
@@ -125,7 +125,7 @@ Imprecise=false ErrorType=…) — va is at offset +0x40 within a LIVE scratch �
 PM4 队列只使用 `ErrorReason`。两个字都会触发设备的队列事件，因此睡在
 `WAIT_EVENTS` 中的等待者会被唤醒。一次等待在从 `WAIT_EVENTS` 醒来时以及
 超时时，都会读取每个通道的这些字。它找到的第一个错误会毒化设备，并作为
-`Error::AmdQueueError` 返回，携带队列 id、报告它的那个字、原始代码以及
+`Error::Backend { backend: "AMD", reason }` 返回，携带队列 id、报告它的那个字、原始代码以及
 解码后的原因：
 
 ```text
@@ -137,7 +137,7 @@ AMD compute queue 3 stopped: insufficient scratch (queue_inactive_signal 0x401)
 ## poison 闩锁
 
 一次内存故障会损坏整个每 VM 的页表，因此设备在
-一次故障后就死了。`AmdDeviceCore`（`device/src/amd/device.rs`）持有一个 poison 闩锁——
+一次故障后就死了。`AmdDeviceCore`（`backends/svod-amd/src/device.rs`）持有一个 poison 闩锁——
 `poisoned: AtomicBool` + `error_msg: OnceLock<String>`——在每个
 调度与 synchronize 入口点处检查：
 
@@ -159,7 +159,7 @@ AMD compute queue 3 stopped: insufficient scratch (queue_inactive_signal 0x401)
 ## 调度插桩：`SVOD_DEBUG_DISPATCH`
 
 设置 `SVOD_DEBUG_DISPATCH`（设成任何值）会在两个点打开 `eprintln`
-转储，二者都位于 `device/src/amd/program.rs`：
+转储，二者都位于 `backends/svod-amd/src/program.rs`：
 
 - **`[program-load]`**——每程序：kernarg/private/group 尺寸、
   `kernel_code_properties`（逐位解码）、user-SGPR 计数、`wave32`，
@@ -186,9 +186,9 @@ AMD compute queue 3 stopped: insufficient scratch (queue_inactive_signal 0x401)
 
 ```bash
 # Surface the alloc/free debug lines and the fault error from gigaam_infer:
-RUST_LOG=svod_device=debug \
+RUST_LOG=svod_amd=debug \
 SVOD_DEVICE=AMD:0 \
-  cargo run --release -p svod-model --example gigaam_infer -- ./audio.wav
+  cargo run --release -p svod-examples --bin gigaam_infer -- ./audio.wav
 ```
 
 :::tip[流水线调试器]
@@ -210,7 +210,7 @@ codegen 的追踪目标（`SVOD_DUMP_LLVM_IR`、`SVOD_DUMP_AMD_IR`、每阶段�
    在内核仍引用时就被释放的缓冲区的 use-after-free；"NO tracked allocation"
    且附近有活跃邻居则是一次越界（那个 gap 告诉你越了多少）。
 2. 设上 `SVOD_DEBUG_DISPATCH` 重跑，以看清那次故障调度的确切 VA，
-   并设 `RUST_LOG=svod_device=debug` 以看到直到那一刻的 alloc/free 历史。
+   并设 `RUST_LOG=svod_amd=debug` 以看到直到那一刻的 alloc/free 历史。
 3. 把故障 VA 与转储出来的 scratch 与缓冲区 VA 相互参照。
 
 `NotPresent` 的头号嫌犯是 **scratch**（按 `Scratch` 标签）——

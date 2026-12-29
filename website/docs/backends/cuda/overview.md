@@ -9,10 +9,9 @@ nothing else from the CUDA stack: no toolkit, no `nvcc`, no NVRTC, no
 `libcudart`. Kernels are rendered as NVPTX LLVM IR, lowered to PTX text by the
 host `clang`, assembled to a cubin by `ptxas` when the CUDA toolkit is
 installed and JIT-compiled to SASS by the driver at module load otherwise. The
-design follows tinygrad's `ops_cuda.py`; the code lives in `device/src/cuda/`
-(driver, memory, programs, graphs), `runtime/src/cuda/` and
-`runtime/src/devices/cuda.rs` (compile and device factory), and
-`codegen/src/llvm/nvptx/` (the renderer).
+design follows tinygrad's `ops_cuda.py`; the backend lives in the `svod-cuda`
+crate under `backends/svod-cuda/` (driver, memory, programs, graphs, CUPTI,
+compile, device factory, and NVPTX LLVM codegen hooks).
 
 ---
 
@@ -47,13 +46,14 @@ open-ended, and what runs is what the driver and clang's `-march` accept.
 
 The backend is **always compiled**, on every host, behind no cargo feature
 (the old `cudarc`-based `cuda` feature is gone). Availability is decided at
-runtime: `svod_device::cuda::has_devices()` loads `libcuda.so.1`, resolves every
-bound entry point, calls `cuInit(0)` and `cuDeviceGetCount`, and memoizes the
-answer. The runtime's device registry registers the `"CUDA"` factory only when
-that is `true`; a host without the driver simply has no `CUDA` device type and
-the hardware tests self-skip. A driver older than 12.0 ends up the same way —
-one of the `_v2` graph symbols is missing, so the load fails and the backend
-stays unregistered without a warning.
+runtime: `svod_cuda::has_devices()` loads `libcuda.so.1`, resolves every bound
+entry point, calls `cuInit(0)` and `cuDeviceGetCount`, and memoizes the answer.
+`svod_cuda::register()` registers the `"CUDA"` device class (with alias `"GPU"`)
+and BEAM codegen factory, and registers the `"CUDA"` runtime device factory
+only when `has_devices()` is `true`; a host without the driver simply has no
+live `"CUDA"` runtime factory. A driver older than 12.0 ends up the same way —
+one of the `_v2` graph symbols is missing, so the load fails and the runtime
+factory stays unregistered without a warning.
 
 This is the same contract as the [AMD backend](../amd/overview.md): the driver
 call sites type-check in every `cargo check`, so an API change in the generic
@@ -73,7 +73,7 @@ SVOD_DEVICE=CUDA:0 cargo run --release -p svod-examples --bin gigaam_infer -- ./
 
 Opening a device logs one `info` line with its name, `sm_XY`, SM count,
 managed-memory support, driver version and whether scoped synchronization is
-on (`RUST_LOG=svod_device=info`).
+on (`RUST_LOG=svod_cuda=info`).
 
 The compute capability is read from the driver at open and kept as an
 open-ended `CudaArch { major, minor }` (`sm_86`, `sm_120`, ...). It selects
@@ -111,16 +111,15 @@ an entry. On the PTX path the driver keeps its own SASS cache
 
 ## Tests
 
-Host-only tests (symbol table, struct layouts, kernarg packing, timeline logic,
-PTX validation, golden NVPTX IR) run everywhere. Hardware tests return early
-through `cuda_device_or_skip()` when no device is present, so a CUDA host runs
-them by default:
+Host-only unit tests (symbol table, struct layouts, kernarg packing, timeline
+logic, PTX validation, golden NVPTX IR) run everywhere. Hardware tests are
+gated behind `--features hw-tests` and assert loudly when no CUDA GPU or
+NVPTX clang target is present:
 
 ```bash
-cargo test -p svod-device cuda
-cargo test -p svod-codegen nvptx
-SVOD_DEVICE=CUDA:0 cargo test -p svod-tensor            # codegen_tests! `cuda` variants
-SVOD_DEVICE=CUDA:0 cargo test -p svod-onnx              # the ONNX suite's `cuda` variants
+cargo test -p svod-cuda                                                          # host unit tests & NVPTX codegen tests
+cargo test -p svod-cuda --features hw-tests                                      # conformance, cuda_hardware, cuda_arch_hardware
+cargo test -p svod-cuda --features onnx-conformance --test onnx_conformance      # ONNX conformance suite
 ```
 
 ---

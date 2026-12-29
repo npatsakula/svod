@@ -8,7 +8,7 @@ When debugging Svod IR dumps, you'll encounter operations that aren't obvious fr
 
 **What's covered:** Operations that require explanation—loop control, reductions, memory operations, kernel structure, vectorization, tensor cores.
 
-**What's NOT covered:** Trivial ALU operations (`Add`, `Mul`, `Sqrt`, etc.) that work exactly as you'd expect. `Op` has 60 variants; three of them (`Unary`, `Binary`, `Ternary`) carry an op kind, so counted per kind there are about 100 operations.
+**What's NOT covered:** Trivial ALU operations (`Add`, `Mul`, `Sqrt`, etc.) that work exactly as you'd expect. `Op` has 62 variants; three of them (`Unary`, `Binary`, `Ternary`) carry an op kind, so counted per kind there are about 100 operations.
 
 Node labels in the examples use the `UOp::tree()` spelling: `[id] NAME : dtype`, so `RANGE(R0, Global)` is a renumbered axis `R0` of type `Global`, and `[10] → (see above)` is a shared node printed earlier.
 
@@ -301,11 +301,12 @@ operations in `args` (range_start_index = 1; `body=0`, `args=1+`).
 
 | Field | Type | Purpose |
 |-------|------|---------|
-| `name` | `Option<String>` | Human-readable callable name |
+| `name` | `Option<String>` | Human-readable callable name (e.g. `"svod.conv"`, `"svod.sdpa"`) |
 | `grad_tag` | `Option<String>` | Reserved for gradient-callback identity |
 | `origin` | `Option<OriginId>` | Origin of the stored value's root — what the kernel is charged to |
 | `origins` | `OriginSet` | Every origin reachable in the body before it was stripped |
 | `precompile` / `precompile_backward` | `bool` | Eager-compile hints |
+| `attrs` | `SmallVec<[(String, CallAttr); 4]>` | Generic key-value attributes (`CallAttr::{Int, FloatBits, Bool, Ints, Str}`) attached to high-level semantic `Op::Function`s so pre-rangeify `GraphPlanner`s can lower them natively while `resolve_calls()` still has the exact primitive fallback body |
 
 The kernel CALL is where a dispatch keeps the attribution the profiler rollups read; see
 [Kernel Origins](./kernel-origins.md).
@@ -335,6 +336,29 @@ GetTuple { src: Arc<UOp>, index: usize }
 extracts element `index` from a `Tuple` (or from a `Function` whose body is a
 `Tuple`); its dtype matches the inner element. Used to thread multiple
 outputs through the otherwise-Void function boundary.
+
+### OPAQUE_GRAPH — Offloaded Accelerator Subgraph
+
+```rust
+OpaqueGraph {
+    subgraph: Arc<UOp>,
+    info: Box<OpaqueGraphInfo>,
+}
+```
+
+Body of an `Op::Call` emitted by a pre-rangeify `GraphPlanner` for whole-subgraph
+offload (such as `svod-ane` lowering to CoreML MIL). `resolve_calls()` leaves
+claimed `OpaqueGraph` bodies opaque so semantic `Op::Function` nodes inside
+`subgraph` remain intact for `GraphCompiler::compile`. `OpaqueGraphInfo` carries:
+
+| Field | Type | Purpose |
+|-------|------|---------|
+| `target` | `DeviceSpec` | Target accelerator device for this subgraph |
+| `planner_id` | `String` | Stable identifier of the `GraphPlanner` that claimed it (included in schedule cache keys) |
+| `input_slots` | `Vec<usize>` | Disjoint `Call::args` buffer slot indices for dynamic inputs |
+| `weight_slots` | `Vec<usize>` | Disjoint slot indices for baked/constant weights (sealed immutable) |
+| `output_slots` | `Vec<usize>` | Disjoint non-empty slot indices written by this graph |
+| `metadata` | `Vec<u8>` | Optional backend-private structural metadata (no raw pointers or weight values) |
 
 ### PROGRAM — Compile-Pipeline Container
 
@@ -715,7 +739,7 @@ The following operations exist in the `Op` enum but are either internal or rarel
 | **Reduction** | `REDUCE_AXIS`, `REDUCE`, `ALLREDUCE` |
 | **Memory** | `BUFFER`, `SLICE`, `STAGE`, `INDEX`, `LOAD`, `STORE`, `GETADDR`, `COPY` |
 | **Multi-device** | `MSTACK`, `MSELECT`, `MULTI` |
-| **Kernel & Callable** | `SINK`, `GROUP`, `CALL`, `FUNCTION`, `TUPLE`, `GET_TUPLE`, `PROGRAM`, `LINEAR`, `SOURCE`, `PROGRAM_BINARY`, `AFTER`, `BARRIER` |
+| **Kernel & Callable** | `SINK`, `GROUP`, `CALL`, `FUNCTION`, `TUPLE`, `GET_TUPLE`, `OPAQUE_GRAPH`, `PROGRAM`, `LINEAR`, `SOURCE`, `PROGRAM_BINARY`, `AFTER`, `BARRIER` |
 | **Vector** | `STACK`, `INDEX`, `VCONST` |
 | **Expansion** | `RANGE` with `AxisType::Upcast` or `AxisType::Unroll` |
 | **Hardware** | `WMMA`, `SPECIAL`, `INS` |

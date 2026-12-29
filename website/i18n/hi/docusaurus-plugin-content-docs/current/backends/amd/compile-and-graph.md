@@ -13,20 +13,23 @@ sidebar_label: Compile और Graph
 
 ## IR से एक loaded program तक
 
-compile path है **AMD LLVM IR text → `clang` → ELF code object → in-VRAM load**। तीन crates
-मिलकर काम करते हैं, जिन्हें `runtime/src/devices/amd.rs` में एक साथ wire किया गया है:
+compile path है **AMD LLVM IR text → `clang` → ELF code object → in-VRAM load**।
+AMD-विशिष्ट सब कुछ `svod-amd` में रहता है, जिसे `backends/svod-amd/src/runtime.rs` में
+एक साथ wire किया गया है (`svod-codegen` के `LlvmTextRenderer` और `svod-runtime` के साझा
+टूलचेन व ऑब्जेक्ट कैश में प्लग होते हुए):
 
 ```mermaid
 flowchart TD
-  A["UOp IR"] -->|"LlvmTextRenderer::amd(arch) (svod-codegen)"| B["AMD LLVM IR (text)"]
-  B -->|"compile_ir_to_amd_object (svod-runtime)"| C["AMDGPU ELF code object"]
-  C -->|"AmdProgram::load (svod-device)"| D["resident in VRAM, kernel descriptor decoded"]
+  A["UOp IR"] -->|"AmdTargetHooks + LlvmTextRenderer (svod-amd + svod-codegen)"| B["AMD LLVM IR (text)"]
+  B -->|"compile_ir_to_amd_object (svod-amd)"| C["AMDGPU ELF code object"]
+  C -->|"AmdProgram::load (svod-amd)"| D["resident in VRAM, kernel descriptor decoded"]
 ```
 
 ### Rendering
 
-`AmdRendererWrapper` (`runtime/src/devices/amd.rs`) `LlvmTextRenderer::amd(arch)` से render
-करता है। इसका `supported_ops` `Exp`, `Log`, `Sin`, `Cos`, `Tan` और `Erf` को हटा देता है
+`AmdRendererWrapper` (`backends/svod-amd/src/runtime.rs`) `svod_amd::amd_renderer(arch)`
+से render करता है, जो `LlvmTextRenderer::with_hooks(Arc::new(AmdTargetHooks::new(arch)))`
+(`backends/svod-amd/src/codegen/mod.rs`) बनाता है। इसका `supported_ops` `Exp`, `Log`, `Sin`, `Cos`, `Tan` और `Erf` को हटा देता है
 (साथ ही `Pow`, `Max` और `Threefry` को, जैसा हर GPU renderer पर होता है), इसलिए scheduler उन्हें
 rendering से पहले decompose करता है: इसका `decompositor`
 `svod_ir::decompositions::amd_decomposition_patterns()` है, जो `f16`/`f32`/`f64` के लिए `exp`,
@@ -41,7 +44,7 @@ renderer-local `amd_extra_matcher()` सबसे अंत में चलत�
 
 ### Compiling
 
-`compile_ir_to_amd_object` (`runtime/src/amd/compile.rs`) `clang` को shell out करता है, IR
+`compile_ir_to_amd_object` (`backends/svod-amd/src/compile.rs`) `clang` को shell out करता है, IR
 को stdin पर pipe करते हुए और ELF को वापस stdout पर पढ़ते हुए — कोई temp files नहीं, वही
 in-memory style जो [CPU JIT लोडर](../jit-loader.md) का है:
 
@@ -76,7 +79,7 @@ clang को एक crash के बजाय एक साफ़ `JitCompilatio
 
 ### Loading और descriptor parsing
 
-`AmdProgram::load` (`device/src/amd/program.rs`) ELF को `object` crate से parse करता है और
+`AmdProgram::load` (`backends/svod-amd/src/program.rs`) ELF को `object` crate से parse करता है और
 image को उसी तरह lay out करता है जैसे tinygrad का `elf_loader` करता है: non-zero address
 वाले `SHF_ALLOC` sections अपने address पर जाते हैं; address-0 sections aligned append किए
 जाते हैं। यह ELF64-LE + `EM_AMDGPU` validate करता है, clang द्वारा emit की गई
@@ -95,11 +98,11 @@ image को उसी तरह lay out करता है जैसे tinygr
 | `target_major` | 9 / 11 / 12, device arch से |
 | kernarg / scratch / group sizes | `kernarg_size`, `private_segment_fixed_size`, `group_segment_fixed_size` |
 
-load पर दो safety checks होती हैं: एक over-large group (LDS) segment `GroupSegmentTooLarge`
-के साथ fail-fast होता है, और एक kernel जो `ENABLE_SGPR_DISPATCH_PTR` सेट करता है (जिसे
-kernargs के साथ एक HSA dispatch packet चाहिए होगा — अभी तक wired नहीं) reject कर दिया जाता
-है। code object को एक host-visible, `nolru` VRAM buffer में copy किया जाता है जो program के
-जीवनकाल के लिए रखा जाता है।
+load पर दो safety checks होती हैं: एक over-large group (LDS) segment `Error::Backend`
+(`group_segment too large: ...`) के साथ fail-fast होता है, और एक kernel जो
+`ENABLE_SGPR_DISPATCH_PTR` सेट करता है (जिसे kernargs के साथ एक HSA dispatch packet चाहिए
+होगा — अभी तक wired नहीं) reject कर दिया जाता है। code object को एक host-visible, निजी
+`AmdAllocation` VRAM buffer में copy किया जाता है जो program के जीवनकाल के लिए रखा जाता है।
 
 ---
 
@@ -152,7 +155,7 @@ epoch का wait करता है, एक lane lease करता है, �
 
 जब वही kernel chain बार-बार चलती है (streaming inference), तो per-kernel
 `wait → barrier → exec → signal → doorbell` round-trip N बार चुकाना बर्बादी है। `AmdGraph`
-(`device/src/amd/graph.rs`) — tinygrad के `HCQGraph` पर आधारित, पर एक barrier और बिना
+(`backends/svod-amd/src/graph.rs`) — tinygrad के `HCQGraph` पर आधारित, पर एक barrier और बिना
 inter-kernel signals के — पूरी chain को **एक command
 stream** (PM4 या AQL, जो भी queue उपयोग करती हो) में capture करता है, उसे एक command buffer
 (multi-XCC parts पर VRAM, बाक़ी पर uncached GTT) में bind करता है, और उसे **एक doorbell** के साथ replay करता है।

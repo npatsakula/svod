@@ -4,9 +4,10 @@ sidebar_label: Codegen
 
 # Codegen: the NVPTX target
 
-The CUDA backend reuses the LLVM text renderer with a third target,
-`LlvmTarget::Nvptx(CudaArch)` (`LlvmTextRenderer::nvptx(arch)`). Like the AMD
-emitter, `codegen/src/llvm/nvptx/` composes over the CPU emitter: it
+The CUDA backend plugs `NvptxTargetHooks` (`svod_cuda::nvptx_renderer(arch)` →
+`LlvmTextRenderer::with_hooks(Arc::new(NvptxTargetHooks::new(arch)))`) into the
+shared LLVM text renderer (`svod_codegen::llvm::LlvmTextRenderer`). Like the
+AMD emitter, `backends/svod-cuda/src/nvptx/` composes over the CPU emitter: it
 intercepts the ops whose generic LLVM form the NVPTX backend cannot select
 (`Special`, `Barrier`, LOCAL buffers, `Log2`, `Wmma`, fp8 casts) and lets
 everything else (ALU, INDEX, LOAD, STORE, CAST, RANGE) fall through unchanged.
@@ -55,7 +56,7 @@ attributes #0 = { nounwind "no-builtins" "no-trapping-math"="true" "nvvm.maxntid
 | work ids | `llvm.amdgcn.workgroup.id.*` / `workitem.id.*` | `llvm.nvvm.read.ptx.sreg.ctaid.{x,y,z}` / `tid.{x,y,z}` |
 | barrier | `fence syncscope("workgroup")` + `s.barrier` | `fence syncscope("block") release; llvm.nvvm.barrier0; fence syncscope("block") acquire` (`bar.sync 0`) |
 | address spaces | global 1, LDS 3, private 5 | shared 3, global 1 in the `cp.async` / `ldmatrix` casts; kernel parameters are generic pointers and REG buffers stay a plain `alloca` |
-| shared memory | `addrspace(3)` module globals | same |
+| shared memory | `addrspace(3)` module globals | `addrspace(3)` module globals up to `MAX_STATIC_SHARED_BYTES`; above it, slices of `@svod_dynamic_shared` with `@svod_dynamic_shared_bytes` exported in `addrspace(4)` |
 | launch bound | `"amdgpu-flat-work-group-size"` | `"nvvm.maxntid"` |
 
 NVPTX names the work-group scope `"block"`; `syncscope("workgroup")` is
@@ -78,7 +79,7 @@ division as well.
 NVPTX has **no lowering** for the generic `@llvm.{exp,log,sin,cos,pow}`
 intrinsics (instruction selection fails) and emits `@llvm.erf` as an external
 call that only fails inside `ptxas`. The CUDA renderer wrapper
-(`runtime/src/devices/cuda.rs`) therefore removes `Exp`, `Log`, `Log2`, `Sin`,
+(`backends/svod-cuda/src/runtime.rs`) therefore removes `Exp`, `Log`, `Log2`, `Sin`,
 `Cos`, `Tan`, `Erf`, `Pow`, `Max` and `Threefry` from its `supported_ops`, and
 the scheduler decomposes them before rendering. Its `decompositor` is
 `nvptx_decomposition_patterns()`: the AMD set (polynomial `exp`/`log`/`cos`/
@@ -114,10 +115,13 @@ another backend's kernels.
 
 ---
 
-## Tensor cores: `mma.sync`
+## Tensor cores: `mma.sync` and `wgmma`
 
 `Wmma` lowers to one `@llvm.nvvm.mma.*` intrinsic chosen by
-`resolve_mma(arch, in_dtype, acc_dtype, (N, M, K))`. Every CUDA profile is an
+`resolve_mma(arch, in_dtype, acc_dtype, (N, M, K))`
+(`backends/svod-cuda/src/nvptx/wmma.rs`), or on Hopper (`sm_90a`) to a
+warpgroup `wgmma.mma_async` inline-PTX block (`backends/svod-cuda/src/nvptx/wgmma.rs`)
+when the kernel requests a `wgmma.*` product. Every `mma.sync` profile is an
 `m16n8kK` shape; the PTX ISA fixes the minimum capability per row:
 
 | Inputs → accumulator | K | Intrinsic suffix | Min |
@@ -146,22 +150,24 @@ builders are `shfl` and its four modes — `shfl_bfly(value, lane_mask)`
 `shfl_idx`, `shfl_up` and `shfl_down` — plus `globaltimer()`
 (`llvm.nvvm.read.ptx.sreg.globaltimer`, the nanosecond GPU clock).
 
-The shared-memory builders (`codegen/src/llvm/nvptx/smem.rs`) are what let a
-tile kernel stage through `.shared` the way it does on AMD: `ldmatrix`
+The shared-memory builders (`backends/svod-cuda/src/nvptx/smem.rs`) are what
+let a tile kernel stage through `.shared` the way it does on AMD: `ldmatrix`
 (sm_75+) loads a matrix fragment in the register layout `mma.sync` expects,
-and `cp_async` / `cp_async_16` (sm_80+) copy global → shared without staging
-through registers, committed and awaited with `cp_async_commit`,
-`cp_async_wait` and `cp_async_wait_all`. `CpAsyncCache` is that copy's cache
-policy — `.cg` (L2 only, 16 bytes) or `.ca` (L1 and L2, 4, 8 or 16). Each
-builder carries its own `declare`; `dedup_declares` keeps the first per
-function name, so a kernel full of `cp.async` declares the intrinsic once.
+`cp_async` / `cp_async_16` (sm_80+) copy global → shared without staging
+through registers (committed and awaited with `cp_async_commit`,
+`cp_async_wait` and `cp_async_wait_all`; `CpAsyncCache` selects `.cg` or `.ca`),
+and Hopper (`sm_90`) mbarriers and TMA bulk tensor copies (`bulk_tensor_load`,
+`bulk_tensor_store`, `mbarrier_*`, `proxy_fence`) are emitted as inline PTX
+pinned to PTX ISA 8.x. Each builder carries its own `declare`; `dedup_declares`
+keeps the first per function name, so a kernel full of `cp.async` declares the
+intrinsic once.
 
 ---
 
 ## Compiling to PTX
 
-`compile_ir_to_ptx` (`runtime/src/cuda/compile.rs`) pipes the IR through the
-host clang, stdin to stdout, exactly like the AMD and CPU paths:
+`compile_ir_to_ptx` (`backends/svod-cuda/src/compile.rs`) pipes the IR through
+the host clang, stdin to stdout, exactly like the AMD and CPU paths:
 
 ```text
 clang -x ir -S -O3 --target=nvptx64-nvidia-cuda -march=sm_86 --cuda-feature=+ptx78 -Wno-override-module - -o -
@@ -186,10 +192,11 @@ little-endian ELF64 for `EM_CUDA` defining the entry as code) instead.
 The PTX ISA version is pinned per arch rather than left to clang, whose
 default follows the CUDA toolkit it finds (clang 22 with CUDA 13: `.version
 8.8`, which needs a CUDA 12.9 driver; with no toolkit: a version too old for
-any tensor core). `ptx_isa` (`codegen/src/llvm/nvptx/mod.rs`) maps the
+any tensor core). `ptx_isa` (`backends/svod-cuda/src/nvptx/mod.rs`) maps the
 capability to the oldest ISA that knows the part: `+ptx78` up to sm_88,
 `+ptx84` from sm_89 through every 9.x (the fp8 `mma.sync` shapes exist from
-8.4), `+ptx86` on sm_100 to sm_102, `+ptx87` on sm_120, and `+ptx88` on every
-other 10.x and newer part (sm_103, sm_110, sm_121, ...). Clang refuses an older
-one: `PTX version 8.4 does not support target 'sm_120'. Minimum required PTX
+8.4; `march` selects `sm_90a` on sm_90 for warpgroup `wgmma`), `+ptx86` on
+sm_100 to sm_102, `+ptx87` on sm_120, and `+ptx88` on every other 10.x and
+newer part (sm_103, sm_110, sm_121, ...). Clang refuses an older one:
+`PTX version 8.4 does not support target 'sm_120'. Minimum required PTX
 version is 8.7`.

@@ -20,8 +20,7 @@ sidebar_label: 简介
 
 </div>
 
-Svod 将惰性张量图编译为面向 CPU、AMD 与 NVIDIA GPU 的融合内核，整条链路中没有任何
-厂商运行时：不依赖 PyTorch，不依赖 ROCm/HIP，也不依赖 CUDA toolkit。它沿用
+Svod 将惰性张量图编译为面向 CPU、AMD、NVIDIA 与 Apple GPU 的融合内核——并将静态子图卸载到 Apple Neural Engine——整条链路中没有任何厂商 ML 运行时：不依赖 PyTorch，不依赖 ROCm/HIP，也不依赖 CUDA toolkit。它沿用
 [Tinygrad](https://github.com/tinygrad/tinygrad) 的设计：一个小而可验证的 IR（UOp）、
 由模式驱动的重写，以及从张量直达机器码的直线流水线。
 
@@ -32,8 +31,9 @@ Svod 自带语音、文本和视觉模型，均已对照各自的 PyTorch 参考
 
 - **端到端只有一种表示。** PyTorch 让一个模型经过七种甚至更多 IR，每一道边界都是
   厂商必须搭建的桥梁，也是调试上下文的断点。在 Svod 中，单一的 UOp 图完成构建、
-  优化、调度和渲染。新增一种加速器只需要三样东西：代码生成器、缓冲区分配器和内核
-  启动器。
+  优化、调度和渲染。每个硬件后端都位于各自独立的可插拔 crate 中——既可以是内核后端
+  （渲染器、编译器、程序加载器、分配器），也可以是图卸载后端（图规划器、图编译器、
+  已编译图、分配器）。
 - **生产级 Rust。** 静态类型和原生并发，而不是围绕 GIL 的 Python 胶水。部署只是
   一个二进制文件，没有 LibTorch 或 ONNX Runtime 绑定，也没有厂商 SDK。
 - **熟悉的 API。** 张量 API 对标 PyTorch，连具名参数都一致，因此移植后的模型读起来
@@ -48,7 +48,7 @@ Svod 自带语音、文本和视觉模型，均已对照各自的 PyTorch 参考
 
 | 领域 | 模型 |
 |---|---|
-| 语音识别 | Whisper、GigaAM v3（CTC、RN-T） |
+| 语音识别 | Whisper、GigaAM v4（CTC 或 RN-T，包含 `e2e` 与 `raw` 两个头）、GigaAM Multilingual v2 |
 | 语音活动检测 | FireRedVAD、Silero VAD |
 | 语音增强 | GTCRN |
 | 说话人分析 | Nemotron-3-Diarization、DiariZen、WeSpeaker |
@@ -136,18 +136,23 @@ roofline GFLOP/s 与 GB/s、占用率和硬件计数器（AMD SQ、NVIDIA CUPTI�
 
 ## 后端
 
-| 设备 | 选择器 | 编译 | 运行时 |
-|---|---|---|---|
-| CPU | `CPU`（macOS 之外的默认值） | 通过运行时加载的 `libLLVM` 编译 LLVM IR，缺失时回退到 `clang`；Clang C 后端 | 自研 ELF JIT 加载器，多线程 |
-| AMD GPU | `AMD:N` | `clang --target=amdgcn-amd-amdhsa` | 直接使用 KFD 队列（AQL/PM4），无 HIP、无 ROCm 运行时 |
-| NVIDIA GPU | `CUDA:N` | `clang` NVPTX → PTX → `ptxas` 或驱动 JIT | 运行时加载 `libcuda.so.1`，无 CUDA toolkit |
-| Apple GPU | `METAL:N`（macOS 上的默认值） | MSL → metallib | 运行时加载 Metal 框架 |
+| 设备 | 选择器 | Crate | 编译 | 运行时 |
+|---|---|---|---|---|
+| CPU | `CPU`（默认） | [`svod-cpu`](https://github.com/npatsakula/svod/tree/main/backends/svod-cpu/) | 通过运行时加载的 `libLLVM` 编译 LLVM IR，缺失时回退到 `clang`；Clang C 后端 | 自研 ELF JIT 加载器，多线程 |
+| AMD GPU | `AMD:N` | [`svod-amd`](https://github.com/npatsakula/svod/tree/main/backends/svod-amd/) | `clang --target=amdgcn-amd-amdhsa` | 直接使用 KFD 队列（AQL/PM4），无 HIP、无 ROCm 运行时 |
+| NVIDIA GPU | `CUDA:N` | [`svod-cuda`](https://github.com/npatsakula/svod/tree/main/backends/svod-cuda/) | `clang` NVPTX → PTX → `ptxas` 或驱动 JIT | 运行时加载 `libcuda.so.1`，无 CUDA toolkit |
+| Apple GPU | `METAL:N` | [`svod-metal`](https://github.com/npatsakula/svod/tree/main/backends/svod-metal/) | MSL → metallib | 运行时加载 Metal 框架 |
+| Apple Neural Engine | `ANE:0` | [`svod-ane`](https://github.com/npatsakula/svod/tree/main/backends/svod-ane/) | 通过 Espresso `e5rt` 编译 CoreML MIL `ios18` + `BLOBFILE` 权重 | `IOSurface` 存储、`e5rt` 流批处理、伴随 CPU 回退 |
 
-所有 GPU 后端都已编译进来，只在检测到硬件时才注册。要选择某个后端，设置
-`SVOD_DEVICE` 或调用 `Tensor::to(device)`。
+每个后端都是位于 [`backends/`](https://github.com/npatsakula/svod/tree/main/backends/)
+下的独立可插拔 crate，通过 `register()` 注册其 `DeviceClass`、设备工厂以及（在适用时）
+BEAM 代码生成工厂或 rangeify 前的 `GraphPlanner`。硬件工厂仅在运行时检测
+（`has_devices()`）发现对应加速器时才注册。要选择某个设备，设置 `SVOD_DEVICE` 或调用
+`Tensor::to(device)`。
 
-CPU 代码在 Linux 和 macOS 上于 x86_64、aarch64、riscv64 和 ppc64le 测试。GPU：
-AMD RDNA 3.5、RDNA 4 和 CDNA 3，NVIDIA sm_80 及更新架构，以及 Apple M3 及更新芯片。
+CPU 代码在 Linux 和 macOS 上于 x86_64、aarch64、riscv64 和 ppc64le 测试。GPU 与
+NPU：AMD RDNA 3.5、RDNA 4 和 CDNA 3，NVIDIA sm_80 及更新架构，以及 Apple Silicon
+M3 及更新芯片（Metal 与 ANE）。
 
 ## 演讲与文章
 
@@ -166,18 +171,21 @@ Morok 是 Svod 之前的名字。
 
 | Crate | 职责 |
 |---|---|
-| [`dtype`](https://github.com/npatsakula/svod/tree/main/dtype/) | 标量、向量、指针和图像类型，包括 bf16 和 fp8 |
-| [`ir`](https://github.com/npatsakula/svod/tree/main/ir/) | 带哈希合并、符号整数和来源信息的 UOp 图 IR |
+| [`dtype`](https://github.com/npatsakula/svod/tree/main/dtype/) | 标量、向量、指针和图像类型（包括 bf16 和 fp8），开放的 `DeviceId`/`DeviceSpec` |
+| [`ir`](https://github.com/npatsakula/svod/tree/main/ir/) | 带哈希合并、符号整数、`OpaqueGraph` 和来源信息的 UOp 图 IR |
 | [`macros`](https://github.com/npatsakula/svod/tree/main/macros/) | `patterns!` 重写 DSL 与 `jit_wrapper!` |
-| [`schedule`](https://github.com/npatsakula/svod/tree/main/schedule/) | RANGEIFY、重写遍、启发式与 BEAM、Z3 验证 |
-| [`codegen`](https://github.com/npatsakula/svod/tree/main/codegen/) | LLVM IR（CPU、AMDGPU、NVPTX）、C 和 MSL 渲染器 |
-| [`device`](https://github.com/npatsakula/svod/tree/main/device/) | 缓冲区、分配器、mmap、KFD、CUDA 和 Metal 驱动、硬件图 |
-| [`runtime`](https://github.com/npatsakula/svod/tree/main/runtime/) | 内核编译、缓存、执行计划和性能分析器 |
-| [`tensor`](https://github.com/npatsakula/svod/tree/main/tensor/) | 惰性张量 API、`nn` 模块和内存规划器 |
+| [`schedule`](https://github.com/npatsakula/svod/tree/main/schedule/) | RANGEIFY、rangeify 前图规划器钩子、重写遍、启发式与 BEAM、Z3 验证 |
+| [`codegen`](https://github.com/npatsakula/svod/tree/main/codegen/) | 通用 LLVM IR 与 C 渲染器，提供开放的 `LlvmTargetHooks` 与 `CDialectHooks` 扩展点 |
+| [`device`](https://github.com/npatsakula/svod/tree/main/device/) | 缓冲区、基于能力的 `Storage`/`Allocator`、`DeviceClass` 注册表、可组合 `Device` 与图卸载 trait |
+| [`runtime`](https://github.com/npatsakula/svod/tree/main/runtime/) | 开放的 `DEVICE_FACTORIES` 注册表、目标缓存、`ExecutionPlan`（内核、拷贝、`CompiledGraph`）与性能分析器 |
+| [`backends/svod-{cpu,metal,cuda,amd,ane}`](https://github.com/npatsakula/svod/tree/main/backends/) | 可插拔后端 crate：CPU、Metal、CUDA、AMD（KFD/AQL/PM4）与 Apple Neural Engine（MIL/`e5rt`） |
+| [`tensor`](https://github.com/npatsakula/svod/tree/main/tensor/) | 惰性张量 API、`nn` 模块和内存规划器（`--no-default-features` 不包含任何后端） |
 | [`tk`](https://github.com/npatsakula/svod/tree/main/tk/) | 算子层背后的 tile 语言、内核库、规划器和调优器 |
-| [`onnx`](https://github.com/npatsakula/svod/tree/main/onnx/) | ONNX 导入器 |
+| [`onnx`](https://github.com/npatsakula/svod/tree/main/onnx/) | ONNX 导入器与可复用的测试一致性运行器 |
 | [`arch`](https://github.com/npatsakula/svod/tree/main/arch/) | 宿主端解码器、VAD 分段、音频与文本流水线 |
-| [`model`](https://github.com/npatsakula/svod/tree/main/model/) | 预训练模型与示例 |
+| [`model`](https://github.com/npatsakula/svod/tree/main/model/) | 预训练模型与 Hugging Face Hub 加载器 |
+| [`conformance`](https://github.com/npatsakula/svod/tree/main/conformance/) | 能力驱动的后端与 ONNX 一致性测试套件（`svod-conformance`） |
+| [`examples`](https://github.com/npatsakula/svod/tree/main/examples/) | 带特性开关控制后端的可运行模型与基准测试二进制（`svod-examples`） |
 
 ## 使用这个库
 
@@ -185,17 +193,12 @@ Morok 是 Svod 之前的名字。
 的例子：
 
 ```rust
-let model = GigaAm::from_hub_with_revision("vpermilp/GigaAM-v3", "ctc")?;
-let bounds = EncoderBounds {
-    sample_rate: model.config.sample_rate as u32,
-    hop_length: model.config.hop_length,
-    subsampling_factor: model.config.subsampling_factor,
-    max_mel_frames: model.config.max_mel_frames,
-    recommended_target_secs: model.recommended_chunk_secs(),
-};
+let model = GigaAm::from_hub_with_revision("ai-sage/GigaAM-v4", "rnnt")?;   // "ctc" for the CTC revision
+let bounds = model.encoder_bounds();
 let splitter = FireRedVadSplitter::from_hub(&bounds)?;
 let mut asr = Asr::assemble(splitter, |max_chunk| GigaAmTranscriber::new(model, opts, max_chunk))?;
-let result = asr.transcribe_default(&waveform)?;
+let result = asr.transcribe(&waveform, RunOptions::default())?;
+// result.text() is the `e2e` head; result.alternatives() holds the `raw` one.
 ```
 
 任何 ONNX 模型都可以编译一次、重复重放。计算图基于你的输入张量进行追踪，

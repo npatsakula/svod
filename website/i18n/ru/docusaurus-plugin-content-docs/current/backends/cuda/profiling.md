@@ -16,7 +16,7 @@ CUDA-бэкенд кладёт в эти хендлы и какие уровни
 | **4 — аппаратные счётчики** | да | range-профайлер CUPTI (`libcupti.so.13`) |
 
 ```bash
-SVOD_DEVICE=CUDA:0 cargo run --release -p svod-model --example gigaam_infer -- --profile ./audio.wav
+SVOD_DEVICE=CUDA:0 cargo run --release -p svod-examples --bin gigaam_infer -- --profile ./audio.wav
 ```
 
 ---
@@ -59,7 +59,7 @@ end      = start + duration
 |---|---|---|
 | `VGPR` | `vgprs` | `CU_FUNC_ATTRIBUTE_NUM_REGS` (регистров на поток) |
 | `SGPR` | `sgprs` | `-` (у NVIDIA нет скалярного регистрового файла) |
-| `LDS` | `lds_bytes` | `CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES` (статический `.shared`) |
+| `LDS` | `lds_bytes` | `CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES` + экспортируемые байты динамической разделяемой памяти (`svod_dynamic_shared_bytes`) |
 | `scratch` | `scratch_bytes` | `CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES` (`.local` на поток) |
 | `occ%` | `occupancy` | `cuOccupancyMaxActiveBlocksPerMultiprocessor(block) × block / максимум потоков на SM`, с ограничением сверху единицей |
 
@@ -76,7 +76,7 @@ end      = start + duration
 Счётчики приходят из range-профайлера CUPTI, привязываемого во время выполнения
 из одного soname, `libcupti.so.13`, который ищется по пути загрузчика, а затем в
 `/opt/cuda/lib64`, `/usr/local/cuda/extras/CUPTI/lib64` и
-`$CUDA_PATH/{lib64,extras/CUPTI/lib64}` (`device/src/cuda/cupti.rs`). В CUDA 13
+`$CUDA_PATH/{lib64,extras/CUPTI/lib64}` (`backends/svod-cuda/src/cupti.rs`). В CUDA 13
 host-API PerfWorks вложили в сам CUPTI, поэтому всю последовательность несёт
 одна библиотека — а `libnvperf_host.so` CUPTI грузит через `dlopen` сам, так что
 она должна быть разрешима загрузчиком, и `CUPTI_ERROR_NOT_INITIALIZED` — это как
@@ -118,7 +118,7 @@ SVOD_PMC: 2 of 5 requested counters are not collected on this backend
 способность, от упирающегося в выдачу инструкций.
 
 ```bash
-SVOD_DEVICE=CUDA:0 SVOD_PMC=1 cargo run --release -p svod-model --example gigaam_infer -- --profile ./audio.wav
+SVOD_DEVICE=CUDA:0 SVOD_PMC=1 cargo run --release -p svod-examples --bin gigaam_infer -- --profile ./audio.wav
 ```
 
 Пример `tk_bench` замеряет только ручные ядра. Он читает временные метки
@@ -170,5 +170,5 @@ saxpy, и сообщает, где она останавливается — э�
 роняет прогон.
 
 Для экспериментов с замерами времени внутри ядра
-`svod_codegen::llvm::nvptx::globaltimer()` строит узел `CUSTOM`, читающий
+`svod_cuda::nvptx::globaltimer()` строит узел `CUSTOM`, читающий
 `%globaltimer` — наносекундные часы GPU.

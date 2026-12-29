@@ -4,19 +4,20 @@ sidebar_label: Metal
 
 # The Metal Backend
 
-Svod runs on Apple GPUs through Metal. The backend is written against the
-Objective-C runtime directly: `libobjc`, `Metal.framework` and the private
-`MTLCompiler.framework` are `dlopen`ed at run time and every call is an
-`objc_msgSend` with a hand-declared C signature (`device/src/metal/objc.rs`).
-There is no `objc2` or `metal` crate, no cargo feature and no `cfg(target_os)`
-gate: the module compiles and type-checks on every host, and a Linux box simply
-fails the `dlopen` and never registers the device. Kernels are rendered as
-Metal Shading Language by the C renderer's Metal dialect
-(`codegen/src/c/metal.rs`) and compiled to a metallib in process.
+Svod runs on Apple GPUs through Metal. The backend lives in the `svod-metal`
+crate and is written against the Objective-C runtime directly: `libobjc`,
+`Metal.framework` and the private `MTLCompiler.framework` are `dlopen`ed at run
+time and every call is an `objc_msgSend` with a hand-declared C signature
+(`backends/svod-metal/src/objc.rs`). There is no `objc2` or `metal` crate, no
+cargo feature and no `cfg(target_os)` gate: the crate compiles and type-checks
+on every host, and a Linux box simply fails the `dlopen` and never registers
+the runtime device factory. Kernels are rendered as Metal Shading Language by
+`MetalDialect` (`backends/svod-metal/src/dialect.rs`) plugged into `CRenderer`
+via `CDialectHooks`, and compiled to a metallib in process.
 
-The code lives in `device/src/metal/` (device, allocator, compile, program,
-graph, Metal 4 profiler), `runtime/src/devices/metal.rs` (the device factory)
-and `codegen/src/c/metal.rs` (the dialect).
+The code lives under `backends/svod-metal/src/` (device, allocator, compile,
+program, graph, Metal 4 profiler, `dialect.rs` for the MSL dialect, and
+`runtime.rs` for the device factory).
 
 ---
 
@@ -29,11 +30,12 @@ ONNX suite are green. Metal runs graph kernels only: tk's Apple target is a
 The paths written for older systems (the public
 `newLibraryWithSource:` compile fallback, the pre-Apple9 indirect-command-buffer
 workaround, the `metal3.x` / `metal2.0` language standards) are implemented but
-not validated on such hardware. Hardware tests self-skip when no Metal device is
-present, so Linux CI runs only the host-side tests.
+not validated on such hardware. Hardware tests are gated behind the `hw-tests`
+feature of `svod-metal` (and assert loudly if no Metal GPU is present), so Linux
+CI runs only the host-side unit tests.
 
 Only the system default device (`METAL:0`) is supported; `MTLCopyAllDevices`
-enumeration is a follow-up (`device/src/metal/device.rs`).
+enumeration is a follow-up (`backends/svod-metal/src/device.rs`).
 
 ---
 
@@ -48,10 +50,11 @@ how a Mac opts back into the CPU backend (`dtype/src/default_device.rs`).
 SVOD_DEVICE=METAL:0 cargo run --release -p svod-examples --bin gigaam_infer -- ./audio.wav
 ```
 
-`svod_device::metal::has_devices()` loads the Objective-C runtime and calls
-`MTLCreateSystemDefaultDevice`; the runtime's device registry registers the
-`"METAL"` factory only when that succeeds. Opening logs one `info` line with the
-device name and GPU family (`RUST_LOG=svod_device=info`).
+`svod_metal::has_devices()` loads the Objective-C runtime and calls
+`MTLCreateSystemDefaultDevice`; `svod_metal::register()` registers the `"METAL"`
+device class and BEAM codegen factory, and registers the `"METAL"` runtime
+device factory only when `has_devices()` succeeds. Opening logs one `info` line
+with the device name and GPU family (`RUST_LOG=svod_metal=info`).
 
 The family is probed with `supportsFamily:` from Apple12 down to Apple1, then
 Mac2, and kept as `MetalFamily { Unknown, Mac2, Apple(n) }`. It is the
@@ -63,8 +66,10 @@ Apple7 or newer.
 
 ## Codegen: the MSL dialect
 
-`CRenderer::metal()` is the CPU C renderer with `CDialect::Metal`; the Clang
-output is unchanged by its existence. A kernel renders as
+`svod_metal::metal_renderer()` (and `metal_renderer_for_family(family)`) builds
+`CRenderer::with_hooks(Arc::new(MetalDialect::new()))` (an implementation of
+`svod_codegen::c::CDialectHooks`); the Clang output is unchanged by its
+existence. A kernel renders as
 
 ```c
 #include <metal_stdlib>
@@ -95,8 +100,8 @@ loader mirrors (below). At most three grid axes exist; the scheduler folds
 further global axes (`global_max` in the Metal optimizer profile).
 
 **Types.** Float64, every fp8 format and vectors wider than 4 are rejected at
-render (`reject_unsupported_metal_dtypes`, `codegen/src/c/types.rs`); the
-scheduler demotes internal f64 to f32 beforehand. bf16 arithmetic promotes
+render (`reject_unsupported_metal_dtypes`, `backends/svod-metal/src/dialect.rs`);
+the scheduler demotes internal f64 to f32 beforehand. bf16 arithmetic promotes
 through `float`, and bf16 narrowing uses the integer round-to-nearest-even
 pattern set.
 
@@ -112,14 +117,14 @@ and `simdgroup_multiply_accumulate`: one shape, 8×8×8 over 32 threads with two
 elements per lane, for f32→f32, f16→f32, f16→f16, bf16→f32 and bf16→bf16
 (`METAL_888` in the optimizer profile). The dialect also exports
 `simd_shuffle`, `simd_shuffle_xor` and `simdgroup_barrier` builders for hand
-kernels (`codegen/src/c/metal.rs`); tk's emitter lowers an Apple lane move to
-`simd_shuffle_xor`, but no tk kernel runs on Apple yet.
+kernels (`backends/svod-metal/src/dialect.rs`); tk's emitter lowers an Apple
+lane move to `simd_shuffle_xor`, but no tk kernel runs on Apple yet.
 
 ---
 
 ## Compile path
 
-`compile_msl` (`device/src/metal/compile.rs`) sends the source to Apple's
+`compile_msl` (`backends/svod-metal/src/compile.rs`) sends the source to Apple's
 private `MTLCodeGenService` — the same path tinygrad uses — and receives a
 metallib (`MTLB` magic, `ENDT` trailer) through a hand-built Objective-C block
 callback, with a 60 s timeout and one request at a time. The flags are
@@ -184,12 +189,13 @@ is what BEAM ranks candidates on.
 
 ## Memory
 
-Every allocation is one `MTLBuffer` in `MTLResourceStorageModeShared`: Apple
-silicon is unified memory, so `BufferSpec` flags are ignored and
-`copyin` / `copyout` / `_transfer` are host `memcpy` / `memmove` on `contents`
-after a `synchronize()`. There are no private or managed buffers and no blit
-encoders. A free drains the device first; if the drain fails the allocation is
-leaked rather than released under an in-flight kernel.
+Every allocation is a `MetalStorage` (`backends/svod-metal/src/allocator.rs`,
+implementing `Storage` and `HostMapped`) wrapping one `MTLBuffer` in
+`MTLResourceStorageModeShared`: Apple silicon is unified memory, so `BufferSpec`
+flags are ignored and `copyin` / `copyout` / `_transfer` are host `memcpy` /
+`memmove` on `contents` after a `synchronize()`. There are no private or managed
+buffers and no blit encoders. A free drains the device first; if the drain fails
+the allocation is leaked rather than released under an in-flight kernel.
 
 ---
 
@@ -217,12 +223,12 @@ tinygrad `FIX_METAL_ICB` workaround (one empty dispatch per pipeline) is applied
 | 3 — static resources | partial | `lds_bytes` from `staticThreadgroupMemoryLength`, `wave_size` from `threadExecutionWidth`, `occupancy` as `maxTotalThreadsPerThreadgroup / 1024`; no register counts |
 | 4 — hardware counters | no | |
 
-`Mtl4Profiler` (`device/src/metal/mtl4.rs`) exists only for profiled graph
-replay: it runs each indirect command alone in a Metal 4 command buffer between
-two precise timestamps, with a residency set over the bound buffers and a shared
-event wait. An MTL4 encoder silently skips the first execution of an indirect
-command whose pipeline it was not given, so every pipeline is set on the encoder
-first.
+`Mtl4Profiler` (`backends/svod-metal/src/mtl4.rs`) exists only for profiled
+graph replay: it runs each indirect command alone in a Metal 4 command buffer
+between two precise timestamps, with a residency set over the bound buffers and
+a shared event wait. An MTL4 encoder silently skips the first execution of an
+indirect command whose pipeline it was not given, so every pipeline is set on
+the encoder first.
 
 ---
 
@@ -239,7 +245,7 @@ first.
 
 There are no Metal-specific environment variables. The shared ones apply:
 `SVOD_DEVICE`, `SVOD_OBJECT_CACHE` / `SVOD_OBJECT_CACHE_DIR`, `XDG_CACHE_HOME`
-for the module cache, and `RUST_LOG=svod_device=debug` for graph capture and
+for the module cache, and `RUST_LOG=svod_metal=debug` for graph capture and
 decline messages.
 
 ---
@@ -247,8 +253,7 @@ decline messages.
 ## Tests
 
 ```bash
-cargo test -p svod-device metal          # host tests everywhere; hardware tests self-skip
-cargo test -p svod-codegen metal         # MSL golden tests
-SVOD_DEVICE=METAL:0 cargo test -p svod-tensor   # codegen_tests! `metal` variants
-SVOD_DEVICE=METAL:0 cargo test -p svod-onnx
+cargo test -p svod-metal                                                          # host unit tests & MSL golden tests
+cargo test -p svod-metal --features hw-tests                                      # conformance + metal_hardware
+cargo test -p svod-metal --features onnx-conformance --test onnx_conformance      # ONNX conformance suite
 ```

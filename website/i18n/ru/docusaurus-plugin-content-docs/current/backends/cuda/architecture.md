@@ -5,17 +5,21 @@ sidebar_label: Архитектура
 # Архитектура
 
 Эта страница прослеживает бэкенд от привязки драйвера до переигрывания графа.
-Всё, что ниже, находится в `device/src/cuda/`, если не указано иное.
+Всё, что ниже, находится в `backends/svod-cuda/src/`, если не указано иное.
 
 ```text
-mod.rs        макрос рантайм-привязки dl_api! и реэкспорты модуля
+lib.rs        макрос рантайм-привязки dl_api!, регистрация и реэкспорты крейта
 sys.rs        привязанные точки входа драйвера (libloading), CUresult, хендлы
 device.rs     CudaDevice: primary-контекст, лимиты, полосы, базовое событие, таблицы scoped-синхронизации, poison-защёлка
-allocator.rs  CudaAllocator: device-/managed-/pinned-память, копии через промежуточный буфер
-program.rs    CudaProgram: загрузка модуля cubin или PTX, cuLaunchKernel, execute_timed, ресурсы
+allocator.rs  CudaAllocator, CudaStorage: device-/managed-/pinned-память, копии через промежуточный буфер
+program.rs    CudaProgram: загрузка модуля cubin или PTX, opt-in динамической shared memory, cuLaunchKernel, execute_timed, ресурсы
+tensor_map.rs кодирование cuTensorMapEncodeTiled для параметров тензорных карт TMA
 sync.rs       CudaPlanCtx, CudaDispatchTimestamps, CudaCompletionToken
 graph.rs      CudaGraph: DAG CUDA-графа из GraphKernel::deps, патченные переигрывания
 cupti.rs      range-профайлер CUPTI за уровнем 4 (см. Профилирование)
+compile.rs    драйвер clang NVPTX, проба интринсиков NVVM, ассемблирование cubin через ptxas
+runtime.rs    create_cuda_device / create_cuda_codegen / CudaRendererWrapper / CudaCompiler
+nvptx/        NvptxTargetHooks, ops, smem, wmma, wgmma, probe (см. Кодген)
 ```
 
 ---
@@ -24,7 +28,7 @@ cupti.rs      range-профайлер CUPTI за уровнем 4 (см. Про
 
 `sys.rs` объявляет каждую точку входа, которой пользуется бэкенд, в одном блоке
 `dl_api!`: поле Rust, точное имя экспорта и C-прототип; сам макрос живёт в
-`mod.rs`, и `cupti.rs` переиспользует его. `Api::load` открывает `libcuda.so.1`
+`lib.rs`, и `cupti.rs` переиспользует его. `Api::load` открывает `libcuda.so.1`
 и разрешает их все заранее, так что отсутствующий или переименованный символ
 падает один раз, при загрузке, как
 `Error::DeviceUnavailable` (`libcuda.so.1 has no symbol ...`), а не при первом
@@ -77,8 +81,10 @@ managed-память и доступна ли она конкурентно), с
 
 ## Память
 
-`RawBuffer::Cuda` несёт указатель устройства, опциональный указатель хоста и
-свой вид `CudaMemory`, выбираемый по `BufferSpec`:
+`CudaStorage` (реализующее `Storage` и `HostMapped`) несёт указатель
+устройства, опциональный указатель хоста (`host_ptr`, при отсутствии которого
+`HostMapped` возвращает `Error::NotCpuAccessible`) и свой вид `CudaMemory`,
+выбираемый по `BufferSpec`:
 
 | `BufferSpec` | Вид | Вызов драйвера |
 |---|---|---|
@@ -108,9 +114,9 @@ managed; спрашивается через `cuPointerGetAttribute`), пото�
 этого временного буфера. Освобождение сначала ждёт
 производителей хранилища; если ожидание не удалось (отравленный контекст),
 выделение помещается в **карантин** (утекает), а не освобождается под ядром в
-полёте. Как и всякий вычислительный аллокатор, он находится под `LruAllocator`,
-который ставит забор для переиспользуемого выделения на производителях его
-предыдущего владельца.
+полёте. Как и всякий вычислительный аллокатор, он находится под `BufferPool`
+(`device/src/allocator.rs`), который ставит забор для переиспользуемого
+выделения на производителях его предыдущего владельца.
 
 ---
 
@@ -120,20 +126,24 @@ managed; спрашивается через `cuPointerGetAttribute`), пото�
 `validate_cubin`, текст PTX — через проверку `.param` у точки входа, — и оба
 доходят до одного и того же `cuModuleLoadDataEx` с 16-килобайтными буферами
 логов ошибок и информации, так что сбой JIT всплывает как
-`Error::CudaJit { kernel, cause, log }`, несущий собственное сообщение `ptxas`
-(см. [Отладку](./debugging.md)); информационный лог уходит в `tracing::debug!`.
-Затем он привязывает точку входа через `cuModuleGetFunction` и читает атрибуты
-функции `MAX_THREADS_PER_BLOCK`, `NUM_REGS`, `SHARED_SIZE_BYTES`,
-`LOCAL_SIZE_BYTES`. Модуль разделяется через `Arc` с любым графом, который его
-захватил, и выгружается на последнем drop.
+`Error::Backend { backend: "CUDA", reason }`, несущий собственное сообщение
+`ptxas` (см. [Отладку](./debugging.md)); информационный лог уходит в
+`tracing::debug!`. Затем он привязывает точку входа через `cuModuleGetFunction`,
+читает атрибуты функции `MAX_THREADS_PER_BLOCK`, `NUM_REGS`,
+`SHARED_SIZE_BYTES`, `LOCAL_SIZE_BYTES` и проверяет, экспортирует ли модуль
+`svod_dynamic_shared_bytes` (`DYNAMIC_SHARED_BYTES_SYMBOL`) — если оно не равно
+нулю, проверяет суммарный объём против `shared_per_block_optin` и включает его
+для функции через `cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES)`. Модуль
+разделяется через `Arc` с любым графом, который его захватил, и выгружается на
+последнем drop.
 
-Аргументы ядра передаются **одним упакованным блобом** в массиве `extra` у
-`cuLaunchKernel` (`CU_LAUNCH_PARAM_BUFFER_POINTER` / `_SIZE` / `_END`),
-разложенным общей `ClikeKernargLayout`: 8-байтные указатели устройства,
-4-байтные скаляры `i32`, в порядке слотов PARAM, что в точности совпадает с
-естественной раскладкой `.param` в PTX. `global_size` — это **грид в блоках**, а
-`local_size` — **блок в потоках** (соглашение о рабочих группах, которое
-используют AMD и Metal); блок больше, чем `maxThreadsPerBlock` функции,
+Аргументы ядра упаковываются в один блоб общим `ClikeKernargLayout` (8-байтные
+указатели устройства, 4-байтные скаляры `i32` и 128-байтные тензорные карты
+TMA, кодируемые через `cuTensorMapEncodeTiled` в `tensor_map.rs`, в порядке
+возрастания слотов PARAM) и передаются в `cuLaunchKernel` через `kernelParams` —
+по одному указателю на каждый слот в блобе. `global_size` — это **грид в
+блоках**, а `local_size` — **блок в потоках** (соглашение о рабочих группах,
+которое используют AMD и Metal); блок больше, чем `maxThreadsPerBlock` функции,
 отклоняется до запуска, и в сообщении приводятся цифры по регистрам,
 разделяемой и локальной памяти.
 
@@ -158,7 +168,7 @@ managed; спрашивается через `cuPointerGetAttribute`), пото�
 ### Синхронизация с областью видимости
 
 Полосы не упорядочены друг относительно друга, поэтому `CudaDevice` держит три
-таблицы (документация модуля `device/src/cuda/device.rs`):
+таблицы (документация модуля `backends/svod-cuda/src/device.rs`):
 
 - **производители** — база хранилища -> новейший токен завершения на каждую
   полосу, которая его читала или писала (перезапись с хоста — это тоже
@@ -208,9 +218,9 @@ managed; спрашивается через `cuPointerGetAttribute`), пото�
 которого — это в точности `GraphKernel::deps`, результат анализа хазардов на
 хосте. Поэтому независимые ядра могут перекрываться на устройстве (AMD-бэкенд
 отбрасывает `deps`, потому что единственное упорядоченное кольцо делает их
-избыточными). Параметры каждого узла указывают на kernarg-блоб своего ядра через
-тот же протокол `extra`, что и при обычных запусках; граф инстанцируется через
-`cuGraphInstantiateWithFlags`. Захват отказывается (`Ok(None)`) для пустой
+избыточными). Параметры каждого узла указывают на каждый слот kernarg-блоба
+своего ядра через ту же раскладку `kernelParams`, что и при обычных запусках;
+граф инстанцируется через `cuGraphInstantiateWithFlags`. Захват отказывается (`Ok(None)`) для пустой
 цепочки, не-CUDA-программы или программы другого устройства и завершается
 ошибкой (`Err`) на отравленном устройстве или при зависимости от более позднего
 ядра; план в обоих случаях переходит на per-call диспетчеризацию.
@@ -244,7 +254,7 @@ target_architecture: nvptx64-nvidia-cuda/sm_86
 toolchain:           <clang identity>[;ptxas:path=...;version=...]
 flags:               -x ir -S -O3 --target=nvptx64-nvidia-cuda -march=sm_86 --cuda-feature=+ptx78 -Wno-override-module - -o -
                      [-arch=sm_86 -o /dev/stdout /dev/stdin]
-abi:                 ptx-kernel-abi-v1;warp-size=32
+abi:                 ptx-kernel-abi-v2;warp-size=32
 object_format:       ptx-text-v1 | cubin-v1
 ```
 

@@ -169,7 +169,7 @@ jit.execute_bound(batch as i64, time as i64)?;   // same thing, positionally
 
 大多数调用方不需要它们。在 `prepare()` 之前调用任何每步方法都是**编译错误**，因为这些方法只存在于 `FooJit` 上。
 
-`replicate()` 共享已编译内核和权重（`prepare()` 之后不再保留 `Arc<Model>`），对每个输入和状态缓冲区的字节做快照，对计划写入的存储（中间结果、输出）进行分叉而不复制，重新生成 arena 视图以保留别名关系，并为副本提供全新的队列、图和时间线。请在源计划空闲时调用 replicate：快照不会与正在进行的工作同步。
+`replicate()` 共享已编译内核、已编译的卸载图和权重（`prepare()` 之后不再保留 `Arc<Model>`），对每个输入和状态缓冲区的字节做快照，对计划写入的存储（中间结果、输出）进行分叉而不复制，重新生成 arena 视图以保留别名关系，并为副本提供全新的队列、图、时间线，以及每副本独立的 `GraphReplayState` / `GraphStreamExecutor`。请在源计划空闲时调用 replicate：快照不会与正在进行的工作同步。
 
 ---
 
@@ -212,6 +212,7 @@ impl InputSpec {
 | CUDA | `cuGraphAddKernelNode` DAG, `cuGraphInstantiate`, `cuGraphLaunch` | 默认开启；`cuGraphExecKernelNodeSetParams` 只修补参数发生变化的节点；若重放时缓冲区的别名关系与捕获时不同，则改走按捕获顺序串联的链，而不是 DAG |
 | AMD | 一条链接起来的 HCQ 命令流（AQL 包或 PM4），内核参数存储归图所有，通过单次 doorbell 重放 | AQL 队列（多 XCC 型号，或 `SVOD_AMD_AQL=1`）默认捕获；PM4 捕获需通过 `SVOD_PM4_GRAPH=1` 显式开启 |
 | Metal | 带逐命令屏障的 `MTLIndirectCommandBuffer`，每次重放一次 `executeCommandsInBuffer` | 任一内核接收标量参数或处于虚拟化 GPU 上时放弃捕获；重新绑定前等待上一次重放完成 |
+| ANE | 经由 `GraphStreamExecutor` 的 `e5rt_execution_stream` | 将连续的 `CompiledGraph` 操作批处理到同一缓存流上，并在片上直接转发中间 `IOSurface` |
 | CPU | — | 没有图工厂；直接调用内核 |
 
 **回退路径。** 不使用图时，只要所有内核参数和复制端点都位于计划所在的设备上，AMD 计划（包括动态形状的计划）就会作为*链接计划*重放：一条命令流，其内核参数和启动维度在每次重放时重新打包。否则，计划按层级顺序遍历，并把每个内核提交到计划自己的队列（在 GPU 上是异步的；只在结尾 `wait`）。`execute_profiled` 在存在图时使用图的剖析变体，否则使用逐次派发的时间戳。
@@ -316,7 +317,7 @@ let mut jit = SileroVadFeatureJit::prepare_with_config(
 - 动态变量的代价是失去图重放：计划会回退到逐次调用派发（或 AMD 的链接计划）。当某次部署从不改变某些变量时，用 `with_<var>_fixed` 固定它们。
 :::
 
-违反契约会导致两种失败模式之一：结果错误，因为缓存的计划带着对某个值的陈旧假设重放，而该值实际上会变化；或者悄无声息地变慢，因为每次调用都落入重新编译路径。诊断这类问题要重新审读 build 闭包；内核输出很少有帮助。
+违反契约会导致两种失败模式之一：结果错误，因为缓存的计划带着对某个值的陈旧假设重放，而该值实际上会变化；或者悄无声息地变慢，因为每次调用都落入重新编译路径。诊断这类问题要重新审读 build 闭包；内核输出很少有帮助。对于在多次重放之间从不变化的模型参数张量，调用 `Tensor::mark_immutable()`（或 `Buffer::mark_immutable()`）可封印其存储以拒绝宿主写入，并让图卸载规划器（如 `ANE:0`）将其烘焙为常量权重；外部分配的句柄（`IOSurface`、DMA-BUF）可通过 `Buffer::from_storage` 零拷贝封装。
 
 ---
 

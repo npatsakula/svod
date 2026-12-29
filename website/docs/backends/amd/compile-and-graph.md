@@ -14,22 +14,25 @@ timeline — is described in [Queues & Dispatch](./queues-and-dispatch.md).
 ## From IR to a loaded program
 
 The compile path is **AMD LLVM IR text → `clang` → ELF code object → in-VRAM
-load**. Three crates cooperate, wired together in
-`runtime/src/devices/amd.rs`:
+load**. Everything AMD-specific lives in `svod-amd`, wired together in
+`backends/svod-amd/src/runtime.rs` (plugging into `svod-codegen`'s
+`LlvmTextRenderer` and `svod-runtime`'s shared toolchain and object cache):
 
 ```mermaid
 flowchart TD
-  A["UOp IR"] -->|"LlvmTextRenderer::amd(arch) (svod-codegen)"| B["AMD LLVM IR (text)"]
-  B -->|"compile_ir_to_amd_object (svod-runtime)"| C["AMDGPU ELF code object"]
-  C -->|"AmdProgram::load (svod-device)"| D["resident in VRAM, kernel descriptor decoded"]
+  A["UOp IR"] -->|"AmdTargetHooks + LlvmTextRenderer (svod-amd + svod-codegen)"| B["AMD LLVM IR (text)"]
+  B -->|"compile_ir_to_amd_object (svod-amd)"| C["AMDGPU ELF code object"]
+  C -->|"AmdProgram::load (svod-amd)"| D["resident in VRAM, kernel descriptor decoded"]
 ```
 
 ### Rendering
 
-`AmdRendererWrapper` (`runtime/src/devices/amd.rs`) renders with
-`LlvmTextRenderer::amd(arch)`. Its `supported_ops` removes `Exp`, `Log`,
-`Sin`, `Cos`, `Tan` and `Erf` (plus `Pow`, `Max` and `Threefry`, as on every
-GPU renderer), so the scheduler decomposes them before rendering: its
+`AmdRendererWrapper` (`backends/svod-amd/src/runtime.rs`) renders with
+`svod_amd::amd_renderer(arch)`, which builds
+`LlvmTextRenderer::with_hooks(Arc::new(AmdTargetHooks::new(arch)))`
+(`backends/svod-amd/src/codegen/mod.rs`). Its `supported_ops` removes `Exp`,
+`Log`, `Sin`, `Cos`, `Tan` and `Erf` (plus `Pow`, `Max` and `Threefry`, as on
+every GPU renderer), so the scheduler decomposes them before rendering: its
 `decompositor` is `svod_ir::decompositions::amd_decomposition_patterns()`,
 which lowers `exp`, `log`, `cos`, `tan` and `pow` to SLEEF-style polynomials
 over the native `exp2`/`log2` for `f16`/`f32`/`f64` — bf16, fp8 and integer
@@ -44,9 +47,9 @@ readable version is at least 22 here and narrows natively. The renderer-local
 
 ### Compiling
 
-`compile_ir_to_amd_object` (`runtime/src/amd/compile.rs`) shells out to `clang`,
-piping IR in on stdin and reading the ELF back on stdout — no temp files, the
-same in-memory style as the [CPU JIT loader](../jit-loader.md):
+`compile_ir_to_amd_object` (`backends/svod-amd/src/compile.rs`) shells out to
+`clang`, piping IR in on stdin and reading the ELF back on stdout — no temp
+files, the same in-memory style as the [CPU JIT loader](../jit-loader.md):
 
 ```text
 clang -x ir -c -O3 --target=amdgcn-amd-amdhsa -mcpu=<arch> \
@@ -82,7 +85,7 @@ inspection.
 
 ### Loading & descriptor parsing
 
-`AmdProgram::load` (`device/src/amd/program.rs`) parses the ELF with the
+`AmdProgram::load` (`backends/svod-amd/src/program.rs`) parses the ELF with the
 `object` crate and lays the image out the way tinygrad's `elf_loader` does:
 `SHF_ALLOC` sections with a non-zero address go at their address; address-0
 sections are appended aligned. It validates ELF64-LE + `EM_AMDGPU`, applies the
@@ -102,10 +105,11 @@ From the 64-byte `AmdHsaKernelDescriptor` it derives everything dispatch needs:
 | kernarg / scratch / group sizes | `kernarg_size`, `private_segment_fixed_size`, `group_segment_fixed_size` |
 
 Two safety checks happen at load: an over-large group (LDS) segment fails fast
-with `GroupSegmentTooLarge`, and a kernel that sets `ENABLE_SGPR_DISPATCH_PTR`
-(which would need an HSA dispatch packet alongside kernargs — not yet wired) is
-rejected. The code object is copied into a host-visible, `nolru` VRAM buffer
-held for the program's lifetime.
+with an `Error::Backend` (`group_segment too large: ...`), and a kernel that
+sets `ENABLE_SGPR_DISPATCH_PTR` (which would need an HSA dispatch packet
+alongside kernargs — not yet wired) is rejected. The code object is copied into
+a host-visible, private `AmdAllocation` VRAM buffer held for the program's
+lifetime.
 
 ---
 
@@ -162,7 +166,7 @@ an unattributed token that `wait_storage` later observes.
 
 When the same kernel chain runs repeatedly (streaming inference), paying the
 per-kernel `wait → barrier → exec → signal → doorbell` round-trip N times is
-waste. `AmdGraph` (`device/src/amd/graph.rs`) — modelled on tinygrad's
+waste. `AmdGraph` (`backends/svod-amd/src/graph.rs`) — modelled on tinygrad's
 `HCQGraph`, but with one barrier and no inter-kernel signals — captures the
 whole chain into **one command stream** (PM4 or AQL, whichever the queue uses),
 binds it into a command buffer (VRAM on multi-XCC parts, uncached GTT

@@ -8,7 +8,7 @@ sidebar_label: 操作图鉴
 
 **涵盖范围：** 需要额外解释的操作——循环控制、规约、内存操作、内核结构、向量化、张量核心。
 
-**不涵盖：** 行为与预期完全一致的平凡 ALU 操作（`Add`、`Mul`、`Sqrt` 等）。`Op` 有 60 个变体；其中三个（`Unary`、`Binary`、`Ternary`）携带一个操作种类，按种类计数共约 100 个操作。
+**不涵盖：** 行为与预期完全一致的平凡 ALU 操作（`Add`、`Mul`、`Sqrt` 等）。`Op` 有 62 个变体；其中三个（`Unary`、`Binary`、`Ternary`）携带一个操作种类，按种类计数共约 100 个操作。
 
 示例中的节点标签采用 `UOp::tree()` 的写法：`[id] NAME : dtype`，因此 `RANGE(R0, Global)` 表示类型为 `Global` 的重编号轴 `R0`，而 `[10] → (see above)` 表示前面已经打印过的共享节点。
 
@@ -300,11 +300,12 @@ Call {
 
 | 字段 | 类型 | 用途 |
 |-------|------|---------|
-| `name` | `Option<String>` | 人类可读的可调用对象名称 |
+| `name` | `Option<String>` | 人类可读的可调用对象名称（例如 `"svod.conv"`、`"svod.sdpa"`） |
 | `grad_tag` | `Option<String>` | 为梯度回调标识预留 |
 | `origin` | `Option<OriginId>` | 被存储值的根的来源——内核的开销归属于它 |
 | `origins` | `OriginSet` | 体被剥离之前其中可达的所有来源 |
 | `precompile` / `precompile_backward` | `bool` | 提前编译提示 |
+| `attrs` | `SmallVec<[(String, CallAttr); 4]>` | 附加在高层语义 `Op::Function` 上的通用键值属性（`CallAttr::{Int, FloatBits, Bool, Ints, Str}`），使 rangeify 前的 `GraphPlanner` 能够将其原生降级，同时 `resolve_calls()` 依然保有精确的原语回退体 |
 
 内核 CALL 是一次分派保存归属信息的地方，profiler 汇总读取的就是它；参见
 [内核来源](./kernel-origins.md)。
@@ -332,6 +333,26 @@ GetTuple { src: Arc<UOp>, index: usize }
 `Tuple` 打包异构的值；其 dtype 始终为 `Void`。`GetTuple`
 从 `Tuple`（或体为 `Tuple` 的 `Function`）中取出第 `index` 个元素；其 dtype
 与内部元素一致。用于让多个输出穿过原本为 Void 的函数边界。
+
+### OPAQUE_GRAPH — 卸载的加速器子图
+
+```rust
+OpaqueGraph {
+    subgraph: Arc<UOp>,
+    info: Box<OpaqueGraphInfo>,
+}
+```
+
+由 rangeify 前的 `GraphPlanner` 发射的 `Op::Call` 体，用于整子图卸载（例如 `svod-ane` 降级到 CoreML MIL）。`resolve_calls()` 保留被认领的 `OpaqueGraph` 体不展开，使 `subgraph` 内的语义 `Op::Function` 节点在 `GraphCompiler::compile` 阶段依然完整。`OpaqueGraphInfo` 携带：
+
+| 字段 | 类型 | 用途 |
+|-------|------|---------|
+| `target` | `DeviceSpec` | 该子图的目标加速器设备 |
+| `planner_id` | `String` | 认领该子图的 `GraphPlanner` 的稳定标识符（包含在调度缓存键中） |
+| `input_slots` | `Vec<usize>` | 互不相交的动态输入 `Call::args` buffer 槽位索引 |
+| `weight_slots` | `Vec<usize>` | 互不相交的烘焙/常量权重槽位索引（已封印为不可变） |
+| `output_slots` | `Vec<usize>` | 互不相交的非空槽位索引，由该图写入 |
+| `metadata` | `Vec<u8>` | 可选的后端私有结构元数据（不含原始指针或权重数值） |
 
 ### PROGRAM — 编译流水线容器
 
@@ -705,7 +726,7 @@ flowchart TD
 | **规约** | `REDUCE_AXIS`, `REDUCE`, `ALLREDUCE` |
 | **内存** | `BUFFER`, `SLICE`, `STAGE`, `INDEX`, `LOAD`, `STORE`, `GETADDR`, `COPY` |
 | **多设备** | `MSTACK`, `MSELECT`, `MULTI` |
-| **内核与可调用** | `SINK`, `GROUP`, `CALL`, `FUNCTION`, `TUPLE`, `GET_TUPLE`, `PROGRAM`, `LINEAR`, `SOURCE`, `PROGRAM_BINARY`, `AFTER`, `BARRIER` |
+| **内核与可调用** | `SINK`, `GROUP`, `CALL`, `FUNCTION`, `TUPLE`, `GET_TUPLE`, `OPAQUE_GRAPH`, `PROGRAM`, `LINEAR`, `SOURCE`, `PROGRAM_BINARY`, `AFTER`, `BARRIER` |
 | **向量** | `STACK`, `INDEX`, `VCONST` |
 | **展开** | 带 `AxisType::Upcast` 或 `AxisType::Unroll` 的 `RANGE` |
 | **硬件** | `WMMA`, `SPECIAL`, `INS` |
