@@ -10,6 +10,7 @@ impl ConformanceTarget for MetalTarget {
     }
 
     fn init(&self) -> Result<BackendCapabilities, String> {
+        svod_cpu::register();
         svod_metal::register();
         if !svod_metal::has_devices() {
             return Err("no Metal GPU detected on this host".to_string());

@@ -30,7 +30,7 @@ fn dims(t: &Tensor) -> Vec<usize> {
     t.dims().unwrap()
 }
 
-svod_tensor::codegen_tests! {
+crate::test::helpers::codegen_tests! {
     /// 2x2 → 7x8 with `half_pixel`: output row 3 maps to input coordinate
     /// exactly 0.5, so `round_prefer_floor` must yield row 0. In f32 the
     /// transform gives 0.50000006 and picks row 1 instead.

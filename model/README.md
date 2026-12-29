@@ -44,23 +44,23 @@ plans.
 ## Examples
 
 ```bash
-cargo run -p svod-model --release --example gigaam_infer -- audio.wav [--revision rnnt|ctc] [--language ru] [--timestamps] [--profile]
-SVOD_ORIGIN=1 cargo run -p svod-model --release --example gigaam_infer -- audio.wav --profile --origin-depth 3 --profile-json profile.json  # per-layer profile
-cargo run -p svod-model --release --example vad_bench -- audio.wav            # Silero vs FireRedVAD timing
-cargo run -p svod-model --release --example vad_stream -- audio.wav           # streaming VAD events (simulated mic)
-cargo run -p svod-model --release --example resnet_classify -- --hub --image dog.bin --side 224
-cargo run -p svod-model --release --example wespeaker_parity -- --hub --data reference.npz
-cargo run -p svod-model --release --example yolo_detect -- --hub
-cargo run -p svod-model --release --example yolo_detect -- --hub --scale small --image photo.bin --side 640
-cargo run -p svod-model --release --example whisper_infer -- audio.wav [--size tiny|base|small] [--profile]
-cargo run -p svod-model --release --example whisper_infer -- audio.wav --language auto --timestamps
-cargo run -p svod-model --release --example gtcrn_enhance -- --hub --in noisy.wav --out enhanced.wav
-cargo run -p svod-model --release --example nemotron_diarize -- audio.wav [--stream low|very-low|ultra-low]  # RTTM to stdout
-cargo run -p svod-model --release --example qwen3_embed -- --texts texts.txt
-cargo run -p svod-model --release --example modernbert_embed_infer -- "hello world"            # embeddings (--window/--stride for long docs)
-cargo run -p svod-model --release --example modernbert_embed_batch_infer -- "one" "two"        # batched embeddings (multi-text throughput)
-cargo run -p svod-model --release --example modernbert_classify_infer -- "This movie was great!" # sentence classification
-cargo run -p svod-model --release --example modernbert_token_infer -- "Barack Obama was born in Hawaii" # token classification / NER
-cargo run -p svod-model --release --example modernbert_token_chunks_infer -- < long_doc.txt # long-doc NER via the chunk seam (group_spans_document)
-cargo run -p svod-model --release --example xlm_roberta_rerank_infer -- "what is panda?" "hi" "The giant panda is a bear species endemic to China." # reranking (MaxP over pair windows)
+cargo run -p svod-examples --release --bin gigaam_infer -- audio.wav [--revision rnnt|ctc] [--language ru] [--timestamps] [--profile]
+SVOD_ORIGIN=1 cargo run -p svod-examples --release --bin gigaam_infer -- audio.wav --profile --origin-depth 3 --profile-json profile.json  # per-layer profile
+cargo run -p svod-examples --release --bin vad_bench -- audio.wav            # Silero vs FireRedVAD timing
+cargo run -p svod-examples --release --bin vad_stream -- audio.wav           # streaming VAD events (simulated mic)
+cargo run -p svod-examples --release --bin resnet_classify -- --hub --image dog.bin --side 224
+cargo run -p svod-examples --release --bin wespeaker_parity -- --hub --data reference.npz
+cargo run -p svod-examples --release --bin yolo_detect -- --hub
+cargo run -p svod-examples --release --bin yolo_detect -- --hub --scale small --image photo.bin --side 640
+cargo run -p svod-examples --release --bin whisper_infer -- audio.wav [--size tiny|base|small] [--profile]
+cargo run -p svod-examples --release --bin whisper_infer -- audio.wav --language auto --timestamps
+cargo run -p svod-examples --release --bin gtcrn_enhance -- --hub --in noisy.wav --out enhanced.wav
+cargo run -p svod-examples --release --bin nemotron_diarize -- audio.wav [--stream low|very-low|ultra-low]  # RTTM to stdout
+cargo run -p svod-examples --release --bin qwen3_embed -- --texts texts.txt
+cargo run -p svod-examples --release --bin modernbert_embed_infer -- "hello world"            # embeddings (--window/--stride for long docs)
+cargo run -p svod-examples --release --bin modernbert_embed_batch_infer -- "one" "two"        # batched embeddings (multi-text throughput)
+cargo run -p svod-examples --release --bin modernbert_classify_infer -- "This movie was great!" # sentence classification
+cargo run -p svod-examples --release --bin modernbert_token_infer -- "Barack Obama was born in Hawaii" # token classification / NER
+cargo run -p svod-examples --release --bin modernbert_token_chunks_infer -- < long_doc.txt # long-doc NER via the chunk seam (group_spans_document)
+cargo run -p svod-examples --release --bin xlm_roberta_rerank_infer -- "what is panda?" "hi" "The giant panda is a bear species endemic to China." # reranking (MaxP over pair windows)
 ```

@@ -468,6 +468,7 @@ impl Tensor {
     ///
     /// # Examples
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::Array2;
     /// let x = Tensor::from_ndarray(&Array2::from_elem((1, 2), 3.0f32));
@@ -475,6 +476,7 @@ impl Tensor {
     /// let var = Tensor::from_slice([4.0f32, 4.0]);
     /// let y = x.batchnorm().mean(&mean).var(&var).eps(0.0).call().unwrap();
     /// assert_eq!(y.to_vec::<f32>().unwrap(), vec![1.0, 1.0]);
+    /// # }
     /// ```
     #[builder]
     #[track_caller]

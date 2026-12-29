@@ -1,18 +1,79 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use svod_device::device::{CompiledSpec, Compiler, Device, Program, ProgramSpec, Renderer};
 use svod_device::registry::DeviceRegistry;
 use svod_dtype::DeviceSpec;
+use svod_ir::UOp;
 
+use crate::Error;
 use crate::device_registry::DeviceFactoryRegistry;
-use crate::{CpuBackend, Error};
+
+struct StubRenderer(DeviceSpec);
+
+impl Renderer for StubRenderer {
+    fn render(&self, ast: &Arc<UOp>, name: Option<&str>) -> svod_device::Result<ProgramSpec> {
+        Ok(ProgramSpec::new(name.unwrap_or("stub").to_string(), String::new(), self.0, ast.clone()))
+    }
+
+    fn device(&self) -> &DeviceSpec {
+        &self.0
+    }
+
+    fn supported_ops(&self) -> svod_ir::RendererOps {
+        svod_ir::RendererOps::all()
+    }
+}
+
+struct StubCompiler(&'static str);
+
+impl Compiler for StubCompiler {
+    fn compile(&self, spec: &ProgramSpec) -> svod_device::Result<CompiledSpec> {
+        CompiledSpec::from_bytes(spec.name.clone(), vec![1], spec.ast.clone(), spec.abi.clone())
+    }
+
+    fn cache_key(&self) -> &str {
+        self.0
+    }
+}
+
+struct StubProgram;
+
+impl Program for StubProgram {
+    unsafe fn execute(
+        &self,
+        _buffers: &[u64],
+        _vals: &[i64],
+        _global_size: Option<[usize; 3]>,
+        _local_size: Option<[usize; 3]>,
+        _wait: bool,
+    ) -> svod_device::Result<()> {
+        Ok(())
+    }
+
+    fn name(&self) -> &str {
+        "stub"
+    }
+}
+
+fn stub_device(spec: &DeviceSpec, alloc_reg: &DeviceRegistry) -> svod_device::Result<Device> {
+    let allocator = alloc_reg.get(&DeviceSpec::cpu())?;
+    Ok(Device::new(
+        *spec,
+        allocator,
+        Arc::new(StubRenderer(*spec)),
+        Arc::new(StubCompiler("stub:v1")),
+        Arc::new(|_| Ok(Box::new(StubProgram))),
+    ))
+}
 
 #[test]
-fn registry_registers_custom_device_and_codegen_factories() {
+fn registry_starts_empty_and_registers_custom_device_and_codegen_factories() {
     let alloc_reg = DeviceRegistry::new();
     let factories = DeviceFactoryRegistry::new();
 
-    assert!(factories.has_factory("CPU"));
+    // `svod-runtime` ships with zero built-in device backends.
+    assert!(!factories.has_factory("CPU"));
     assert!(!factories.has_factory("STUB_ACCEL"));
 
     // Unregistered device returns typed UnsupportedDevice error.
@@ -28,9 +89,9 @@ fn registry_registers_custom_device_and_codegen_factories() {
     let calls_ref = Arc::clone(&calls);
     factories.register_factory(
         "stub_accel",
-        Arc::new(move |_spec, reg| {
+        Arc::new(move |spec, reg| {
             calls_ref.fetch_add(1, Ordering::SeqCst);
-            crate::create_cpu_device_with_backend(reg, CpuBackend::Llvm)
+            stub_device(spec, reg)
         }),
     );
     assert!(factories.has_factory("STUB_ACCEL"));
@@ -41,10 +102,7 @@ fn registry_registers_custom_device_and_codegen_factories() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
     // Re-registering drops cached entries for that family.
-    factories.register_factory(
-        "STUB_ACCEL",
-        Arc::new(|_spec, reg| crate::create_cpu_device_with_backend(reg, CpuBackend::Llvm)),
-    );
+    factories.register_factory("STUB_ACCEL", Arc::new(stub_device));
     let d3 = factories.device(&stub0, &alloc_reg).expect("re-registered custom device");
     assert!(!Arc::ptr_eq(&d1, &d3));
 
@@ -53,13 +111,13 @@ fn registry_registers_custom_device_and_codegen_factories() {
     let seen_arch_ref = Arc::clone(&seen_arch);
     factories.register_codegen_factory(
         "stub_accel",
-        Arc::new(move |_, arch, _| {
+        Arc::new(move |spec, arch, _| {
             *seen_arch_ref.lock() = arch.map(str::to_string);
-            crate::create_cpu_codegen(CpuBackend::Llvm)
+            Ok((Arc::new(StubRenderer(*spec)), Arc::new(StubCompiler("stub:v3"))))
         }),
     );
     let (_ren, comp) = factories.codegen(&stub0, Some("stub_v3"), "ignored").expect("custom codegen resolves");
-    assert!(!comp.cache_key().is_empty());
+    assert_eq!(comp.cache_key(), "stub:v3");
     assert_eq!(seen_arch.lock().as_deref(), Some("stub_v3"));
 }
 

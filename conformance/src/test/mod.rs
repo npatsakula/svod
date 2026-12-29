@@ -99,8 +99,8 @@ fn ignored_trial_is_marked_ignored_and_never_passes_when_forced() {
 fn fp16_parameterized_cases_execute_cleanly() {
     let caps = BackendCapabilities {
         device: DeviceSpec::cpu(),
-        prepare_config: PrepareConfig::for_cpu_backend(svod_runtime::CpuBackend::Clang),
-        reference_config: Some(PrepareConfig::for_cpu_backend(svod_runtime::CpuBackend::Llvm)),
+        prepare_config: PrepareConfig::for_cpu_backend(svod_cpu::CpuBackend::Clang),
+        reference_config: Some(PrepareConfig::for_cpu_backend(svod_cpu::CpuBackend::Llvm)),
         dtypes: DTypeSet::FP16_NPU,
         features: FeatureFlags::VIEWS | FeatureFlags::MUTATING_INPUTS | FeatureFlags::REPLICATE,
         atol: default_atol,
@@ -174,7 +174,7 @@ fn onnx_discovery_and_single_node_case_execute_cleanly() {
     assert!(!lights.is_empty(), "expected ONNX light model cases");
 
     let add_case = nodes.iter().find(|c| c.name == "test_add").expect("test_add case must exist");
-    let cfg = PrepareConfig::for_cpu_backend(svod_runtime::CpuBackend::Clang);
+    let cfg = PrepareConfig::for_cpu_backend(svod_cpu::CpuBackend::Clang);
     let run_cfg = svod_onnx::conformance::OnnxRunConfig {
         device: DeviceSpec::cpu(),
         prepare_config: &cfg,

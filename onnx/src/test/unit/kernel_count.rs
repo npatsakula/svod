@@ -5,9 +5,10 @@
 use std::path::Path;
 
 use svod_dtype::{DType, ScalarDType};
-use svod_tensor::{CpuBackend, PrepareConfig, Tensor};
+use svod_tensor::{PrepareConfig, Tensor};
 
 use crate::importer::OnnxImporter;
+use crate::test::helpers::CpuBackend;
 
 fn count_kernels(model_path: &Path) -> usize {
     let mut importer = OnnxImporter::new();

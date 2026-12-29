@@ -1,6 +1,6 @@
 use crate::test::helpers::*;
 
-svod_tensor::codegen_tests! {
+crate::test::helpers::codegen_tests! {
     fn test_constant_value_float(config) {
         let registry = OpRegistry::new();
         let node = NodeProto {

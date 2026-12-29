@@ -849,6 +849,6 @@ pub fn apply_buffer_replacements(schedule: &mut Schedule, replacements: &HashMap
 // TESTS
 // ============================================================================
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu"))]
 #[path = "../test/unit/memory_planner.rs"]
 mod tests;

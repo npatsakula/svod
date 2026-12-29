@@ -10,6 +10,7 @@ impl ConformanceTarget for CudaTarget {
     }
 
     fn init(&self) -> Result<BackendCapabilities, String> {
+        svod_cpu::register();
         svod_cuda::register();
         if !svod_cuda::has_devices() {
             return Err("no CUDA GPU detected on this host".to_string());

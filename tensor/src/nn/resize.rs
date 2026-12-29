@@ -54,6 +54,7 @@ impl Tensor {
     /// Nearest-mode 2x upscale via `scales`:
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::Array4;
     /// let x = Tensor::from_ndarray(&Array4::from_elem((1, 1, 2, 2), 1.0f32));
@@ -62,11 +63,13 @@ impl Tensor {
     /// let shape: Vec<usize> = y.shape().unwrap().iter().map(|d| d.as_const().unwrap()).collect();
     /// assert_eq!(shape, vec![1, 1, 4, 4]);
     /// assert!(y.as_vec::<f32>().unwrap().iter().all(|&v| (v - 1.0).abs() < 1e-5));
+    /// # }
     /// ```
     ///
     /// Resize to explicit output `sizes`:
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::Array4;
     /// let x = Tensor::from_ndarray(&Array4::from_elem((1, 1, 2, 2), 1.0f32));
@@ -75,11 +78,13 @@ impl Tensor {
     /// let shape: Vec<usize> = y.shape().unwrap().iter().map(|d| d.as_const().unwrap()).collect();
     /// assert_eq!(shape, vec![1, 1, 6, 6]);
     /// assert!(y.as_vec::<f32>().unwrap().iter().all(|&v| (v - 1.0).abs() < 1e-5));
+    /// # }
     /// ```
     ///
     /// Linear interpolation mode:
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use svod_tensor::nn::ResizeMode;
     /// # use ndarray::Array4;
@@ -93,6 +98,7 @@ impl Tensor {
     /// let shape: Vec<usize> = y.shape().unwrap().iter().map(|d| d.as_const().unwrap()).collect();
     /// assert_eq!(shape, vec![1, 1, 4, 4]);
     /// assert!(y.as_vec::<f32>().unwrap().iter().all(|&v| (v - 1.0).abs() < 1e-5));
+    /// # }
     /// ```
     // Tinygrad onnx.py:789-890
     #[builder]

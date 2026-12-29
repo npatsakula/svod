@@ -48,8 +48,8 @@ GPU backends are compiled in and register themselves when the driver is
 present — pick one with `SVOD_DEVICE`:
 
 ```bash
-SVOD_DEVICE=CUDA:0 cargo run --release -p svod-model --example whisper_infer -- audio.wav
-SVOD_DEVICE=AMD:0  cargo run --release -p svod-model --example gigaam_infer -- audio.wav
+SVOD_DEVICE=CUDA:0 cargo run --release -p svod-examples --bin whisper_infer -- audio.wav
+SVOD_DEVICE=AMD:0  cargo run --release -p svod-examples --bin gigaam_infer -- audio.wav
 ```
 
 Weights land in the Hugging Face cache (`HF_HUB_CACHE`, or `~/.cache/huggingface`
@@ -61,20 +61,20 @@ by default; `HF_TOKEN` for gated repositories). Compiled kernels are cached in
 ## The examples
 
 Every example is a complete program under
-[`model/examples`](https://github.com/npatsakula/svod/tree/main/model/examples)
+[`examples/src/bin`](https://github.com/npatsakula/svod/tree/main/examples/src/bin)
 and is the best starting point for the model it drives. All audio examples
 expect 16 kHz mono WAV.
 
 ```bash
-cargo run -p svod-model --release --example gigaam_infer   -- audio.wav [--revision rnnt|ctc] [--language ru] [--timestamps]
-cargo run -p svod-model --release --example whisper_infer  -- audio.wav [--size base] [--language auto] [--timestamps]
-cargo run -p svod-model --release --example vad_stream     -- audio.wav                # streaming VAD events
-cargo run -p svod-model --release --example vad_bench      -- audio.wav                # Silero vs FireRedVAD
-cargo run -p svod-model --release --example gtcrn_enhance  -- --in noisy.wav --out clean.wav --hub
-cargo run -p svod-model --release --example nemotron_diarize -- audio.wav [--stream low|very-low|ultra-low]
-cargo run -p svod-model --release --example qwen3_embed    -- --texts texts.txt --batches 1,8,32 --max-len 512
-cargo run -p svod-model --release --example resnet_classify -- --hub --image dog.bin --side 224
-cargo run -p svod-model --release --example yolo_detect    -- --hub --scale small --image photo.bin --side 640
+cargo run -p svod-examples --release --bin gigaam_infer   -- audio.wav [--revision rnnt|ctc] [--language ru] [--timestamps]
+cargo run -p svod-examples --release --bin whisper_infer  -- audio.wav [--size base] [--language auto] [--timestamps]
+cargo run -p svod-examples --release --bin vad_stream     -- audio.wav                # streaming VAD events
+cargo run -p svod-examples --release --bin vad_bench      -- audio.wav                # Silero vs FireRedVAD
+cargo run -p svod-examples --release --bin gtcrn_enhance  -- --in noisy.wav --out clean.wav --hub
+cargo run -p svod-examples --release --bin nemotron_diarize -- audio.wav [--stream low|very-low|ultra-low]
+cargo run -p svod-examples --release --bin qwen3_embed    -- --texts texts.txt --batches 1,8,32 --max-len 512
+cargo run -p svod-examples --release --bin resnet_classify -- --hub --image dog.bin --side 224
+cargo run -p svod-examples --release --bin yolo_detect    -- --hub --scale small --image photo.bin --side 640
 ```
 
 Image inputs are raw `f32` NCHW files (`3 × side × side × 4` bytes, normalized
@@ -87,7 +87,7 @@ each kernel is attributed to the model code that produced it, and
 `--origin-depth N` rolls the report up to module depth `N`:
 
 ```bash
-SVOD_ORIGIN=1 cargo run -p svod-model --release --example gigaam_infer -- \
+SVOD_ORIGIN=1 cargo run -p svod-examples --release --bin gigaam_infer -- \
     audio.wav --profile --origin-depth 3 --profile-json profile.json
 ```
 

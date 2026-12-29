@@ -1,6 +1,6 @@
 use super::*;
 
-use svod_runtime::CpuBackend;
+use svod_cpu::CpuBackend;
 use test_case::test_case;
 
 /// `for_cpu_backend` resolves a CPU device per schedule item; the toolchain
@@ -55,7 +55,7 @@ fn public_device_resolver_overrides_device_resolution() {
             registry: &svod_device::registry::DeviceRegistry,
         ) -> crate::Result<Arc<svod_device::device::Device>> {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(svod_runtime::cpu_device_with_backend(registry, CpuBackend::Llvm).expect("cpu llvm"))
+            Ok(svod_cpu::cpu_device_with_backend(registry, CpuBackend::Llvm).expect("cpu llvm"))
         }
     }
 

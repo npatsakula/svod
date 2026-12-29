@@ -54,21 +54,19 @@ pub struct DeviceFactoryRegistry {
 }
 
 impl DeviceFactoryRegistry {
-    /// Create a new registry with built-in device and codegen factories registered
-    /// through the public registration API.
+    /// Create an empty registry.
+    ///
+    /// Device backends (`svod-cpu`, `svod-metal`, `svod-cuda`, `svod-amd`, or
+    /// out-of-tree backends) install their factories through [`Self::register_factory`]
+    /// and [`Self::register_codegen_factory`].
     pub fn new() -> Self {
-        let registry = Self {
+        Self {
             devices: RwLock::new(HashMap::new()),
             factories: RwLock::new(HashMap::new()),
             codegen_factories: RwLock::new(HashMap::new()),
             graph_planners: RwLock::new(HashMap::new()),
             worker_init_symbols: RwLock::new(HashMap::new()),
-        };
-
-        register_builtin_factories(&registry);
-        register_builtin_codegen_factories(&registry);
-
-        registry
+        }
     }
 
     /// Register a device factory for a device family.
@@ -186,28 +184,6 @@ impl DeviceFactoryRegistry {
     }
 }
 
-fn register_builtin_factories(registry: &DeviceFactoryRegistry) {
-    // Built-in CPU factory
-    registry.register_factory("CPU", Arc::new(|_spec, alloc_reg| crate::devices::cpu::create_cpu_device(alloc_reg)));
-}
-
-fn register_builtin_codegen_factories(registry: &DeviceFactoryRegistry) {
-    registry.register_codegen_factory(
-        "CPU",
-        Arc::new(|_spec, _target_arch, compiler_key| {
-            for backend in [crate::CpuBackend::Clang, crate::CpuBackend::Llvm] {
-                let candidate = crate::create_cpu_codegen(backend)?;
-                if candidate.1.cache_key() == compiler_key {
-                    return Ok(candidate);
-                }
-            }
-            Err(svod_device::Error::DeviceUnavailable {
-                reason: format!("no CPU backend matches compiler identity {compiler_key}"),
-            })
-        }),
-    );
-}
-
 impl Default for DeviceFactoryRegistry {
     fn default() -> Self {
         Self::new()
@@ -216,12 +192,13 @@ impl Default for DeviceFactoryRegistry {
 
 /// Global device factory registry.
 ///
-/// Lazily initialized on first access with built-in device and codegen factories
-/// registered through the public registration API.
+/// Starts empty; each backend crate registers its device and codegen factories
+/// via its `register()` entry point.
 ///
 /// # Example
 ///
 /// ```ignore
+/// svod_cpu::register();
 /// let device = svod_runtime::DEVICE_FACTORIES
 ///     .device(&DeviceSpec::cpu(), svod_device::registry::registry())?;
 /// ```

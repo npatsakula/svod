@@ -28,6 +28,7 @@ tracing = "0.1"
 [dev-dependencies]
 proptest = "1.9"
 svod-conformance = { path = "../../conformance" }
+svod-cpu = { path = "../svod-cpu" }
 svod-tensor = { path = "../../tensor" }
 test-case = "3.3.1"
 

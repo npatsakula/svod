@@ -44,21 +44,25 @@ impl Tensor {
     /// # Examples
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// let x = Tensor::from_slice([1.0f32, 2.0, 3.0, 4.0]).try_reshape([1, 1, 4]).unwrap();
     /// let w = Tensor::from_slice([1.0f32, 1.0]).try_reshape([1, 1, 2]).unwrap();
     /// let y = x.conv1d().weight(&w).call().unwrap();
     /// assert_eq!(y.to_vec::<f32>().unwrap(), vec![3.0, 5.0, 7.0]);
+    /// # }
     /// ```
     ///
     /// Asymmetric (causal) padding, stride and dilation:
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// let x = Tensor::from_slice([1.0f32, 2.0, 3.0, 4.0]).try_reshape([1, 1, 4]).unwrap();
     /// let w = Tensor::from_slice([1.0f32, 1.0]).try_reshape([1, 1, 2]).unwrap();
     /// let y = x.conv1d().weight(&w).padding((1, 0)).call().unwrap();
     /// assert_eq!(y.to_vec::<f32>().unwrap(), vec![1.0, 3.0, 5.0, 7.0]);
+    /// # }
     /// ```
     #[builder]
     #[track_caller]
@@ -97,6 +101,7 @@ impl Tensor {
     /// Basic 2D convolution with uniform data:
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::Array4;
     /// let x = Tensor::from_ndarray(&Array4::from_elem((1, 1, 5, 5), 1.0f32));
@@ -105,11 +110,13 @@ impl Tensor {
     /// y.realize().unwrap();
     /// // 3x3 kernel of ones on input of ones => each output element is 9.0
     /// assert_eq!(y.as_vec::<f32>().unwrap(), vec![9.0; 9]);
+    /// # }
     /// ```
     ///
     /// With stride:
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::Array4;
     /// let x = Tensor::from_ndarray(&Array4::from_elem((1, 1, 5, 5), 1.0f32));
@@ -119,11 +126,13 @@ impl Tensor {
     /// let shape: Vec<_> = y.shape().unwrap().iter().map(|d| d.as_const().unwrap()).collect();
     /// assert_eq!(shape, vec![1, 1, 2, 2]);
     /// assert_eq!(y.as_vec::<f32>().unwrap(), vec![9.0; 4]);
+    /// # }
     /// ```
     ///
     /// With padding:
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::Array4;
     /// let x = Tensor::from_ndarray(&Array4::from_elem((1, 1, 3, 3), 1.0f32));
@@ -137,11 +146,13 @@ impl Tensor {
     /// assert_eq!(vals[4], 9.0);
     /// // Corner element sees 2x2 window = 4.0
     /// assert_eq!(vals[0], 4.0);
+    /// # }
     /// ```
     ///
     /// With bias:
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::Array4;
     /// let x = Tensor::from_ndarray(&Array4::from_elem((1, 1, 3, 3), 1.0f32));
@@ -151,6 +162,7 @@ impl Tensor {
     /// y.realize().unwrap();
     /// // Each output element: 9.0 + 10.0 = 19.0
     /// assert_eq!(y.as_vec::<f32>().unwrap(), vec![19.0]);
+    /// # }
     /// ```
     #[builder]
     #[track_caller]
@@ -279,6 +291,7 @@ impl Tensor {
     /// Basic transposed convolution (upsampling):
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::Array4;
     /// let x = Tensor::from_ndarray(&Array4::from_elem((1, 1, 2, 2), 1.0f32));
@@ -289,11 +302,13 @@ impl Tensor {
     /// assert_eq!(vals.len(), 16); // 4x4 output
     /// // Center elements see full overlap of both input positions
     /// assert_eq!(vals[5], 4.0);
+    /// # }
     /// ```
     ///
     /// With stride (stronger upsampling):
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::Array4;
     /// let x = Tensor::from_ndarray(&Array4::from_elem((1, 1, 2, 2), 1.0f32));
@@ -302,11 +317,13 @@ impl Tensor {
     /// y.realize().unwrap();
     /// let vals = y.as_vec::<f32>().unwrap();
     /// assert_eq!(vals.len(), 25); // 5x5 output
+    /// # }
     /// ```
     ///
     /// With padding and output padding:
     ///
     /// ```
+    /// # if cfg!(feature = "cpu") {
     /// # use svod_tensor::Tensor;
     /// # use ndarray::Array4;
     /// let x = Tensor::from_ndarray(&Array4::from_elem((1, 1, 2, 2), 1.0f32));
@@ -321,6 +338,7 @@ impl Tensor {
     /// y.realize().unwrap();
     /// let vals = y.as_vec::<f32>().unwrap();
     /// assert_eq!(vals.len(), 16); // 4x4 output
+    /// # }
     /// ```
     #[builder]
     #[track_caller]

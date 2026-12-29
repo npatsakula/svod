@@ -68,7 +68,7 @@ accepted alias, `CUDA` alone means device 0). `NV` is deliberately **not**
 accepted — the name stays reserved for a future userspace driver backend:
 
 ```bash
-SVOD_DEVICE=CUDA:0 cargo run --release -p svod-model --example gigaam_infer -- ./audio.wav
+SVOD_DEVICE=CUDA:0 cargo run --release -p svod-examples --bin gigaam_infer -- ./audio.wav
 ```
 
 Opening a device logs one `info` line with its name, `sm_XY`, SM count,

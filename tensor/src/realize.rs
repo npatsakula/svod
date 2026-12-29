@@ -2294,6 +2294,6 @@ fn test_grid(global_size: [usize; 3]) -> ([usize; 3], f64) {
     (test, factor)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu"))]
 #[path = "test/unit/realize_internal.rs"]
 mod tests;

@@ -109,6 +109,22 @@ pub unsafe fn time_kernel(
     Ok(unsafe { kernel.execute_timed(buffers, vals, global_size, local_size)? })
 }
 
+/// Size rayon's global pool — the one that runs `core_id`-split CPU kernels
+/// and parallel kernel preparation — to `threads`. Rayon builds its global
+/// pool once, so the first caller wins; a later call asking for a different
+/// size keeps the existing pool and warns once.
+pub fn ensure_thread_pool(threads: usize) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    if rayon::ThreadPoolBuilder::new().num_threads(threads).build_global().is_err() {
+        let current = rayon::current_num_threads();
+        if current != threads {
+            WARNED.call_once(|| {
+                tracing::warn!(requested = threads, current, "rayon's global pool is already sized; keeping it")
+            });
+        }
+    }
+}
+
 /// Force rayon's global thread pool to materialise.
 ///
 /// Subsequent rayon calls dispatch in O(1), but the lazy initialisation can

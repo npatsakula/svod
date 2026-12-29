@@ -21,7 +21,9 @@ impl RealizeTestExt for Tensor {
 /// deduped by `(ast_id, device)`, so cross-test entries don't interfere —
 /// identical ASTs hand back the same `Arc<CachedKernel>`, distinct ASTs
 /// occupy distinct slots, and the cache is never torn down mid-process.
-pub fn test_setup() {}
+pub fn test_setup() {
+    svod_cpu::register();
+}
 
 /// Compare float slices with tolerance.
 #[track_caller]

@@ -35,6 +35,7 @@ bindgen = "0.73"
 libtest-mimic = "0.8"
 ndarray.workspace = true
 svod-conformance = { path = "../../conformance" }
+svod-cpu = { path = "../svod-cpu" }
 svod-tensor = { path = "../../tensor" }
 tempfile = "3.27.0"
 test-case = "3.3.1"

@@ -1,6 +1,4 @@
-//! Device implementations for different backends.
-
-pub mod cpu;
+//! Shared device-backend helper functions.
 
 /// The [`ProgramSpec`] of a rendered kernel: source, ABI and var names carried
 /// over, `buf_count` from its buffer arguments.
@@ -18,10 +16,6 @@ pub fn program_spec(
     }
     spec
 }
-pub use cpu::{
-    CpuBackend, cpu_device_with_backend, create_cpu_codegen, create_cpu_device, create_cpu_device_with_backend,
-    ensure_thread_pool,
-};
 
 /// The op table of a GPU renderer: everything but `Threefry` (renders as a
 /// bare XOR), `Pow` and `Max` (decompose to a select) and the transcendentals

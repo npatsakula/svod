@@ -104,7 +104,7 @@ fn append_default_device_if_needed(identities: &mut Vec<String>, normalized: &Ar
 
 /// Collect deterministic, sorted, deduplicated schedule-relevant device identities
 /// from a normalized sink graph (without config-specific planner overrides).
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu"))]
 pub(crate) fn schedule_device_identities(normalized: &Arc<UOp>) -> Vec<String> {
     let mut ids: Vec<String> = schedule_devices(normalized)
         .into_iter()
@@ -166,7 +166,7 @@ pub(crate) fn schedule_flight() -> &'static crate::singleflight::Singleflight<Sc
 }
 
 /// Compute the schedule cache key for a normalized sink using default planner discovery.
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu"))]
 pub(crate) fn key_for_normalized(normalized: &Arc<UOp>) -> ScheduleCacheKey {
     (content_hash(normalized), schedule_device_identities(normalized))
 }
@@ -182,7 +182,7 @@ pub(crate) fn key_for_normalized_with_config(normalized: &Arc<UOp>, config: &cra
 /// Uses pre-schedule cache normalization (BUFFER->PARAM + strip BIND
 /// runtime values), then pairs the structural content hash with the
 /// deterministic device + planner schedule identities.
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu"))]
 pub(crate) fn cache_key_for(tensor: &crate::Tensor, config: &crate::PrepareConfig) -> Option<ScheduleCacheKey> {
     let sink = UOp::sink(vec![tensor.uop().contiguous()]);
     let normalized = crate::realize::normalize_for_schedule_cache(&sink).ok()?;

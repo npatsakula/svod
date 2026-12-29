@@ -21,12 +21,8 @@ libc = "0.2"
 papaya = "0.2.3"
 rayon = "1.11"
 tracing = "0.1"
-libloading = "0.9"
-tempfile = { version = "3", optional = true }
 object = { version = "0.40", default-features = false, features = ["elf", "read"] }
 sha2 = "0.11"
-memmap2 = "0.9"
-libffi = "5.1.0"
 smallvec = { workspace = true }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.151", features = ["float_roundtrip"] }
@@ -41,4 +37,3 @@ proptest = "1.9"
 
 [features]
 default = []
-dlopen-fallback = ["dep:tempfile"]
