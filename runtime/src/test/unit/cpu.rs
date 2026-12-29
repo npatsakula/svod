@@ -26,7 +26,7 @@ fn llvm_jit_emits_reusable_object_bytes() {
     let spec = ProgramSpec::new(
         "source_only".into(),
         "define void @source_only() { ret void }".into(),
-        DeviceSpec::Cpu,
+        DeviceSpec::cpu(),
         UOp::sink(vec![]),
     );
 
@@ -39,7 +39,7 @@ fn llvm_jit_emits_reusable_object_bytes() {
     assert!(device.compiler.cache_key().starts_with(producer), "{}", device.compiler.cache_key());
 
     let invalid =
-        ProgramSpec::new("test".into(), "this is not valid LLVM IR".into(), DeviceSpec::Cpu, UOp::sink(vec![]));
+        ProgramSpec::new("test".into(), "this is not valid LLVM IR".into(), DeviceSpec::cpu(), UOp::sink(vec![]));
     assert!(device.compiler.compile(&invalid).is_err(), "invalid LLVM IR must fail during object compilation");
 }
 
@@ -56,7 +56,7 @@ fn cpu_runtime_loads_only_authenticated_compiler_output() {
         .compile(&ProgramSpec::new(
             "test_kernel".into(),
             "define void @test_kernel() {\nentry:\n  ret void\n}\n".into(),
-            DeviceSpec::Cpu,
+            DeviceSpec::cpu(),
             UOp::sink(vec![]),
         ))
         .expect("direct-source compilation remains supported");
@@ -75,7 +75,7 @@ fn cpu_runtime_loads_only_authenticated_compiler_output() {
     let Err(err) = (device.runtime)(&count_only) else { panic!("count-only ABI must be rejected before JIT creation") };
     assert!(matches!(err, svod_device::Error::ProgramStageMismatch { .. }), "{err:?}");
 
-    let staged = svod_codegen::program_pipeline::program_from_sink(UOp::sink(vec![]), DeviceSpec::Cpu).unwrap();
+    let staged = svod_codegen::program_pipeline::program_from_sink(UOp::sink(vec![]), DeviceSpec::cpu()).unwrap();
     let (staged, _) = svod_codegen::program_pipeline::do_render(&staged, device.renderer.as_ref()).unwrap();
     let (_, mut compiled) = svod_codegen::program_pipeline::do_compile(&staged, device.compiler.as_ref()).unwrap();
     let program = (device.runtime)(&compiled).expect("validated RuntimeFactory should succeed");
@@ -102,7 +102,7 @@ fn clang_object_cache_survives_fresh_process_without_invoking_clang() {
         let spec = ProgramSpec::new(
             "fresh_process_kernel".into(),
             "void fresh_process_kernel(float *out) { out[0] = 7.0f; }\n".into(),
-            DeviceSpec::Cpu,
+            DeviceSpec::cpu(),
             UOp::sink(vec![]),
         );
         assert!(!device.compiler.compile(&spec).unwrap().bytes.is_empty());

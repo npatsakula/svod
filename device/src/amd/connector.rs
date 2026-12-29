@@ -418,14 +418,14 @@ impl PoolQueue {
     /// same packets and immutable addresses were linked here before.
     ///
     /// Keyed on `(lane, device)` rather than `CommandBufferCache::link`'s
-    /// `(0, DeviceSpec::Cpu)` placeholder: the addresses baked into a linked
+    /// `(0, DeviceSpec::cpu())` placeholder: the addresses baked into a linked
     /// buffer are only valid inside the lane's VM.
     pub(crate) fn link(
         &self,
         lowered: &crate::hcq::LoweredCommandBuffer,
         values: &crate::hcq::LinkPatchValues,
     ) -> Result<Arc<crate::hcq::LinkedCommandBuffer>> {
-        let device = svod_dtype::DeviceSpec::Amd { device_id: self.core.node.node_id as usize };
+        let device = svod_dtype::DeviceSpec::amd(self.core.node.node_id as usize);
         self.link_cache.lock().link_for_context(self as *const Self as u64, &device, lowered, values)
     }
 

@@ -61,7 +61,7 @@ fn program_info_reads_a_buffer_through_its_map() {
     let read = UOp::custom(smallvec::smallvec![map, src], "{0} {1}".into(), DType::Float32);
     let dst = UOp::index().buffer(UOp::param(2, 1, DType::Float32, None)).indices(vec![UOp::index_const(0)]).call();
     let sink = UOp::sink(vec![dst.unwrap().store(read)]);
-    let info = ProgramInfo::from_sink(&sink, DeviceSpec::Cuda { device_id: 0 });
+    let info = ProgramInfo::from_sink(&sink, DeviceSpec::cuda(0));
     assert_eq!((info.globals, info.ins, info.outs), (vec![0, 2], vec![0], vec![2]));
     assert!(info.vars.is_empty());
 }

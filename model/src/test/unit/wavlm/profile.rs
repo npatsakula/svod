@@ -1,4 +1,4 @@
-use svod_dtype::{DType, DeviceSpec};
+use svod_dtype::DType;
 use svod_runtime::profiler::ProfileOptions;
 use svod_tensor::Tensor;
 use svod_tensor::default_device::default_device;
@@ -14,7 +14,7 @@ use crate::wavlm::{WavLm, wavlm_large_s80_md};
 #[test]
 #[ignore = "perf probe: needs a GPU"]
 fn wavlm_forward_profile() {
-    if matches!(default_device(), DeviceSpec::Cpu) {
+    if default_device().is_cpu() {
         return;
     }
     let (batch, samples) = (8usize, 256_000usize);

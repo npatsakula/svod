@@ -7,7 +7,7 @@ use svod_ir::{ConstValue, Op, UOp};
 use svod_schedule::optimizer::{OptStrategy, OptimizerConfig, Renderer};
 
 fn tensor_graph(multi_output: bool) -> Arc<UOp> {
-    let input = UOp::param(0, 64, DType::Float32, Some(DeviceSpec::Cpu));
+    let input = UOp::param(0, 64, DType::Float32, Some(DeviceSpec::cpu()));
     let add = input.try_add(&input.const_like(1.0f32)).expect("fixture elementwise add");
     let add = if multi_output {
         add
@@ -317,7 +317,7 @@ fn main() {
         assert!(finish_if_requested(&requested, &requested, &capture_path));
         return;
     }
-    let program = svod_codegen::program_pipeline::program_from_sink(optimized, DeviceSpec::Cpu)
+    let program = svod_codegen::program_pipeline::program_from_sink(optimized, DeviceSpec::cpu())
         .expect("production PROGRAM boundary");
     assert!(
         program

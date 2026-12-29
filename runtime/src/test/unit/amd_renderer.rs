@@ -24,7 +24,7 @@ fn add_one(device: &DeviceSpec) -> (Arc<UOp>, u64) {
     let store = UOp::index().buffer(y).indices(vec![i.clone()]).call().unwrap().store(value);
     let info = KernelInfo { name: Some("add_one".into()), ..Default::default() };
     let id = store.id;
-    (UOp::linear_program(info, [i, store], device.clone()).expect("a well-ordered list"), id)
+    (UOp::linear_program(info, [i, store], *device).expect("a well-ordered list"), id)
 }
 
 fn source(program: &Arc<UOp>) -> &str {
@@ -54,8 +54,8 @@ fn launch(spec: &ProgramSpec) -> String {
 
 #[test]
 fn a_device_takes_a_located_source_as_rendered() {
-    let (arch, device) = (AmdArch::Gfx1201, DeviceSpec::Amd { device_id: 0 });
-    let own = AmdRendererWrapper { device: device.clone(), arch, integer_bf16: false };
+    let (arch, device) = (AmdArch::Gfx1201, DeviceSpec::amd(0));
+    let own = AmdRendererWrapper { device, arch, integer_bf16: false };
     let (program, store) = add_one(&device);
     let located =
         LocatedAmd::new(device, arch, HashMap::from([(store, Location { line: 1, column: 0 })]), "y = x + 1\n".into());

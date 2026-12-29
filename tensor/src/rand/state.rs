@@ -113,7 +113,7 @@ fn build_fresh_state(device: &DeviceSpec, device_index: usize, seed_epoch: u64) 
 }
 
 fn u32_pair(device: &DeviceSpec, words: [u32; 2]) -> Tensor {
-    Tensor::from_slice_with().source(words).device(device.clone()).call()
+    Tensor::from_slice_with().source(words).device(*device).call()
 }
 
 fn get_or_init_state(device: &DeviceSpec) -> Arc<DeviceRngState> {
@@ -148,7 +148,7 @@ fn get_or_init_state(device: &DeviceSpec) -> Arc<DeviceRngState> {
     }
     let device_index = DEVICE_INDEX_COUNTER.fetch_add(1, Ordering::AcqRel) as usize;
     let fresh = Arc::new(build_fresh_state(device, device_index, current_epoch));
-    pinned.insert(device.clone(), fresh.clone());
+    pinned.insert(*device, fresh.clone());
     fresh
 }
 

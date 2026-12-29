@@ -2,17 +2,11 @@ use super::*;
 
 #[test]
 fn test_sync_strategy() {
-    assert_eq!(UnifiedExecutor::sync_strategy(&DeviceSpec::Cpu, &DeviceSpec::Cpu), SyncStrategy::None);
+    assert_eq!(UnifiedExecutor::sync_strategy(&DeviceSpec::cpu(), &DeviceSpec::cpu()), SyncStrategy::None);
 
-    assert_eq!(
-        UnifiedExecutor::sync_strategy(&DeviceSpec::Cuda { device_id: 0 }, &DeviceSpec::Cuda { device_id: 1 }),
-        SyncStrategy::PeerToPeer
-    );
+    assert_eq!(UnifiedExecutor::sync_strategy(&DeviceSpec::cuda(0), &DeviceSpec::cuda(1)), SyncStrategy::PeerToPeer);
 
-    assert_eq!(
-        UnifiedExecutor::sync_strategy(&DeviceSpec::Cpu, &DeviceSpec::Cuda { device_id: 0 }),
-        SyncStrategy::CpuMediated
-    );
+    assert_eq!(UnifiedExecutor::sync_strategy(&DeviceSpec::cpu(), &DeviceSpec::cuda(0)), SyncStrategy::CpuMediated);
 }
 
 #[test]
@@ -35,7 +29,7 @@ fn test_execution_graph_single_node() {
     let mut graph = ExecutionGraph::new();
     graph.add_node(ExecutionNode {
         id: 1,
-        device: DeviceSpec::Cpu,
+        device: DeviceSpec::cpu(),
         inputs: vec![],
         outputs: vec![BufferId(100)],
         predecessors: vec![],
@@ -56,7 +50,7 @@ fn test_execution_graph_linear_chain() {
     // A → B → C (linear dependency)
     graph.add_node(ExecutionNode {
         id: 1,
-        device: DeviceSpec::Cpu,
+        device: DeviceSpec::cpu(),
         inputs: vec![],
         outputs: vec![BufferId(100)],
         predecessors: vec![],
@@ -65,7 +59,7 @@ fn test_execution_graph_linear_chain() {
     });
     graph.add_node(ExecutionNode {
         id: 2,
-        device: DeviceSpec::Cpu,
+        device: DeviceSpec::cpu(),
         inputs: vec![BufferId(100)],
         outputs: vec![BufferId(101)],
         predecessors: vec![1],
@@ -74,7 +68,7 @@ fn test_execution_graph_linear_chain() {
     });
     graph.add_node(ExecutionNode {
         id: 3,
-        device: DeviceSpec::Cpu,
+        device: DeviceSpec::cpu(),
         inputs: vec![BufferId(101)],
         outputs: vec![BufferId(102)],
         predecessors: vec![2],
@@ -97,7 +91,7 @@ fn test_execution_graph_parallel_nodes() {
     //   B ──┘
     graph.add_node(ExecutionNode {
         id: 1,
-        device: DeviceSpec::Cpu,
+        device: DeviceSpec::cpu(),
         inputs: vec![],
         outputs: vec![BufferId(100)],
         predecessors: vec![],
@@ -106,7 +100,7 @@ fn test_execution_graph_parallel_nodes() {
     });
     graph.add_node(ExecutionNode {
         id: 2,
-        device: DeviceSpec::Cpu,
+        device: DeviceSpec::cpu(),
         inputs: vec![],
         outputs: vec![BufferId(101)],
         predecessors: vec![],
@@ -115,7 +109,7 @@ fn test_execution_graph_parallel_nodes() {
     });
     graph.add_node(ExecutionNode {
         id: 3,
-        device: DeviceSpec::Cpu,
+        device: DeviceSpec::cpu(),
         inputs: vec![BufferId(100), BufferId(101)],
         outputs: vec![BufferId(102)],
         predecessors: vec![1, 2],

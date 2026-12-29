@@ -125,7 +125,7 @@ fn buffer_spec_selects_the_memory_kind(spec: BufferSpec, expected: CudaMemory, h
 #[test]
 fn zero_initializes_fresh_and_recycled_allocations() {
     let Some(alloc) = cuda_alloc_or_skip() else { return };
-    let alloc: Arc<dyn Allocator> = Arc::new(crate::allocator::BufferPool::new(Box::new((*alloc).clone())));
+    let alloc: Arc<dyn Allocator> = Arc::new(crate::allocator::BufferPool::new(Arc::new((*alloc).clone())));
     let spec = device_local();
     let mut first = Buffer::new_with_zero_init(alloc.clone(), DType::UInt8, vec![256], spec, true);
     first.ensure_allocated().unwrap();
@@ -203,9 +203,9 @@ fn buffer_views_expose_typed_host_slices() {
 #[test]
 fn registry_wraps_the_allocator_in_the_lru() {
     let Some(alloc) = cuda_alloc_or_skip() else { return };
-    let registered = crate::registry::registry().get(&svod_dtype::DeviceSpec::Cuda { device_id: 0 }).unwrap();
+    let registered = crate::registry::registry().get(&svod_dtype::DeviceSpec::cuda(0)).unwrap();
     assert_eq!(registered.name(), "CUDA");
-    assert_eq!(registered.device_spec(), svod_dtype::DeviceSpec::Cuda { device_id: 0 });
+    assert_eq!(registered.device_spec(), svod_dtype::DeviceSpec::cuda(0));
     assert!(registered.supports_device_local());
     assert_eq!(crate::registry::resolve_cuda_arch(0).unwrap(), alloc.dev.arch());
     let error = crate::registry::resolve_cuda_arch(1 << 20).expect_err("out of range");

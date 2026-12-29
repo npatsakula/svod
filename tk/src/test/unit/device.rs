@@ -243,8 +243,7 @@ fn transposing_loads_land_as_their_layout() {
                 let o = access(&out, &add(&mul(&tid, &c32(8)), &c32(i as i64)), 1);
                 list.push(store_at(&o, vec![e.clone()]));
             }
-            UOp::linear_program(KernelInfo { name: Some(name.clone()), ..Default::default() }, list, device.clone())
-                .unwrap()
+            UOp::linear_program(KernelInfo { name: Some(name.clone()), ..Default::default() }, list, device).unwrap()
         })
         .unwrap();
     let t = &outs[0];

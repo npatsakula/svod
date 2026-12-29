@@ -89,7 +89,7 @@ impl HeadOptions {
     /// Run a head's `build` on the resolved device, handing it the resolved
     /// dtype: the weights load onto that device, and [`HeadPlans`] records it.
     pub(crate) fn build<T>(&self, build: impl FnOnce(DType) -> T) -> T {
-        let device = self.device.clone().unwrap_or_else(default_device);
+        let device = self.device.unwrap_or_else(default_device);
         let dtype = self.dtype.clone().unwrap_or_else(|| crate::compute_dtype_for(&device));
         with_default_device(device, || build(dtype))
     }
@@ -423,7 +423,7 @@ impl<J: HeadJit> HeadPlans<J> {
     /// Run `batch` through the head's prepared plan. Returns the live rows of
     /// the output.
     pub(crate) fn run(&mut self, batch: &[&Encoding], profile: bool) -> Result<HeadRun, HeadError> {
-        with_default_device(self.device.clone(), || self.run_on_device(batch, profile))
+        with_default_device(self.device, || self.run_on_device(batch, profile))
     }
 
     /// Execute the head's prepared plan once on padding at
@@ -435,7 +435,7 @@ impl<J: HeadJit> HeadPlans<J> {
             return Ok(());
         }
         self.check(batch, len)?;
-        with_default_device(self.device.clone(), || self.execute(&[], batch, len.max(1), false)).map(drop)
+        with_default_device(self.device, || self.execute(&[], batch, len.max(1), false)).map(drop)
     }
 
     /// The capacity `(max_batch, max_seq)` of the prepared plan.

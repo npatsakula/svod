@@ -97,8 +97,7 @@ fn main() {
     );
     let (final_rewrite, optimized) =
         optimize_kernel_with_config_and_final_rewrite(pre.items[0].ast.clone(), &renderer, &config).expect("optimize");
-    let program = svod_codegen::program_pipeline::program_from_sink(optimized, DeviceSpec::Amd { device_id: 0 })
-        .expect("PROGRAM");
+    let program = svod_codegen::program_pipeline::program_from_sink(optimized, DeviceSpec::amd(0)).expect("PROGRAM");
     let linearized = svod_codegen::program_pipeline::do_linearize(&program).expect("linearize");
     let linear = linearized.toposort().into_iter().find(|node| matches!(node.op(), Op::Linear(..))).expect("LINEAR");
     let document = json!({

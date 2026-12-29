@@ -58,7 +58,7 @@ fn prepared(id: u64, kernel: CachedKernel, buffer_indices: Vec<usize>) -> Prepar
         ast: UOp::sink(vec![]),
         output_indices: kernel.outs.clone(),
         kernel: Arc::new(kernel),
-        device: DeviceSpec::Cpu,
+        device: DeviceSpec::cpu(),
         buffer_indices,
         input_indices: Vec::new(),
         vals: Vec::new(),
@@ -133,11 +133,11 @@ impl Program for RejectDispatchProgram {
 
 #[test]
 fn empty_plan_has_no_kernels_buffers_or_outputs() {
-    let plan = ExecutionPlanBuilder::new(DeviceSpec::Cpu).build().expect("build plan");
+    let plan = ExecutionPlanBuilder::new(DeviceSpec::cpu()).build().expect("build plan");
 
     assert!(plan.prepared_kernels().is_empty());
     assert!(plan.buffers.is_empty());
-    assert_eq!(plan.device, DeviceSpec::Cpu);
+    assert_eq!(plan.device, DeviceSpec::cpu());
     assert!(plan.output_buffer().is_none(), "empty plan must not expose an output buffer");
     assert!(plan.output_buffer_at(0).is_none());
     assert!(plan.output_buffer_at(7).is_none(), "out-of-range output_buffer_at must be None");
@@ -145,7 +145,7 @@ fn empty_plan_has_no_kernels_buffers_or_outputs() {
 
 #[test]
 fn test_builder_map_buffer_alias() {
-    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::Cpu);
+    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::cpu());
     let idx = builder.add_buffer(10, cpu_buffer(DType::Float32, 8));
     builder.map_buffer(11, idx);
     builder.set_output_buffer(idx);
@@ -206,7 +206,7 @@ fn kernel_naming_an_absent_output_argument(builder: &mut ExecutionPlanBuilder) {
 #[test_case::test_case(kernel_naming_an_absent_buffer, "buffer index out of range"; "kernel buffer index out of range")]
 #[test_case::test_case(kernel_naming_an_absent_output_argument, "output index out of range"; "kernel output index out of range")]
 fn build_rejects_malformed_plans(populate: fn(&mut ExecutionPlanBuilder), reason: &str) {
-    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::Cpu);
+    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::cpu());
     populate(&mut builder);
 
     match builder.build().expect_err("malformed plan must not build") {
@@ -244,7 +244,7 @@ fn custom_function_over_an_absent_buffer(builder: &mut ExecutionPlanBuilder) -> 
 #[test_case::test_case(copy_reading_an_absent_buffer, "out of range"; "copy source out of range")]
 #[test_case::test_case(custom_function_over_an_absent_buffer, "buffer index out of range"; "custom function argument out of range")]
 fn execute_rejects_out_of_range_buffer_indices(populate: fn(&mut ExecutionPlanBuilder) -> usize, reason: &str) {
-    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::Cpu);
+    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::cpu());
     let output = populate(&mut builder);
     builder.set_output_buffer(output);
     let plan = builder.build().expect("build plan");
@@ -266,7 +266,7 @@ fn test_copy_output_region_to_buffer() {
     output.copyin(&[0, 1, 2, 3, 4, 5, 6, 7]).unwrap();
     destination.copyin(&[9; 8]).unwrap();
 
-    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::Cpu);
+    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::cpu());
     let output_idx = builder.add_buffer(1, output);
     let destination_idx = builder.add_buffer(2, destination);
     builder.set_output_buffer(output_idx);
@@ -284,7 +284,7 @@ fn test_copy_output_region_to_buffer() {
 
 #[test]
 fn test_execute_buffer_copy_op() {
-    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::Cpu);
+    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::cpu());
     let dst_idx = builder.add_buffer(1, cpu_buffer(DType::Float32, 4));
     let src_idx = builder.add_buffer(2, f32_buffer(&[1.0, 2.0, 3.0, 4.0]));
     builder.add_op(copy_op(99, vec![dst_idx, src_idx], Vec::new()));
@@ -302,7 +302,7 @@ fn test_execute_buffer_copy_op() {
 /// asked for, without the caller repeating it.
 #[test]
 fn test_profile_carries_the_requested_origin_depth() {
-    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::Cpu);
+    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::cpu());
     let dst_idx = builder.add_buffer(1, cpu_buffer(DType::Float32, 4));
     let src_idx = builder.add_buffer(2, f32_buffer(&[1.0, 2.0, 3.0, 4.0]));
     builder.add_op(copy_op(99, vec![dst_idx, src_idx], Vec::new()));
@@ -317,7 +317,7 @@ fn test_profile_carries_the_requested_origin_depth() {
 /// Tier 5 on a plan whose context cannot trace profiles as before, saving nothing.
 #[test]
 fn test_profile_without_a_thread_trace_saves_nothing() {
-    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::Cpu);
+    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::cpu());
     let dst_idx = builder.add_buffer(1, cpu_buffer(DType::Float32, 4));
     let src_idx = builder.add_buffer(2, f32_buffer(&[1.0, 2.0, 3.0, 4.0]));
     builder.add_op(copy_op(99, vec![dst_idx, src_idx], Vec::new()));
@@ -337,7 +337,7 @@ fn test_profile_without_a_thread_trace_saves_nothing() {
 /// poisoned rather than left retryable.
 #[test]
 fn test_execute_custom_function_op_returns_unsupported() {
-    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::Cpu);
+    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::cpu());
     let dst_idx = builder.add_buffer(201, cpu_buffer(DType::Float32, 4));
     let src_idx = builder.add_buffer(202, cpu_buffer(DType::Float32, 4));
     builder.add_op(PreparedOp::CustomFunction(PreparedCustomFunction {
@@ -369,7 +369,7 @@ fn test_execute_custom_function_op_returns_unsupported() {
 
 #[test]
 fn test_execution_plan_runs_host_allreduce_numerically() {
-    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::Cpu);
+    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::cpu());
     let output = builder.add_buffer(301, f32_buffer(&[0.0, 0.0]));
     let shard0 = builder.add_buffer(302, f32_buffer(&[4.0, 7.0]));
     let shard1 = builder.add_buffer(303, f32_buffer(&[11.0, 7.0]));
@@ -399,7 +399,7 @@ fn test_execute_mixed_ops_compiled_copy_view_in_order() {
     let view = copy_dst.view(std::mem::size_of::<f32>(), 3 * std::mem::size_of::<f32>()).expect("output view");
 
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::Cpu);
+    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::cpu());
     let src_idx = builder.add_buffer(10, f32_buffer(&[1.0, 2.0, 3.0, 4.0]));
     let mid_idx = builder.add_buffer(11, f32_buffer(&[0.0; 4]));
     let copy_idx = builder.add_buffer(12, copy_dst);
@@ -421,7 +421,7 @@ fn test_execute_mixed_ops_compiled_copy_view_in_order() {
 #[test]
 fn test_execute_mixed_ops_respects_dependencies_not_insertion_order() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::Cpu);
+    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::cpu());
     let src_idx = builder.add_buffer(300, f32_buffer(&[9.0, 8.0, 7.0, 6.0]));
     let mid_idx = builder.add_buffer(301, f32_buffer(&[0.0; 4]));
     let out_idx = builder.add_buffer(302, f32_buffer(&[0.0; 4]));
@@ -443,7 +443,7 @@ fn test_execute_mixed_ops_respects_dependencies_not_insertion_order() {
 /// repeated id still resolves to the instance that precedes it.
 #[test]
 fn test_execute_mixed_ops_allows_duplicate_ids_in_expanded_schedule_order() {
-    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::Cpu);
+    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::cpu());
     let src_idx = builder.add_buffer(800, f32_buffer(&[3.0, 1.0, 4.0, 1.0]));
     let mid_idx = builder.add_buffer(801, cpu_buffer(DType::Float32, 4));
     let out_idx = builder.add_buffer(802, cpu_buffer(DType::Float32, 4));
@@ -493,7 +493,7 @@ impl Program for OrderRecorderProgram {
 #[test]
 fn test_execute_walks_op_levels_in_level_order() {
     let sink = Arc::new(parking_lot::Mutex::new(Vec::<u64>::new()));
-    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::Cpu);
+    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::cpu());
     let out = cpu_buffer(DType::Float32, 1);
     out.ensure_allocated().expect("out alloc");
     let out_idx = builder.add_buffer(900, out);
@@ -557,7 +557,7 @@ fn launch_recorder_plan(
 ) -> ExecutionPlan {
     let dst = cpu_buffer(DType::Float32, 4);
     dst.ensure_allocated().expect("allocate dst");
-    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::Cpu);
+    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::cpu());
     let dst_idx = builder.add_buffer(ast_id, dst);
 
     let mut kernel = cached(Box::new(recorder.clone()), 1);
@@ -580,7 +580,7 @@ fn launch_recorder_plan(
 #[test_case::test_case(true; "execute_with_vars_profiled")]
 fn execute_with_vars_updates_only_non_fixed_variables(profiled: bool) {
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::Cpu);
+    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::cpu());
     let dst_idx = builder.add_buffer(900, f32_buffer(&[0.0; 4]));
     let src_idx = builder.add_buffer(901, f32_buffer(&[0.0; 4]));
 
@@ -614,7 +614,7 @@ fn execute_with_vars_updates_only_non_fixed_variables(profiled: bool) {
 #[test_case::test_case(false; "free variable is dynamic")]
 fn graph_capture_gate_treats_pinned_variables_as_static(pinned: bool) {
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::Cpu);
+    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::cpu());
     let dst_idx = builder.add_buffer(920, f32_buffer(&[0.0; 4]));
     let src_idx = builder.add_buffer(921, f32_buffer(&[0.0; 4]));
 
@@ -716,13 +716,13 @@ fn test_instance_dependencies_target_exact_duplicate_id_instance() {
 // ── HCQ lane linking ───────────────────────────────────────────────────────
 
 fn hcq_access(storage: u64) -> BufferAccess {
-    BufferAccess { storage: BufferId(storage), owner: DeviceSpec::Cpu, start: 0, end: 64 }
+    BufferAccess { storage: BufferId(storage), owner: DeviceSpec::cpu(), start: 0, end: 64 }
 }
 
 fn hcq_op(operation: usize, queue: QueueKind, reads: &[u64], writes: &[u64]) -> HcqPreparedOperation {
     HcqPreparedOperation {
         operation,
-        device: DeviceSpec::Cpu,
+        device: DeviceSpec::cpu(),
         queue,
         reads: reads.iter().map(|&id| hcq_access(id)).collect(),
         writes: writes.iter().map(|&id| hcq_access(id)).collect(),
@@ -798,7 +798,7 @@ fn hcq_lane_waits_follow_cross_queue_hazards() {
 #[test]
 fn hazard_reads_cover_buffers_the_kernel_does_not_declare() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::Cpu);
+    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::cpu());
     let shared_idx = builder.add_buffer(1, cpu_buffer(DType::Float32, 4));
     let out_idx = builder.add_buffer(2, cpu_buffer(DType::Float32, 4));
     let kernel = |id, buffer_indices: Vec<usize>| {
@@ -831,7 +831,7 @@ fn concurrent_execution_plans_keep_linked_context_timelines_isolated() {
     fn copy_plan(seed: u8) -> ExecutionPlan {
         let mut source = cpu_buffer(DType::UInt8, 4);
         source.copyin(&[seed; 4]).unwrap();
-        let mut builder = ExecutionPlanBuilder::new(DeviceSpec::Cpu);
+        let mut builder = ExecutionPlanBuilder::new(DeviceSpec::cpu());
         let output_idx = builder.add_buffer(seed as u64 + 30_000, cpu_buffer(DType::UInt8, 4));
         let source_idx = builder.add_buffer(seed as u64 + 31_000, source);
         builder.add_op(copy_op(seed as u64 + 32_000, vec![output_idx, source_idx], vec![]));
@@ -910,7 +910,7 @@ fn profiles_carry_the_dispatch_origins() {
 
     let origin = origin::intern(Origin { parent: None, frame: OriginFrame::Label { text: "profiled".into() } });
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::Cpu);
+    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::cpu());
     let dst_idx = builder.add_buffer(7, cpu_buffer(DType::Float32, 4));
     let src_idx = builder.add_buffer(8, f32_buffer(&[1.0, 2.0, 3.0, 4.0]));
     let mut kernel = prepared(7, cached(copy4f32(&calls), 2), vec![dst_idx, src_idx]);
@@ -934,7 +934,7 @@ fn profiled_execution_uses_graph_replay_timestamps_when_available() {
     let calls = Arc::new(AtomicUsize::new(0));
     let replays = Arc::new(AtomicUsize::new(0));
     let timestamp_drops = Arc::new(AtomicUsize::new(0));
-    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::Cpu);
+    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::cpu());
     let buffer_idx = builder.add_buffer(42, cpu_buffer(DType::Float32, 4));
     let mut kernel = cached(copy4f32(&calls), 1);
     kernel.entry_point = "profile_graph".into();
@@ -989,7 +989,7 @@ fn repeated_normal_execution_repatches_vars_buffers_and_mixed_copy_plan() {
     let mut source = cpu_buffer(DType::UInt8, 4);
     source.copyin(&[1, 2, 3, 4]).unwrap();
     let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::Cpu);
+    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::cpu());
     let source_idx = builder.add_buffer(20_001, source);
     let middle_idx = builder.add_buffer(20_002, cpu_buffer(DType::UInt8, 4));
     let output_idx = builder.add_buffer(20_003, cpu_buffer(DType::UInt8, 4));
@@ -1049,7 +1049,7 @@ impl Allocator for TaggedCpuAllocator {
 
     fn device_spec(&self) -> DeviceSpec {
         self.1.fetch_add(1, Ordering::Relaxed);
-        self.0.clone()
+        self.0
     }
 }
 
@@ -1141,11 +1141,11 @@ fn native_copy_plan_with_source(
     fail_native: bool,
     spec_calls: Arc<AtomicUsize>,
 ) -> NativePlan {
-    let owner = DeviceSpec::Cpu;
+    let owner = DeviceSpec::cpu();
     let replays = Arc::new(AtomicUsize::new(0));
-    let mut builder = ExecutionPlanBuilder::new(owner.clone());
-    let kernel_idx = builder.add_buffer(21_001, tagged_buffer_counting(owner.clone(), Arc::clone(&spec_calls)));
-    let dst_idx = builder.add_buffer(21_002, tagged_buffer_counting(owner.clone(), Arc::clone(&spec_calls)));
+    let mut builder = ExecutionPlanBuilder::new(owner);
+    let kernel_idx = builder.add_buffer(21_001, tagged_buffer_counting(owner, Arc::clone(&spec_calls)));
+    let dst_idx = builder.add_buffer(21_002, tagged_buffer_counting(owner, Arc::clone(&spec_calls)));
     let src_idx = builder.add_buffer(21_003, tagged_buffer_counting(source_device, spec_calls));
 
     let mut kernel = cached(Box::new(NativeReplayProgram { replays: Arc::clone(&replays), fail: fail_native }), 1);
@@ -1157,14 +1157,14 @@ fn native_copy_plan_with_source(
 }
 
 fn native_copy_plan() -> NativePlan {
-    native_copy_plan_with_source(DeviceSpec::Cpu, false, Arc::new(AtomicUsize::new(0)))
+    native_copy_plan_with_source(DeviceSpec::cpu(), false, Arc::new(AtomicUsize::new(0)))
 }
 
 /// A cross-device copy is staged through host memory, which the native replay
 /// path cannot express, so it declines rather than submitting.
 #[test]
 fn native_replay_rejects_staged_semantic_copy() {
-    let native = native_copy_plan_with_source(DeviceSpec::Amd { device_id: 0 }, false, Arc::new(AtomicUsize::new(0)));
+    let native = native_copy_plan_with_source(DeviceSpec::amd(0), false, Arc::new(AtomicUsize::new(0)));
     assert_eq!(
         native.plan.replay_native_linked_plan().unwrap(),
         NativeReplayOutcome::Declined(NativeReplayDecline::StagedCopy { operation: 1 })
@@ -1185,22 +1185,16 @@ fn native_replay_requires_copy_endpoints_on_context_device() {
         NativeReplayOutcome::Declined(NativeReplayDecline::ForeignCopyEndpoint {
             operation: 21_011,
             endpoint,
-            expected: DeviceSpec::Cpu,
+            expected: DeviceSpec::cpu(),
             actual,
         })
     };
-    *plan.buffer_at_mut(dst).unwrap() = tagged_buffer(DeviceSpec::Amd { device_id: 1 });
-    assert_eq!(
-        plan.replay_native_linked_plan().unwrap(),
-        foreign(CopyEndpoint::Destination, DeviceSpec::Amd { device_id: 1 })
-    );
+    *plan.buffer_at_mut(dst).unwrap() = tagged_buffer(DeviceSpec::amd(1));
+    assert_eq!(plan.replay_native_linked_plan().unwrap(), foreign(CopyEndpoint::Destination, DeviceSpec::amd(1)));
 
-    *plan.buffer_at_mut(dst).unwrap() = tagged_buffer(DeviceSpec::Cpu);
-    *plan.buffer_at_mut(src).unwrap() = tagged_buffer(DeviceSpec::Amd { device_id: 0 });
-    assert_eq!(
-        plan.replay_native_linked_plan().unwrap(),
-        foreign(CopyEndpoint::Source, DeviceSpec::Amd { device_id: 0 })
-    );
+    *plan.buffer_at_mut(dst).unwrap() = tagged_buffer(DeviceSpec::cpu());
+    *plan.buffer_at_mut(src).unwrap() = tagged_buffer(DeviceSpec::amd(0));
+    assert_eq!(plan.replay_native_linked_plan().unwrap(), foreign(CopyEndpoint::Source, DeviceSpec::amd(0)));
     assert_eq!(replays.load(Ordering::SeqCst), 1, "a foreign endpoint must not reach the native context");
 }
 
@@ -1213,14 +1207,14 @@ fn native_replay_requires_program_endpoints_on_context_device() {
         NativeReplayOutcome::Declined(NativeReplayDecline::ForeignProgramEndpoint {
             operation: 21_010,
             argument: 0,
-            expected: DeviceSpec::Cpu,
+            expected: DeviceSpec::cpu(),
             actual,
         })
     };
 
     for device_id in [1, 0] {
-        *plan.buffer_at_mut(kernel).unwrap() = tagged_buffer(DeviceSpec::Amd { device_id });
-        assert_eq!(plan.replay_native_linked_plan().unwrap(), foreign(DeviceSpec::Amd { device_id }));
+        *plan.buffer_at_mut(kernel).unwrap() = tagged_buffer(DeviceSpec::amd(device_id));
+        assert_eq!(plan.replay_native_linked_plan().unwrap(), foreign(DeviceSpec::amd(device_id)));
     }
     assert_eq!(replays.load(Ordering::SeqCst), 0, "a foreign PROGRAM endpoint must not reach the native context");
 }
@@ -1231,13 +1225,13 @@ fn native_replay_requires_program_endpoints_on_context_device() {
 fn graph_replay_rejects_forged_amd_allocation_ownership() {
     let calls = Arc::new(AtomicUsize::new(0));
     let replays = Arc::new(AtomicUsize::new(0));
-    let amd = DeviceSpec::Amd { device_id: 0 };
-    let mut builder = ExecutionPlanBuilder::new(amd.clone());
-    let buffer_idx = builder.add_buffer(20_001, tagged_buffer(amd.clone()));
+    let amd = DeviceSpec::amd(0);
+    let mut builder = ExecutionPlanBuilder::new(amd);
+    let buffer_idx = builder.add_buffer(20_001, tagged_buffer(amd));
     let mut kernel = cached(Box::new(RejectDispatchProgram { calls: Arc::clone(&calls) }), 1);
     kernel.entry_point = "graph_endpoint_guard".into();
     let mut kernel = prepared(20_010, kernel, vec![buffer_idx]);
-    kernel.device = amd.clone();
+    kernel.device = amd;
     builder.add_kernel(kernel);
     builder.set_output_buffer(buffer_idx);
     let mut plan = builder.build().unwrap();
@@ -1255,7 +1249,7 @@ fn graph_replay_rejects_forged_amd_allocation_ownership() {
         NativeReplayOutcome::Declined(NativeReplayDecline::IncompatibleProgramAllocation {
             operation: 20_010,
             argument: 0,
-            expected: DeviceSpec::Amd { device_id: 0 },
+            expected: DeviceSpec::amd(0),
         })
     );
     let error = plan.execute().expect_err("forged AMD ownership must use semantic fallback");
@@ -1270,10 +1264,10 @@ fn graph_replay_rejects_forged_amd_allocation_ownership() {
 fn staged_copy_uses_fresh_host_storage_each_epoch() {
     use svod_device::hcq::CopyLeg;
 
-    let mut source = tagged_buffer(DeviceSpec::Amd { device_id: 0 });
+    let mut source = tagged_buffer(DeviceSpec::amd(0));
     source.copyin(&[1, 2, 3, 4]).unwrap();
-    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::Cpu);
-    let dst = builder.add_buffer(20_101, tagged_buffer(DeviceSpec::Cpu));
+    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::cpu());
+    let dst = builder.add_buffer(20_101, tagged_buffer(DeviceSpec::cpu()));
     let src = builder.add_buffer(20_102, source);
     builder.add_op(copy_op(20_103, vec![dst, src], vec![]));
     builder.set_output_buffer(dst);
@@ -1305,7 +1299,7 @@ fn staged_copy_uses_fresh_host_storage_each_epoch() {
 #[test]
 fn failed_native_replay_poisons_the_plan() {
     let NativePlan { plan, replays, .. } =
-        native_copy_plan_with_source(DeviceSpec::Cpu, true, Arc::new(AtomicUsize::new(0)));
+        native_copy_plan_with_source(DeviceSpec::cpu(), true, Arc::new(AtomicUsize::new(0)));
 
     let first = plan.execute().expect_err("failing native submit must surface");
     assert!(matches!(first, crate::error::Error::Exec { .. }), "{first:?}");
@@ -1322,7 +1316,7 @@ fn failed_native_replay_poisons_the_plan() {
 fn native_replay_validation_cost_is_flat_across_executes() {
     const ENDPOINTS: usize = 3; // one kernel argument + copy destination/source.
     let spec_calls = Arc::new(AtomicUsize::new(0));
-    let NativePlan { plan, .. } = native_copy_plan_with_source(DeviceSpec::Cpu, false, Arc::clone(&spec_calls));
+    let NativePlan { plan, .. } = native_copy_plan_with_source(DeviceSpec::cpu(), false, Arc::clone(&spec_calls));
 
     plan.execute().expect("first execute");
     spec_calls.store(0, Ordering::SeqCst);
@@ -1345,7 +1339,7 @@ fn native_replay_validation_cost_is_flat_across_executes() {
 /// A `[out, in]` copy plan over `values`, plus its dispatch counter.
 fn copy_plan(values: &[f32]) -> (ExecutionPlan, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::Cpu);
+    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::cpu());
     let out = builder.add_buffer(30_001, cpu_buffer(DType::Float32, 4));
     let input = builder.add_buffer(30_002, f32_buffer(values));
     builder.add_kernel(prepared(30_003, cached(copy4f32(&calls), 2), vec![out, input]));
@@ -1407,7 +1401,7 @@ fn declared_input_forks_with_snapshot() {
 fn replicate_preserves_arena_view_aliasing() {
     let calls = Arc::new(AtomicUsize::new(0));
     let arena = cpu_buffer(DType::Float32, 8);
-    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::Cpu);
+    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::cpu());
     let first = builder.add_buffer(31_001, arena.view(0, 16).unwrap());
     let second = builder.add_buffer(31_002, arena.view(16, 16).unwrap());
     let source = builder.add_buffer(31_003, f32_buffer(&[1.0, 2.0, 3.0, 4.0]));
@@ -1532,7 +1526,7 @@ fn empty_ranges_never_conflict(offset: usize, write: bool) {
 #[test]
 fn storage_accesses_follow_rebound_buffers() {
     let source = cpu_buffer(DType::UInt8, 4);
-    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::Cpu);
+    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::cpu());
     let read_idx = builder.add_buffer(30_001, source.clone());
     // A second binding of the same allocation, written by the copy.
     let alias_idx = builder.add_buffer(30_002, source.clone());

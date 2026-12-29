@@ -468,14 +468,7 @@ fn rule_getaddr() -> SpecRule {
 }
 
 fn is_device(device: &DeviceSpec) -> bool {
-    match device {
-        DeviceSpec::Cpu
-        | DeviceSpec::Cuda { .. }
-        | DeviceSpec::Amd { .. }
-        | DeviceSpec::Metal { .. }
-        | DeviceSpec::WebGpu
-        | DeviceSpec::Disk { .. } => true,
-    }
+    !device.base_type().is_empty()
 }
 
 /// Pinned `spec.py:90-91`: lowered storage is exactly one shape source plus

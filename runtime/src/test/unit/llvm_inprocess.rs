@@ -203,7 +203,7 @@ fn fallback_engages_when_library_is_missing() {
         let spec = ProgramSpec::new(
             "axpy_sqrt".into(),
             AXPY_SQRT_IR.into(),
-            svod_dtype::DeviceSpec::Cpu,
+            svod_dtype::DeviceSpec::cpu(),
             svod_ir::UOp::sink(vec![]),
         );
         let compiled = device.compiler.compile(&spec).unwrap();

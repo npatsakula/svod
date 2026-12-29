@@ -1,124 +1,323 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
-use parking_lot::RwLock;
-use std::sync::LazyLock;
+use parking_lot::{Mutex, RwLock};
+use snafu::OptionExt;
 
 pub use svod_dtype::DeviceSpec;
 
-use crate::allocator::{Allocator, BufferPool, CpuAllocator};
+use crate::allocator::{Allocator, BufferPool, CpuAllocator, DiskAllocator};
 use crate::error::{DeviceUnavailableSnafu, InvalidDeviceSnafu, Result};
-use snafu::OptionExt;
 
-/// Extension trait for DeviceSpec to add parsing functionality.
+/// Factory creating a base [`Allocator`] for a [`DeviceSpec`].
+pub type AllocatorFactory = Arc<dyn Fn(&DeviceSpec) -> Result<Arc<dyn Allocator>> + Send + Sync>;
+
+/// Parser for the raw suffix after the first `':'` in a device specification string.
+pub type InstanceParser = fn(Option<&str>) -> Result<DeviceSpec>;
+
+/// Registration metadata and allocator factory for a device family.
 ///
-/// Lives in the device crate because parsing reports this crate's error type.
+/// Built-in backends (`CPU`, `CUDA`, `AMD`, `METAL`, `WEBGPU`, `DISK`) and
+/// out-of-tree accelerator plugins register through this exact struct via
+/// [`register_device_class`].
+#[derive(Clone)]
+pub struct DeviceClass {
+    /// Canonical uppercase device family name (e.g. `"CPU"`, `"AMD"`, `"ANE"`).
+    pub name: &'static str,
+    /// Case-insensitive aliases that resolve to this class (e.g. `&["HIP"]` for `"AMD"`).
+    pub aliases: &'static [&'static str],
+    /// Maximum buffer arguments per kernel, or `None` if unlimited.
+    pub max_buffers: Option<usize>,
+    /// Optional custom parser for the raw suffix after the first `':'` (preserving case).
+    /// When `None`, defaults to indexed devices: `NAME` -> index 0, `NAME:N` -> index `N`.
+    pub parse_instance: Option<InstanceParser>,
+    /// Allocator constructor for a [`DeviceSpec`] belonging to this class.
+    pub create_allocator: AllocatorFactory,
+    /// Whether [`DeviceRegistry`] wraps the allocator in [`BufferPool`].
+    pub use_buffer_pool: bool,
+}
+
+impl std::fmt::Debug for DeviceClass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceClass")
+            .field("name", &self.name)
+            .field("aliases", &self.aliases)
+            .field("max_buffers", &self.max_buffers)
+            .field("use_buffer_pool", &self.use_buffer_pool)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Extension trait for [`DeviceSpec`] to add registry-backed parsing.
+///
+/// Lives in the device crate because parsing queries registered [`DeviceClass`]es
+/// and reports this crate's error type.
 pub trait DeviceSpecExt {
-    /// Parse a device string into a DeviceSpec.
+    /// Parse a device string into a [`DeviceSpec`] using the global [`DeviceRegistry`].
     ///
     /// Examples:
-    /// - "CPU" -> DeviceSpec::Cpu
-    /// - "CUDA:0" -> DeviceSpec::Cuda { device_id: 0 }
-    /// - "cuda" -> DeviceSpec::Cuda { device_id: 0 } (default to device 0)
+    /// - `"CPU"` -> `DeviceSpec::cpu()`
+    /// - `"CUDA:0"` -> `DeviceSpec::cuda(0)`
+    /// - `"cuda"` -> `DeviceSpec::cuda(0)` (default to device 0)
+    /// - `"HIP:1"` -> `DeviceSpec::amd(1)`
+    /// - `"DISK:/path/to/file"` -> `DeviceSpec::disk("/path/to/file")`
     fn parse(s: &str) -> Result<DeviceSpec>;
 }
 
 impl DeviceSpecExt for DeviceSpec {
     fn parse(s: &str) -> Result<Self> {
-        // DISK: preserve path case (don't uppercase)
-        if let Some((scheme, path)) = s.split_at_checked(5)
-            && scheme.eq_ignore_ascii_case("DISK:")
-        {
-            return Ok(DeviceSpec::Disk { path: std::path::PathBuf::from(path) });
-        }
-
-        let s = s.to_ascii_uppercase();
-        let (kind, id) = match s.split_once(':') {
-            Some((kind, id)) => (kind, Some(id)),
-            None => (s.as_str(), None),
-        };
-        // `NAME` alone selects device 0; `NAME:N` selects device N. The arch
-        // of a GPU device is intentionally not part of the spec: it's a
-        // hardware property of the opened device, and encoding it here would
-        // give one physical device two identities.
-        let device_id =
-            || -> Result<usize> { id.map_or(Ok(0), |id| id.parse().ok().context(InvalidDeviceSnafu { device: &s })) };
-
-        match kind {
-            "CPU" => Ok(DeviceSpec::Cpu),
-            "CUDA" | "GPU" => Ok(DeviceSpec::Cuda { device_id: device_id()? }),
-            "METAL" => Ok(DeviceSpec::Metal { device_id: device_id()? }),
-            "WEBGPU" => Ok(DeviceSpec::WebGpu),
-            "AMD" | "HIP" => Ok(DeviceSpec::Amd { device_id: device_id()? }),
-            _ => InvalidDeviceSnafu { device: s }.fail(),
-        }
+        registry().parse_spec(s)
     }
 }
 
-#[derive(Default)]
+type AllocatorSlot = Arc<Mutex<Option<Arc<dyn Allocator>>>>;
+
 pub struct DeviceRegistry {
-    devices: RwLock<HashMap<DeviceSpec, Arc<dyn Allocator>>>,
+    devices: RwLock<HashMap<DeviceSpec, AllocatorSlot>>,
+    classes: RwLock<HashMap<String, Arc<DeviceClass>>>,
+}
+
+impl Default for DeviceRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DeviceRegistry {
-    /// Get or create a device allocator.
-    pub fn get(&self, spec: &DeviceSpec) -> Result<Arc<dyn Allocator>> {
-        // Fast path: read lock
+    /// Create a registry populated with all built-in device classes through the
+    /// same [`register_class`](Self::register_class) API used by external plugins.
+    pub fn new() -> Self {
+        let reg = Self { devices: RwLock::new(HashMap::new()), classes: RwLock::new(HashMap::new()) };
+        register_builtin_classes(&reg);
+        reg
+    }
+
+    /// Register (or replace) a [`DeviceClass`] and all of its aliases.
+    pub fn register_class(&self, class: DeviceClass) {
+        let canonical = class.name.to_ascii_uppercase();
+        let entry = Arc::new(class);
         {
-            let devices = self.devices.read();
-            if let Some(allocator) = devices.get(spec) {
-                return Ok(Arc::clone(allocator));
+            let mut classes = self.classes.write();
+            classes.insert(canonical.clone(), Arc::clone(&entry));
+            for alias in entry.aliases {
+                classes.insert(alias.to_ascii_uppercase(), Arc::clone(&entry));
             }
         }
+        // Drop any cached allocators for this class so a re-registered factory takes effect.
+        self.devices.write().retain(|spec, _| spec.base_type() != canonical);
+    }
 
-        // Slow path: write lock to create
-        let mut devices = self.devices.write();
+    /// Look up a registered [`DeviceClass`] by canonical name or alias (case-insensitive).
+    pub fn class(&self, name: &str) -> Option<Arc<DeviceClass>> {
+        self.classes.read().get(&name.to_ascii_uppercase()).cloned()
+    }
 
-        // Double-check after acquiring write lock
-        if let Some(allocator) = devices.get(spec) {
+    /// Directly register a pre-constructed allocator instance for `spec`.
+    pub fn register_allocator(&self, spec: DeviceSpec, allocator: Arc<dyn Allocator>) {
+        self.devices.write().insert(spec, Arc::new(Mutex::new(Some(allocator))));
+    }
+
+    /// Parse a device specification string against this registry's classes.
+    pub fn parse_spec(&self, s: &str) -> Result<DeviceSpec> {
+        let (raw_kind, raw_suffix) = match s.split_once(':') {
+            Some((kind, suffix)) => (kind, Some(suffix)),
+            None => (s, None),
+        };
+        if raw_kind.is_empty() || !raw_kind.is_ascii() {
+            return InvalidDeviceSnafu { device: s }.fail();
+        }
+        let kind_upper = raw_kind.to_ascii_uppercase();
+        let class = self.classes.read().get(&kind_upper).cloned().context(InvalidDeviceSnafu { device: s })?;
+
+        if let Some(parse) = class.parse_instance {
+            return parse(raw_suffix);
+        }
+
+        let device_id = match raw_suffix {
+            None => 0,
+            Some(id_str) => id_str.parse::<usize>().ok().context(InvalidDeviceSnafu { device: s })?,
+        };
+        Ok(DeviceSpec::indexed(class.name, device_id))
+    }
+
+    /// Query `max_buffers` for a device from its registered [`DeviceClass`].
+    ///
+    /// Returns `Some(limit)` if the device's class is registered, or `None` if unknown.
+    pub fn max_buffers(&self, spec: &DeviceSpec) -> Option<Option<usize>> {
+        self.classes.read().get(spec.base_type()).map(|class| class.max_buffers)
+    }
+
+    /// Get or create a device allocator.
+    pub fn get(&self, spec: &DeviceSpec) -> Result<Arc<dyn Allocator>> {
+        let slot = {
+            let devices = self.devices.read();
+            devices.get(spec).cloned()
+        };
+        let slot = match slot {
+            Some(slot) => slot,
+            None => {
+                let mut devices = self.devices.write();
+                Arc::clone(devices.entry(*spec).or_insert_with(|| Arc::new(Mutex::new(None))))
+            }
+        };
+
+        let mut guard = slot.lock();
+        if let Some(allocator) = guard.as_ref() {
             return Ok(Arc::clone(allocator));
         }
 
-        // Create new allocator
         let allocator = self.create_allocator(spec)?;
-        devices.insert(spec.clone(), Arc::clone(&allocator));
+        *guard = Some(Arc::clone(&allocator));
         Ok(allocator)
     }
 
     /// Get a device by parsing a device string.
     pub fn get_device(&self, device: &str) -> Result<Arc<dyn Allocator>> {
-        let spec = <DeviceSpec as DeviceSpecExt>::parse(device)?;
+        let spec = self.parse_spec(device)?;
         self.get(&spec)
     }
 
     fn create_allocator(&self, spec: &DeviceSpec) -> Result<Arc<dyn Allocator>> {
-        // DISK: no pooling — DiskAllocator is used directly, not wrapped in BufferPool.
-        if let DeviceSpec::Disk { path } = spec {
-            return Ok(Arc::new(crate::allocator::DiskAllocator::new(path.clone())));
-        }
+        let class = self
+            .classes
+            .read()
+            .get(spec.base_type())
+            .cloned()
+            .with_context(|| InvalidDeviceSnafu { device: spec.canonicalize() })?;
 
-        let base: Box<dyn Allocator> = match spec {
-            DeviceSpec::Cpu => Box::new(CpuAllocator),
-            DeviceSpec::Cuda { device_id } => Box::new(crate::cuda::CudaAllocator::new(*device_id)?),
-            DeviceSpec::Amd { device_id, .. } => Box::new(crate::amd::AmdAllocator::new(*device_id)?),
-            DeviceSpec::Metal { device_id } => Box::new(crate::metal::MetalAllocator::new(*device_id)?),
-            DeviceSpec::WebGpu => {
-                return DeviceUnavailableSnafu { reason: "WebGPU allocator is not yet implemented" }.fail();
-            }
-            DeviceSpec::Disk { .. } => unreachable!(),
-        };
-
-        // Recycle freed storage by best fit under a byte budget.
-        Ok(Arc::new(BufferPool::new(base)))
+        let base = (class.create_allocator)(spec)?;
+        if class.use_buffer_pool { Ok(Arc::new(BufferPool::new(base))) } else { Ok(base) }
     }
 }
 
+fn parse_cpu_instance(suffix: Option<&str>) -> Result<DeviceSpec> {
+    match suffix {
+        None | Some("0") => Ok(DeviceSpec::cpu()),
+        Some(other) => InvalidDeviceSnafu { device: format!("CPU:{other}") }.fail(),
+    }
+}
+
+fn parse_webgpu_instance(suffix: Option<&str>) -> Result<DeviceSpec> {
+    match suffix {
+        None => Ok(DeviceSpec::webgpu()),
+        Some(other) => InvalidDeviceSnafu { device: format!("WEBGPU:{other}") }.fail(),
+    }
+}
+
+fn parse_disk_instance(suffix: Option<&str>) -> Result<DeviceSpec> {
+    match suffix {
+        Some(path) => Ok(DeviceSpec::disk(path)),
+        None => InvalidDeviceSnafu { device: "DISK" }.fail(),
+    }
+}
+
+fn register_builtin_classes(reg: &DeviceRegistry) {
+    reg.register_class(DeviceClass {
+        name: "CPU",
+        aliases: &[],
+        max_buffers: None,
+        parse_instance: Some(parse_cpu_instance),
+        create_allocator: Arc::new(|_| Ok(Arc::new(CpuAllocator))),
+        use_buffer_pool: true,
+    });
+
+    reg.register_class(DeviceClass {
+        name: "CUDA",
+        aliases: &["GPU"],
+        max_buffers: Some(128),
+        parse_instance: None,
+        create_allocator: Arc::new(|spec| {
+            let device_id = spec.device_id().with_context(|| InvalidDeviceSnafu { device: spec.canonicalize() })?;
+            Ok(Arc::new(crate::cuda::CudaAllocator::new(device_id)?))
+        }),
+        use_buffer_pool: true,
+    });
+
+    reg.register_class(DeviceClass {
+        name: "AMD",
+        aliases: &["HIP"],
+        max_buffers: Some(128),
+        parse_instance: None,
+        create_allocator: Arc::new(|spec| {
+            let device_id = spec.device_id().with_context(|| InvalidDeviceSnafu { device: spec.canonicalize() })?;
+            Ok(Arc::new(crate::amd::AmdAllocator::new(device_id)?))
+        }),
+        use_buffer_pool: true,
+    });
+
+    reg.register_class(DeviceClass {
+        name: "METAL",
+        aliases: &[],
+        max_buffers: Some(31),
+        parse_instance: None,
+        create_allocator: Arc::new(|spec| {
+            let device_id = spec.device_id().with_context(|| InvalidDeviceSnafu { device: spec.canonicalize() })?;
+            Ok(Arc::new(crate::metal::MetalAllocator::new(device_id)?))
+        }),
+        use_buffer_pool: true,
+    });
+
+    reg.register_class(DeviceClass {
+        name: "WEBGPU",
+        aliases: &[],
+        max_buffers: Some(8),
+        parse_instance: Some(parse_webgpu_instance),
+        create_allocator: Arc::new(|_| {
+            DeviceUnavailableSnafu { reason: "WebGPU allocator is not yet implemented" }.fail()
+        }),
+        use_buffer_pool: false,
+    });
+
+    reg.register_class(DeviceClass {
+        name: "DISK",
+        aliases: &[],
+        max_buffers: None,
+        parse_instance: Some(parse_disk_instance),
+        create_allocator: Arc::new(|spec| {
+            let path = spec.disk_path().with_context(|| InvalidDeviceSnafu { device: spec.canonicalize() })?;
+            Ok(Arc::new(DiskAllocator::new(path.to_path_buf())))
+        }),
+        use_buffer_pool: false,
+    });
+}
+
+fn parse_env_from_registry(s: &str) -> std::result::Result<DeviceSpec, String> {
+    registry().parse_spec(s).map_err(|e| e.to_string())
+}
+
+fn max_buffers_from_registry(spec: &DeviceSpec) -> Option<Option<usize>> {
+    registry().max_buffers(spec)
+}
+
 /// Global device registry instance.
-static REGISTRY: LazyLock<DeviceRegistry> = LazyLock::new(DeviceRegistry::default);
+static REGISTRY: LazyLock<DeviceRegistry> = LazyLock::new(|| {
+    let reg = DeviceRegistry::new();
+    svod_dtype::set_max_buffers_hook(max_buffers_from_registry);
+    svod_dtype::default_device::set_device_parser(parse_env_from_registry);
+    reg
+});
 
 /// Get the global device registry.
 pub fn registry() -> &'static DeviceRegistry {
     &REGISTRY
+}
+
+/// Register a [`DeviceClass`] in the global device registry.
+///
+/// Automatically connects `svod-dtype`'s `SVOD_DEVICE` parser and `max_buffers`
+/// hooks to the registry so external device classes work everywhere once registered.
+pub fn register_device_class(class: DeviceClass) {
+    registry().register_class(class);
+}
+
+/// Look up a registered [`DeviceClass`] by name or alias in the global registry.
+pub fn device_class(name: &str) -> Option<Arc<DeviceClass>> {
+    registry().class(name)
+}
+
+/// Directly register an allocator instance for `spec` in the global registry.
+pub fn register_allocator(spec: DeviceSpec, allocator: Arc<dyn Allocator>) {
+    registry().register_allocator(spec, allocator);
 }
 
 /// Convenience function to get a device allocator by string.
@@ -128,12 +327,10 @@ pub fn get_device(device: &str) -> Result<Arc<dyn Allocator>> {
 
 /// Convenience function to get CPU allocator.
 pub fn cpu() -> Result<Arc<dyn Allocator>> {
-    registry().get(&DeviceSpec::Cpu)
+    registry().get(&DeviceSpec::cpu())
 }
 
-/// Read the gfx arch of AMD device `device_id` from KFD topology. Used by
-/// `DeviceSpec::parse("AMD:N")` so the resulting spec encodes the real arch
-/// (not a hard-coded default that would break the kernel cache).
+/// Read the gfx arch of AMD device `device_id` from KFD topology.
 pub fn resolve_amd_arch_from_topology(device_id: usize) -> Result<svod_dtype::AmdArch> {
     let nodes = crate::amd::topology::enumerate();
     let node = nodes.get(device_id).ok_or_else(|| crate::error::Error::NoAmdGpu {

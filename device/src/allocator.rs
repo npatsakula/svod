@@ -3,7 +3,7 @@ use std::cell::UnsafeCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::error::*;
 
@@ -430,7 +430,7 @@ impl Allocator for CpuAllocator {
     }
 
     fn device_spec(&self) -> svod_dtype::DeviceSpec {
-        svod_dtype::DeviceSpec::Cpu
+        svod_dtype::DeviceSpec::cpu()
     }
 }
 
@@ -489,7 +489,7 @@ impl Allocator for DiskAllocator {
     }
 
     fn device_spec(&self) -> svod_dtype::DeviceSpec {
-        svod_dtype::DeviceSpec::Disk { path: self.path.clone() }
+        svod_dtype::DeviceSpec::disk(&self.path)
     }
 }
 
@@ -540,7 +540,7 @@ fn default_budget() -> usize {
 ///   then everything and retry, then the error.
 #[derive(Debug)]
 pub(crate) struct BufferPool {
-    inner: Box<dyn Allocator>,
+    inner: Arc<dyn Allocator>,
     state: Mutex<PoolState>,
     budget: usize,
     name: String,
@@ -557,11 +557,11 @@ struct PoolState {
 }
 
 impl BufferPool {
-    pub fn new(inner: Box<dyn Allocator>) -> Self {
+    pub fn new(inner: Arc<dyn Allocator>) -> Self {
         Self::with_budget(inner, default_budget())
     }
 
-    pub fn with_budget(inner: Box<dyn Allocator>, budget: usize) -> Self {
+    pub fn with_budget(inner: Arc<dyn Allocator>, budget: usize) -> Self {
         let name = inner.name().to_string();
         Self { inner, state: Mutex::new(PoolState::default()), budget, name }
     }

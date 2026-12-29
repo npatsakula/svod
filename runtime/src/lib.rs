@@ -46,7 +46,7 @@ pub mod test;
 
 pub use benchmark::{time_kernel, warmup_thread_pool};
 pub use custom_function::run_custom_function;
-pub use device_registry::DEVICE_FACTORIES;
+pub use device_registry::{CodegenFactory, CodegenPair, DEVICE_FACTORIES, DeviceFactory, DeviceFactoryRegistry};
 pub use devices::{
     cpu::{
         CpuBackend, cpu_device_with_backend, create_cpu_codegen, create_cpu_device, create_cpu_device_with_backend,

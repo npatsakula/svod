@@ -90,7 +90,7 @@ fn concurrent_zeros_realizes_keep_coherent_identities() {
 #[test]
 fn storage_is_released_with_its_node() {
     crate::test::helpers::test_setup();
-    let uop = UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 4, DType::Float32);
+    let uop = UOp::new_buffer(svod_dtype::DeviceSpec::cpu(), 4, DType::Float32);
     let buffer = svod_device::Buffer::new(
         svod_device::registry::cpu().expect("cpu allocator"),
         DType::Float32,

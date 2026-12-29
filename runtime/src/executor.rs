@@ -14,7 +14,7 @@
 //!
 //! ```ignore
 //! let mut executor = UnifiedExecutor::new();
-//! executor.add_device(DeviceSpec::Cpu)?;
+//! executor.add_device(DeviceSpec::cpu())?;
 //!
 //! // Execute schedule - handles dependencies automatically
 //! let output_id = executor.execute(&schedule)?;
@@ -68,7 +68,7 @@ impl DeviceContext {
     /// Create a new device context.
     pub fn new(device: Arc<Device>, signal: Arc<dyn TimelineSignal>) -> Self {
         let allocator = device.allocator.clone();
-        let device_spec = device.device.clone();
+        let device_spec = device.device;
         Self { device: device_spec, device_handle: device, signal, timeline: AtomicU64::new(0), allocator }
     }
 
@@ -163,7 +163,7 @@ impl ExecutionGraph {
     /// Add a node to the graph.
     pub fn add_node(&mut self, node: ExecutionNode) {
         let id = node.id;
-        let device = node.device.clone();
+        let device = node.device;
         self.nodes.insert(id, node);
         self.device_groups.entry(device).or_default().push(id);
     }
@@ -310,7 +310,7 @@ impl UnifiedExecutor {
     pub fn sync_strategy(from: &DeviceSpec, to: &DeviceSpec) -> SyncStrategy {
         if from == to {
             SyncStrategy::None
-        } else if std::mem::discriminant(from) == std::mem::discriminant(to) {
+        } else if from.base_type() == to.base_type() {
             // Same device type (e.g., both CUDA)
             SyncStrategy::PeerToPeer
         } else {
@@ -371,7 +371,7 @@ impl UnifiedExecutor {
     {
         // 1. Ensure device context exists
         if !self.contexts.contains_key(device) {
-            self.add_device(device.clone())?;
+            self.add_device(*device)?;
         }
 
         // 2. Get next timeline value for this execution
@@ -414,10 +414,10 @@ impl UnifiedExecutor {
     ) -> Result<u64> {
         // Ensure both device contexts exist
         if !self.contexts.contains_key(src_device) {
-            self.add_device(src_device.clone())?;
+            self.add_device(*src_device)?;
         }
         if !self.contexts.contains_key(dst_device) {
-            self.add_device(dst_device.clone())?;
+            self.add_device(*dst_device)?;
         }
 
         // Get timeline for destination device (where the result will be used)

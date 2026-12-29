@@ -310,11 +310,8 @@ impl OnnxImporter {
 
                 // SHRINK(uint8 byte range) → BITCAST(target dtype) → RESHAPE(dims) → COPY(DEFAULT)
                 // Matches Tinygrad: data.bitcast(true_dtype).reshape(shape).to(Device.DEFAULT)
-                // Previously hard-coded `DeviceSpec::Cpu` — that forced every
-                // ONNX initializer onto CPU regardless of `SVOD_DEVICE`, so
-                // any non-CPU runtime got cross-device kernels (inputs on
-                // e.g. AMD, weights on CPU) and rangeify failed with
-                // "normal kernel buffers must be on the same device".
+                // Copy onto `default_device()` so ONNX initializers reside on
+                // the active target device alongside runtime inputs.
                 let view = disk_uop
                     .try_shrink(&[(SInt::from(byte_offset), SInt::from(byte_offset + byte_len))])
                     .map_err(|e| crate::error::Error::IrConstruction {

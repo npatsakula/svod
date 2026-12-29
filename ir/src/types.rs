@@ -674,7 +674,7 @@ impl Default for ProgramInfo {
             globals: Vec::new(),
             outs: Vec::new(),
             ins: Vec::new(),
-            target: DeviceSpec::Cpu,
+            target: DeviceSpec::cpu(),
         }
     }
 }

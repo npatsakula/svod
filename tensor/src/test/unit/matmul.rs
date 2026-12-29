@@ -423,8 +423,8 @@ crate::codegen_tests! {
         let build = || a.matmul_with().other(&b).dtype(DType::Int32).call().unwrap();
 
         let plan = build().prepare_with(&config).unwrap();
-        let rdna3 = match a.device() {
-            DeviceSpec::Amd { device_id } => svod_device::registry::resolve_amd_arch_from_topology(device_id)
+        let rdna3 = match (a.device().base_type(), a.device().device_id()) {
+            ("AMD", Some(device_id)) => svod_device::registry::resolve_amd_arch_from_topology(device_id)
                 .is_ok_and(|arch| !arch.is_cdna() && !arch.is_rdna4()),
             _ => false,
         };
@@ -501,8 +501,8 @@ fn find_wmma<'a>(nodes: impl IntoIterator<Item = &'a Arc<UOp>>) -> &'a Arc<UOp> 
 /// PROGRAM → LINEAR → LLVM text for `arch`, asserting the object assembles when
 /// an amdgpu target is installed.
 fn render_amd(optimized: Arc<UOp>, arch: AmdArch, name: &str) -> (Arc<UOp>, svod_codegen::RenderedKernel) {
-    let program = svod_codegen::program_pipeline::program_from_sink(optimized, DeviceSpec::Amd { device_id: 0 })
-        .expect("final target graph");
+    let program =
+        svod_codegen::program_pipeline::program_from_sink(optimized, DeviceSpec::amd(0)).expect("final target graph");
     let linearized = svod_codegen::program_pipeline::do_linearize(&program).expect("linearize");
     let linear = linearized.toposort().into_iter().find(|u| matches!(u.op(), Op::Linear(..))).expect("LINEAR stage");
     let renderer = svod_codegen::llvm::LlvmTextRenderer::amd(arch);
@@ -951,7 +951,7 @@ fn test_matmul_m5_gfx1151_padded_wmma_amd() {
     use svod_dtype::{AmdArch, DeviceSpec};
 
     setup_test_tracing();
-    let device = DeviceSpec::Amd { device_id: 0 };
+    let device = DeviceSpec::amd(0);
     assert_eq!(svod_device::registry::resolve_amd_arch_from_topology(0).expect("AMD:0 topology"), AmdArch::Gfx1151);
 
     let a_data = (0..5 * 16).map(|i| (i as f32 % 11.0 - 5.0) * 0.125).collect::<Vec<_>>();

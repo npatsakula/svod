@@ -192,7 +192,7 @@ fn select_tensor_core_rejects_an_image_operand() {
         UOp::new(
             Op::Buffer(ops::Buffer {
                 shape: svod_ir::shape::shape_to_uop(&smallvec::smallvec![2usize.into(), 8usize.into(), 4usize.into()]),
-                arg: ParamArg::buffer(0, image.clone(), AddrSpace::Global, Some(DeviceSpec::Cpu)).into(),
+                arg: ParamArg::buffer(0, image.clone(), AddrSpace::Global, Some(DeviceSpec::cpu())).into(),
             }),
             image,
         ),

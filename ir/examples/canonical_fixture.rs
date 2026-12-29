@@ -26,7 +26,7 @@ fn fixture(name: &str) -> std::sync::Arc<UOp> {
             let row1 = UOp::stack(smallvec::smallvec![UOp::native_const(3i32), UOp::native_const(4i32)]);
             UOp::stack(smallvec::smallvec![row0, row1])
         }
-        "buffer" => UOp::buffer(4, 8, DType::Float32, AddrSpace::Global, Some(DeviceSpec::Cpu)),
+        "buffer" => UOp::buffer(4, 8, DType::Float32, AddrSpace::Global, Some(DeviceSpec::cpu())),
         "scalar_load" | "gated_load" => {
             let param = UOp::param(0, 16, DType::Float32, None);
             let index = UOp::const_(DType::WeakInt, ConstValue::Int(3));
@@ -65,8 +65,8 @@ fn fixture(name: &str) -> std::sync::Arc<UOp> {
                 UOp::load().index(UOp::index().buffer(input).indices(vec![index.valid(valid)]).call().unwrap()).call();
             UOp::stack(smallvec::smallvec![plain, gated])
         }
-        "copy" => UOp::param(0, 8, DType::Float32, Some(DeviceSpec::Cpu)).copy(DeviceSpec::Cuda { device_id: 0 }),
-        "allreduce" => UOp::allreduce(UOp::param(0, 8, DType::Float32, None), DeviceSpec::Cpu, ReduceOp::Add),
+        "copy" => UOp::param(0, 8, DType::Float32, Some(DeviceSpec::cpu())).copy(DeviceSpec::cuda(0)),
+        "allreduce" => UOp::allreduce(UOp::param(0, 8, DType::Float32, None), DeviceSpec::cpu(), ReduceOp::Add),
         "multi_output_call" => {
             let body = UOp::tuple(smallvec::smallvec![UOp::native_const(1i32), UOp::native_const(2i32)]);
             body.call(smallvec::smallvec![], CallInfo { name: Some("pair".into()), ..Default::default() })
@@ -153,7 +153,7 @@ fn fixture(name: &str) -> std::sync::Arc<UOp> {
                 vec![store, variable.clone()],
                 KernelInfo { name: Some("non_default".into()), ..Default::default() },
             );
-            let mut info = ProgramInfo::from_sink(&sink, DeviceSpec::Cuda { device_id: 1 });
+            let mut info = ProgramInfo::from_sink(&sink, DeviceSpec::cuda(1));
             info.global_size = [variable.clone(), UOp::index_const(2), UOp::index_const(1)];
             info.local_size = Some([UOp::index_const(4), UOp::index_const(1), UOp::index_const(1)]);
             UOp::program(sink, info, None, None, None)

@@ -39,7 +39,7 @@ fn source_rewrite_rederives_parent_dtype() {
     assert_eq!(add.with_sources(vec![int, UOp::invalid_marker()]).dtype(), DType::Int16);
 
     let index = |dtype| {
-        let buffer = UOp::new_buffer(DeviceSpec::Cpu, 4, dtype);
+        let buffer = UOp::new_buffer(DeviceSpec::cpu(), 4, dtype);
         UOp::index().buffer(buffer).indices(vec![UOp::index_const(0)]).call().unwrap()
     };
     let load = UOp::load().index(index(DType::Float32)).call();
@@ -78,13 +78,13 @@ fn alu_reconstruction_does_not_preserve_legacy_vector_result_dtype() {
 /// the buffer's dtype; a concrete request must match exactly, and LOAD takes no request.
 #[test]
 fn weak_equivalent_explicit_dtype_is_only_an_index_exception() {
-    let buffer = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let buffer = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
     let offset = UOp::index_const(0);
     let weak_index =
         UOp::index().buffer(buffer.clone()).indices(vec![offset.clone()]).dtype(DType::WeakFloat).call().unwrap();
     assert_eq!(weak_index.dtype(), DType::WeakFloat);
 
-    let narrow = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float16);
+    let narrow = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float16);
     assert!(UOp::index().buffer(narrow).indices(vec![offset.clone()]).dtype(DType::Float32).call().is_err());
 
     let strong_index = UOp::index().buffer(buffer).indices(vec![offset]).call().unwrap();

@@ -14,7 +14,7 @@
 //!    bit pattern of `1.0`, bitcast back to the target float dtype, then
 //!    subtract 1.0 to land in `[0, 1)`.
 //!
-//! Supports `Float16`, `BFloat16`, `Float32`, `Float64` on `DeviceSpec::Cpu`.
+//! Supports `Float16`, `BFloat16`, `Float32`, `Float64` on `DeviceSpec::cpu()`.
 //! Multi-device support is a straightforward extension of the same pipeline.
 
 use snafu::ResultExt;

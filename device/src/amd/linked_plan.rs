@@ -29,10 +29,10 @@ pub(crate) fn native_topology_decline(
         return Some(crate::device::NativeReplayDecline::BackendUnsupported);
     }
     let mut devices = plan.lanes().iter().map(|submission| &submission.lane.device);
-    let expected = devices.next()?.clone();
+    let expected = *devices.next()?;
     devices
         .find(|device| **device != expected)
-        .map(|actual| crate::device::NativeReplayDecline::MixedComputeDevices { expected, actual: actual.clone() })
+        .map(|actual| crate::device::NativeReplayDecline::MixedComputeDevices { expected, actual: *actual })
 }
 
 struct KernargSlot {

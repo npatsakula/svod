@@ -35,7 +35,7 @@ fn markers_are_replaced_by_their_source(marked: fn(&Arc<UOp>) -> Arc<UOp>, sourc
 #[test_case(|b: &Arc<UOp>| b.clone(), false ; "buffer")]
 #[test_case(|_: &Arc<UOp>| UOp::native_const(1.0f32), false ; "const")]
 fn a_contiguous_over_a_realized_node_is_that_node(source: fn(&Arc<UOp>) -> Arc<UOp>, folds: bool) {
-    let buffer = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let buffer = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
     let src = source(&buffer);
     let contiguous = src.contiguous();
     if folds {
@@ -50,8 +50,8 @@ fn a_contiguous_over_a_realized_node_is_that_node(source: fn(&Arc<UOp>) -> Arc<U
 
 #[test]
 fn a_same_device_copy_is_replaced_by_its_source() {
-    let buffer = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
-    let copy = buffer.copy(DeviceSpec::Cpu).rtag(Some(smallvec![3]));
+    let buffer = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
+    let copy = buffer.copy(DeviceSpec::cpu()).rtag(Some(smallvec![3]));
     assert_same_ptr(&rewritten(&patterns::early_rewrites(), &copy, &mut ()), &buffer);
 }
 
@@ -70,8 +70,8 @@ fn early_rewrites_leaves_plain_compute_alone() {
 #[test_case(DType::Float16, DType::Float32, false; "float product stays")]
 #[test_case(DType::Int32, DType::Int8, false; "narrowing stays")]
 fn widening_integer_cast_moves_onto_the_product_operands(stored: DType, wide: DType, rewrites: bool) {
-    let a = UOp::new_buffer(DeviceSpec::Cpu, 4, stored.clone());
-    let b = UOp::new_buffer(DeviceSpec::Cpu, 4, stored);
+    let a = UOp::new_buffer(DeviceSpec::cpu(), 4, stored.clone());
+    let b = UOp::new_buffer(DeviceSpec::cpu(), 4, stored);
     let cast = a.try_mul(&b).expect("mul").cast(wide.clone());
     if !rewrites {
         assert_no_match(&patterns::early_rewrites(), &cast, &mut ());
@@ -86,7 +86,7 @@ fn widening_integer_cast_moves_onto_the_product_operands(stored: DType, wide: DT
 /// `neg(x)` lowers to `x * -1` with the constant already wrapped into the narrow type, so a widening cast above it must not touch the product.
 #[test]
 fn widening_cast_leaves_constant_products_alone() {
-    let x = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::UInt8);
+    let x = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::UInt8);
     for product in [x.neg(), x.try_mul(&x.const_like(3)).expect("mul")] {
         assert_no_match(&patterns::early_rewrites(), &product.cast(DType::Int32), &mut ());
     }
@@ -95,7 +95,7 @@ fn widening_cast_leaves_constant_products_alone() {
 /// A reduction over an empty axis folds to its identity broadcast over the surviving shape — not to a bare scalar.
 #[test]
 fn empty_reduction_folds_to_a_shaped_identity() {
-    let source = UOp::new_buffer(DeviceSpec::Cpu, 0, DType::Float32)
+    let source = UOp::new_buffer(DeviceSpec::cpu(), 0, DType::Float32)
         .try_reshape(&smallvec![SInt::Const(0), SInt::Const(3)])
         .expect("reshape");
     let reduce = source.try_reduce_axis(ReduceOp::Add, vec![0]).expect("reduce axis");
@@ -110,7 +110,7 @@ fn empty_reduction_folds_to_a_shaped_identity() {
 /// A zero-element buffer that is *not* reduced still collapses to a constant, so nothing downstream has to iterate a zero-sized axis.
 #[test]
 fn a_zero_element_buffer_folds_to_a_constant() {
-    let source = UOp::new_buffer(DeviceSpec::Cpu, 0, DType::Float32);
+    let source = UOp::new_buffer(DeviceSpec::cpu(), 0, DType::Float32);
     let folded = graph_rewrite(&patterns::early_rewrites(), source.contiguous(), &mut ());
     assert!(
         has_op(&folded, |op| matches!(op, Op::Const(value) if value.0.try_float() == Some(0.0))),
@@ -122,7 +122,7 @@ fn a_zero_element_buffer_folds_to_a_constant() {
 /// Adjacent untagged RESHAPEs merge: the second reshape has to read the original source, or the index chain keeps a redundant step.
 #[test]
 fn adjacent_reshapes_merge() {
-    let source = UOp::new_buffer(DeviceSpec::Cpu, 24, DType::Float32);
+    let source = UOp::new_buffer(DeviceSpec::cpu(), 24, DType::Float32);
     let first = source.try_reshape(&smallvec![SInt::Const(4), SInt::Const(6)]).expect("reshape");
     let second = first.try_reshape(&smallvec![SInt::Const(2), SInt::Const(12)]).expect("reshape");
     let merged = rewritten(&patterns::early_rewrites(), &second, &mut ());
@@ -153,14 +153,14 @@ fn shape(vals: &[i64]) -> Arc<UOp> {
 /// `[4] -> reshape -> expand([4,8]) -> to(Amd)`: without materialising the view the transfer is sized by the `[4]` base and the destination under-allocated. A pure reshape is a contiguous view of the same element count, so it passes.
 #[test]
 fn a_copy_source_is_materialised_only_when_the_view_resizes_it() {
-    let source = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
-    let amd = DeviceSpec::Amd { device_id: 0 };
+    let source = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
+    let amd = DeviceSpec::amd(0);
     let expanded = source
         .try_reshape(&smallvec![SInt::Const(4), SInt::Const(1)])
         .expect("reshape")
         .try_expand(&smallvec![SInt::Const(4), SInt::Const(8)])
         .expect("expand");
-    let materialised = graph_rewrite(&patterns::early_rewrites(), expanded.copy_to_device(amd.clone()), &mut ());
+    let materialised = graph_rewrite(&patterns::early_rewrites(), expanded.copy_to_device(amd), &mut ());
     let Op::Copy(ops::Copy { src, .. }) = materialised.op() else {
         panic!("expected COPY, got {}", materialised.tree())
     };
@@ -172,13 +172,13 @@ fn a_copy_source_is_materialised_only_when_the_view_resizes_it() {
 /// The PERMUTE branch of `copy_needs_contiguous`: the stride order changed, so the transfer cannot read the view in place.
 #[test]
 fn a_permuted_copy_source_is_materialised() {
-    let source = UOp::new_buffer(DeviceSpec::Cpu, 6, DType::Float32);
+    let source = UOp::new_buffer(DeviceSpec::cpu(), 6, DType::Float32);
     let permuted = source
         .try_reshape(&smallvec![SInt::Const(2), SInt::Const(3)])
         .expect("reshape")
         .try_permute(vec![1, 0])
         .expect("permute");
-    let copied = permuted.copy_to_device(DeviceSpec::Amd { device_id: 0 });
+    let copied = permuted.copy_to_device(DeviceSpec::amd(0));
     let out = graph_rewrite(&patterns::early_rewrites(), copied, &mut ());
     let Op::Copy(ops::Copy { src, .. }) = out.op() else { panic!("expected COPY, got {}", out.tree()) };
     assert!(matches!(src.op(), Op::Contiguous(..)), "a permuted copy source must be materialised");
@@ -215,8 +215,8 @@ proptest! {
 }
 
 /// A COPY destination is sized by the transfer, so a dead axis must not shrink it — the guard `remove_bufferize` also applies (tinygrad rangeify.py:198,227).
-#[test_case(|source: Arc<UOp>| source.copy(DeviceSpec::Cpu) ; "copy")]
-#[test_case(|source: Arc<UOp>| source.copy_to_device(DeviceSpec::Amd { device_id: 0 }) ; "cross-device copy")]
+#[test_case(|source: Arc<UOp>| source.copy(DeviceSpec::cpu()) ; "copy")]
+#[test_case(|source: Arc<UOp>| source.copy_to_device(DeviceSpec::amd(0)) ; "cross-device copy")]
 #[test_case(|source: Arc<UOp>| source.contiguous() ; "contiguous")]
 #[test_case(|_source: Arc<UOp>| UOp::noop() ; "noop")]
 fn always_run_sources_keep_their_dead_axes(wrap: fn(Arc<UOp>) -> Arc<UOp>) {

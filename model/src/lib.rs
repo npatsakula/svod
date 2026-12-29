@@ -42,8 +42,8 @@ pub fn default_compute_dtype() -> svod_dtype::DType {
 /// device without bf16 tensor cores (pre-Ampere), whose profile stores no bf16
 /// at all, or one that cannot be opened to tell.
 pub fn compute_dtype_for(device: &svod_dtype::DeviceSpec) -> svod_dtype::DType {
-    match device {
-        svod_dtype::DeviceSpec::Cuda { device_id } => match svod_device::registry::resolve_cuda_arch(*device_id) {
+    match (device.base_type(), device.device_id()) {
+        ("CUDA", Some(device_id)) => match svod_device::registry::resolve_cuda_arch(device_id) {
             Ok(arch) if arch.has_bf16_mma() => svod_dtype::DType::BFloat16,
             _ => svod_dtype::DType::Float32,
         },

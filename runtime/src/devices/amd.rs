@@ -28,7 +28,7 @@ use crate::object_cache::{CompilerIdentity, OBJECT_CACHE_SCHEMA, ObjectCache};
 /// `arch` parameter is the cache-key hint — kept so the compiler can emit
 /// the right `-mcpu`.
 pub fn create_amd_device(registry: &DeviceRegistry, device_id: usize, arch: AmdArch) -> Result<Device> {
-    let spec = DeviceSpec::Amd { device_id };
+    let spec = DeviceSpec::amd(device_id);
     let allocator = registry.get(&spec)?;
     let (renderer, compiler) = create_amd_codegen(device_id, arch)?;
     // Build the per-device process-shared state: the signal pool (singleton
@@ -110,7 +110,7 @@ pub fn create_amd_device(registry: &DeviceRegistry, device_id: usize, arch: AmdA
 /// Construct AMD renderer/compiler components without opening KFD or creating
 /// queues. Clean BEAM workers use this path with device usage disabled.
 pub fn create_amd_codegen(device_id: usize, arch: AmdArch) -> Result<(Arc<dyn Renderer>, Arc<dyn Compiler>)> {
-    let spec = DeviceSpec::Amd { device_id };
+    let spec = DeviceSpec::amd(device_id);
     let cache = ObjectCache::from_env().map_err(runtime_as_device)?.map(Arc::new);
     let toolchain = crate::amd::compile::amd_toolchain(cache.as_deref()).map_err(runtime_as_device)?;
     let integer_bf16 = amd_bf16_casts_in_integers(toolchain.llvm_major());

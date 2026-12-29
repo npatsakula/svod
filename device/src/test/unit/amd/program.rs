@@ -298,7 +298,7 @@ fn graph_capture_ends_on_the_completion_interrupt() {
 fn one_kernel_semantic_plan() -> crate::hcq::SemanticLinkedPlan {
     let lane = crate::hcq::LaneSubmission {
         lane: crate::hcq::DeviceQueue {
-            device: svod_dtype::DeviceSpec::Amd { device_id: 0 },
+            device: svod_dtype::DeviceSpec::amd(0),
             queue: crate::hcq::QueueKind::Compute(0),
         },
         waits: Vec::new(),
@@ -355,7 +355,7 @@ fn linked_plan_submissions_end_on_the_completion_interrupt() {
     let owner = crate::amd::connector::OwnerCtx::new(Arc::clone(mock.device.core()), mock.allocator.clone());
     let lane = crate::hcq::LaneSubmission {
         lane: crate::hcq::DeviceQueue {
-            device: svod_dtype::DeviceSpec::Amd { device_id: 0 },
+            device: svod_dtype::DeviceSpec::amd(0),
             queue: crate::hcq::QueueKind::Compute(0),
         },
         waits: Vec::new(),
@@ -470,7 +470,7 @@ fn linked_plan_capture_and_transactional_publication_own_storage() {
     let owner = crate::amd::connector::OwnerCtx::new(Arc::clone(mock.device.core()), mock.allocator.clone());
     let lane = crate::hcq::LaneSubmission {
         lane: crate::hcq::DeviceQueue {
-            device: svod_dtype::DeviceSpec::Amd { device_id: 0 },
+            device: svod_dtype::DeviceSpec::amd(0),
             queue: crate::hcq::QueueKind::Compute(0),
         },
         waits: Vec::new(),

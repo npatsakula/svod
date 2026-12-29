@@ -181,7 +181,7 @@ fn select_device(spec: Option<&str>) -> Result<DeviceSpec, Error> {
     let device = DeviceSpec::parse(spec)?;
     // Safety: single-threaded prologue, before any runtime threads spawn.
     unsafe { std::env::set_var("SVOD_DEVICE", device.canonicalize()) };
-    set_default_device(device.clone());
+    set_default_device(device);
     Ok(device)
 }
 
@@ -198,11 +198,11 @@ fn dtype_name(dtype: &DType) -> String {
 /// fails early on a device that is not there.
 fn describe(device: &DeviceSpec) -> Result<String, Error> {
     let spec = device.canonicalize();
-    Ok(match *device {
-        DeviceSpec::Cuda { device_id } => {
+    Ok(match (device.base_type(), device.device_id()) {
+        ("CUDA", Some(device_id)) => {
             format!("{spec} ({}, {})", registry::resolve_cuda_name(device_id)?, registry::resolve_cuda_arch(device_id)?)
         }
-        DeviceSpec::Amd { device_id } => format!("{spec} ({:?})", registry::resolve_amd_arch_from_topology(device_id)?),
+        ("AMD", Some(device_id)) => format!("{spec} ({:?})", registry::resolve_amd_arch_from_topology(device_id)?),
         _ => spec,
     })
 }

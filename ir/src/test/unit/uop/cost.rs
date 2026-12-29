@@ -37,7 +37,7 @@ fn more_than_64_ranges_span_multiple_bitset_words() {
 fn index_arithmetic_is_not_counted() {
     let outer = loop_range(0, 8);
     let inner = loop_range(1, 4);
-    let buffer = UOp::new_buffer(DeviceSpec::Cpu, 64, DType::Float32);
+    let buffer = UOp::new_buffer(DeviceSpec::cpu(), 64, DType::Float32);
     // `outer * 4 + inner` is addressing, and the INDEX it feeds is not an ALU op.
     let address = outer.try_mul(&UOp::index_const(4)).unwrap().try_add(&inner).unwrap();
     let indexed = UOp::index().buffer(buffer.clone()).indices(vec![address]).call().unwrap();

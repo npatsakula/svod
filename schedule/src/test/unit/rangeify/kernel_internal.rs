@@ -5,7 +5,7 @@ use super::fix_assign;
 use svod_ir::ops;
 
 fn buffer() -> std::sync::Arc<UOp> {
-    UOp::new_buffer(DeviceSpec::Cpu, 1, DType::Float32)
+    UOp::new_buffer(DeviceSpec::cpu(), 1, DType::Float32)
 }
 
 fn sink_call(args: Vec<std::sync::Arc<UOp>>) -> std::sync::Arc<UOp> {

@@ -94,7 +94,7 @@ mod tests {
 
     #[test_case(|| buffer(4), |op| matches!(op, Op::Buffer(..)) ; "ctor buffer")]
     #[test_case(|| buffer_of(4, ScalarDType::Int8), |op| matches!(op, Op::Buffer(..)) ; "ctor buffer_of")]
-    #[test_case(|| buffer_on(2, ScalarDType::Bool, DeviceSpec::Cuda { device_id: 0 }), |op| matches!(op, Op::Buffer(..)) ; "ctor buffer_on")]
+    #[test_case(|| buffer_on(2, ScalarDType::Bool, DeviceSpec::cuda(0)), |op| matches!(op, Op::Buffer(..)) ; "ctor buffer_on")]
     #[test_case(|| param(1, 8, DType::Float32), |op| matches!(op, Op::Param(..)) ; "ctor param")]
     #[test_case(|| index(buffer(4), 2), |op| matches!(op, Op::Index(..)) ; "ctor index")]
     #[test_case(|| shaped_index(buffer(4), [0, 1, 2]), |op| matches!(op, Op::Index(..)) ; "ctor shaped_index")]
@@ -120,7 +120,7 @@ mod tests {
 
     #[test_case(|| buffer(4), 4, DType::Float32 ; "sized buffer")]
     #[test_case(|| buffer_of(4, ScalarDType::Int8), 4, DType::Int8 ; "sized buffer_of")]
-    #[test_case(|| buffer_on(2, ScalarDType::Bool, DeviceSpec::Cuda { device_id: 0 }), 2, DType::Bool ; "sized buffer_on")]
+    #[test_case(|| buffer_on(2, ScalarDType::Bool, DeviceSpec::cuda(0)), 2, DType::Bool ; "sized buffer_on")]
     fn buffers_carry_size_and_dtype(build: fn() -> Arc<UOp>, size: usize, dtype: DType) {
         assert_eq!(expect_buffer(&build()), (size, dtype));
     }

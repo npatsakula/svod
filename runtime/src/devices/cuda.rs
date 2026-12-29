@@ -32,7 +32,7 @@ use crate::object_cache::{CompilerIdentity, OBJECT_CACHE_SCHEMA, ObjectCache, Ob
 /// reported by the driver (`svod_device::registry::resolve_cuda_arch`); it
 /// selects `-march` and keys the object cache.
 pub fn create_cuda_device(registry: &DeviceRegistry, device_id: usize, arch: CudaArch) -> Result<Device> {
-    let spec = DeviceSpec::Cuda { device_id };
+    let spec = DeviceSpec::cuda(device_id);
     let allocator = registry.get(&spec)?;
     let (renderer, compiler) = create_cuda_codegen(device_id, arch)?;
     let dev = CudaDevice::open(device_id)?;
@@ -72,7 +72,7 @@ pub fn create_cuda_program(dev: &Arc<CudaDevice>, compiled: &CompiledSpec) -> Re
 /// Construct CUDA renderer/compiler components without opening the device.
 /// Clean BEAM workers use this path with device usage disabled.
 pub fn create_cuda_codegen(device_id: usize, arch: CudaArch) -> Result<(Arc<dyn Renderer>, Arc<dyn Compiler>)> {
-    let spec = DeviceSpec::Cuda { device_id };
+    let spec = DeviceSpec::cuda(device_id);
     let renderer = Arc::new(CudaRendererWrapper { device: spec, arch });
     let cache = ObjectCache::from_env().map_err(runtime_as_device)?.map(Arc::new);
     let ptxas = Ptxas::discover(cache.as_deref());

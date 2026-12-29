@@ -33,7 +33,7 @@ fn zero() -> Arc<UOp> {
 /// The overflow rule keys on a `WeakInt` sum, which is what an address built from
 /// an `Index` load has; the buffer itself needs `Index` storage.
 fn index_buffer(size: usize) -> Arc<UOp> {
-    UOp::new_buffer(DeviceSpec::Cpu, size, DType::Index)
+    UOp::new_buffer(DeviceSpec::cpu(), size, DType::Index)
 }
 
 /// The two gated forms a bound can take: an exclusive upper bound (`r < cut`)
@@ -436,7 +436,7 @@ fn a_wide_index_never_aliases_through_the_collapse(offset: i32) {
 
 /// An index loaded from a buffer, whose bounds `reduce_collapse` cannot know.
 fn loaded_index(dtype: DType) -> Arc<UOp> {
-    UOp::load().index(crate::test::support::build::index(UOp::new_buffer(DeviceSpec::Cpu, 16, dtype), 0)).call()
+    UOp::load().index(crate::test::support::build::index(UOp::new_buffer(DeviceSpec::cpu(), 16, dtype), 0)).call()
 }
 
 /// `expr` with each pinned node replaced by its constant.
@@ -651,7 +651,7 @@ fn a_u64_bound_past_i64_never_wraps_through_the_lt_collapse(arange: U64Arange) {
     let folded = below(&constant(5)).expect("a bound that fits must collapse");
     assert_eq!(count(&folded), Some(arange.count_below(5)), "{}", folded.tree());
 
-    let buffer = UOp::new_buffer(DeviceSpec::Cpu, 16, DType::UInt64);
+    let buffer = UOp::new_buffer(DeviceSpec::cpu(), 16, DType::UInt64);
     let loaded = UOp::load().index(crate::test::support::build::index(buffer, 0)).call();
     if let Some(folded) = below(&loaded) {
         for cut in wide.into_iter().chain([5]) {

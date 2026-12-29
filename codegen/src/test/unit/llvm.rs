@@ -78,7 +78,7 @@ fn volatile_scalar_and_grouped_memory_accesses_render_explicitly() {
 #[test]
 fn test_render_rejects_non_linear_inputs() {
     let sink = UOp::sink(vec![UOp::const_(DType::Float32, ConstValue::Float(1.0))]);
-    let info = svod_ir::ProgramInfo::from_sink(&sink, DeviceSpec::Cpu);
+    let info = svod_ir::ProgramInfo::from_sink(&sink, DeviceSpec::cpu());
     let program = UOp::program(sink.clone(), info, None, None, None);
 
     let err = render(&program, Some("test_program_input")).expect_err("PROGRAM input must fail");

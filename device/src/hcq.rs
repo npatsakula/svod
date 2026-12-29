@@ -122,7 +122,7 @@ pub fn schedule_device_lanes(
         leg: Option<CopyLeg>,
     }
 
-    let host = DeviceSpec::Cpu;
+    let host = DeviceSpec::cpu();
     let mut expanded = Vec::new();
     for op in operations {
         match &op.kind {
@@ -133,20 +133,20 @@ pub fn schedule_device_lanes(
                 // aliasing while still creating the required dependency edge.
                 let stage = TopologyResource {
                     id: u64::MAX - op.operation as u64,
-                    owner: host.clone(),
+                    owner: host,
                     start: 0,
                     end: (*bytes).max(1),
                 };
                 expanded.push(Expanded {
                     operation: op.operation,
-                    lane: DeviceQueue { device: src.owner.clone(), queue: QueueKind::Copy(0) },
+                    lane: DeviceQueue { device: src.owner, queue: QueueKind::Copy(0) },
                     reads: vec![src.clone()],
                     writes: vec![stage.clone()],
                     leg: Some(CopyLeg::ToHost),
                 });
                 expanded.push(Expanded {
                     operation: op.operation,
-                    lane: DeviceQueue { device: dst.owner.clone(), queue: QueueKind::Copy(0) },
+                    lane: DeviceQueue { device: dst.owner, queue: QueueKind::Copy(0) },
                     reads: vec![stage],
                     writes: vec![dst.clone()],
                     leg: Some(CopyLeg::FromHost),
@@ -800,7 +800,7 @@ pub struct SemanticReplaySubmission {
 
 impl SemanticLinkedSubmission {
     pub fn new(submission: Submission) -> Self {
-        let lane = DeviceQueue { device: DeviceSpec::Cpu, queue: submission.queue };
+        let lane = DeviceQueue { device: DeviceSpec::cpu(), queue: submission.queue };
         Self { lane, submission: Arc::new(submission) }
     }
 
@@ -946,7 +946,7 @@ impl SemanticLinkedPlan {
         if self.lanes.iter().any(|lane| lane.commands.len() != 1) {
             return Err(Error::Runtime { message: "native HCQ lowering requires unmerged lane submissions".into() });
         }
-        let device = self.lanes[0].lane.device.clone();
+        let device = self.lanes[0].lane.device;
         if self.lanes.iter().any(|lane| lane.lane.device != device) {
             return Err(Error::Runtime { message: "native HCQ lowering requires one concrete device".into() });
         }
@@ -1186,7 +1186,7 @@ pub struct CommandBufferCache {
 }
 
 impl CommandBufferCache {
-    /// Single-shot link with a placeholder `(0, DeviceSpec::Cpu)` context.
+    /// Single-shot link with a placeholder `(0, DeviceSpec::cpu())` context.
     ///
     /// Only safe for a cache that is not shared across devices or lanes —
     /// production AMD paths link through `PoolQueue::link`, which supplies the
@@ -1196,7 +1196,7 @@ impl CommandBufferCache {
         lowered: &LoweredCommandBuffer,
         values: &LinkPatchValues,
     ) -> Result<Arc<LinkedCommandBuffer>> {
-        self.link_for_context(0, &DeviceSpec::Cpu, lowered, values)
+        self.link_for_context(0, &DeviceSpec::cpu(), lowered, values)
     }
 
     /// Cache linked storage only within the context/device whose virtual
@@ -1208,7 +1208,7 @@ impl CommandBufferCache {
         lowered: &LoweredCommandBuffer,
         values: &LinkPatchValues,
     ) -> Result<Arc<LinkedCommandBuffer>> {
-        let key = (context, device.clone(), lowered.clone(), values.clone());
+        let key = (context, *device, lowered.clone(), values.clone());
         if let Some(linked) = self.entries.get(&key) {
             return Ok(Arc::clone(linked));
         }

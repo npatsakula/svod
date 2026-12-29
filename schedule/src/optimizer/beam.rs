@@ -1068,7 +1068,7 @@ impl CacheKey {
         let seed = hasher.finish();
 
         Self {
-            schema: 15,
+            schema: 16,
             ast_hash,
             beam_width: config.beam_width,
             device: scheduler.ren.device,

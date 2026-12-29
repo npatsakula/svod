@@ -649,8 +649,7 @@ fn memory_plan_arena(
     for event in &events {
         let lane = lane_key(event.buffer_id);
         let info = &liveness[&event.buffer_id];
-        let alloc =
-            tlsfs.entry(lane.clone()).or_insert_with(|| tlsf::TlsfAllocator::new(arena_budget, 0, MIN_BLOCK_SIZE, 32));
+        let alloc = tlsfs.entry(lane).or_insert_with(|| tlsf::TlsfAllocator::new(arena_budget, 0, MIN_BLOCK_SIZE, 32));
         if event.is_alloc {
             let req = nbytes_rounded[&event.buffer_id];
             let off = match alloc.alloc(req, 1) {
@@ -663,7 +662,7 @@ fn memory_plan_arena(
             offsets.insert(event.buffer_id, off);
             // Peak reflects actual byte usage (`buf.arg * itemsize`), not bucket-rounded size.
             let used_end = off + info.prototype.size();
-            let peak = peaks.entry(lane.clone()).or_insert(0);
+            let peak = peaks.entry(lane).or_insert(0);
             if used_end > *peak {
                 *peak = used_end;
             }
@@ -695,7 +694,7 @@ fn memory_plan_arena(
         {
             tracing::debug!(?e, "arena left as allocated: not poisoned");
         }
-        arenas.insert(lane.clone(), arena);
+        arenas.insert(*lane, arena);
     }
 
     // Build buffer_replace by viewing each plannable buffer's slice of its

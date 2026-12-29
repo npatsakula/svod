@@ -1015,7 +1015,7 @@ fn a_custom_statement_on_an_index_writes_its_parameter() {
         DType::Void,
     );
     let sink = UOp::sink(vec![add.clone()]);
-    let info = svod_ir::ProgramInfo::from_sink(&sink, svod_dtype::DeviceSpec::Cpu);
+    let info = svod_ir::ProgramInfo::from_sink(&sink, svod_dtype::DeviceSpec::cpu());
     assert_eq!(info.outs, vec![0]);
     assert_eq!(info.ins, vec![0, 1]);
     let nodes = sink.toposort();
@@ -1037,15 +1037,15 @@ fn a_custom_statement_elsewhere_writes_nothing() {
     let local = UOp::committed_buffer(0, 16, DType::Int32, AddrSpace::Local);
     let copy = cp_async_16(&at(local), &at(param(0)));
     let sink = UOp::sink(vec![copy]);
-    let info = svod_ir::ProgramInfo::from_sink(&sink, svod_dtype::DeviceSpec::Cpu);
+    let info = svod_ir::ProgramInfo::from_sink(&sink, svod_dtype::DeviceSpec::cpu());
     assert!(info.outs.is_empty(), "a copy's source is no output: {:?}", info.outs);
 
     let load = UOp::load().index(at(param(0))).call();
     let ordered = UOp::custom(smallvec::smallvec![load], "call void @after()".to_string(), DType::Void);
-    let info = svod_ir::ProgramInfo::from_sink(&UOp::sink(vec![ordered]), svod_dtype::DeviceSpec::Cpu);
+    let info = svod_ir::ProgramInfo::from_sink(&UOp::sink(vec![ordered]), svod_dtype::DeviceSpec::cpu());
     assert!(info.outs.is_empty(), "a statement after a load: {:?}", info.outs);
 
     let valued = UOp::custom(smallvec::smallvec![at(param(0))], "load i32, ptr {0}".to_string(), DType::Int32);
-    let info = svod_ir::ProgramInfo::from_sink(&UOp::sink(vec![valued]), svod_dtype::DeviceSpec::Cpu);
+    let info = svod_ir::ProgramInfo::from_sink(&UOp::sink(vec![valued]), svod_dtype::DeviceSpec::cpu());
     assert!(info.outs.is_empty(), "a value is no statement: {:?}", info.outs);
 }

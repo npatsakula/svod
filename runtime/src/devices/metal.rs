@@ -30,7 +30,7 @@ use crate::object_cache::{CompilerIdentity, OBJECT_CACHE_SCHEMA, ObjectCache, Ob
 /// Create a `METAL:N` device end-to-end (allocator + renderer + compiler +
 /// runtime + indirect-command-buffer graph replay).
 pub fn create_metal_device(registry: &DeviceRegistry, device_id: usize) -> Result<Device> {
-    let spec = DeviceSpec::Metal { device_id };
+    let spec = DeviceSpec::metal(device_id);
     let allocator = registry.get(&spec)?;
     let (renderer, compiler) = create_metal_codegen(device_id)?;
     let dev = MetalDevice::open(device_id)?;
@@ -57,7 +57,7 @@ pub fn create_metal_program(dev: &Arc<MetalDevice>, compiled: &CompiledSpec) -> 
 /// Construct Metal renderer/compiler components. Opening the (cached) device is
 /// cheap and non-exclusive, so BEAM worker processes use this path too.
 pub fn create_metal_codegen(device_id: usize) -> Result<(Arc<dyn Renderer>, Arc<dyn Compiler>)> {
-    let spec = DeviceSpec::Metal { device_id };
+    let spec = DeviceSpec::metal(device_id);
     let dev = MetalDevice::open(device_id)?;
     let cache = ObjectCache::from_env().map_err(runtime_as_device)?.map(Arc::new);
     // `-fno-fast-math` keeps IEEE semantics (the numerics the shared test

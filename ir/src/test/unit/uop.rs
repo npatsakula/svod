@@ -273,7 +273,7 @@ fn test_toposort_call_aware_boundaries() {
     assert!(!preserve_boundaries.iter().any(|u| matches!(u.op(), Op::Param(..))), "CALL body should be excluded");
 
     let sink = UOp::sink(vec![call.clone()]);
-    let program = program(sink.clone(), DeviceSpec::Cpu, None, None, None);
+    let program = program(sink.clone(), DeviceSpec::cpu(), None, None, None);
     let program_include = program.toposort_call_aware(true);
     assert!(program_include.iter().any(|u| Arc::ptr_eq(u, &sink)));
     let program_preserve = program.toposort_call_aware(false);
@@ -353,12 +353,12 @@ fn test_substitute_preserve_calls_rewrites_args_not_body() {
 
 #[test]
 fn test_buffer_creation() {
-    let buf = UOp::new_buffer(DeviceSpec::Cpu, 100, DType::Float32);
+    let buf = UOp::new_buffer(DeviceSpec::cpu(), 100, DType::Float32);
     assert!(matches!(buf.op(), Op::Buffer(..)));
     assert_eq!(buf.dtype(), DType::Float32);
 
     if let Op::Buffer(ops::Buffer { arg, .. }) = buf.op() {
-        assert_eq!(arg.device, Some(DeviceSpec::Cpu));
+        assert_eq!(arg.device, Some(DeviceSpec::cpu()));
         assert_eq!(buf.shape().unwrap().unwrap().as_slice(), &[SInt::Const(100)]);
     } else {
         panic!("Expected Buffer op");
@@ -369,16 +369,16 @@ fn test_buffer_creation() {
 fn test_buffer_hash_consing() {
     // Two buffers with same device and size should NOT be the same
     // (due to different UNIQUE identifiers)
-    let buf1 = UOp::new_buffer(DeviceSpec::Cpu, 100, DType::Float32);
-    let buf2 = UOp::new_buffer(DeviceSpec::Cpu, 100, DType::Float32);
+    let buf1 = UOp::new_buffer(DeviceSpec::cpu(), 100, DType::Float32);
+    let buf2 = UOp::new_buffer(DeviceSpec::cpu(), 100, DType::Float32);
     assert!(!Arc::ptr_eq(&buf1, &buf2), "Different buffers should have different UNIQUE ids");
 }
 
 #[test]
 fn test_buffer_hash_consing_distinguishes_slots() {
     let shape = crate::shape::shape_to_uop(&smallvec![SInt::Const(64)]);
-    let arg0 = crate::ParamArg::buffer(0, DType::Float32, svod_dtype::AddrSpace::Global, Some(DeviceSpec::Cpu));
-    let arg1 = crate::ParamArg::buffer(1, DType::Float32, svod_dtype::AddrSpace::Global, Some(DeviceSpec::Cpu));
+    let arg0 = crate::ParamArg::buffer(0, DType::Float32, svod_dtype::AddrSpace::Global, Some(DeviceSpec::cpu()));
+    let arg1 = crate::ParamArg::buffer(1, DType::Float32, svod_dtype::AddrSpace::Global, Some(DeviceSpec::cpu()));
     let buf0 = UOp::new(Op::Buffer(ops::Buffer { shape: shape.clone(), arg: arg0.into() }), DType::Float32);
     let buf1 = UOp::new(Op::Buffer(ops::Buffer { shape, arg: arg1.into() }), DType::Float32);
     assert!(!Arc::ptr_eq(&buf0, &buf1), "BUFFER slot is part of structural identity");
@@ -387,7 +387,7 @@ fn test_buffer_hash_consing_distinguishes_slots() {
 #[test]
 fn test_has_buffer_identity_through_get_tuple_chain() {
     use smallvec::smallvec;
-    let buf = UOp::new_buffer(DeviceSpec::Cpu, 100, DType::Float32);
+    let buf = UOp::new_buffer(DeviceSpec::cpu(), 100, DType::Float32);
     let scratch = UOp::new(Op::Noop, DType::Float32);
 
     let tup = UOp::tuple(smallvec![buf.clone(), scratch.clone()]);
@@ -406,7 +406,7 @@ fn test_has_buffer_identity_through_get_tuple_chain() {
 
 #[test]
 fn test_index_operation() {
-    let buf = UOp::new_buffer(DeviceSpec::Cpu, 100, DType::Float32);
+    let buf = UOp::new_buffer(DeviceSpec::cpu(), 100, DType::Float32);
     let idx = UOp::const_(DType::Index, ConstValue::UInt(10));
 
     let indexed = UOp::index().buffer(buf).indices(vec![idx]).call().expect("index should succeed");
@@ -416,13 +416,15 @@ fn test_index_operation() {
 
 #[test]
 fn test_copy_device_metadata_and_unique() {
-    let src = UOp::new_buffer(DeviceSpec::Cpu, 1, DType::Float32);
-    let cpu_copy = src.copy_to_device(DeviceSpec::Cpu);
-    let cuda_copy = src.copy_to_device(DeviceSpec::Cuda { device_id: 0 });
-    assert!(matches!(cpu_copy.op(), Op::Copy(ops::Copy { device: DeviceSpec::Cpu, .. })));
+    let src = UOp::new_buffer(DeviceSpec::cpu(), 1, DType::Float32);
+    let cpu_copy = src.copy_to_device(DeviceSpec::cpu());
+    let cuda_copy = src.copy_to_device(DeviceSpec::cuda(0));
+    assert!(matches!(cpu_copy.op(), Op::Copy(ops::Copy { device, .. }) if *device == DeviceSpec::cpu()));
     assert_eq!(cpu_copy.op().children().len(), 1);
     assert!(!Arc::ptr_eq(&cpu_copy, &cuda_copy), "copy target must participate in hash consing");
-    assert!(matches!(cpu_copy.with_sources(vec![src]).op(), Op::Copy(ops::Copy { device: DeviceSpec::Cpu, .. })));
+    assert!(
+        matches!(cpu_copy.with_sources(vec![src]).op(), Op::Copy(ops::Copy { device, .. }) if *device == DeviceSpec::cpu())
+    );
 
     let uniq = UOp::buffer_id(Some(42));
     assert!(matches!(uniq.op(), Op::Unique(42)));
@@ -602,17 +604,17 @@ fn test_program_family_constructors_and_with_sources() {
     let binary = UOp::binary(vec![1, 2, 3, 4]);
     assert_eq!(binary.dtype(), DType::UInt8);
 
-    let stage0 = program(sink.clone(), DeviceSpec::Cpu, None, None, None);
+    let stage0 = program(sink.clone(), DeviceSpec::cpu(), None, None, None);
     assert_eq!(stage0.op().sources().iter().map(|u| u.id).collect::<Vec<_>>(), vec![sink.id]);
-    let other_target = program(sink.clone(), DeviceSpec::Cuda { device_id: 0 }, None, None, None);
+    let other_target = program(sink.clone(), DeviceSpec::cuda(0), None, None, None);
     assert!(!Arc::ptr_eq(&stage0, &other_target), "PROGRAM target participates in hash consing");
-    let stage1 = program(sink.clone(), DeviceSpec::Cpu, Some(linear.clone()), None, None);
+    let stage1 = program(sink.clone(), DeviceSpec::cpu(), Some(linear.clone()), None, None);
     assert_eq!(stage1.op().sources().iter().map(|u| u.id).collect::<Vec<_>>(), vec![sink.id, linear.id]);
-    let stage2 = program(sink.clone(), DeviceSpec::Cpu, Some(linear.clone()), Some(source.clone()), None);
+    let stage2 = program(sink.clone(), DeviceSpec::cpu(), Some(linear.clone()), Some(source.clone()), None);
     assert_eq!(stage2.op().sources().iter().map(|u| u.id).collect::<Vec<_>>(), vec![sink.id, linear.id, source.id]);
 
     let program =
-        program(sink.clone(), DeviceSpec::Cpu, Some(linear.clone()), Some(source.clone()), Some(binary.clone()));
+        program(sink.clone(), DeviceSpec::cpu(), Some(linear.clone()), Some(source.clone()), Some(binary.clone()));
     assert_eq!(program.op().children().len(), 4);
     assert_eq!(
         program.op().sources().iter().map(|u| u.id).collect::<Vec<_>>(),
@@ -627,7 +629,7 @@ fn test_program_family_constructors_and_with_sources() {
             binary: Some(p_binary),
         }) => {
             assert!(Arc::ptr_eq(p_sink, &sink));
-            assert_eq!(info.target, DeviceSpec::Cpu);
+            assert_eq!(info.target, DeviceSpec::cpu());
             assert!(Arc::ptr_eq(p_linear, &linear));
             assert!(Arc::ptr_eq(p_source, &source));
             assert!(Arc::ptr_eq(p_binary, &binary));
@@ -649,7 +651,7 @@ fn test_program_family_constructors_and_with_sources() {
             binary: Some(p_binary),
         }) => {
             assert!(Arc::ptr_eq(p_sink, &sink2));
-            assert_eq!(info.target, DeviceSpec::Cpu);
+            assert_eq!(info.target, DeviceSpec::cpu());
             assert!(Arc::ptr_eq(p_linear, &linear2));
             assert!(Arc::ptr_eq(p_source, &source2));
             assert!(Arc::ptr_eq(p_binary, &binary2));
@@ -668,14 +670,14 @@ fn without_origins_cleans_program_info_launch_uops() {
     let end = var.try_add(&UOp::native_const(63i32)).unwrap().rorigin(Some(origin));
     let gidx = UOp::special_dtype(end, "gidx0".into(), DType::Int32).rorigin(Some(origin));
     let sink = UOp::sink(vec![gidx]).rorigin(Some(origin));
-    let info = crate::ProgramInfo::from_sink(&sink, DeviceSpec::Cpu);
+    let info = crate::ProgramInfo::from_sink(&sink, DeviceSpec::cpu());
     let prog = UOp::program(sink, info, None, None, None);
 
     let stripped = prog.without_origins();
     let Op::Program(ops::Program { sink: stripped_sink, info: stripped_info, .. }) = stripped.op() else {
         panic!("expected Op::Program");
     };
-    let expected = crate::ProgramInfo::from_sink(stripped_sink, DeviceSpec::Cpu);
+    let expected = crate::ProgramInfo::from_sink(stripped_sink, DeviceSpec::cpu());
     assert_eq!(
         stripped_info.global_size.iter().map(|u| u.content_hash).collect::<Vec<_>>(),
         expected.global_size.iter().map(|u| u.content_hash).collect::<Vec<_>>(),
@@ -691,7 +693,7 @@ fn stage_identity_participates_in_hash_consing_and_content_hash() {
     let identity = crate::SourceStageIdentity {
         version: crate::SOURCE_STAGE_IDENTITY_VERSION,
         abi: vec![],
-        target: DeviceSpec::Cpu,
+        target: DeviceSpec::cpu(),
         entry_name: "kernel".into(),
         linear_sha256: crate::StageDigest([1; 32]),
         source_sha256: crate::StageDigest([2; 32]),
@@ -739,7 +741,7 @@ fn test_program_info_from_sink_is_structural_program_identity() {
         crate::KernelInfo { name: Some("named_kernel".to_string()), ..Default::default() },
     );
 
-    let info = crate::ProgramInfo::from_sink(&sink, DeviceSpec::Cpu);
+    let info = crate::ProgramInfo::from_sink(&sink, DeviceSpec::cpu());
     assert_eq!(info.name, "named_kernel");
     assert_eq!(info.globals, vec![0, 1]);
     assert_eq!(info.outs, vec![0]);
@@ -765,7 +767,7 @@ fn test_program_info_simplifies_special_launch_extent() {
         n.mul(&UOp::const_(DType::WeakInt, ConstValue::Int(1))).add(&UOp::const_(DType::WeakInt, ConstValue::Int(0)));
     let sink = UOp::sink(vec![UOp::special(extent, "gidx0".to_string())]);
 
-    let info = crate::ProgramInfo::from_sink(&sink, DeviceSpec::Cpu);
+    let info = crate::ProgramInfo::from_sink(&sink, DeviceSpec::cpu());
     assert!(Arc::ptr_eq(&info.global_size[0], &n));
 }
 
@@ -782,7 +784,7 @@ fn test_program_info_defaults_and_shrink_buffer_identity() {
     let param = UOp::param(3, 8, DType::Float32, None);
     let shrink = param.try_shrink(&[(crate::SInt::Const(0), crate::SInt::Const(1))]).unwrap();
     let sink = UOp::sink(vec![shrink.store(UOp::native_const(1.0f32))]);
-    let info = crate::ProgramInfo::from_sink(&sink, DeviceSpec::Cpu);
+    let info = crate::ProgramInfo::from_sink(&sink, DeviceSpec::cpu());
     assert_eq!(info.globals, vec![3]);
     assert_eq!(info.outs, vec![3]);
 }
@@ -795,14 +797,14 @@ fn test_program_info_discovers_cast_shrink_memory() {
     let input = input.try_shrink(&[(crate::SInt::Const(0), crate::SInt::Const(1))]).unwrap().cast(DType::Float32);
     let sink = UOp::sink(vec![output.store(UOp::load().index(input).call())]);
 
-    let info = crate::ProgramInfo::from_sink(&sink, DeviceSpec::Cpu);
+    let info = crate::ProgramInfo::from_sink(&sink, DeviceSpec::cpu());
     assert_eq!(info.outs, vec![3]);
     assert_eq!(info.ins, vec![4]);
 }
 
 #[test]
 fn test_placeholder_like_concrete_shape() {
-    let buf = UOp::new_buffer(DeviceSpec::Cpu, 6, DType::Float32);
+    let buf = UOp::new_buffer(DeviceSpec::cpu(), 6, DType::Float32);
     let shaped = buf.try_reshape(&Shape::from_iter([SInt::Const(2), SInt::Const(3)])).unwrap();
 
     let placeholder = UOp::placeholder_like(&shaped, 7, AddrSpace::Global).expect("placeholder_like should succeed");
@@ -825,7 +827,7 @@ fn test_placeholder_like_concrete_shape() {
 
 #[test]
 fn test_placeholder_like_reg_preserves_shape_and_address_space() {
-    let shaped = UOp::new_buffer(DeviceSpec::Cpu, 6, DType::Float32)
+    let shaped = UOp::new_buffer(DeviceSpec::cpu(), 6, DType::Float32)
         .try_reshape(&Shape::from_iter([SInt::Const(2), SInt::Const(3)]))
         .unwrap();
 
@@ -853,7 +855,7 @@ fn test_placeholder_like_commits_weak_storage_dtype() {
 /// A `[N, 3]` view of a `[8, 3]` buffer, `N` bounded to `1..=8`.
 fn symbolic_rows() -> Arc<UOp> {
     let n = UOp::define_var("N".to_string(), 1, 8);
-    let buf = UOp::new_buffer(DeviceSpec::Cpu, 24, DType::Float32);
+    let buf = UOp::new_buffer(DeviceSpec::cpu(), 24, DType::Float32);
     let shaped = buf.try_reshape(&Shape::from_iter([SInt::Const(8), SInt::Const(3)])).unwrap();
     shaped.try_shrink(&[(SInt::Const(0), SInt::from(n)), (SInt::Const(0), SInt::Const(3))]).unwrap()
 }
@@ -879,7 +881,7 @@ fn test_placeholder_at_capacity_sizes_symbolic_dim_at_vmax() {
 #[test]
 fn test_placeholder_at_capacity_negative_symbolic_dim_fails() {
     let n = UOp::define_var("N".to_string(), -4, -1);
-    let buf = UOp::new_buffer(DeviceSpec::Cpu, 8, DType::Float32);
+    let buf = UOp::new_buffer(DeviceSpec::cpu(), 8, DType::Float32);
     let shaped = buf.try_reshape(&Shape::from_iter([SInt::from(n)])).unwrap();
     let err =
         UOp::placeholder_at_capacity(&shaped, 0, AddrSpace::Global).expect_err("a symbolic dim without a capacity");
@@ -888,7 +890,7 @@ fn test_placeholder_at_capacity_negative_symbolic_dim_fails() {
 
 #[test]
 fn test_placeholder_like_multi_uses_shard_shape() {
-    let shard = UOp::new_buffer(DeviceSpec::Cpu, 6, DType::Float32)
+    let shard = UOp::new_buffer(DeviceSpec::cpu(), 6, DType::Float32)
         .try_reshape(&Shape::from_iter([SInt::Const(2), SInt::Const(3)]))
         .unwrap();
     let multi = UOp::multi(shard, 0);
@@ -901,10 +903,10 @@ fn test_placeholder_like_multi_uses_shard_shape() {
 
 #[test]
 fn test_placeholder_like_mstack_mselect_uses_buffer_shape() {
-    let shard0 = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32)
+    let shard0 = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32)
         .try_reshape(&Shape::from_iter([SInt::Const(2), SInt::Const(2)]))
         .unwrap();
-    let shard1 = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32)
+    let shard1 = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32)
         .try_reshape(&Shape::from_iter([SInt::Const(2), SInt::Const(2)]))
         .unwrap();
     let stacked = UOp::mstack(smallvec::smallvec![shard0, shard1]);
@@ -918,8 +920,8 @@ fn test_placeholder_like_mstack_mselect_uses_buffer_shape() {
 
 #[test]
 fn test_custom_kernel_builds_after_call_outputs() {
-    let a = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
-    let b = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let a = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
+    let b = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
 
     let outputs = UOp::custom_kernel(
         vec![a.clone(), b.clone()],
@@ -954,8 +956,8 @@ fn test_custom_kernel_builds_after_call_outputs() {
 /// realized node, not a copy, while the placeholder keeps the reshaped shape.
 #[test]
 fn test_custom_kernel_binds_reshaped_after_input_without_a_copy() {
-    let buffer = UOp::new_buffer(DeviceSpec::Cpu, 8, DType::Float32);
-    let dep = UOp::new_buffer(DeviceSpec::Cpu, 1, DType::Float32);
+    let buffer = UOp::new_buffer(DeviceSpec::cpu(), 8, DType::Float32);
+    let dep = UOp::new_buffer(DeviceSpec::cpu(), 1, DType::Float32);
     let realized = buffer.after(smallvec![dep]);
     let viewed = realized.try_reshape(&smallvec![SInt::Const(2), SInt::Const(4)]).expect("reshape");
 
@@ -981,7 +983,7 @@ fn test_custom_kernel_capacity_strided_symbolic_views() {
     let b = UOp::define_var("b".to_string(), 1, 4);
     let l = UOp::define_var("l".to_string(), 16, 64);
 
-    let buf = UOp::new_buffer(DeviceSpec::Cpu, 4 * 64 * 12 * 8, DType::Float32)
+    let buf = UOp::new_buffer(DeviceSpec::cpu(), 4 * 64 * 12 * 8, DType::Float32)
         .try_reshape(&smallvec![SInt::Const(4), SInt::Const(64), SInt::Const(12), SInt::Const(8)])
         .unwrap();
     let shrunk = buf
@@ -1084,8 +1086,8 @@ fn test_custom_kernel_value_body_wraps_in_function() {
     // A value-producing body (here a binary Add) routes through Op::Function
     // with a TUPLE-wrapped body, while opaque bodies (Sink, Program, ...)
     // keep using Op::Call. Mirrors tinygrad's _OPAQUE_CALL_BODIES dispatch.
-    let a = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
-    let b = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let a = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
+    let b = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
 
     let outputs = UOp::custom_kernel(
         vec![a.clone(), b.clone()],
@@ -1122,7 +1124,7 @@ fn test_custom_kernel_opaque_call_function_body_uses_call() {
     // Tinygrad's _OPAQUE_CALL_BODIES includes CUSTOM_FUNCTION; verify it
     // dispatches as Op::Call and not auto-wrapped via FUNCTION.
     use crate::types::CustomFunctionKind;
-    let a = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let a = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
     let outputs = UOp::custom_kernel(
         vec![a.clone()],
         |_placeholders| UOp::custom_function(CustomFunctionKind::EncDec, smallvec::smallvec![UOp::index_const(0)]),
@@ -1269,7 +1271,7 @@ fn test_device_and_addrspace_are_memoised_on_diamond_dags() {
     use crate::UnaryOp;
     use svod_dtype::AddrSpace;
 
-    let mut a = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let mut a = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
     let mut b = UOp::const_(DType::Float32, ConstValue::Float(2.0));
     for level in 0..20 {
         let sum = UOp::new(Op::Binary(BinaryOp::Add, a.clone(), b.clone()), DType::Float32);
@@ -1286,7 +1288,7 @@ fn test_device_and_addrspace_are_memoised_on_diamond_dags() {
     // paths each and take tens of seconds. The bound below only has to separate those two
     // complexity classes, so it is five orders of magnitude above the memoised cost.
     let start = std::time::Instant::now();
-    assert_eq!(root.device_spec(), Some(DeviceSpec::Cpu), "device must propagate up from the BUFFER leaf");
+    assert_eq!(root.device_spec(), Some(DeviceSpec::cpu()), "device must propagate up from the BUFFER leaf");
     assert_eq!(root.addrspace(), Some(AddrSpace::Global), "addrspace must propagate up from the BUFFER leaf");
     let elapsed = start.elapsed();
     assert!(elapsed < std::time::Duration::from_secs(5), "20-level diamond took {elapsed:?}; memo is not working");

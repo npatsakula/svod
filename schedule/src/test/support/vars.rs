@@ -175,7 +175,7 @@ impl Consts for TestVars {
 
 /// A `LOAD` from a one-element buffer of `dtype`: a value no analysis can bound.
 pub fn unboundable(dtype: DType) -> Arc<UOp> {
-    let buffer = UOp::new_buffer(DeviceSpec::Cpu, 1, dtype);
+    let buffer = UOp::new_buffer(DeviceSpec::cpu(), 1, dtype);
     let index = UOp::index().buffer(buffer).indices(vec![index_const(0)]).call().expect("scalar INDEX must build");
     UOp::load().index(index).call()
 }

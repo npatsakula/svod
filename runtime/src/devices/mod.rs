@@ -14,12 +14,8 @@ pub(crate) fn program_spec(
     device: &svod_dtype::DeviceSpec,
     ast: &std::sync::Arc<svod_ir::UOp>,
 ) -> svod_device::device::ProgramSpec {
-    let mut spec = svod_device::device::ProgramSpec::new(
-        rendered.name.clone(),
-        rendered.code.clone(),
-        device.clone(),
-        ast.clone(),
-    );
+    let mut spec =
+        svod_device::device::ProgramSpec::new(rendered.name.clone(), rendered.code.clone(), *device, ast.clone());
     spec.set_var_names(rendered.var_names.clone());
     spec.abi = rendered.abi.clone();
     if spec.buf_count == 0 {

@@ -1635,7 +1635,7 @@ impl Context {
     }
 
     fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
-        with_default_device(self.device.clone(), || {
+        with_default_device(self.device, || {
             let _capture = svod_ir::origin::capture_for_thread(self.capture);
             let _scope = svod_ir::origin::install(self.origin);
             let _tuning = Restore(SCOPED.replace(self.tuning));

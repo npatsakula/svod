@@ -762,10 +762,7 @@ fn gru_graph(t_len: usize, batch: usize) -> Tensor {
 /// one. Reading the same predicate here keeps these pins honest on whatever device
 /// is selected — the default is the host on Linux but `METAL:0` on macOS.
 fn expected_step_kernels() -> usize {
-    match Tensor::empty(&[1], DType::Float32).device() {
-        svod_dtype::DeviceSpec::Cpu => 2,
-        _ => 1,
-    }
+    if Tensor::empty(&[1], DType::Float32).device().is_cpu() { 2 } else { 1 }
 }
 
 /// A `T`-step GRU on the host costs a fixed five kernels whatever `T` is: the
@@ -788,7 +785,7 @@ fn expected_step_kernels() -> usize {
 fn t8_gru_kernel_count() {
     // Pinned against the CPU splitter: how many kernels a device needs is the
     // backend's business, but the loop structure is not.
-    let graph = svod_dtype::default_device::with_default_device(svod_dtype::DeviceSpec::Cpu, || gru_graph(8, 2));
+    let graph = svod_dtype::default_device::with_default_device(svod_dtype::DeviceSpec::cpu(), || gru_graph(8, 2));
     let (launches, distinct) = count_kernels(&graph);
     assert_eq!((launches, distinct), T8_GRU_KERNELS, "T=8 GRU kernel count moved: {launches}/{distinct}");
 }

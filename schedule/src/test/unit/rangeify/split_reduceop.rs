@@ -223,7 +223,7 @@ fn nondivisible_symbolic_and_nonreduce_inputs_do_not_split() {
     assert!(split(&tensor(&[100_003]), 0, &SplitReduceOpConfig::default()).is_none());
 
     let size = UOp::var("size", DType::Int32, 1, i64::MAX);
-    let symbolic = UOp::new_buffer(svod_device::DeviceSpec::Cpu, 1, DType::Float32)
+    let symbolic = UOp::new_buffer(svod_device::DeviceSpec::cpu(), 1, DType::Float32)
         .try_reshape(&smallvec::smallvec![SInt::Symbolic(size)])
         .expect("reshape");
     let reduce = symbolic.try_reduce_axis(ReduceOp::Add, vec![0]).expect("reduce axis");

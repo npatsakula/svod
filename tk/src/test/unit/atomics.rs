@@ -225,7 +225,7 @@ fn an_add_compiles_to_the_instruction(on: &str) {
 }
 
 fn on_cpu<R>(f: impl FnOnce() -> R) -> R {
-    svod_dtype::default_device::with_default_device(svod_dtype::DeviceSpec::Cpu, f)
+    svod_dtype::default_device::with_default_device(svod_dtype::DeviceSpec::cpu(), f)
 }
 
 /// The host's sum, launches building on one another on one buffer, an index

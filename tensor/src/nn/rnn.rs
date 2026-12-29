@@ -26,7 +26,7 @@
 use bon::bon;
 use snafu::OptionExt;
 use strum::{Display, EnumString};
-use svod_dtype::{DType, DeviceSpec};
+use svod_dtype::DType;
 use svod_ir::SInt;
 
 use crate::error::{ExclusiveParamsSnafu, NdimExactSnafu, NonConstDimSnafu, ParamRangeSnafu};
@@ -388,7 +388,7 @@ impl RecurrentCell for GruCell {
         // The `n` gate's recurrent projection only belongs here when it reads `h`
         // directly; the other formulation projects `r * h` below, so projecting
         // those rows now would be work thrown away.
-        let (r, z, gh_n) = if h.device() == DeviceSpec::Cpu {
+        let (r, z, gh_n) = if h.device().is_cpu() {
             let (w, b) = match self.linear_before_reset {
                 true => (&self.weight_hh, self.bias_hh.as_ref()),
                 false => (&self.w_hh_rz, self.b_hh_rz.as_ref()),
@@ -499,9 +499,8 @@ pub(crate) fn run_direction<C: RecurrentCell>(
     let hist = init.try_map(|p| {
         let mut dims = vec![SInt::Const(t_len + 1)];
         dims.extend(p.shape()?);
-        let buf =
-            svod_dtype::default_device::with_default_device(device.clone(), || Tensor::empty_dynamic(&dims, p.dtype()));
-        buf.narrow(0, 0usize, 1usize)?.try_assign(&p.to(device.clone()).try_unsqueeze(0)?)?;
+        let buf = svod_dtype::default_device::with_default_device(device, || Tensor::empty_dynamic(&dims, p.dtype()));
+        buf.narrow(0, 0usize, 1usize)?.try_assign(&p.to(device).try_unsqueeze(0)?)?;
         Ok(buf)
     })?;
     let state_at = |at: SInt| hist.try_map(|buf| buf.narrow(0, at.clone(), 1usize)?.try_squeeze(Some(0)));

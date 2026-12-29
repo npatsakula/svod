@@ -80,17 +80,17 @@ fn compiled_spec_requires_complete_descriptor_abi() {
 #[test]
 fn device_spec_parses_aliases_and_round_trips_through_canonicalize() {
     let cases = [
-        ("CPU", DeviceSpec::Cpu, "CPU"),
-        ("cpu", DeviceSpec::Cpu, "CPU"),
-        ("AMD", DeviceSpec::Amd { device_id: 0 }, "AMD:0"),
-        ("AMD:1", DeviceSpec::Amd { device_id: 1 }, "AMD:1"),
-        ("hip:2", DeviceSpec::Amd { device_id: 2 }, "AMD:2"),
-        ("cuda", DeviceSpec::Cuda { device_id: 0 }, "CUDA:0"),
-        ("CUDA:1", DeviceSpec::Cuda { device_id: 1 }, "CUDA:1"),
-        ("GPU:2", DeviceSpec::Cuda { device_id: 2 }, "CUDA:2"),
-        ("metal", DeviceSpec::Metal { device_id: 0 }, "Metal:0"),
-        ("Metal:1", DeviceSpec::Metal { device_id: 1 }, "Metal:1"),
-        ("webgpu", DeviceSpec::WebGpu, "WebGPU"),
+        ("CPU", DeviceSpec::cpu(), "CPU"),
+        ("cpu", DeviceSpec::cpu(), "CPU"),
+        ("AMD", DeviceSpec::amd(0), "AMD:0"),
+        ("AMD:1", DeviceSpec::amd(1), "AMD:1"),
+        ("hip:2", DeviceSpec::amd(2), "AMD:2"),
+        ("cuda", DeviceSpec::cuda(0), "CUDA:0"),
+        ("CUDA:1", DeviceSpec::cuda(1), "CUDA:1"),
+        ("GPU:2", DeviceSpec::cuda(2), "CUDA:2"),
+        ("metal", DeviceSpec::metal(0), "Metal:0"),
+        ("Metal:1", DeviceSpec::metal(1), "Metal:1"),
+        ("webgpu", DeviceSpec::webgpu(), "WebGPU"),
     ];
     for (text, spec, canonical) in cases {
         assert_eq!(DeviceSpec::parse(text).unwrap(), spec, "{text}");
@@ -114,7 +114,12 @@ fn device_spec_parse_rejects_malformed_specs(text: &str) {
 #[test]
 fn device_spec_parse_keeps_the_disk_path_as_written() {
     let spec = DeviceSpec::parse("disk:Data/日本").unwrap();
-    assert_eq!(spec, DeviceSpec::Disk { path: "Data/日本".into() });
+    assert_eq!(spec, DeviceSpec::disk("Data/日本"));
+    assert_eq!(spec.disk_path(), Some(std::path::Path::new("Data/日本")));
+
+    assert!(DeviceSpec::parse("DISK").is_err());
+    let empty_disk = DeviceSpec::parse("DISK:").unwrap();
+    assert_eq!(empty_disk.disk_path(), None);
 }
 
 /// Opening CUDA must never panic: without the driver library, without a GPU,
@@ -123,7 +128,7 @@ fn device_spec_parse_keeps_the_disk_path_as_written() {
 #[test]
 fn cuda_allocator_open_returns_a_clean_result_on_every_host() {
     use crate::error::Error;
-    match crate::registry::registry().get(&DeviceSpec::Cuda { device_id: 0 }) {
+    match crate::registry::registry().get(&DeviceSpec::cuda(0)) {
         Ok(allocator) => {
             assert_eq!(allocator.name(), "CUDA");
             assert!(crate::cuda::has_devices());
@@ -160,10 +165,14 @@ fn program_spec_from_uop_ignores_stale_metadata() {
     let sink = UOp::sink(vec![UOp::native_const(1.0f32)]);
     let linear = UOp::linear(sink.toposort().into());
     let source = UOp::source("// test kernel".to_string());
-    let program = program(sink.clone(), DeviceSpec::Cpu, Some(linear), Some(source), None);
+    let program = program(sink.clone(), DeviceSpec::cpu(), Some(linear), Some(source), None);
 
-    let mut spec =
-        crate::device::ProgramSpec::new("k_test".to_string(), "// old src".to_string(), DeviceSpec::Cpu, sink.clone());
+    let mut spec = crate::device::ProgramSpec::new(
+        "k_test".to_string(),
+        "// old src".to_string(),
+        DeviceSpec::cpu(),
+        sink.clone(),
+    );
     spec.set_buffer_metadata(vec![1, 0], vec![1], vec![0]);
     spec.set_var_names(vec!["N".to_string()]);
     spec.buf_count = 2;
@@ -171,7 +180,7 @@ fn program_spec_from_uop_ignores_stale_metadata() {
     let rebuilt = crate::device::ProgramSpec::from_uop(&program.with_metadata(spec)).expect("program spec from uop");
     assert_eq!(rebuilt.name, "test");
     assert_eq!(rebuilt.src, "// test kernel");
-    assert_eq!(rebuilt.device, DeviceSpec::Cpu);
+    assert_eq!(rebuilt.device, DeviceSpec::cpu());
     assert_eq!(rebuilt.ast.id, sink.id);
     assert!(rebuilt.var_names.is_empty());
     assert!(rebuilt.globals.is_empty());
@@ -186,7 +195,7 @@ fn program_spec_from_uop_derives_name_and_vars_without_metadata() {
     let sink = UOp::sink(vec![var]);
     let linear = UOp::linear(sink.toposort().into());
     let source = UOp::source("void var_kernel(float* data0) {}".to_string());
-    let program = program(sink.clone(), DeviceSpec::Cpu, Some(linear), Some(source), None);
+    let program = program(sink.clone(), DeviceSpec::cpu(), Some(linear), Some(source), None);
 
     let rebuilt = crate::device::ProgramSpec::from_uop(&program).expect("metadata-free from_uop should succeed");
     assert_eq!(rebuilt.name, "test");
@@ -197,7 +206,7 @@ fn program_spec_from_uop_derives_name_and_vars_without_metadata() {
 fn launch_dims(sink: std::sync::Arc<UOp>, vars: &[(&'static str, i64)]) -> crate::device::ConcreteLaunchDims {
     let linear = UOp::linear(sink.toposort().into());
     let source = UOp::source("void launch_kernel() {}".to_string());
-    let staged = program(sink, DeviceSpec::Cpu, Some(linear), Some(source), None);
+    let staged = program(sink, DeviceSpec::cpu(), Some(linear), Some(source), None);
     let spec = crate::device::ProgramSpec::from_uop(&staged).expect("program spec");
     spec.launch_dims(&vars.iter().copied().collect()).expect("resolve launch dims")
 }
@@ -249,7 +258,7 @@ fn program_spec_launch_dims_with_variable_extent(n: i64, offset: i64, empty: Opt
     ]);
     let linear = UOp::linear(sink.toposort().into());
     let source = UOp::source("void launch_kernel() {}".to_string());
-    let staged = program(sink, DeviceSpec::Cpu, Some(linear), Some(source), None);
+    let staged = program(sink, DeviceSpec::cpu(), Some(linear), Some(source), None);
     let spec = crate::device::ProgramSpec::from_uop(&staged).expect("program spec");
     let dims = spec.launch_dims(&[("n", n)].into_iter().collect());
     assert_eq!(dims.as_ref().ok().map(crate::device::ConcreteLaunchDims::is_empty), empty, "{dims:?}");
@@ -264,8 +273,8 @@ fn program_spec_core_id_sets_cpu_global_size_over_any_metadata() {
     let sink = UOp::sink(vec![slotted_var("core_id", 0, 3, 0)]);
     let linear = UOp::linear(sink.toposort().into());
     let source = UOp::source("void core_kernel(int core_id) {}".to_string());
-    let staged = program(sink.clone(), DeviceSpec::Cpu, Some(linear), Some(source), None);
-    let meta = crate::device::ProgramSpec::new("core".to_string(), "// old".to_string(), DeviceSpec::Cpu, sink);
+    let staged = program(sink.clone(), DeviceSpec::cpu(), Some(linear), Some(source), None);
+    let meta = crate::device::ProgramSpec::new("core".to_string(), "// old".to_string(), DeviceSpec::cpu(), sink);
     let spec = crate::device::ProgramSpec::from_uop(&staged.with_metadata(meta)).expect("program spec");
     assert_eq!(spec.launch_dims(&std::collections::HashMap::new()).unwrap().global_size, [4, 1, 1]);
 }
@@ -280,7 +289,7 @@ fn program_spec_from_uop_derives_buf_count_and_io_without_metadata() {
     let sink = UOp::sink(vec![store_idx.store(load)]);
     let linear = UOp::linear(sink.toposort().into());
     let source = UOp::source("void io_kernel(float* data0) {}".to_string());
-    let program = program(sink.clone(), DeviceSpec::Cpu, Some(linear), Some(source), None);
+    let program = program(sink.clone(), DeviceSpec::cpu(), Some(linear), Some(source), None);
 
     let rebuilt = crate::device::ProgramSpec::from_uop(&program).expect("metadata-free from_uop should derive I/O");
     assert_eq!(rebuilt.globals, vec![0]);
@@ -300,7 +309,7 @@ fn program_spec_rejects_duplicate_storage_scalar_slots_with_typed_error() {
     let sink = UOp::sink(vec![global, scalar]);
     let linear = UOp::linear(sink.toposort().into());
     let source = UOp::source("void duplicate(float* data0, int n) {}".to_string());
-    let program = program(sink, DeviceSpec::Cpu, Some(linear), Some(source), None);
+    let program = program(sink, DeviceSpec::cpu(), Some(linear), Some(source), None);
 
     let err = crate::device::ProgramSpec::from_uop(&program).expect_err("duplicate slot must fail");
     assert!(matches!(err, crate::Error::DuplicateProgramParamSlot { slot: 0, .. }), "{err:?}");
@@ -312,7 +321,7 @@ fn program_spec_rejects_descriptor_equivalent_var_semantic_forgery() {
     let sink = UOp::sink(vec![scalar]);
 
     for mutation in ["bounds", "multiple_of"] {
-        let mut info = svod_ir::ProgramInfo::from_sink(&sink, DeviceSpec::Cpu);
+        let mut info = svod_ir::ProgramInfo::from_sink(&sink, DeviceSpec::cpu());
         let Op::Param(ops::Param { shape, arg }) = info.vars[0].op() else { unreachable!() };
         let mut forged_arg = arg.clone();
         if mutation == "bounds" {
@@ -346,7 +355,7 @@ fn program_spec_rejects_descriptor_equivalent_var_semantic_forgery() {
 fn program_spec_accepts_semantically_identical_nonidentical_var() {
     let scalar = slotted_var("n", 0, 16, 0);
     let sink = UOp::sink(vec![scalar]);
-    let mut info = svod_ir::ProgramInfo::from_sink(&sink, DeviceSpec::Cpu);
+    let mut info = svod_ir::ProgramInfo::from_sink(&sink, DeviceSpec::cpu());
     let sink_var = info.vars[0].clone();
     let reconstructed = UOp::new(sink_var.op().clone(), sink_var.dtype()).with_metadata("detached variable");
     assert!(!std::sync::Arc::ptr_eq(&sink_var, &reconstructed));
@@ -372,7 +381,7 @@ fn program_spec_accepts_semantically_identical_nonidentical_var() {
 fn program_spec_from_uop_requires_a_proven_program_source() {
     let sink = UOp::sink(vec![UOp::native_const(3.0f32)]);
     let linear = UOp::linear(sink.toposort().into());
-    let program_without_source = program(sink.clone(), DeviceSpec::Cpu, Some(linear), None, None);
+    let program_without_source = program(sink.clone(), DeviceSpec::cpu(), Some(linear), None, None);
     assert!(crate::device::ProgramSpec::from_uop(&program_without_source).is_err());
 
     let non_program = UOp::native_const(1.0f32);
@@ -380,14 +389,14 @@ fn program_spec_from_uop_requires_a_proven_program_source() {
 
     let bad_source = UOp::native_const(1.0f32);
     let linear = UOp::linear(sink.toposort().into());
-    let bad_program = program(sink, DeviceSpec::Cpu, Some(linear), Some(bad_source), None);
+    let bad_program = program(sink, DeviceSpec::cpu(), Some(linear), Some(bad_source), None);
     assert!(crate::device::ProgramSpec::from_uop(&bad_program).is_err());
 
     let raw_sink = UOp::sink(vec![]);
     let raw_linear = UOp::linear(raw_sink.toposort().into());
     let raw = UOp::program(
         raw_sink.clone(),
-        svod_ir::ProgramInfo::from_sink(&raw_sink, DeviceSpec::Cpu),
+        svod_ir::ProgramInfo::from_sink(&raw_sink, DeviceSpec::cpu()),
         Some(raw_linear),
         Some(UOp::source("unproven".into())),
         None,
@@ -401,10 +410,15 @@ fn program_spec_from_uop_binary_stage_ignores_metadata() {
     let sink = UOp::sink(vec![UOp::native_const(4.0f32)]);
     let linear = UOp::linear(sink.toposort().into());
     let source = UOp::source("// binary source".to_string());
-    let program = program(sink.clone(), DeviceSpec::Cpu, Some(linear), Some(source), Some(UOp::binary(vec![1, 2, 3])));
+    let program =
+        program(sink.clone(), DeviceSpec::cpu(), Some(linear), Some(source), Some(UOp::binary(vec![1, 2, 3])));
 
-    let mut spec =
-        crate::device::ProgramSpec::new("precompiled".to_string(), "// cached src".to_string(), DeviceSpec::Cpu, sink);
+    let mut spec = crate::device::ProgramSpec::new(
+        "precompiled".to_string(),
+        "// cached src".to_string(),
+        DeviceSpec::cpu(),
+        sink,
+    );
     spec.set_var_names(vec!["N".to_string()]);
     spec.buf_count = 3;
 
@@ -422,7 +436,7 @@ fn program_spec_rejects_empty_binary_compiler_key() {
     let linear = UOp::linear(sink.toposort().into());
     let staged = program(
         sink,
-        DeviceSpec::Cpu,
+        DeviceSpec::cpu(),
         Some(linear),
         Some(UOp::source("source".into())),
         Some(UOp::binary(vec![1, 2, 3])),
@@ -444,7 +458,7 @@ fn program_spec_rejects_empty_binary_compiler_key() {
 fn beam_worker_artifact_validates_source_binary_abi_and_compiler_identity() {
     let sink = UOp::sink(vec![UOp::native_const(1i32)]);
     let linear = UOp::linear(sink.toposort().into());
-    let info = svod_ir::ProgramInfo { name: "beam_worker".into(), target: DeviceSpec::Cpu, ..Default::default() };
+    let info = svod_ir::ProgramInfo { name: "beam_worker".into(), target: DeviceSpec::cpu(), ..Default::default() };
     let source = "void beam_worker(void) {}".to_string();
     let abi = Vec::new();
     let source_identity = crate::device::source_stage_identity(&info, &abi, &linear, &source).unwrap();
@@ -460,7 +474,7 @@ fn beam_worker_artifact_validates_source_binary_abi_and_compiler_identity() {
         abi.clone(),
         launch(),
         identity.clone(),
-        &DeviceSpec::Cpu,
+        &DeviceSpec::cpu(),
         "compiler",
     )
     .unwrap();
@@ -473,7 +487,7 @@ fn beam_worker_artifact_validates_source_binary_abi_and_compiler_identity() {
             abi.clone(),
             launch(),
             identity.clone(),
-            &DeviceSpec::Cpu,
+            &DeviceSpec::cpu(),
             "compiler",
         )
         .is_err()
@@ -487,7 +501,7 @@ fn beam_worker_artifact_validates_source_binary_abi_and_compiler_identity() {
             abi,
             launch(),
             identity,
-            &DeviceSpec::Cpu,
+            &DeviceSpec::cpu(),
             "other-compiler",
         )
         .is_err()
@@ -500,7 +514,7 @@ fn beam_worker_artifact_validates_source_binary_abi_and_compiler_identity() {
 fn program_spec_from_uop_rechecks_every_minted_identity_field_but_the_linear_digest() {
     let sink = UOp::sink(vec![UOp::native_const(3.0f32)]);
     let linear = UOp::linear(sink.toposort().into());
-    let info = svod_ir::ProgramInfo::from_sink(&sink, DeviceSpec::Cpu);
+    let info = svod_ir::ProgramInfo::from_sink(&sink, DeviceSpec::cpu());
     let abi = crate::device::ProgramSpec::validate_program_param_abi(&sink, &info).unwrap();
     let code = "void test(void) {}".to_string();
     let minted = crate::device::source_stage_identity(&info, &abi, &linear, &code).unwrap();
@@ -599,7 +613,7 @@ fn program_abi_takes_a_map_with_its_buffer() {
     let read = UOp::custom(smallvec::smallvec![map.clone(), src], "{0} {1}".into(), DType::Float32);
     let at = UOp::index().buffer(dst).indices(vec![UOp::native_const(0i32)]).call().unwrap();
     let sink = UOp::sink(vec![at.store(read)]);
-    let info = svod_ir::ProgramInfo::from_sink(&sink, DeviceSpec::Cuda { device_id: 0 });
+    let info = svod_ir::ProgramInfo::from_sink(&sink, DeviceSpec::cuda(0));
     assert_eq!((info.globals.as_slice(), info.ins.as_slice(), info.outs.as_slice()), (&[0, 2][..], &[0][..], &[2][..]));
     let abi = crate::device::ProgramSpec::validate_program_param_abi(&sink, &info).unwrap();
     assert_eq!(abi.iter().map(|param| param.slot).collect::<Vec<_>>(), [0, 1, 2]);
@@ -609,7 +623,7 @@ fn program_abi_takes_a_map_with_its_buffer() {
     let dst = UOp::param(2, 128, DType::Float32, None);
     let at = UOp::index().buffer(dst).indices(vec![UOp::native_const(0i32)]).call().unwrap();
     let sink = UOp::sink(vec![at.store(orphan)]);
-    let info = svod_ir::ProgramInfo::from_sink(&sink, DeviceSpec::Cuda { device_id: 0 });
+    let info = svod_ir::ProgramInfo::from_sink(&sink, DeviceSpec::cuda(0));
     let err = crate::device::ProgramSpec::validate_program_param_abi(&sink, &info).unwrap_err();
     assert!(matches!(err, crate::Error::TensorMapWithoutStorage { slot: 1, buffer: 0, .. }), "{err:?}");
 }

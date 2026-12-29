@@ -20,7 +20,7 @@ fn optimizer_wire_roundtrips_reduce_symbolic_wmma_multi_and_calls() {
     let param = UOp::new(
         Op::Param(ops::Param {
             shape: shape.clone(),
-            arg: ParamArg::buffer(0, DType::Float16, crate::AddrSpace::Global, Some(DeviceSpec::Cpu)).into(),
+            arg: ParamArg::buffer(0, DType::Float16, crate::AddrSpace::Global, Some(DeviceSpec::cpu())).into(),
         }),
         DType::Float16,
     );
@@ -149,4 +149,36 @@ fn other(fence: BarrierFence) -> BarrierFence {
         BarrierFence::All => BarrierFence::Local,
         BarrierFence::Local => BarrierFence::All,
     }
+}
+
+#[test]
+fn optimizer_wire_roundtrips_unknown_device_ids_with_stable_hashes() {
+    let ane = DeviceSpec::indexed("ANE", 0);
+    let rknn = DeviceSpec::named("RKNN", "core0");
+    let buf = UOp::param(0, 16, DType::Float16, Some(ane));
+    let copied = buf.copy_to_device(rknn);
+    let root = UOp::sink(vec![copied]);
+
+    let expected_hash = root.content_hash;
+    let wire = OptimizerWireGraph::from_root(&root).unwrap();
+    assert_eq!(wire.schema_version, crate::uop::wire::OPTIMIZER_WIRE_SCHEMA_VERSION);
+    assert_eq!(crate::uop::wire::OPTIMIZER_WIRE_SCHEMA_VERSION, 6);
+
+    let encoded = bincode::serde::encode_to_vec(&wire, bincode::config::standard()).unwrap();
+    let (decoded_wire, _): (OptimizerWireGraph, usize) =
+        bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
+    let rebuilt = decoded_wire.decode_root().unwrap();
+    assert_eq!(rebuilt.content_hash, expected_hash);
+    assert_eq!(rebuilt.device_spec(), Some(rknn));
+    assert!(
+        rebuilt
+            .toposort()
+            .iter()
+            .any(|n| matches!(n.op(), Op::Param(ops::Param { arg, .. }) if arg.device == Some(ane)))
+    );
+
+    // Reject stale pre-DeviceId schema version (v5).
+    let mut stale = wire;
+    stale.schema_version = 5;
+    assert!(stale.decode_root().unwrap_err().to_string().contains("unsupported optimizer wire schema 5"));
 }

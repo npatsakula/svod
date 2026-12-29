@@ -150,9 +150,9 @@ fn wmma_key_keeps_only_the_load_bearing_metadata(change: fn(&mut WmmaMetadata), 
 
 /// Upstream dropped the CONST and DEFINE_VAR arms ("don't place consts early"): a symbolic
 /// variable is placed as a PARAM.
-#[test_case(UOp::param(3, 1, DType::Float32, Some(DeviceSpec::Cpu)), (-20, Some(3)); "param carries its slot")]
+#[test_case(UOp::param(3, 1, DType::Float32, Some(DeviceSpec::cpu())), (-20, Some(3)); "param carries its slot")]
 #[test_case(UOp::variable("n".to_string(), 0, 8, DType::Int32), (-20, Some(-1)); "define var is a param")]
-#[test_case(UOp::buffer(1, 1, DType::Float32, AddrSpace::Global, Some(DeviceSpec::Cpu)), (-18, None); "global buffer")]
+#[test_case(UOp::buffer(1, 1, DType::Float32, AddrSpace::Global, Some(DeviceSpec::cpu())), (-18, None); "global buffer")]
 #[test_case(UOp::buffer(2, 1, DType::Float32, AddrSpace::Reg, None), (-18, None); "register buffer")]
 #[test_case(UOp::buffer(0, 1, DType::Float32, AddrSpace::Local, None), (-17, None); "local buffer")]
 #[test_case(UOp::const_(DType::Int32, ConstValue::Int(7)), (0, None); "const is not placed early")]

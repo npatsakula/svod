@@ -19,7 +19,7 @@ fn test_is_static() {
 
 #[test]
 fn group_is_shape_opaque() {
-    let source = UOp::new_buffer(DeviceSpec::Cpu, 4, DType::Float32);
+    let source = UOp::new_buffer(DeviceSpec::cpu(), 4, DType::Float32);
     assert!(UOp::group(vec![source]).shape().unwrap().is_none());
 }
 
@@ -28,11 +28,17 @@ fn test_to_static() {
     let shape = smallvec![SInt::from(3), SInt::from(4)];
     assert_eq!(to_static(&shape), Some(smallvec![3, 4]));
 
-    // Note: Const UOps are automatically simplified, so we'd need
-    // a truly symbolic UOp (like from an operation) to test dynamic shapes
-    // For now, just verify static conversion works
     let shape2 = smallvec![SInt::from(5), SInt::from(6), SInt::from(7)];
     assert_eq!(to_static(&shape2), Some(smallvec![5, 6, 7]));
+
+    let sym = SInt::from(UOp::define_var("N".to_string(), 1, 16));
+    let mixed = smallvec![SInt::from(3), sym.clone()];
+    assert!(!is_static(&mixed));
+    assert_eq!(to_static(&mixed), None);
+
+    let all_sym = smallvec![sym];
+    assert!(!is_static(&all_sym));
+    assert_eq!(to_static(&all_sym), None);
 }
 
 #[test]

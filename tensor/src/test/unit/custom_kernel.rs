@@ -67,7 +67,7 @@ fn test_tensor_custom_kernel_symbolic_placeholder_at_capacity() {
     // the dim's vmax (the buffer's allocated capacity), while the returned
     // tensor keeps the caller's symbolic shape.
     let n = UOp::define_var("N".to_string(), 1, 8);
-    let buf = UOp::new_buffer(DeviceSpec::Cpu, 8, DType::Float32);
+    let buf = UOp::new_buffer(DeviceSpec::cpu(), 8, DType::Float32);
     let shaped = buf.try_reshape(&Shape::from_iter([SInt::from(n.clone())])).unwrap();
     let symbolic = Tensor::from_lazy(shaped);
 
@@ -84,7 +84,7 @@ fn test_tensor_custom_kernel_symbolic_placeholder_at_capacity() {
 
 #[test]
 fn test_tensor_custom_kernel_placeholder_like_multi_shape() {
-    let shard = UOp::new_buffer(DeviceSpec::Cpu, 6, DType::Float32)
+    let shard = UOp::new_buffer(DeviceSpec::cpu(), 6, DType::Float32)
         .try_reshape(&Shape::from_iter([SInt::Const(2), SInt::Const(3)]))
         .unwrap();
     let multi = Tensor::from_lazy(UOp::multi(shard, 0));
@@ -140,7 +140,7 @@ fn run_custom_op_numerical_test(backend: CpuBackend, mul_tpl: &str, add_tpl: &st
     // Custom templates are backend-specific (C expressions for Clang, LLVM IR
     // instruction RHS for LLVM); pin all tensors to CPU regardless of
     // SVOD_DEVICE so we exercise the requested CPU backend.
-    svod_dtype::default_device::with_default_device(svod_dtype::DeviceSpec::Cpu, || {
+    svod_dtype::default_device::with_default_device(svod_dtype::DeviceSpec::cpu(), || {
         let src = Tensor::from_slice([3.5f32]);
         let dst = Tensor::empty(&[1], DType::Float32);
 
@@ -212,7 +212,7 @@ fn hand_ranged_add1_body(n: usize) -> impl FnOnce(Vec<Arc<UOp>>) -> Arc<UOp> {
 #[test]
 fn test_custom_kernel_hand_ranged_loop_cpu() {
     test_setup();
-    svod_dtype::default_device::with_default_device(svod_dtype::DeviceSpec::Cpu, || {
+    svod_dtype::default_device::with_default_device(svod_dtype::DeviceSpec::cpu(), || {
         let n = 8usize;
         let src = Tensor::from_slice([0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
         let dst = Tensor::empty(&[n], DType::Float32);
@@ -234,7 +234,7 @@ fn test_custom_kernel_hand_ranged_loop_cpu() {
 #[test]
 fn a_contiguous_custom_kernel_output_is_not_copied() {
     test_setup();
-    svod_dtype::default_device::with_default_device(svod_dtype::DeviceSpec::Cpu, || {
+    svod_dtype::default_device::with_default_device(svod_dtype::DeviceSpec::cpu(), || {
         let n = 8usize;
         let src = Tensor::from_slice([0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
         let dst = Tensor::empty(&[n], DType::Float32);
@@ -258,7 +258,7 @@ fn a_contiguous_custom_kernel_output_is_not_copied() {
 #[test]
 fn test_custom_kernel_input_shared_with_a_graph_kernel() {
     test_setup();
-    svod_dtype::default_device::with_default_device(svod_dtype::DeviceSpec::Cpu, || {
+    svod_dtype::default_device::with_default_device(svod_dtype::DeviceSpec::cpu(), || {
         let n = 8usize;
         let config = PrepareConfig::for_cpu_backend(CpuBackend::Clang);
         let src = Tensor::from_slice([0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]).try_reshape([2, 4]).unwrap();
@@ -348,7 +348,7 @@ fn test_tensor_custom_op_amd_end_to_end() {
 #[test]
 fn a_spec_bound_empty_is_a_custom_kernel_output() {
     test_setup();
-    svod_dtype::default_device::with_default_device(svod_dtype::DeviceSpec::Cpu, || {
+    svod_dtype::default_device::with_default_device(svod_dtype::DeviceSpec::cpu(), || {
         let n = 8usize;
         let spec = svod_device::BufferSpec { cpu_access: false, ..Default::default() };
         let dst = Tensor::empty_dynamic_spec(&[SInt::Const(n)], DType::Float32, spec).unwrap();
@@ -401,7 +401,7 @@ fn hand_ranged_sum_plus1_body(rows: usize, cols: usize) -> impl FnOnce(Vec<Arc<U
 #[test]
 fn test_custom_kernel_output_shared_with_an_elementwise_reader() {
     test_setup();
-    svod_dtype::default_device::with_default_device(svod_dtype::DeviceSpec::Cpu, || {
+    svod_dtype::default_device::with_default_device(svod_dtype::DeviceSpec::cpu(), || {
         let (rows, cols) = (4usize, 8usize);
         let x: Vec<f32> = (0..rows * cols).map(|v| v as f32 / 8.0).collect();
         let src = Tensor::from_slice(&x).try_reshape([rows as isize, cols as isize]).unwrap();

@@ -963,7 +963,7 @@ pub fn to_param_patterns() -> TypedPatternMatcher<RangeifyBufferContext> {
         // Only global buffers participate in the CALL ABI.
         buf @ Buffer { arg } if arg.addrspace == Some(AddrSpace::Global) => {
             let size = buf.buffer_size()?;
-            let replacement = UOp::param(ctx.next_global(), size, extract_base_dtype(buf.dtype()), arg.device.clone());
+            let replacement = UOp::param(ctx.next_global(), size, extract_base_dtype(buf.dtype()), arg.device);
             ctx.map_buffer(buf.clone(), replacement.clone());
             Some(replacement)
         },
@@ -1013,7 +1013,7 @@ pub fn local_to_param_patterns() -> TypedPatternMatcher<LocalAddBufferContext> {
                 ctx.next_param_slot(),
                 size,
                 extract_base_dtype(buf.dtype()),
-                arg.device.clone(),
+                arg.device,
             ));
             if !ctx.has_buffer(buf) {
                 ctx.map_buffer(buf.clone(), buf.clone());
@@ -1092,14 +1092,23 @@ pub fn extract_device_from_graph(root: &Arc<UOp>) -> Option<DeviceSpec> {
         }
 
         match uop.op() {
-            Op::Buffer(ops::Buffer { arg, .. }) => return arg.device.clone(),
-            Op::Copy(ops::Copy { device, .. }) | Op::AllReduce(ops::AllReduce { device, .. }) => {
-                return Some(device.clone());
+            Op::Buffer(ops::Buffer { arg, .. }) | Op::Param(ops::Param { arg, .. }) => {
+                if let Some(device) = arg.device {
+                    return Some(device);
+                }
+            }
+            Op::Copy(ops::Copy { device, .. })
+            | Op::AllReduce(ops::AllReduce { device, .. })
+            | Op::GetAddr(ops::GetAddr { device, .. }) => {
+                return Some(*device);
             }
             Op::Stage(ops::Stage { opts, .. }) => {
-                if let Some(device_spec) = &opts.device {
-                    return Some(device_spec.clone());
+                if let Some(device_spec) = opts.device {
+                    return Some(device_spec);
                 }
+            }
+            Op::Program(ops::Program { info, .. }) => {
+                return Some(info.target);
             }
             _ => {}
         }
@@ -1116,7 +1125,32 @@ pub fn extract_device_from_graph(root: &Arc<UOp>) -> Option<DeviceSpec> {
     visit(root, &mut visited)
 }
 
-/// Create pattern matcher for buffer limit enforcement.
+/// Extract all distinct non-disk device specifications present in a UOp graph,
+/// in deterministic canonical order.
+pub fn extract_devices_from_graph(root: &Arc<UOp>) -> Vec<DeviceSpec> {
+    let mut devices = Vec::new();
+    for uop in root.toposort() {
+        let dev = match uop.op() {
+            Op::Buffer(ops::Buffer { arg, .. }) | Op::Param(ops::Param { arg, .. }) => arg.device,
+            Op::Copy(ops::Copy { device, .. })
+            | Op::AllReduce(ops::AllReduce { device, .. })
+            | Op::GetAddr(ops::GetAddr { device, .. }) => Some(*device),
+            Op::Stage(ops::Stage { opts, .. }) => opts.device,
+            Op::Program(ops::Program { info, .. }) => Some(info.target),
+            _ => None,
+        };
+        if let Some(spec) = dev
+            && !spec.is_disk()
+        {
+            devices.push(spec);
+        }
+    }
+    devices.sort_unstable();
+    devices.dedup();
+    devices
+}
+
+/// Create pattern matcher for buffer limit enforcement with a fixed limit.
 ///
 /// Uses `binary [*]` and `ternary [*]` to match all binary/ternary ops,
 /// checks if they access too many buffers, and forces bufferization of
@@ -1134,6 +1168,31 @@ pub fn buffer_limit_patterns(max_buffers: usize) -> TypedPatternMatcher<Indexing
         for op in ternary [*] {
             tree@op(a, b, c) => {
                 check_buffer_limit(tree, &[a.clone(), b.clone(), c.clone()], max_buffers, ctx)
+            },
+        }
+    }
+}
+
+/// Create pattern matcher for per-device buffer limit enforcement on multi-device graphs.
+///
+/// Resolves each candidate node's owning device via `UOp::device_spec()` (which
+/// respects `Op::Copy` and `Op::Stage` boundaries) and enforces that device's
+/// `max_buffers()` limit, leaving unlimited devices untouched.
+#[allow(unused_variables)] // `op` is used by macro expansion
+pub fn per_device_buffer_limit_patterns() -> TypedPatternMatcher<IndexingContext> {
+    crate::patterns! {
+        @context IndexingContext;
+        for op in binary [*] {
+            tree@op(a, b) => {
+                let limit = tree.device_spec().filter(|d| !d.is_disk()).and_then(|d| d.max_buffers())?;
+                check_buffer_limit(tree, &[a.clone(), b.clone()], limit, ctx)
+            },
+        }
+
+        for op in ternary [*] {
+            tree@op(a, b, c) => {
+                let limit = tree.device_spec().filter(|d| !d.is_disk()).and_then(|d| d.max_buffers())?;
+                check_buffer_limit(tree, &[a.clone(), b.clone(), c.clone()], limit, ctx)
             },
         }
     }

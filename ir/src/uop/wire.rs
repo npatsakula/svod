@@ -16,7 +16,7 @@ use crate::{
     CustomFunctionKind, InsArg, KernelInfo, Op, ParamArg, ReduceOp, TernaryOp, UOp, UnaryOp, WmmaMetadata,
 };
 
-pub const OPTIMIZER_WIRE_SCHEMA_VERSION: u32 = 5;
+pub const OPTIMIZER_WIRE_SCHEMA_VERSION: u32 = 6;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OptimizerWireGraph {
@@ -223,8 +223,8 @@ impl OptimizerWireOp {
             Op::Slice(ops::Slice { size, .. }) => Self::Slice(*size),
             Op::Stage(ops::Stage { opts, .. }) => Self::Stage(opts.as_ref().clone()),
             Op::Index(..) => Self::Index,
-            Op::GetAddr(ops::GetAddr { device, .. }) => Self::GetAddr(device.clone()),
-            Op::Copy(ops::Copy { device, .. }) => Self::Copy(device.clone()),
+            Op::GetAddr(ops::GetAddr { device, .. }) => Self::GetAddr(*device),
+            Op::Copy(ops::Copy { device, .. }) => Self::Copy(*device),
             Op::MStack(..) => Self::MStack,
             Op::Reshape(..) => Self::Reshape,
             Op::Permute(ops::Permute { axes, .. }) => Self::Permute(axes.clone()),
@@ -235,7 +235,7 @@ impl OptimizerWireOp {
             Op::Multi(ops::Multi { axis, .. }) => Self::Multi(*axis),
             Op::ReduceAxis(ops::ReduceAxis { reduce_op, axes, .. }) => Self::ReduceAxis(*reduce_op, axes.clone()),
             Op::Reduce(ops::Reduce { reduce_op, num_axes, .. }) => Self::Reduce(*reduce_op, *num_axes),
-            Op::AllReduce(ops::AllReduce { device, reduce_op, .. }) => Self::AllReduce(device.clone(), *reduce_op),
+            Op::AllReduce(ops::AllReduce { device, reduce_op, .. }) => Self::AllReduce(*device, *reduce_op),
             Op::If(..) => Self::If,
             Op::EndIf(..) => Self::EndIf,
             Op::Range(ops::Range { axis_id, axis_type, .. }) => Self::Range(axis_id.clone(), *axis_type),
@@ -360,11 +360,11 @@ impl OptimizerWireOp {
             }
             Self::GetAddr(device) => {
                 exact(1)?;
-                Op::GetAddr(ops::GetAddr { src: one(), device: device.clone() })
+                Op::GetAddr(ops::GetAddr { src: one(), device: *device })
             }
             Self::Copy(device) => {
                 exact(1)?;
-                Op::Copy(ops::Copy { src: one(), device: device.clone() })
+                Op::Copy(ops::Copy { src: one(), device: *device })
             }
             Self::MStack => Op::MStack(ops::MStack { buffers: src.into_iter().collect() }),
             Self::Reshape => {
@@ -410,7 +410,7 @@ impl OptimizerWireOp {
             }
             Self::AllReduce(device, op) => {
                 exact(1)?;
-                Op::AllReduce(ops::AllReduce { src: one(), device: device.clone(), reduce_op: *op })
+                Op::AllReduce(ops::AllReduce { src: one(), device: *device, reduce_op: *op })
             }
             Self::If => {
                 nonempty()?;

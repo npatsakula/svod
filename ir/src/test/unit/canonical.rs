@@ -220,7 +220,7 @@ fn canonical_graph_records_structured_param_and_shape_source() {
 #[test]
 fn canonical_buffer_slots_are_stripped_only_when_marked_schedule_local() {
     let slot = (1usize << (usize::BITS - 1)) | 17;
-    let buffer = UOp::buffer(slot, 4, DType::Float32, AddrSpace::Global, Some(DeviceSpec::Cpu));
+    let buffer = UOp::buffer(slot, 4, DType::Float32, AddrSpace::Global, Some(DeviceSpec::cpu()));
     for stage in ["tensor", "kernel_ast", "scheduled"] {
         let graph = CanonicalGraph::from_root(stage, &buffer).unwrap();
         assert!(
@@ -362,7 +362,7 @@ fn canonical_call_sink_and_allreduce_metadata_are_typed() {
     let allreduce = UOp::new(
         Op::AllReduce(ops::AllReduce {
             src: UOp::native_const(2.0f32),
-            device: DeviceSpec::Cuda { device_id: 2 },
+            device: DeviceSpec::cuda(2),
             reduce_op: ReduceOp::Max,
         }),
         DType::Float32,
@@ -450,7 +450,7 @@ fn canonical_program_info_preserves_launch_and_abi_metadata() {
         globals: vec![3, 7],
         outs: vec![7],
         ins: vec![3],
-        target: DeviceSpec::Cuda { device_id: 1 },
+        target: DeviceSpec::cuda(1),
     };
     let graph = CanonicalGraph::from_root("program", &UOp::program(sink, info, None, None, None)).unwrap();
     let program = graph.nodes.last().unwrap();
@@ -568,8 +568,8 @@ fn canonical_memory_sources_follow_direct_tinygrad_layout() {
 
 #[test]
 fn canonical_copy_stores_device_as_metadata_not_source() {
-    let src = UOp::new_buffer(DeviceSpec::Disk { path: "/tmp/model.onnx".into() }, 4, DType::UInt8);
-    let copy = src.copy_to_device(DeviceSpec::Cpu);
+    let src = UOp::new_buffer(DeviceSpec::disk("/tmp/model.onnx"), 4, DType::UInt8);
+    let copy = src.copy_to_device(DeviceSpec::cpu());
     let graph = CanonicalGraph::from_root("tensor", &copy).unwrap();
     let node = graph.nodes.last().unwrap();
 

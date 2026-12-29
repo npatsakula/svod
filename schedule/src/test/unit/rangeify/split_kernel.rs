@@ -34,7 +34,7 @@ fn indexed(buffer: Arc<UOp>, address: Arc<UOp>) -> Arc<UOp> {
 
 /// The cuda device this suite pins copies to.
 fn cuda() -> DeviceSpec {
-    DeviceSpec::Cuda { device_id: 0 }
+    DeviceSpec::cuda(0)
 }
 
 /// The kernel graph and its distinct CALLs.
@@ -68,7 +68,7 @@ fn under_end(body: Arc<UOp>) -> Arc<UOp> {
 
 /// `BUFFER(slot, size, Float32, addrspace)`; every but `Global` is device-less.
 fn alloc(slot: usize, size: usize, addrspace: AddrSpace) -> Arc<UOp> {
-    let device = (addrspace == AddrSpace::Global).then_some(DeviceSpec::Cpu);
+    let device = (addrspace == AddrSpace::Global).then_some(DeviceSpec::cpu());
     UOp::buffer(slot, size, DType::Float32, addrspace, device)
 }
 
@@ -88,7 +88,7 @@ fn param_arg(var: &Arc<UOp>) -> svod_ir::ParamArg {
 #[test_case(DType::Bool, UOp::native_const(true) ; "bool const")]
 #[test_case(DType::Float32, UOp::native_const(1.0f32).try_add(&UOp::native_const(2.0f32)).expect("add") ; "arithmetic")]
 fn a_closed_store_becomes_a_call_over_a_param(dtype: DType, value: Arc<UOp>) {
-    let store = store(index(UOp::new_buffer(DeviceSpec::Cpu, 100, dtype), 0), Arc::clone(&value));
+    let store = store(index(UOp::new_buffer(DeviceSpec::cpu(), 100, dtype), 0), Arc::clone(&value));
     assert!(store.in_scope_ranges().is_empty(), "the fixture must have no open ranges");
     let kernel = split_store_of(&store).expect("a closed STORE splits");
     let args = unwrap_op!(&kernel, Op::Call(c) => c).args.to_vec();
@@ -97,7 +97,7 @@ fn a_closed_store_becomes_a_call_over_a_param(dtype: DType, value: Arc<UOp>) {
     let (storage, _) = expect_index(&store_index);
     assert_eq!(
         unwrap_op!(&storage, Op::Param(p) => p).arg.device,
-        Some(DeviceSpec::Cpu),
+        Some(DeviceSpec::cpu()),
         "the body reaches storage through a codegen PARAM"
     );
     assert!(Arc::ptr_eq(&stored_value, &value));
@@ -188,9 +188,9 @@ fn a_device_lane_crossed_with_a_loop_still_blocks_the_split() {
 // ===== COPY kernels =====
 
 /// A COPY stored to a buffer becomes the kernel body directly — no SINK wrapper — so mixed-op runtime lowering can still recover it, even under an END.
-#[test_case(|copy: Arc<UOp>| index(UOp::new_buffer(DeviceSpec::Cpu, 100, DType::Float32), 0).store(copy) ; "copy stored directly")]
-#[test_case(|copy: Arc<UOp>| index(UOp::new_buffer(DeviceSpec::Cpu, 100, DType::Float32), 0).store(copy).end(smallvec![UOp::range_const(10, 0)]) ; "copy under an end")]
-#[test_case(|copy: Arc<UOp>| store_at_zero(copy.copy_to_device(DeviceSpec::Cpu)) ; "copy of a copy")]
+#[test_case(|copy: Arc<UOp>| index(UOp::new_buffer(DeviceSpec::cpu(), 100, DType::Float32), 0).store(copy) ; "copy stored directly")]
+#[test_case(|copy: Arc<UOp>| index(UOp::new_buffer(DeviceSpec::cpu(), 100, DType::Float32), 0).store(copy).end(smallvec![UOp::range_const(10, 0)]) ; "copy under an end")]
+#[test_case(|copy: Arc<UOp>| store_at_zero(copy.copy_to_device(DeviceSpec::cpu())) ; "copy of a copy")]
 fn a_stored_copy_becomes_the_kernel_body(build: fn(Arc<UOp>) -> Arc<UOp>) {
     let copy = buffer(100).copy_to_device(cuda());
     let body = under_end(expect_call(&split_store_of(&build(copy)).expect("a stored COPY splits")));
@@ -226,7 +226,7 @@ fn a_mixed_device_kernel_is_rejected(build: fn() -> Arc<UOp>) {
 }
 
 fn amd_buffer(size: usize) -> Arc<UOp> {
-    buffer_on(size, ScalarDType::Float32, DeviceSpec::Amd { device_id: 0 })
+    buffer_on(size, ScalarDType::Float32, DeviceSpec::amd(0))
 }
 
 fn cpu_to_amd() -> Arc<UOp> {
@@ -323,7 +323,7 @@ fn globals_and_scalar_bindings_become_dense_call_positions() {
     global_slots.sort_unstable();
     global_slots.dedup();
     assert_eq!(global_slots, vec![0, 1], "PARAM slots must be dense CALL positions");
-    let program_info = svod_ir::ProgramInfo::from_sink(&body, DeviceSpec::Cpu);
+    let program_info = svod_ir::ProgramInfo::from_sink(&body, DeviceSpec::cpu());
     assert_eq!(program_info.globals, vec![0, 1], "PROGRAM globals are direct CALL tuple positions");
     assert_eq!(program_info.vars.len(), 1, "scalar variables are PROGRAM values, not globals");
 }

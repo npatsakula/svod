@@ -325,7 +325,7 @@ impl Allocator for CudaAllocator {
     }
 
     fn device_spec(&self) -> DeviceSpec {
-        DeviceSpec::Cuda { device_id: self.device_id }
+        DeviceSpec::cuda(self.device_id)
     }
 
     fn supports_device_local(&self) -> bool {

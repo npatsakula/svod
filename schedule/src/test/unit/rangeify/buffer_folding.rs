@@ -80,7 +80,7 @@ fn indexed(c: Arc<UOp>) -> Arc<UOp> {
 }
 
 fn copied(c: Arc<UOp>) -> Arc<UOp> {
-    c.copy(DeviceSpec::Cuda { device_id: 0 })
+    c.copy(DeviceSpec::cuda(0))
 }
 
 fn staged_then_indexed(c: Arc<UOp>) -> Arc<UOp> {

@@ -541,7 +541,7 @@ fn test_sdpa_cuda_masked_f16_matches_cpu(beam: bool) {
             .cast(DType::Float32)
     };
     let cpu = PrepareConfig::for_cpu_backend(CpuBackend::Llvm);
-    let expected = case.run(DeviceSpec::Cpu, &cpu, &cpu, build);
+    let expected = case.run(DeviceSpec::cpu(), &cpu, &cpu, build);
     let optimizer = if beam {
         OptimizerConfig::builder()
             .strategy(OptStrategy::Beam { width: 2 })
@@ -586,7 +586,7 @@ fn test_sdpa_scores_cuda_tc_warp_with_three_locals_matches_cpu() {
         scores.where_(&keep, Tensor::const_(ConstValue::min(ScalarDType::Float32), DType::Float32)).unwrap()
     };
     let cpu = PrepareConfig::for_cpu_backend(CpuBackend::Llvm);
-    let expected = case.run(DeviceSpec::Cpu, &cpu, &cpu, build);
+    let expected = case.run(DeviceSpec::cpu(), &cpu, &cpu, build);
     let swap = |axis: usize, other_axis: usize| Opt::new(OptOps::SWAP, Some(axis), OptArg::Swap { other_axis });
     let plan = vec![
         Opt::new(OptOps::TC, Some(0), OptArg::TensorCore { tc_select: -1, opt_level: 0, use_tc: 1 }),

@@ -54,7 +54,7 @@ fn op_patterns_with_const_value_patterns() {
         Sub(x, Const(ConstValue::Int(v))) if v == 7 => x,
     };
 
-    let buffer = UOp::new_buffer(svod_dtype::DeviceSpec::Cpu, 4, DType::UInt8);
+    let buffer = UOp::new_buffer(svod_dtype::DeviceSpec::cpu(), 4, DType::UInt8);
     assert_rewrites_to(matcher.rewrite(&buffer.getaddr(None), &mut ()), &buffer);
 
     let x = UOp::native_const(42i32);
@@ -375,7 +375,7 @@ fn struct_rest_pattern_ignores_the_remaining_fields() {
         assert_rewrites_to(matcher.rewrite(&index, &mut ()), &c);
     }
 
-    assert_rewrites_to(matcher.rewrite(&c.copy_to_device(DeviceSpec::Cuda { device_id: 0 }), &mut ()), &c);
+    assert_rewrites_to(matcher.rewrite(&c.copy_to_device(DeviceSpec::cuda(0)), &mut ()), &c);
 }
 
 /// The four ways to write an `Option` field: `None`, `Some(g)`, `_`, and a bare name that

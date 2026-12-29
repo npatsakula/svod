@@ -59,7 +59,7 @@ pub enum IndexSpec {
 ///
 /// # Example
 /// ```ignore
-/// let buf = UOp::new_buffer(DeviceSpec::Cpu, 1000, DType::Float32);
+/// let buf = UOp::new_buffer(DeviceSpec::cpu(), 1000, DType::Float32);
 /// let idx = UOp::const_(DType::Int32, ConstValue::Int(5));
 /// let start = UOp::const_(DType::Int32, ConstValue::Int(0));
 /// let end = UOp::const_(DType::Int32, ConstValue::Int(10));

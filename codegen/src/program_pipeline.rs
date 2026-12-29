@@ -185,7 +185,7 @@ fn validate_program_info(
     if let Some(expected) = expected_target
         && &info.target != expected
     {
-        return Err(Error::ProgramTargetMismatch { expected: expected.clone(), actual: info.target.clone() });
+        return Err(Error::ProgramTargetMismatch { expected: *expected, actual: info.target });
     }
     ProgramSpec::validate_program_param_abi(sink, info)
 }
@@ -263,7 +263,7 @@ pub fn program_from_sink(sink: Arc<UOp>, device: DeviceSpec) -> Result<Arc<UOp>>
 /// Renderer-aware PROGRAM boundary. ProgramInfo is deliberately discovered
 /// before either ISA rewrite, matching Tinygrad's `do_to_program` ordering.
 pub fn program_from_sink_with_renderer(sink: Arc<UOp>, renderer: &dyn Renderer) -> Result<Arc<UOp>> {
-    program_from_sink_impl(sink, renderer.device().clone(), Some(renderer))
+    program_from_sink_impl(sink, *renderer.device(), Some(renderer))
 }
 
 fn program_from_sink_impl(sink: Arc<UOp>, device: DeviceSpec, renderer: Option<&dyn Renderer>) -> Result<Arc<UOp>> {

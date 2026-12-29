@@ -28,7 +28,7 @@ use svod_ir::ops;
 
 type Result<T> = std::result::Result<T, BeamWorker>;
 
-pub const BEAM_WORKER_PROTOCOL_VERSION: u32 = 2;
+pub const BEAM_WORKER_PROTOCOL_VERSION: u32 = 3;
 
 /// Names the Unix socket a started worker serves. Set only on a worker.
 pub const WORKER_SOCKET_ENV: &str = "SVOD_BEAM_WORKER_SOCKET";
@@ -317,42 +317,9 @@ struct WorkerCodegen {
 }
 
 fn worker_codegen(init: &WorkerInit) -> Result<WorkerCodegen> {
-    let (renderer, compiler): (Arc<dyn svod_device::device::Renderer>, Arc<dyn svod_device::device::Compiler>) =
-        match init.device {
-            DeviceSpec::Cpu => {
-                let mut found = None;
-                for backend in [svod_runtime::CpuBackend::Clang, svod_runtime::CpuBackend::Llvm] {
-                    let candidate = svod_runtime::create_cpu_codegen(backend).map_err(BeamWorker::at("CPU codegen"))?;
-                    if candidate.1.cache_key() == init.compiler_key {
-                        found = Some(candidate);
-                        break;
-                    }
-                }
-                found.ok_or_else(|| BeamWorker::WorkerUnavailable {
-                    reason: format!("no CPU backend matches compiler identity {}", init.compiler_key),
-                })?
-            }
-            DeviceSpec::Amd { device_id } => {
-                let arch = init.gpu_arch.and_then(GpuArch::amd).ok_or_else(|| BeamWorker::WorkerUnavailable {
-                    reason: "AMD BEAM worker initialization has no target architecture".into(),
-                })?;
-                svod_runtime::create_amd_codegen(device_id, arch).map_err(BeamWorker::at("AMD codegen"))?
-            }
-            DeviceSpec::Metal { device_id } => {
-                svod_runtime::create_metal_codegen(device_id).map_err(BeamWorker::at("Metal codegen"))?
-            }
-            DeviceSpec::Cuda { device_id } => {
-                let arch = init.gpu_arch.and_then(GpuArch::cuda).ok_or_else(|| BeamWorker::WorkerUnavailable {
-                    reason: "CUDA BEAM worker initialization has no target architecture".into(),
-                })?;
-                svod_runtime::create_cuda_codegen(device_id, arch).map_err(BeamWorker::at("CUDA codegen"))?
-            }
-            _ => {
-                return Err(BeamWorker::WorkerUnavailable {
-                    reason: format!("{:?} has no device-disabled BEAM codegen factory", init.device),
-                });
-            }
-        };
+    let (renderer, compiler) = svod_runtime::DEVICE_FACTORIES
+        .codegen(&init.device, init.gpu_arch, &init.compiler_key)
+        .map_err(|err| BeamWorker::WorkerUnavailable { reason: err.to_string() })?;
     if compiler.cache_key() != init.compiler_key {
         return Err(BeamWorker::WorkerUnavailable {
             reason: format!(
@@ -362,21 +329,19 @@ fn worker_codegen(init: &WorkerInit) -> Result<WorkerCodegen> {
             ),
         });
     }
-    let optimizer_renderer = match init.device {
-        DeviceSpec::Cpu => svod_schedule::OptimizerRenderer::cpu(),
-        DeviceSpec::Amd { .. } => {
-            init.gpu_arch.and_then(GpuArch::amd).map(svod_schedule::OptimizerRenderer::for_amd_arch).ok_or_else(
-                || BeamWorker::WorkerUnavailable {
-                    reason: "AMD BEAM worker initialization has no optimizer profile".into(),
-                },
-            )?
-        }
-        DeviceSpec::Metal { .. } => init
+    let optimizer_renderer = match init.device.base_type() {
+        "CPU" => svod_schedule::OptimizerRenderer::cpu(),
+        "AMD" => init.gpu_arch.and_then(GpuArch::amd).map(svod_schedule::OptimizerRenderer::for_amd_arch).ok_or_else(
+            || BeamWorker::WorkerUnavailable {
+                reason: "AMD BEAM worker initialization has no optimizer profile".into(),
+            },
+        )?,
+        "METAL" => init
             .gpu_arch
             .and_then(GpuArch::metal)
             .map(svod_schedule::OptimizerRenderer::for_metal_family)
             .unwrap_or_else(svod_schedule::OptimizerRenderer::metal),
-        DeviceSpec::Cuda { .. } => {
+        "CUDA" => {
             init.gpu_arch.and_then(GpuArch::cuda).map(svod_schedule::OptimizerRenderer::for_cuda_arch).ok_or_else(
                 || BeamWorker::WorkerUnavailable {
                     reason: "CUDA BEAM worker initialization has no optimizer profile".into(),
@@ -385,7 +350,7 @@ fn worker_codegen(init: &WorkerInit) -> Result<WorkerCodegen> {
         }
         _ => {
             return Err(BeamWorker::WorkerUnavailable {
-                reason: format!("{:?} has no BEAM optimizer profile", init.device),
+                reason: format!("{} has no BEAM optimizer profile", init.device),
             });
         }
     }

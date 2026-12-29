@@ -8,16 +8,16 @@ pub mod amd_arch;
 pub mod cast;
 pub mod cuda_arch;
 pub mod default_device;
+pub mod device_id;
 pub mod ext;
 pub mod metal_family;
 
 #[cfg(any(test, feature = "proptest"))]
 pub mod test;
 
-use std::path::PathBuf;
-
 pub use amd_arch::AmdArch;
 pub use cuda_arch::CudaArch;
+pub use device_id::{DeviceId, DeviceSpec, MaxBuffersHook, set_max_buffers_hook};
 pub use metal_family::MetalFamily;
 
 /// GPU hardware architecture a renderer/compiler targets — a backend-neutral
@@ -68,107 +68,6 @@ impl GpuArch {
             GpuArch::Metal(family) => family.to_string(),
             GpuArch::Cuda(arch) => arch.to_string(),
         }
-    }
-}
-
-/// Device specification parsed from a device string.
-///
-/// This enum represents different compute devices that can execute kernels.
-/// It's used throughout the compilation pipeline for device selection and
-/// kernel caching.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum DeviceSpec {
-    /// CPU device (single-threaded or multi-threaded execution)
-    Cpu,
-    /// CUDA GPU device with specific device ID
-    Cuda { device_id: usize },
-    /// AMD GPU device with specific device ID. KFD-direct runtime on Linux.
-    /// `arch` is intentionally NOT part of the spec — it's a hardware property
-    /// of the opened `AmdDevice` accessible via `dev.arch`. Mirrors tinygrad's
-    /// string-keyed `"AMD:N"` device identity, which avoids the
-    /// "two specs for the same physical device" trap that arises when arch
-    /// metadata is baked into the spec.
-    Amd { device_id: usize },
-    /// Metal GPU device (Apple Silicon) with specific device ID
-    Metal { device_id: usize },
-    /// WebGPU device (browser or native WebGPU)
-    WebGpu,
-    /// File-backed device (memory-mapped, read-only). Matches Tinygrad's DISK device.
-    /// Cannot execute kernels — data is transferred to compute devices via COPY.
-    Disk { path: PathBuf },
-}
-
-impl DeviceSpec {
-    /// Canonicalize the device spec to a standard string representation.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use svod_dtype::DeviceSpec;
-    ///
-    /// assert_eq!(DeviceSpec::Cpu.canonicalize(), "CPU");
-    /// assert_eq!(DeviceSpec::Cuda { device_id: 0 }.canonicalize(), "CUDA:0");
-    /// assert_eq!(DeviceSpec::Cuda { device_id: 1 }.canonicalize(), "CUDA:1");
-    /// ```
-    pub fn canonicalize(&self) -> String {
-        match self {
-            DeviceSpec::Cpu => "CPU".to_string(),
-            DeviceSpec::Cuda { device_id } => format!("CUDA:{device_id}"),
-            DeviceSpec::Amd { device_id } => format!("AMD:{device_id}"),
-            DeviceSpec::Metal { device_id } => format!("Metal:{device_id}"),
-            DeviceSpec::WebGpu => "WebGPU".to_string(),
-            DeviceSpec::Disk { path } => format!("DISK:{}", path.display()),
-        }
-    }
-
-    /// Get maximum buffer count for this device.
-    ///
-    /// Returns None if the device has no buffer limit (effectively unlimited).
-    ///
-    /// Known limits:
-    /// - Metal: 31 buffers (Apple Silicon hardware limit)
-    /// - WebGPU: 8 buffers (WebGPU specification limit)
-    /// - CUDA/AMD: 128 (kernarg segment budget)
-    /// - CPU/Disk: None
-    pub fn max_buffers(&self) -> Option<usize> {
-        match self {
-            DeviceSpec::Cpu | DeviceSpec::Disk { .. } => None,
-            DeviceSpec::Cuda { .. } => Some(128),
-            DeviceSpec::Amd { .. } => Some(128),
-            DeviceSpec::Metal { .. } => Some(31),
-            DeviceSpec::WebGpu => Some(8),
-        }
-    }
-
-    /// Get the base device type string (strips device ID / path).
-    ///
-    /// Used for device factory lookup and cache key construction.
-    /// Unlike `canonicalize()`, this returns a static string without device ID.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use svod_dtype::DeviceSpec;
-    ///
-    /// assert_eq!(DeviceSpec::Cpu.base_type(), "CPU");
-    /// assert_eq!(DeviceSpec::Cuda { device_id: 0 }.base_type(), "CUDA");
-    /// assert_eq!(DeviceSpec::Cuda { device_id: 1 }.base_type(), "CUDA");
-    /// ```
-    pub fn base_type(&self) -> &'static str {
-        match self {
-            DeviceSpec::Cpu => "CPU",
-            DeviceSpec::Cuda { .. } => "CUDA",
-            DeviceSpec::Amd { .. } => "AMD",
-            DeviceSpec::Metal { .. } => "METAL",
-            DeviceSpec::WebGpu => "WEBGPU",
-            DeviceSpec::Disk { .. } => "DISK",
-        }
-    }
-
-    /// Check if this is a DISK (file-backed) device.
-    pub fn is_disk(&self) -> bool {
-        matches!(self, DeviceSpec::Disk { .. })
     }
 }
 

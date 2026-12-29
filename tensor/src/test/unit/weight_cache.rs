@@ -7,7 +7,7 @@ fn key(name: &str) -> WeightKey {
         name: name.to_string(),
         dtype: DType::Float32,
         shape: vec![4],
-        device: svod_dtype::DeviceSpec::Cpu,
+        device: svod_dtype::DeviceSpec::cpu(),
     }
 }
 

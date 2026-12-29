@@ -53,7 +53,7 @@ fn state_dict_round_trip() {
 /// alone: a shorter chunk's padding stays out of its `<s>` state.
 #[test]
 fn classifies_a_batch_on_the_cpu() {
-    with_default_device(DeviceSpec::Cpu, || {
+    with_default_device(DeviceSpec::cpu(), || {
         let model = XlmRobertaClassificationModel::empty(tiny_cfg());
         let mut classifier = XlmRobertaClassifier::new(model, 2, 8).expect("classifier");
         let (long, short) = (encoding(&[0, 10, 20, 30, 2], 0), encoding(&[0, 40, 2], 0));

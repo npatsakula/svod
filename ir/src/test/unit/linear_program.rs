@@ -18,7 +18,7 @@ fn store_at(buffer: &Arc<UOp>, i: &Arc<UOp>) -> Arc<UOp> {
 }
 
 fn linear(ops: Vec<Arc<UOp>>) -> Result<Vec<Arc<UOp>>, Error> {
-    let program = UOp::linear_program(KernelInfo::default(), ops, DeviceSpec::Cpu)?;
+    let program = UOp::linear_program(KernelInfo::default(), ops, DeviceSpec::cpu())?;
     let Op::Program(ops::Program { linear: Some(linear), .. }) = program.op() else { unreachable!() };
     let Op::Linear(ops::Linear { ops }) = linear.op() else { unreachable!() };
     Ok(ops.to_vec())
@@ -101,7 +101,7 @@ fn a_program_closes_its_ranges() {
     // The barrier wraps the open store: only the list's position closes `k`.
     let store = store_at(&y, &k);
     let ops = vec![k.clone(), store.clone(), store.barrier(smallvec![]), store.end(smallvec![k])];
-    let program = UOp::linear_program(KernelInfo::default(), ops, DeviceSpec::Cpu).unwrap();
+    let program = UOp::linear_program(KernelInfo::default(), ops, DeviceSpec::cpu()).unwrap();
     let Op::Program(ops::Program { sink, linear: Some(linear), .. }) = program.op() else { unreachable!() };
     assert!(!sink.in_scope_ranges().is_empty(), "the derived SINK holds the open barrier");
     assert!(linear.in_scope_ranges().is_empty() && program.in_scope_ranges().is_empty());

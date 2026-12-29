@@ -204,7 +204,7 @@ pub(crate) fn body(lowered: &Lowered, lowering: &Lowering) -> lower::Result<Arc<
 /// attached) is not checked.
 fn runs_on(name: &str, lowering: &Lowering, device: &DeviceSpec) -> Result<()> {
     static ARCHS: LazyLock<Mutex<std::collections::HashMap<usize, Option<AmdArch>>>> = LazyLock::new(Default::default);
-    let &DeviceSpec::Amd { device_id } = device else { return Ok(()) };
+    let ("AMD", Some(device_id)) = (device.base_type(), device.device_id()) else { return Ok(()) };
     // Topology is read once per device: a launch would otherwise walk sysfs.
     let arch = *ARCHS
         .lock()

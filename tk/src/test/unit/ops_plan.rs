@@ -1984,7 +1984,7 @@ fn sequence_length_variables_plan_kernels() {
 
 #[test]
 fn no_device_no_kernels() {
-    assert!(!tk::supported(&DeviceSpec::Cpu));
+    assert!(!tk::supported(&DeviceSpec::cpu()));
 }
 
 // ---- errors ----------------------------------------------------------------------------
