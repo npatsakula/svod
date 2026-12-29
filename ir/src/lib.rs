@@ -51,10 +51,10 @@ pub use sint::{IntoShrinkRange, SInt, ShrinkRange, sint_max, sint_min, sint_prod
 pub use tensor_map::{TensorMap, TensorMapSwizzle};
 pub use types::{
     AddrSpace, AxisId, AxisType, BINARY_STAGE_IDENTITY_VERSION, BarrierFence, BinaryOp, BinaryStageIdentity,
-    BufferizeOpts, CallInfo, ConstValue, ConstValueHash, ContiguousHint, CustomFunctionKind, InsArg, KernelInfo,
-    OpaqueGraphInfo, ParamArg, ProgramInfo, ReduceOp, RendererDevice, RendererOps, SOURCE_STAGE_IDENTITY_VERSION,
-    SourceStageIdentity, StageAbiParam, StageAbiParamKind, StageDigest, TernaryOp, UnaryOp, WmmaMetadata,
-    WmmaUpcastAxes, to_function_name,
+    BufferizeOpts, CallAttr, CallInfo, ConstValue, ConstValueHash, ContiguousHint, CustomFunctionKind, InsArg,
+    KernelInfo, OpaqueGraphInfo, ParamArg, ProgramInfo, ReduceOp, RendererDevice, RendererOps,
+    SOURCE_STAGE_IDENTITY_VERSION, SourceStageIdentity, StageAbiParam, StageAbiParamKind, StageDigest, TernaryOp,
+    UnaryOp, WmmaMetadata, WmmaUpcastAxes, to_function_name,
 };
 pub use uop::{
     CanonicalArg, CanonicalAxis, CanonicalConst, CanonicalDType, CanonicalGraph, CanonicalNode, CanonicalProgramValue,

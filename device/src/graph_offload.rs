@@ -2,7 +2,7 @@
 //! [`GraphCompiler`] / [`GraphCompileSession`], and runtime [`CompiledGraph`] /
 //! [`GraphReplayState`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -26,13 +26,23 @@ pub struct GraphPlanContext {
     pub companion_device: DeviceSpec,
     /// All non-disk devices present in the graph being scheduled.
     pub graph_devices: Vec<DeviceSpec>,
+    /// UOp IDs of graph-level buffers (or schedule-cache-normalized `PARAM`s)
+    /// backed by storages marked immutable (`Buffer::is_immutable()`), e.g.
+    /// model weights.
+    pub immutable_uop_ids: HashSet<u64>,
     next_buffer_slot: AtomicUsize,
 }
 
 impl GraphPlanContext {
     /// Construct a planning context for `device`.
     pub fn new(device: DeviceSpec, companion_device: DeviceSpec, graph_devices: Vec<DeviceSpec>) -> Self {
-        Self { device, companion_device, graph_devices, next_buffer_slot: AtomicUsize::new(0) }
+        Self {
+            device,
+            companion_device,
+            graph_devices,
+            immutable_uop_ids: HashSet::new(),
+            next_buffer_slot: AtomicUsize::new(0),
+        }
     }
 
     /// Construct a planning context with a starting slot offset (so multiple
@@ -43,7 +53,25 @@ impl GraphPlanContext {
         graph_devices: Vec<DeviceSpec>,
         slot_start: usize,
     ) -> Self {
-        Self { device, companion_device, graph_devices, next_buffer_slot: AtomicUsize::new(slot_start) }
+        Self {
+            device,
+            companion_device,
+            graph_devices,
+            immutable_uop_ids: HashSet::new(),
+            next_buffer_slot: AtomicUsize::new(slot_start),
+        }
+    }
+
+    /// Attach the set of UOp IDs backed by immutable storages (`Buffer::is_immutable()`).
+    pub fn with_immutable_uop_ids(mut self, immutable_uop_ids: HashSet<u64>) -> Self {
+        self.immutable_uop_ids = immutable_uop_ids;
+        self
+    }
+
+    /// Whether the buffer (or schedule-cache-normalized `PARAM`) with `uop_id`
+    /// is backed by an immutable storage (`Buffer::is_immutable()`).
+    pub fn is_immutable_buffer(&self, uop_id: u64) -> bool {
+        self.immutable_uop_ids.contains(&uop_id)
     }
 
     /// Current next slot sequence number (for threading across sequential planners).
@@ -86,7 +114,7 @@ impl GraphPlanContext {
 
 /// Pre-rangeify structural graph planner (weight-value-free).
 ///
-/// Runs after `multi_pm` and `resolve_calls`, and before `run_rangeify`.
+/// Runs after `multi_pm` and before `resolve_calls` and `run_rangeify`.
 ///
 /// Transactional contract:
 /// - To **decline**, return `Ok(sink)` unchanged (`Arc::ptr_eq`).

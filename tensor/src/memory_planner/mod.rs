@@ -119,6 +119,13 @@ pub struct BufferPoolKey {
     pub dtype: DType,
     /// Buffer size in bytes (rounded up to MIN_BLOCK_SIZE).
     pub size: usize,
+    /// Allocation flags (`cpu_access`, `uncached`, etc.) so device-local and
+    /// host-visible buffers never alias in Remap mode.
+    pub spec: svod_device::BufferSpec,
+    /// Logical tensor shape for non-viewable handle allocators (e.g.
+    /// `IOSurface`/DMA-BUF) so handles with identical byte size but different
+    /// shapes are never aliased in Remap mode; `None` for viewable buffers.
+    pub shape: Option<smallvec::SmallVec<[usize; 4]>>,
 }
 
 /// Liveness information for a buffer, measured in EXECUTION LEVELS.
@@ -306,8 +313,9 @@ fn collect_excluded_buffer_ids(schedule: &Schedule) -> ExcludedBufferIds {
 
     let non_sink = schedule
         .iter()
-        // A PROGRAM is a kernel as a SINK is: it reads and writes its buffers in its level.
-        .filter(|item| !matches!(item.ast.op(), Op::Sink(..) | Op::Program(..)))
+        // A PROGRAM or OPAQUE_GRAPH is a kernel as a SINK is: it reads and
+        // writes its buffers in its level.
+        .filter(|item| !matches!(item.ast.op(), Op::Sink(..) | Op::Program(..) | Op::OpaqueGraph(..)))
         .flat_map(|item| item.buffers.iter().map(|b| b.id().0))
         .collect();
     let mut items_of: HashMap<u64, usize> = HashMap::new();
@@ -315,7 +323,7 @@ fn collect_excluded_buffer_ids(schedule: &Schedule) -> ExcludedBufferIds {
         let ids: HashSet<u64> = item.buffers.iter().map(|b| b.id().0).collect();
         ids.into_iter().for_each(|id| *items_of.entry(id).or_default() += 1);
     }
-    let programs = schedule.iter().filter(|item| matches!(item.ast.op(), Op::Program(..)));
+    let programs = schedule.iter().filter(|item| matches!(item.ast.op(), Op::Program(..) | Op::OpaqueGraph(..)));
     let lone = programs.flat_map(|item| &item.buffers).map(|b| b.id().0).filter(|id| items_of[id] == 1).collect();
     ExcludedBufferIds { aliased: aliased_ids.collect(), non_sink, gated_store, lone }
 }
@@ -333,15 +341,21 @@ fn exclusion_reason(
     buffer: &Buffer,
     output_buffer_ids: &HashSet<u64>,
     excluded: &ExcludedBufferIds,
+    mode: PlannerMode,
 ) -> Option<PlannerExclusionReason> {
     let id = buffer.id().0;
+    let canonical_size = buffer
+        .shape()
+        .iter()
+        .try_fold(1usize, |a, &d| a.checked_mul(d))
+        .and_then(|n| n.checked_mul(buffer.dtype().bytes()));
     if buffer.allocator().device_spec().is_disk() {
         Some(PlannerExclusionReason::Disk)
-    } else if !buffer.supports_views() {
+    } else if mode == PlannerMode::Arena && !buffer.supports_views() {
         Some(PlannerExclusionReason::ViewsUnsupported)
-    } else if buffer.offset() != 0 {
+    } else if buffer.offset() != 0 || buffer.size() == 0 || canonical_size != Some(buffer.size()) {
         Some(PlannerExclusionReason::ViewOrOffset)
-    } else if buffer.is_allocated() {
+    } else if buffer.is_allocated() || buffer.is_immutable() {
         Some(PlannerExclusionReason::AlreadyAllocated)
     } else if output_buffer_ids.contains(&id) {
         Some(PlannerExclusionReason::Output)
@@ -431,7 +445,7 @@ fn analyze_liveness(
             let key = BufferKey { kernel_idx: step_idx, buffer_idx: buf_idx };
             let buf_id = buffer.id().0;
 
-            if let Some(reason) = exclusion_reason(buffer, output_buffer_ids, &excluded) {
+            if let Some(reason) = exclusion_reason(buffer, output_buffer_ids, &excluded, mode) {
                 if classified.insert(buf_id) {
                     let excluded = metrics.exclusions.entry(reason).or_default();
                     excluded.allocations += 1;
@@ -446,7 +460,12 @@ fn analyze_liveness(
             let pool_key = BufferPoolKey {
                 device: buffer.allocator().device_spec(),
                 dtype: buffer.dtype(),
-                size: round_up(buffer.size(), MIN_BLOCK_SIZE),
+                // Non-viewable handle allocators (IOSurface/DMA-BUF) must match
+                // exact byte size and shape in Remap mode so oversized or
+                // differently shaped handles are never swapped.
+                size: if buffer.supports_views() { round_up(buffer.size(), MIN_BLOCK_SIZE) } else { buffer.size() },
+                spec: buffer.spec(),
+                shape: (!buffer.supports_views()).then(|| smallvec::SmallVec::from_slice(buffer.shape())),
             };
 
             liveness
@@ -716,11 +735,13 @@ fn memory_plan_arena(
         let Some(arena) = arenas.get(&lane_key(*buf_id)) else {
             continue;
         };
-        let byte_size = liveness[buf_id].prototype.size();
-        let view = match arena.view(offset, byte_size) {
+        let proto = &liveness[buf_id].prototype;
+        let byte_size = proto.size();
+        let shape: smallvec::SmallVec<[usize; 4]> = smallvec::SmallVec::from_slice(proto.shape());
+        let view = match arena.view_as(offset, byte_size, proto.dtype(), shape) {
             Ok(v) => v,
             Err(e) => {
-                tracing::warn!(?e, "arena planner: view failed; aborting arena rewrite");
+                tracing::warn!(?e, "arena planner: view_as failed; aborting arena rewrite");
                 return empty_result(planner_input.metrics);
             }
         };

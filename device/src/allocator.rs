@@ -448,10 +448,36 @@ pub trait Allocator: Send + Sync + std::fmt::Debug {
         false
     }
 
+    /// Whether this allocator implements a direct peer/unified-memory transfer
+    /// via [`Self::try_copy_to_foreign`] for copies targeting `dst_device`.
+    ///
+    /// When `true`, `ExecutionPlan`'s HCQ topology planner schedules a single
+    /// `CopyLeg::Direct` operation instead of splitting into host-staged
+    /// `ToHost` + `FromHost` legs.
+    fn supports_foreign_copy_to(&self, _dst_device: &svod_dtype::DeviceSpec) -> bool {
+        false
+    }
+
     /// Attempt a direct cross-allocator copy from a foreign `src` storage into
     /// `dst` (e.g. unified-memory `IOSurface` ↔ Metal/CPU or `dma-buf` ↔ GPU/CPU).
-    /// Returning `Ok(false)` falls back to host staging (`_copyout` → `_copyin`).
+    /// Returning `Ok(false)` falls back to [`Self::try_copy_to_foreign`], direct
+    /// host-mapped copyout, or host staging (`_copyout` → `_copyin`).
     fn try_copy_from_foreign(
+        &self,
+        _dst: &dyn Storage,
+        _dst_off: usize,
+        _src: &dyn Storage,
+        _src_off: usize,
+        _size: usize,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Attempt a direct cross-allocator copy from this allocator's `src` storage
+    /// into a foreign `dst` storage (e.g. unified-memory `IOSurface` → Metal/CPU
+    /// or `dma-buf` → GPU/CPU). Returning `Ok(false)` falls back to direct
+    /// host-mapped copyout or host staging (`_copyout` → `_copyin`).
+    fn try_copy_to_foreign(
         &self,
         _dst: &dyn Storage,
         _dst_off: usize,
@@ -992,6 +1018,10 @@ impl Allocator for BufferPool {
         self.inner.supports_foreign_copy_from(src_device)
     }
 
+    fn supports_foreign_copy_to(&self, dst_device: &svod_dtype::DeviceSpec) -> bool {
+        self.inner.supports_foreign_copy_to(dst_device)
+    }
+
     fn try_copy_from_foreign(
         &self,
         dst: &dyn Storage,
@@ -1001,6 +1031,17 @@ impl Allocator for BufferPool {
         size: usize,
     ) -> Result<bool> {
         self.inner.try_copy_from_foreign(dst, dst_off, src, src_off, size)
+    }
+
+    fn try_copy_to_foreign(
+        &self,
+        dst: &dyn Storage,
+        dst_off: usize,
+        src: &dyn Storage,
+        src_off: usize,
+        size: usize,
+    ) -> Result<bool> {
+        self.inner.try_copy_to_foreign(dst, dst_off, src, src_off, size)
     }
 
     fn supports_views(&self) -> bool {

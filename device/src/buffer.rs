@@ -67,6 +67,10 @@ struct BufferData {
     immutable: AtomicBool,
     /// A [`HostWrite`] into this storage is live, through any handle or view.
     host_writer: AtomicBool,
+    /// Storage wrapped externally via [`Buffer::from_storage`]: dropped directly
+    /// instead of returning it to `allocator.free()` (so external DMA-BUF /
+    /// ION / `AHardwareBuffer` / `IOSurface` handles never enter `BufferPool`).
+    external: bool,
 }
 
 impl BufferData {
@@ -89,6 +93,32 @@ impl BufferData {
             zero_init,
             immutable: AtomicBool::new(false),
             host_writer: AtomicBool::new(false),
+            external: false,
+        }
+    }
+
+    fn from_external_storage(
+        allocator: Arc<dyn Allocator>,
+        storage: Box<dyn Storage>,
+        options: BufferSpec,
+        shape: SmallVec<[usize; 4]>,
+        dtype: DType,
+    ) -> Self {
+        let total_size = storage.size();
+        let raw = OnceLock::new();
+        let _ = raw.set(storage);
+        Self {
+            storage_id: BufferId(next_buffer_id()),
+            raw,
+            allocator,
+            total_size,
+            options,
+            shape,
+            dtype,
+            zero_init: false,
+            immutable: AtomicBool::new(false),
+            host_writer: AtomicBool::new(false),
+            external: true,
         }
     }
 
@@ -128,9 +158,14 @@ impl BufferData {
 
 impl Drop for BufferData {
     fn drop(&mut self) {
-        // Return storage to the allocator if it was allocated.
+        // Return allocator-owned storage to the allocator; externally wrapped
+        // storages drop directly without entering any allocator pool.
         if let Some(storage) = self.raw.take() {
-            self.allocator.free(storage, self.total_size, &self.options);
+            if self.external {
+                drop(storage);
+            } else {
+                self.allocator.free(storage, self.total_size, &self.options);
+            }
         }
     }
 }
@@ -212,6 +247,42 @@ impl Buffer {
             dtype,
             shape,
         }
+    }
+
+    /// Wrap externally allocated [`Storage`] (e.g., DMA-BUF, ION,
+    /// `AHardwareBuffer`, or `IOSurface`) into a [`Buffer`] zero-copy.
+    ///
+    /// Validates `storage.size() >= expected_bytes` where
+    /// `expected_bytes = product(shape) * dtype.bytes()`. The wrapped storage is
+    /// considered immediately allocated (`is_allocated() == true`) and drops
+    /// directly when the last handle drops without returning to `allocator`'s
+    /// pool.
+    pub fn from_storage(
+        allocator: Arc<dyn Allocator>,
+        storage: Box<dyn Storage>,
+        dtype: DType,
+        shape: Vec<usize>,
+        spec: BufferSpec,
+    ) -> Result<Self> {
+        let actual = storage.size();
+        let numel = shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or(crate::error::Error::SizeMismatch { expected: usize::MAX, actual })?;
+        let expected_bytes = numel
+            .checked_mul(dtype.bytes())
+            .ok_or(crate::error::Error::SizeMismatch { expected: usize::MAX, actual })?;
+        snafu::ensure!(actual >= expected_bytes, SizeMismatchSnafu { expected: expected_bytes, actual });
+
+        let shape = SmallVec::from_vec(shape);
+        Ok(Self {
+            id: BufferId(next_buffer_id()),
+            data: Arc::new(BufferData::from_external_storage(allocator, storage, spec, shape.clone(), dtype.clone())),
+            offset: 0,
+            size: expected_bytes,
+            dtype,
+            shape,
+        })
     }
 
     /// Create a new buffer with immediate allocation (not zero-initialized).
@@ -317,20 +388,29 @@ impl Buffer {
             snafu::ensure!(view.storage_id() == storage, UnsupportedSnafu { op: "fork_views across storages" });
         }
         let total_size = first.data.total_size;
-        let has_sub_views = views.len() > 1 || first.offset != 0 || first.size != total_size;
+        let expected_external_bytes = first
+            .data
+            .shape
+            .iter()
+            .try_fold(1usize, |a, &d| a.checked_mul(d))
+            .and_then(|n| n.checked_mul(first.data.dtype.bytes()));
+        let is_whole_external =
+            views.len() == 1 && first.offset == 0 && first.data.external && expected_external_bytes == Some(first.size);
+        let has_sub_views = !is_whole_external && (views.len() > 1 || first.offset != 0 || first.size != total_size);
         if has_sub_views {
             snafu::ensure!(first.supports_views(), UnsupportedSnafu { op: "view" });
         }
+        let alloc_size = if is_whole_external { first.size } else { total_size };
         let fresh = BufferData::new(
             Arc::clone(&first.data.allocator),
-            total_size,
+            alloc_size,
             first.data.options,
             first.data.shape.clone(),
             first.data.dtype.clone(),
             first.data.zero_init,
         );
         if first.data.is_allocated() && (copy_contents || !first.data.zero_init) {
-            let req = first.data.alloc_spec();
+            let req = AllocSpec::new(alloc_size, first.data.options, &first.data.shape, &first.data.dtype);
             let replicated = first.data.allocator.replicate_storage(first.data.storage(), &req, copy_contents)?;
             let _ = fresh.raw.set(replicated);
         }
@@ -631,9 +711,13 @@ impl Buffer {
     /// Copy data from another buffer to this buffer.
     ///
     /// Same allocator instance (same device) → on-device `_transfer`.
-    /// Cross-allocator → first attempts [`Allocator::try_copy_from_foreign`]
-    /// (for direct/peer transfers on unified-memory SoCs), then falls back to
-    /// host staging (`_copyout` → `_copyin`) after synchronizing the source.
+    /// Cross-allocator →
+    /// 1. [`Allocator::try_copy_from_foreign`] on destination allocator,
+    /// 2. [`Allocator::try_copy_to_foreign`] on source allocator,
+    /// 3. Direct `_copyout` into destination's [`crate::HostMapped`] slice
+    ///    (avoiding intermediate staging allocation + double copy for
+    ///    Device → CPU/Metal copies),
+    /// 4. Fallback host staging (`_copyout` → `_copyin`).
     pub fn copy_from(&mut self, src: &Buffer) -> Result<()> {
         self.ensure_mutable("copy_from")?;
         src.ensure_no_host_write("copy_from")?;
@@ -651,7 +735,7 @@ impl Buffer {
             self.data.allocator._transfer(self.data.storage(), self.offset, src.data.storage(), src.offset, self.size)
         } else {
             // Synchronize any async producer on `src` before reading its storage
-            // via either direct foreign transfer or host staging.
+            // via direct foreign transfer, direct host-mapped copyout, or host staging.
             src.synchronize()?;
             if self.data.allocator.try_copy_from_foreign(
                 self.data.storage(),
@@ -661,6 +745,49 @@ impl Buffer {
                 self.size,
             )? {
                 return Ok(());
+            }
+            // Synchronize any pending async writes on `self` before `src`'s
+            // allocator writes directly into `self`'s storage.
+            self.synchronize()?;
+            if src.data.allocator.try_copy_to_foreign(
+                self.data.storage(),
+                self.offset,
+                src.data.storage(),
+                src.offset,
+                self.size,
+            )? {
+                return Ok(());
+            }
+            if let Some(dst_mapped) = self.data.storage().host_mapped() {
+                match dst_mapped.host_write_ptr(self.offset) {
+                    Ok(dst_ptr) => {
+                        struct CopyHostWriteGuard<'a> {
+                            flag: &'a AtomicBool,
+                            mapped: &'a dyn crate::allocator::HostMapped,
+                        }
+                        impl Drop for CopyHostWriteGuard<'_> {
+                            fn drop(&mut self) {
+                                self.mapped.finish_host_write();
+                                self.flag.store(false, Ordering::Release);
+                            }
+                        }
+                        snafu::ensure!(
+                            self.data
+                                .host_writer
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok(),
+                            HostWriteLiveSnafu { op: "copy_from", storage: self.data.storage_id.0 }
+                        );
+                        let _guard = CopyHostWriteGuard { flag: &self.data.host_writer, mapped: dst_mapped };
+                        // SAFETY: `self` is exclusively borrowed (`&mut self`), `host_writer` CAS
+                        // acquired exclusive write access, `host_write_ptr` fenced `self`, and
+                        // `self.offset + self.size <= self.data.total_size`.
+                        let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr, self.size) };
+                        return src.data.allocator._copyout(dst_slice, src.data.storage(), src.offset);
+                    }
+                    Err(crate::error::Error::NotCpuAccessible) => {}
+                    Err(err) => return Err(err),
+                }
             }
             let mut staging = vec![0u8; self.size];
             src.data.allocator._copyout(&mut staging, src.data.storage(), src.offset)?;

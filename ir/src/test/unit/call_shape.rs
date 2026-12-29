@@ -168,3 +168,50 @@ fn substituted_shape_is_deterministic_and_actuals_participate_in_identity() {
     assert!(!Arc::ptr_eq(&fa, &fb));
     assert_ne!(fa.try_gettuple(0).unwrap().content_hash, fb.try_gettuple(0).unwrap().content_hash);
 }
+
+#[test]
+fn call_info_attrs_and_function_device_spec() {
+    use crate::{CallAttr, DeviceSpec};
+
+    let info_a = CallInfo {
+        name: Some("svod.conv".into()),
+        attrs: smallvec![
+            ("groups".into(), CallAttr::Int(2)),
+            ("has_bias".into(), CallAttr::Bool(true)),
+            ("eps".into(), CallAttr::FloatBits(1e-5_f64.to_bits())),
+            ("strides".into(), CallAttr::Ints(smallvec![2, 2])),
+            ("mode".into(), CallAttr::Str("valid".into())),
+        ],
+        ..CallInfo::default()
+    };
+    assert_eq!(info_a.attr_int("groups"), Some(2));
+    assert_eq!(info_a.attr_bool("has_bias"), Some(true));
+    assert_eq!(info_a.attr_f64("eps"), Some(1e-5_f64));
+    assert_eq!(info_a.attr_ints("strides"), Some(&[2, 2][..]));
+    assert_eq!(info_a.attr_str("mode"), Some("valid"));
+    assert_eq!(info_a.attr_int("missing"), None);
+    assert_eq!(info_a.attr_bool("groups"), None);
+
+    let info_b = CallInfo {
+        name: Some("svod.conv".into()),
+        attrs: smallvec![("groups".into(), CallAttr::Int(1))],
+        ..CallInfo::default()
+    };
+
+    let shape = smallvec![SInt::Const(4)];
+    let formal = UOp::function_param(0, &shape, DType::Float32);
+    assert_eq!(formal.device_spec(), None);
+    assert_eq!(formal.addrspace(), None);
+
+    let target_dev = DeviceSpec::indexed("TESTNPU", 0);
+    let actual = UOp::new_buffer(target_dev, 4, DType::Float32);
+    let fn_a = formal.try_function(smallvec![actual.clone()], info_a).unwrap();
+    let fn_b = formal.try_function(smallvec![actual], info_b).unwrap();
+
+    // Device comes from runtime args, never formal body placeholders.
+    assert_eq!(fn_a.device_spec(), Some(target_dev));
+    assert_eq!(fn_a.try_gettuple(0).unwrap().device_spec(), Some(target_dev));
+    // Distinct CallInfo::attrs must not hash-cons together.
+    assert!(!Arc::ptr_eq(&fn_a, &fn_b));
+    assert_ne!(fn_a.content_hash, fn_b.content_hash);
+}

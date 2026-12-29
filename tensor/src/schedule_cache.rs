@@ -172,9 +172,18 @@ pub(crate) fn key_for_normalized(normalized: &Arc<UOp>) -> ScheduleCacheKey {
 }
 
 /// Compute the schedule cache key for a normalized sink including any
-/// participating devices' `GraphPlanner::planner_id()`.
-pub(crate) fn key_for_normalized_with_config(normalized: &Arc<UOp>, config: &crate::PrepareConfig) -> ScheduleCacheKey {
-    (content_hash(normalized), schedule_device_identities_with_config(normalized, config))
+/// participating devices' `GraphPlanner::planner_id()` and immutable param slots.
+pub(crate) fn key_for_normalized_with_config(
+    normalized: &Arc<UOp>,
+    immutable_param_slots: &[usize],
+    config: &crate::PrepareConfig,
+) -> ScheduleCacheKey {
+    let mut ids = schedule_device_identities_with_config(normalized, config);
+    if !immutable_param_slots.is_empty() {
+        let slots = immutable_param_slots.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
+        ids.push(format!("@immutable={slots}"));
+    }
+    (content_hash(normalized), ids)
 }
 
 /// Compute the cache key for a tensor.
@@ -186,5 +195,5 @@ pub(crate) fn key_for_normalized_with_config(normalized: &Arc<UOp>, config: &cra
 pub(crate) fn cache_key_for(tensor: &crate::Tensor, config: &crate::PrepareConfig) -> Option<ScheduleCacheKey> {
     let sink = UOp::sink(vec![tensor.uop().contiguous()]);
     let normalized = crate::realize::normalize_for_schedule_cache(&sink).ok()?;
-    Some(key_for_normalized_with_config(&normalized.normalized, config))
+    Some(key_for_normalized_with_config(&normalized.normalized, &normalized.immutable_param_slots, config))
 }

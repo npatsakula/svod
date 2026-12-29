@@ -1419,7 +1419,10 @@ fn collect_callable_buffers(
                     trace!(src.id = canonical_src.id, canonical_id, size, "Allocating output BUFFER/PARAM");
                     let scalar_dtype = canonical_src.dtype();
                     let allocator = match canonical_src.device_spec() {
-                        Some(dev) if !dev.is_disk() && dev != default_allocator.device_spec() => {
+                        Some(dev)
+                            if dev != default_allocator.device_spec()
+                                && (!dev.is_disk() || dev.disk_path().is_some()) =>
+                        {
                             alloc_registry.get(&dev).context(DeviceSnafu)?
                         }
                         _ => default_allocator.clone(),

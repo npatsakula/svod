@@ -824,3 +824,270 @@ fn opaque_graph_nd_output_feeds_unclaimed_cpu_avg_pool() {
         assert_eq!(got, expected);
     });
 }
+
+#[test]
+fn semantic_named_functions_carry_attrs_reach_planner_and_realize_cleanly() {
+    use crate::nn::{Layer, Linear, RmsNorm};
+
+    fn expect_named_function(t: &Tensor, expected_name: &str) -> svod_ir::CallInfo {
+        let uop = t.uop();
+        let Op::GetTuple(ops::GetTuple { src, index: 0 }) = uop.op() else {
+            panic!("expected GetTuple(0) for {expected_name}, got {:?}", uop.op());
+        };
+        let Op::Function(ops::Function { info, .. }) = src.op() else {
+            panic!("expected Function under GetTuple for {expected_name}, got {:?}", src.op());
+        };
+        assert_eq!(info.name.as_deref(), Some(expected_name));
+        (**info).clone()
+    }
+
+    let x = Tensor::from_slice([0.5f32, -0.5, 1.0, -1.0]).try_reshape([1, 4]).unwrap();
+
+    // Activations + nested tanh/gelu/silu
+    expect_named_function(&x.sigmoid().unwrap(), "svod.sigmoid");
+    expect_named_function(&x.tanh().unwrap(), "svod.tanh");
+    expect_named_function(&x.silu().unwrap(), "svod.silu");
+    let gelu_info = expect_named_function(&x.gelu().unwrap(), "svod.gelu");
+    assert_eq!(gelu_info.attr_bool("approximate"), Some(true));
+    let gelu_exact_info = expect_named_function(&x.gelu_exact().unwrap(), "svod.gelu");
+    assert_eq!(gelu_exact_info.attr_bool("approximate"), Some(false));
+    let sm_info = expect_named_function(&x.softmax(-1).unwrap(), "svod.softmax");
+    assert_eq!(sm_info.attr_int("axis"), Some(1));
+
+    // Norms
+    let w_norm = Tensor::from_slice([1.0f32; 4]);
+    let b_norm = Tensor::from_slice([0.1f32; 4]);
+    let ln_info = expect_named_function(
+        &x.layernorm_with().axis(-1).eps(1e-5).weight(&w_norm).bias(&b_norm).call().unwrap(),
+        "svod.layernorm",
+    );
+    assert_eq!(ln_info.attr_int("axis"), Some(1));
+    assert_eq!(ln_info.attr_f64("eps"), Some(1e-5));
+    assert_eq!(ln_info.attr_bool("has_weight"), Some(true));
+    assert_eq!(ln_info.attr_bool("has_bias"), Some(true));
+
+    let rms = RmsNorm::new(w_norm.clone(), 1e-6);
+    let rms_info = expect_named_function(&rms.forward(&x).unwrap(), "svod.rmsnorm");
+    assert_eq!(rms_info.attr_int("axis"), Some(1));
+    assert_eq!(rms_info.attr_f64("eps"), Some(1e-6));
+    assert_eq!(rms_info.attr_bool("has_weight"), Some(true));
+
+    // Conv1d & Conv2d
+    let x1d = Tensor::from_slice([1.0f32, 2.0, 3.0, 4.0]).try_reshape([1, 1, 4]).unwrap();
+    let w1d = Tensor::from_slice([1.0f32, 1.0]).try_reshape([1, 1, 2]).unwrap();
+    let c1d_info = expect_named_function(&x1d.conv1d().weight(&w1d).padding((1, 0)).call().unwrap(), "svod.conv");
+    assert_eq!(c1d_info.attr_ints("strides"), Some(&[1][..]));
+    assert_eq!(c1d_info.attr_ints("dilations"), Some(&[1][..]));
+    assert_eq!(c1d_info.attr_ints("padding"), Some(&[1, 0][..]));
+    assert_eq!(c1d_info.attr_int("groups"), Some(1));
+    assert_eq!(c1d_info.attr_bool("has_bias"), Some(false));
+
+    let x2d = Tensor::from_slice([1.0f32; 9]).try_reshape([1, 1, 3, 3]).unwrap();
+    let w2d = Tensor::from_slice([1.0f32; 9]).try_reshape([1, 1, 3, 3]).unwrap();
+    let b2d = Tensor::from_slice([2.0f32]);
+    let c2d_info = expect_named_function(
+        &x2d.conv2d().weight(&w2d).bias(&b2d).padding(&[(1, 1), (0, 2)]).call().unwrap(),
+        "svod.conv",
+    );
+    assert_eq!(c2d_info.attr_ints("padding"), Some(&[1, 1, 0, 2][..]));
+    assert_eq!(c2d_info.attr_bool("has_bias"), Some(true));
+
+    // Linear
+    let w_lin = Tensor::from_slice([1.0f32; 8]).try_reshape([2, 4]).unwrap();
+    let b_lin = Tensor::from_slice([0.5f32, -0.5]);
+    let lin = Linear::new(w_lin, Some(b_lin));
+    let lin_info = expect_named_function(&lin.forward(&x).unwrap(), "svod.linear");
+    assert_eq!(lin_info.attr_bool("has_bias"), Some(true));
+
+    // Scaled dot-product attention
+    let q = Tensor::from_slice([0.1f32; 8]).try_reshape([1, 1, 2, 4]).unwrap();
+    let k = Tensor::from_slice([0.2f32; 8]).try_reshape([1, 1, 2, 4]).unwrap();
+    let v = Tensor::from_slice([0.3f32; 8]).try_reshape([1, 1, 2, 4]).unwrap();
+    let sdpa = q.scaled_dot_product_attention().key(&k).value(&v).is_causal(true).scale(0.5).call().unwrap();
+    let sdpa_info = expect_named_function(&sdpa, "svod.sdpa");
+    assert_eq!(sdpa_info.attr_bool("is_causal"), Some(true));
+    assert_eq!(sdpa_info.attr_bool("has_attn_mask"), Some(false));
+    assert_eq!(sdpa_info.attr_f64("scale"), Some(0.5));
+
+    // End-to-end realization on CPU (nested Functions resolve cleanly).
+    let y = x.gelu().unwrap();
+    let vals = y.to_vec::<f32>().unwrap();
+    assert_eq!(vals.len(), 4);
+    assert!((vals[0] - 0.3457).abs() < 1e-3);
+}
+
+#[test]
+fn mark_immutable_propagates_to_graph_plan_context_and_splits_schedule_cache() {
+    struct RecordingImmutablePlanner {
+        seen_immutables: Arc<std::sync::Mutex<Vec<(usize, bool)>>>,
+    }
+
+    impl GraphPlanner for RecordingImmutablePlanner {
+        fn planner_id(&self) -> &str {
+            "record_immutable_v1"
+        }
+
+        fn plan(&self, sink: Arc<UOp>, ctx: &GraphPlanContext) -> svod_device::Result<Arc<UOp>> {
+            let mut recorded = Vec::new();
+            for node in sink.toposort() {
+                if let Op::Param(ops::Param { arg, .. }) = node.op()
+                    && node
+                        .tag()
+                        .as_ref()
+                        .is_some_and(|tags| tags.contains(&svod_ir::uop::canonical::TAG_SCHEDULE_CACHE_PARAM))
+                {
+                    recorded.push((arg.slot, ctx.is_immutable_buffer(node.id)));
+                }
+            }
+            recorded.sort_unstable();
+            *self.seen_immutables.lock().unwrap() = recorded;
+            Ok(sink)
+        }
+    }
+
+    let x = Tensor::from_slice([1.0f32, 2.0, 3.0, 4.0]);
+    let w = Tensor::from_slice([10.0f32, 20.0, 30.0, 40.0]);
+    let y_mut = (&x + &w).unwrap();
+    let cfg = PrepareConfig::for_cpu_backend(svod_cpu::CpuBackend::Clang);
+    let key_before = crate::schedule_cache::cache_key_for(&y_mut, &cfg).unwrap();
+
+    w.mark_immutable().expect("realized tensor can be marked immutable");
+    assert!(w.buffer().unwrap().is_immutable());
+
+    let y_imm = (&x + &w).unwrap();
+    let key_after = crate::schedule_cache::cache_key_for(&y_imm, &cfg).unwrap();
+    assert_ne!(key_before, key_after, "marking a weight immutable must split the schedule cache key");
+
+    // Verify GraphPlanContext reports `w` as immutable and `x` as mutable.
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let planner: Arc<dyn GraphPlanner> = Arc::new(RecordingImmutablePlanner { seen_immutables: Arc::clone(&seen) });
+    let mut plan_cfg = PrepareConfig::for_cpu_backend(svod_cpu::CpuBackend::Clang);
+    plan_cfg.disable_schedule_cache = true;
+    // Inject planner via a custom resolver wrapping CPU device.
+    struct CpuPlannerResolver {
+        planner: Arc<dyn GraphPlanner>,
+    }
+    impl crate::DeviceResolver for CpuPlannerResolver {
+        fn resolve(&self, spec: &DeviceSpec, registry: &DeviceRegistry) -> crate::Result<Arc<Device>> {
+            PrepareConfig::for_cpu_backend(svod_cpu::CpuBackend::Clang).resolve_device(spec, registry)
+        }
+        fn graph_planner(&self, spec: &DeviceSpec) -> Option<Arc<dyn GraphPlanner>> {
+            spec.is_cpu().then(|| Arc::clone(&self.planner))
+        }
+    }
+    let plan_cfg = plan_cfg.with_resolver(Arc::new(CpuPlannerResolver { planner }));
+    y_imm.realize_with(&plan_cfg).unwrap();
+    assert_eq!(y_imm.as_vec::<f32>().unwrap(), vec![11.0, 22.0, 33.0, 44.0]);
+
+    let recorded = seen.lock().unwrap();
+    assert_eq!(recorded.len(), 2, "expected 2 normalized buffer params");
+    assert_eq!(recorded.iter().filter(|&&(_, imm)| imm).count(), 1, "exactly w must be marked immutable");
+    assert_eq!(recorded.iter().filter(|&&(_, imm)| !imm).count(), 1, "x must remain mutable");
+}
+
+#[test]
+fn semantic_wrap_falls_back_on_detached_sharded_param_axis() {
+    let mut arg = svod_ir::ParamArg::buffer(0, DType::Float32, svod_dtype::AddrSpace::Global, Some(DeviceSpec::cpu()));
+    arg.axis = Some(0);
+    let shape = svod_ir::shape::shape_to_uop(&smallvec![svod_ir::SInt::from(4)]);
+    let sharded = UOp::new(Op::Param(ops::Param { shape, arg: arg.into() }), DType::Float32);
+    let detached = Tensor::from_lazy(sharded.detach());
+    let sig = detached.sigmoid().unwrap();
+    assert!(
+        !matches!(sig.uop().op(), Op::GetTuple(ops::GetTuple { src, .. }) if matches!(src.op(), Op::Function(..))),
+        "Detach(Param(axis=Some(0))).sigmoid() must fall back instead of wrapping in Op::Function"
+    );
+}
+
+#[test]
+fn graph_only_device_relocates_sliced_store_buffers_for_rnn_scan() {
+    let spec = ensure_graph_only_test_class();
+    let alloc = svod_device::registry::registry().get(&spec).unwrap();
+    let compiler: Arc<dyn GraphCompiler> = Arc::new(MockGraphCompiler {
+        compiles: Arc::new(AtomicUsize::new(0)),
+        finishes: Arc::new(AtomicUsize::new(0)),
+        executions: Arc::new(AtomicUsize::new(0)),
+    });
+    let device = Arc::new(Device::without_kernel(spec, Arc::clone(&alloc)).with_graph_compiler(compiler));
+    let planner = fn_planner("decline-all", |sink, _ctx| Ok(sink));
+    let mut config = PrepareConfig::for_cpu_backend(svod_cpu::CpuBackend::Clang)
+        .with_resolver(Arc::new(GraphOnlyResolver { spec, device, planner }));
+    config.disable_schedule_cache = true;
+
+    svod_dtype::default_device::with_default_device(spec, || {
+        let x = mock_npu_tensor(&alloc, &[1.0f32, 2.0, 3.0, 4.0]).try_reshape([2, 1, 2]).unwrap();
+        let w = mock_npu_tensor(&alloc, &[0.5f32; 4]).try_reshape([1, 2, 2]).unwrap();
+        let r = mock_npu_tensor(&alloc, &[0.25f32; 4]).try_reshape([1, 2, 2]).unwrap();
+        let out = x.rnn().w(&w).r(&r).hidden_size(2).call().unwrap();
+        out.y
+            .realize_with(&config)
+            .expect("RNN scan on graph-only device must relocate sliced history stores to companion CPU");
+        let vals = out.y.as_vec::<f32>().unwrap();
+        assert_eq!(vals.len(), 4);
+        assert!(vals.iter().all(|v| v.is_finite()));
+    });
+}
+
+#[test]
+fn graph_only_device_partial_in_place_assign_preserves_untouched_elements_and_storage_id() {
+    let spec = ensure_graph_only_test_class();
+    let alloc = svod_device::registry::registry().get(&spec).unwrap();
+    let compiler: Arc<dyn GraphCompiler> = Arc::new(MockGraphCompiler {
+        compiles: Arc::new(AtomicUsize::new(0)),
+        finishes: Arc::new(AtomicUsize::new(0)),
+        executions: Arc::new(AtomicUsize::new(0)),
+    });
+    let device = Arc::new(Device::without_kernel(spec, Arc::clone(&alloc)).with_graph_compiler(compiler));
+    let planner = fn_planner("decline-all-partial-assign", |sink, _ctx| Ok(sink));
+    let mut config = PrepareConfig::for_cpu_backend(svod_cpu::CpuBackend::Clang)
+        .with_resolver(Arc::new(GraphOnlyResolver { spec, device, planner }));
+    config.disable_schedule_cache = true;
+
+    svod_dtype::default_device::with_default_device(spec, || {
+        let x = mock_npu_tensor(&alloc, &[10.0f32, 20.0, 30.0, 40.0]);
+        let orig_storage_id = x.buffer().expect("x buffer").storage_id();
+        let val = mock_npu_tensor(&alloc, &[99.0f32, 88.0]);
+
+        x.narrow(0, 0usize, 2usize).unwrap().try_assign(&val).unwrap();
+        x.realize_with(&config).expect("partial in-place assign on graph-only device must succeed");
+
+        assert_eq!(
+            x.buffer().expect("x buffer after assign").storage_id(),
+            orig_storage_id,
+            "partial in-place assign must preserve original storage_id"
+        );
+        assert_eq!(
+            x.as_vec::<f32>().unwrap(),
+            vec![99.0, 88.0, 30.0, 40.0],
+            "partial in-place assign must update sliced elements and preserve untouched elements"
+        );
+    });
+}
+
+#[test]
+fn graph_only_device_same_device_whole_buffer_assign_lowers_via_copy() {
+    let spec = ensure_graph_only_test_class();
+    let alloc = svod_device::registry::registry().get(&spec).unwrap();
+    let compiler: Arc<dyn GraphCompiler> = Arc::new(MockGraphCompiler {
+        compiles: Arc::new(AtomicUsize::new(0)),
+        finishes: Arc::new(AtomicUsize::new(0)),
+        executions: Arc::new(AtomicUsize::new(0)),
+    });
+    let device = Arc::new(Device::without_kernel(spec, Arc::clone(&alloc)).with_graph_compiler(compiler));
+    let planner = fn_planner("decline-all-whole-assign", |sink, _ctx| Ok(sink));
+    let mut config = PrepareConfig::for_cpu_backend(svod_cpu::CpuBackend::Clang)
+        .with_resolver(Arc::new(GraphOnlyResolver { spec, device, planner }));
+    config.disable_schedule_cache = true;
+
+    svod_dtype::default_device::with_default_device(spec, || {
+        let x = mock_npu_tensor(&alloc, &[1.0f32, 2.0, 3.0, 4.0]);
+        let y = mock_npu_tensor(&alloc, &[5.0f32, 6.0, 7.0, 8.0]);
+        let orig_storage_id = x.buffer().expect("x buffer").storage_id();
+
+        x.try_assign(&y).unwrap();
+        x.realize_with(&config).expect("same-device whole-buffer assign on graph-only device must succeed");
+
+        assert_eq!(x.buffer().expect("x buffer after assign").storage_id(), orig_storage_id);
+        assert_eq!(x.as_vec::<f32>().unwrap(), vec![5.0, 6.0, 7.0, 8.0]);
+    });
+}

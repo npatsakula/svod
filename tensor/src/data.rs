@@ -212,6 +212,20 @@ impl Tensor {
         crate::tensor_registry::buffer_of(&self.uop().base())
     }
 
+    /// Seal this tensor's underlying storage as immutable (one-way).
+    ///
+    /// Marks model weight tensors so host writes are rejected and pre-rangeify
+    /// [`svod_device::GraphPlanner`] implementations can distinguish constant
+    /// weights from dynamic inputs via
+    /// [`svod_device::GraphPlanContext::is_immutable_buffer`].
+    ///
+    /// Returns `Err(ErrorKind::NoBuffer)` if the tensor has not been realized yet.
+    pub fn mark_immutable(&self) -> Result<()> {
+        let buffer = self.buffer().ok_or(ErrorKind::NoBuffer)?;
+        buffer.mark_immutable();
+        Ok(())
+    }
+
     /// Read realized tensor data as an ndarray.
     ///
     /// The tensor must have a buffer (from `from_slice`, `realize()`, etc.).

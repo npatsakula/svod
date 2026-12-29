@@ -389,3 +389,164 @@ fn buffer_pool_keys_non_viewable_handles_by_exact_size_shape_and_dtype() {
     pool.free(s_diff_dtype, 32, &spec);
     pool.free(s_smaller, 16, &spec);
 }
+
+#[test]
+fn from_storage_wraps_external_memory_zero_copy_and_validates_size() {
+    use crate::allocator::{Allocator, BufferPool, CpuStorage};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Wrap pre-populated CpuStorage through a BufferPool-wrapped CpuAllocator
+    // so we also verify Drop does not corrupt pool accounting or recycle it.
+    let pool: Arc<dyn Allocator> = Arc::new(BufferPool::with_budget(Arc::new(CpuAllocator), 1024 * 1024));
+    let storage = CpuStorage::new_zeroed(16, true);
+    let expected: [f32; 4] = [1.5, -2.25, 3.75, 42.0];
+    unsafe {
+        let bytes = std::slice::from_raw_parts(expected.as_ptr().cast::<u8>(), 16);
+        storage.as_mut_slice().copy_from_slice(bytes);
+    }
+
+    let buf =
+        Buffer::from_storage(Arc::clone(&pool), Box::new(storage), DType::Float32, vec![4], BufferSpec::default())
+            .expect("from_storage with exact size");
+    assert!(buf.is_allocated());
+    assert_eq!(buf.size(), 16);
+    assert_eq!(buf.as_slice::<f32>().unwrap(), &expected);
+    assert_eq!(pool.stats().allocated_bytes, 0, "external storage does not charge pool allocated_bytes");
+
+    drop(buf);
+    assert_eq!(pool.stats().pooled_bytes, 0, "external storage must drop directly, never entering BufferPool");
+    assert_eq!(pool.stats().pool_entries, 0);
+
+    // Reject undersized external storage.
+    let small = Box::new(CpuStorage::new_zeroed(8, true));
+    let err = Buffer::from_storage(Arc::clone(&pool), small, DType::Float32, vec![4], BufferSpec::default())
+        .expect_err("undersized storage must fail");
+    assert!(matches!(err, crate::Error::SizeMismatch { expected: 16, actual: 8 }));
+
+    // External MockHandleStorage drops cleanly via its own Drop impl, and
+    // over-provisioned external storage forks cleanly via `Buffer::fork_views`
+    // without falsely failing with `Unsupported { op: "view" }`.
+    let drops = Arc::new(AtomicUsize::new(0));
+    let ext_handle = Box::new(crate::testing::MockHandleStorage::new(
+        vec![7u8; 32],
+        vec![8],
+        DType::Float32,
+        99,
+        Arc::clone(&drops),
+    ));
+    let handle_alloc: Arc<dyn Allocator> =
+        Arc::new(crate::testing::MockHandleAllocator::new(svod_dtype::DeviceSpec::indexed("HANDLE_NPU", 0)));
+    let ext_buf = Buffer::from_storage(handle_alloc, ext_handle, DType::Float32, vec![4], BufferSpec::default())
+        .expect("larger-than-needed external storage is valid");
+    assert_eq!(ext_buf.size(), 16);
+    assert_eq!(ext_buf.total_size(), 32);
+    let mut out = vec![0u8; 16];
+    ext_buf.copyout(&mut out).unwrap();
+    assert_eq!(out, vec![7u8; 16]);
+    let forked = Buffer::fork_views(&[&ext_buf], true).expect("fork_views on whole external buffer must succeed");
+    assert_eq!(forked[0].size(), 16);
+    let mut forked_out = vec![0u8; 16];
+    forked[0].copyout(&mut forked_out).unwrap();
+    assert_eq!(forked_out, vec![7u8; 16]);
+    drop(ext_buf);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn copy_from_uses_try_copy_to_foreign_and_direct_host_mapped_copyout() {
+    use crate::allocator::{AllocSpec, Allocator, Storage};
+    use crate::testing::{HostHookCounts, TrackingHostAllocator};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct PushForeignAllocator {
+        inner: crate::testing::MockHandleAllocator,
+        allow_push: AtomicBool,
+        push_calls: AtomicUsize,
+    }
+
+    impl Allocator for PushForeignAllocator {
+        fn _alloc(&self, req: &AllocSpec<'_>, zero: bool) -> crate::Result<Box<dyn Storage>> {
+            self.inner._alloc(req, zero)
+        }
+        fn _copyin(&self, dest: &dyn Storage, dest_off: usize, src: &[u8]) -> crate::Result<()> {
+            self.inner._copyin(dest, dest_off, src)
+        }
+        fn _copyout(&self, dest: &mut [u8], src: &dyn Storage, src_off: usize) -> crate::Result<()> {
+            self.inner._copyout(dest, src, src_off)
+        }
+        fn supports_foreign_copy_to(&self, _dst_device: &svod_dtype::DeviceSpec) -> bool {
+            self.allow_push.load(Ordering::SeqCst)
+        }
+        fn try_copy_to_foreign(
+            &self,
+            dst: &dyn Storage,
+            dst_off: usize,
+            src: &dyn Storage,
+            src_off: usize,
+            size: usize,
+        ) -> crate::Result<bool> {
+            if !self.allow_push.load(Ordering::SeqCst) {
+                return Ok(false);
+            }
+            let Some(mapped) = dst.host_mapped() else { return Ok(false) };
+            let ptr = mapped.host_write_ptr(dst_off)?;
+            let src_surf = src.as_any().downcast_ref::<crate::testing::MockHandleStorage>().unwrap();
+            let guard = src_surf.data().lock();
+            unsafe {
+                std::slice::from_raw_parts_mut(ptr, size).copy_from_slice(&guard[src_off..src_off + size]);
+            }
+            mapped.finish_host_write();
+            self.push_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        }
+        fn supports_views(&self) -> bool {
+            false
+        }
+        fn name(&self) -> &str {
+            "PUSH_NPU"
+        }
+        fn device_spec(&self) -> svod_dtype::DeviceSpec {
+            svod_dtype::DeviceSpec::indexed("PUSH_NPU", 0)
+        }
+    }
+
+    let src_alloc = Arc::new(PushForeignAllocator {
+        inner: crate::testing::MockHandleAllocator::new(svod_dtype::DeviceSpec::indexed("PUSH_NPU", 0)),
+        allow_push: AtomicBool::new(true),
+        push_calls: AtomicUsize::new(0),
+    });
+    let counts = HostHookCounts::new();
+    let dst_alloc = Arc::new(
+        TrackingHostAllocator::new(Arc::clone(&counts)).with_spec(svod_dtype::DeviceSpec::indexed("TRACK_HOST", 0)),
+    );
+
+    let mut src = Buffer::allocate(src_alloc.clone(), DType::Float32, vec![4], BufferSpec::default()).unwrap();
+    let payload_a: Vec<u8> = (10..26u8).collect();
+    src.copyin(&payload_a).unwrap();
+
+    let mut dst = Buffer::allocate(dst_alloc.clone(), DType::Float32, vec![4], BufferSpec::default()).unwrap();
+
+    // 1. Source allocator's `try_copy_to_foreign` fast path fires when supported.
+    dst.copy_from(&src).unwrap();
+    assert_eq!(src_alloc.push_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(src_alloc.inner.copyout_calls.load(Ordering::SeqCst), 0, "push path skips _copyout");
+    assert_eq!(dst_alloc.copyin_calls.load(Ordering::SeqCst), 0, "push path skips _copyin");
+    assert_eq!(dst.as_host_bytes().unwrap(), payload_a.as_slice());
+
+    // 2. When both foreign hooks decline, direct host-mapped copyout writes straight
+    //    into `dst`'s mapped slice and calls `finish_host_write`, skipping staging `_copyin`.
+    src_alloc.allow_push.store(false, Ordering::SeqCst);
+    let payload_b: Vec<u8> = (50..66u8).collect();
+    src.copyin(&payload_b).unwrap();
+    let finish_before = counts.finishes.load(Ordering::SeqCst);
+    dst.copy_from(&src).unwrap();
+    assert_eq!(src_alloc.inner.copyout_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(dst_alloc.copyin_calls.load(Ordering::SeqCst), 0, "direct host_mapped copyout skips staging _copyin");
+    assert_eq!(
+        counts.finishes.load(Ordering::SeqCst),
+        finish_before + 1,
+        "direct host_mapped copyout must publish via finish_host_write"
+    );
+    assert_eq!(dst.as_host_bytes().unwrap(), payload_b.as_slice());
+}

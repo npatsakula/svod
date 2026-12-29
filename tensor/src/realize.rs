@@ -708,7 +708,11 @@ fn schedule_result_from_sink_with_cache(
     let normalization = normalize_for_schedule_cache(&sink)?;
     merge_var_vals_checked(&mut var_vals, &normalization.var_vals, "schedule cache normalization")?;
 
-    let sched_key = crate::schedule_cache::key_for_normalized_with_config(&normalization.normalized, config);
+    let sched_key = crate::schedule_cache::key_for_normalized_with_config(
+        &normalization.normalized,
+        &normalization.immutable_param_slots,
+        config,
+    );
 
     let cache = crate::schedule_cache::schedule_cache();
     // Winner-computes: N threads missing the same key run rangeify once;
@@ -721,9 +725,13 @@ fn schedule_result_from_sink_with_cache(
         },
         || {
             let (planners, companion_device) = resolve_graph_planners(&normalization.normalized, config);
-            let rangeify_result =
-                svod_schedule::rangeify_with_planners(normalization.normalized.clone(), &planners, companion_device)
-                    .context(RangeifySnafu)?;
+            let rangeify_result = svod_schedule::rangeify_with_planners_and_immutables(
+                normalization.normalized.clone(),
+                &planners,
+                companion_device,
+                normalization.immutable_uop_ids.clone(),
+            )
+            .context(RangeifySnafu)?;
             let (kernel_graph, _) =
                 svod_schedule::try_get_kernel_graph(rangeify_result.sink).context(KernelGraphSnafu)?;
             let kernel_graph = wrap_scan_loops_verified(kernel_graph)?;
@@ -757,9 +765,13 @@ fn schedule_result_from_sink_uncached(
     let normalization = normalize_for_schedule_cache(&sink)?;
     merge_var_vals_checked(&mut var_vals, &normalization.var_vals, "uncached schedule normalization")?;
     let (planners, companion_device) = resolve_graph_planners(&normalization.normalized, config);
-    let rangeify_result =
-        svod_schedule::rangeify_with_planners(normalization.normalized.clone(), &planners, companion_device)
-            .context(RangeifySnafu)?;
+    let rangeify_result = svod_schedule::rangeify_with_planners_and_immutables(
+        normalization.normalized.clone(),
+        &planners,
+        companion_device,
+        normalization.immutable_uop_ids.clone(),
+    )
+    .context(RangeifySnafu)?;
     let (kernel_graph, _) = svod_schedule::try_get_kernel_graph(rangeify_result.sink).context(KernelGraphSnafu)?;
     let kernel_graph = wrap_scan_loops_verified(kernel_graph)?;
     let pre_schedule = crate::schedule::create_pre_schedule(kernel_graph)?;
@@ -800,12 +812,18 @@ pub(crate) struct ScheduleCacheNormalization {
     pub param_values: Vec<Arc<UOp>>,
     pub unique_values: Vec<Arc<UOp>>,
     pub var_vals: HashMap<String, i64>,
+    /// Sorted normalized PARAM slots whose backing `Buffer::is_immutable()` is true.
+    pub immutable_param_slots: Vec<usize>,
+    /// UOp IDs in `normalized` corresponding to `immutable_param_slots`
+    /// (forwarded into [`svod_device::GraphPlanContext::immutable_uop_ids`]).
+    pub immutable_uop_ids: HashSet<u64>,
 }
 
 /// Context for pre-schedule cache normalization.
 pub(crate) struct NormalizeScheduleCacheCtx {
     pub param_map: HashMap<u64, usize>,
     pub param_values: Vec<Arc<UOp>>,
+    pub immutable_param_slots: Vec<usize>,
     pub var_vals: HashMap<String, i64>,
     pub bind_mismatch: Option<String>,
 }
@@ -815,6 +833,7 @@ pub(crate) fn normalize_for_schedule_cache(sink: &Arc<UOp>) -> Result<ScheduleCa
     let mut ctx = NormalizeScheduleCacheCtx {
         param_map: HashMap::new(),
         param_values: Vec::new(),
+        immutable_param_slots: Vec::new(),
         var_vals: HashMap::new(),
         bind_mismatch: None,
     };
@@ -838,6 +857,9 @@ pub(crate) fn normalize_for_schedule_cache(sink: &Arc<UOp>) -> Result<ScheduleCa
         let slot = *ctx.param_map.entry(node.id).or_insert_with(|| {
             let s = ctx.param_values.len();
             ctx.param_values.push(node.clone());
+            if crate::tensor_registry::buffer_of(node).is_some_and(|b| b.is_immutable()) {
+                ctx.immutable_param_slots.push(s);
+            }
             s
         });
         RewriteResult::Rewritten(
@@ -908,11 +930,33 @@ pub(crate) fn normalize_for_schedule_cache(sink: &Arc<UOp>) -> Result<ScheduleCa
     let normalized = graph_rewrite_preserve_calls(&unique_matcher, normalized, &mut unique_ctx);
     let normalized = crate::scan::canonical_scan_names(&normalized);
 
+    ctx.immutable_param_slots.sort_unstable();
+    ctx.immutable_param_slots.dedup();
+    let immutable_uop_ids = if ctx.immutable_param_slots.is_empty() {
+        HashSet::new()
+    } else {
+        let slot_set: HashSet<usize> = ctx.immutable_param_slots.iter().copied().collect();
+        normalized
+            .toposort()
+            .into_iter()
+            .filter_map(|node| {
+                let Op::Param(ops::Param { arg, .. }) = node.op() else { return None };
+                let is_cache_param = node
+                    .tag()
+                    .as_ref()
+                    .is_some_and(|tags| tags.contains(&svod_ir::uop::canonical::TAG_SCHEDULE_CACHE_PARAM));
+                (is_cache_param && slot_set.contains(&arg.slot)).then_some(node.id)
+            })
+            .collect()
+    };
+
     Ok(ScheduleCacheNormalization {
         normalized,
         param_values: ctx.param_values,
         unique_values: unique_ctx.unique_values,
         var_vals: ctx.var_vals,
+        immutable_param_slots: ctx.immutable_param_slots,
+        immutable_uop_ids,
     })
 }
 

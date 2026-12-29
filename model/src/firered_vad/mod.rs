@@ -348,10 +348,18 @@ impl FireRedVadInference {
             "FireRedFbank::new(BATCH, CHUNK_T)",
         )?;
         let n_frames = fbank.num_frames(waveform.len());
+        let staging = &mut self.staging;
         Self::run(&mut self.jit, n_frames, |jit, done, b| {
             let firsts: Vec<isize> = (0..b).map(|i| Self::span(done + i, n_frames).0).collect();
             let windows = fbank.forward_windows(waveform, &firsts)?;
-            Ok(jit.feat_mut().copy_region_from(0, windows, 0, b * CHUNK_T * N_MELS * size_of::<f32>())?)
+            let elems = b * CHUNK_T * N_MELS;
+            if jit.feat_mut().device_spec() == windows.device_spec() {
+                Ok(jit.feat_mut().copy_region_from(0, windows, 0, elems * size_of::<f32>())?)
+            } else {
+                let rows = &mut staging[..elems];
+                windows.copyout_prefix(bytemuck::cast_slice_mut(rows))?;
+                Ok(jit.feat_mut().copyin_at(0, bytemuck::cast_slice(rows))?)
+            }
         })
     }
 
@@ -377,14 +385,26 @@ impl FireRedVadInference {
         while done < n_windows {
             let b = (n_windows - done).min(BATCH);
             load(jit, done, b)?;
-            {
-                let mut valid = jit.valid_host_write::<f32>()?;
-                let slice = valid.as_mut_slice();
+            let fill_valid = |slice: &mut [f32]| {
                 slice.fill(0.0);
                 for i in 0..b {
                     let (_, src_lo, src_hi, dst_lo) = Self::span(done + i, n_frames);
                     slice[i * CHUNK_T + dst_lo..i * CHUNK_T + dst_lo + (src_hi - src_lo)].fill(1.0);
                 }
+            };
+            let valid_buf = jit.valid_mut();
+            let needs_copyin = match valid_buf.host_write::<f32>() {
+                Ok(mut valid) => {
+                    fill_valid(valid.as_mut_slice());
+                    false
+                }
+                Err(svod_device::Error::NotCpuAccessible) => true,
+                Err(err) => return Err(err.into()),
+            };
+            if needs_copyin {
+                let mut valid_host = vec![0.0f32; BATCH * CHUNK_T];
+                fill_valid(&mut valid_host);
+                valid_buf.copyin(bytemuck::cast_slice(&valid_host))?;
             }
             jit.execute()?;
             jit.output().copyout_prefix(bytemuck::cast_slice_mut(&mut out[..b * CHUNK_T]))?;

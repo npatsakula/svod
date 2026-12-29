@@ -204,9 +204,27 @@ fn test_compute_item_levels_errors_on_unresolved_dep() {
 
 #[test]
 fn test_buffer_pool_key_equality() {
-    let key1 = BufferPoolKey { device: DeviceSpec::cpu(), dtype: DType::Float32, size: 0x1000 };
-    let key2 = BufferPoolKey { device: DeviceSpec::cpu(), dtype: DType::Float32, size: 0x1000 };
-    let key3 = BufferPoolKey { device: DeviceSpec::cpu(), dtype: DType::Float32, size: 0x2000 };
+    let key1 = BufferPoolKey {
+        device: DeviceSpec::cpu(),
+        dtype: DType::Float32,
+        size: 0x1000,
+        spec: Default::default(),
+        shape: None,
+    };
+    let key2 = BufferPoolKey {
+        device: DeviceSpec::cpu(),
+        dtype: DType::Float32,
+        size: 0x1000,
+        spec: Default::default(),
+        shape: None,
+    };
+    let key3 = BufferPoolKey {
+        device: DeviceSpec::cpu(),
+        dtype: DType::Float32,
+        size: 0x2000,
+        spec: Default::default(),
+        shape: None,
+    };
 
     assert_eq!(key1, key2);
     assert_ne!(key1, key3);
@@ -214,7 +232,7 @@ fn test_buffer_pool_key_equality() {
 
 #[test]
 fn test_buffer_pool_key_is_shape_agnostic() {
-    // Two non-output buffers with the same (device, dtype, rounded_size) share
+    // Two non-output buffers with the same (device, dtype, rounded_size, spec) share
     // the same pool regardless of logical shape — codegen reads shape from the
     // UOp graph, not from the Buffer.
     let b_flat = make_buffer(256);
@@ -229,11 +247,15 @@ fn test_buffer_pool_key_is_shape_agnostic() {
         device: b_flat.allocator().device_spec(),
         dtype: b_flat.dtype(),
         size: round_up(b_flat.size(), 0x1000),
+        spec: b_flat.spec(),
+        shape: None,
     };
     let key_2d = BufferPoolKey {
         device: b_2d.allocator().device_spec(),
         dtype: b_2d.dtype(),
         size: round_up(b_2d.size(), 0x1000),
+        spec: b_2d.spec(),
+        shape: None,
     };
 
     assert_eq!(key_flat, key_2d, "shape-only differences must not split pools");
@@ -247,7 +269,13 @@ fn test_event_timeline_ordering() {
         BufferLiveness {
             first_level: 0,
             last_level: 1,
-            pool_key: BufferPoolKey { device: DeviceSpec::cpu(), dtype: DType::Float32, size: 0x1000 },
+            pool_key: BufferPoolKey {
+                device: DeviceSpec::cpu(),
+                dtype: DType::Float32,
+                size: 0x1000,
+                spec: Default::default(),
+                shape: None,
+            },
             prototype: make_buffer(256),
         },
     );
@@ -256,7 +284,13 @@ fn test_event_timeline_ordering() {
         BufferLiveness {
             first_level: 2,
             last_level: 3,
-            pool_key: BufferPoolKey { device: DeviceSpec::cpu(), dtype: DType::Float32, size: 0x1000 },
+            pool_key: BufferPoolKey {
+                device: DeviceSpec::cpu(),
+                dtype: DType::Float32,
+                size: 0x1000,
+                spec: Default::default(),
+                shape: None,
+            },
             prototype: make_buffer(256),
         },
     );
@@ -736,55 +770,41 @@ fn a_partly_written_output_reads_the_arena_where_it_was_not_written() {
     assert!(got[1..].iter().all(|x| x.is_nan()), "the unwritten elements read the arena's pattern: {got:?}");
 }
 
+fn make_opaque_item(dev: DeviceSpec, id: u64, buffers: Vec<Buffer>, uop_ids: Vec<u64>) -> ScheduleItem {
+    let input_slots: Vec<usize> = (1..buffers.len()).collect();
+    let subgraph = UOp::native_const(id as f32);
+    let ast = UOp::opaque_graph(
+        subgraph,
+        svod_ir::OpaqueGraphInfo {
+            target: dev,
+            planner_id: "test_npu".into(),
+            input_slots,
+            weight_slots: vec![],
+            output_slots: vec![0],
+            metadata: vec![],
+        },
+    );
+    ScheduleItem {
+        kernel: ast.clone(),
+        ast,
+        buffers,
+        buffer_uop_ids: uop_ids,
+        fixedvars: HashMap::new(),
+        dependencies: Vec::new(),
+        instance_dependencies: Vec::new(),
+        loop_var_names: HashSet::new(),
+    }
+}
+
 /// Handle-only non-viewable storage (`supports_views() == false`) must be
-/// excluded from both TLSF arena packing and size-based buffer remapping so
-/// non-offsettable NPU handles are never sub-aliased.
-#[test_case(PlannerMode::Arena; "arena mode")]
-#[test_case(PlannerMode::Remap; "remap mode")]
-fn non_viewable_storage_is_excluded_from_memory_planning(mode: PlannerMode) {
-    #[derive(Debug)]
-    struct NonViewableStorage(usize);
+/// excluded from TLSF arena packing (`ViewsUnsupported`), because sub-buffer
+/// views are illegal on handle-only NPU surfaces.
+#[test]
+fn non_viewable_storage_is_excluded_from_arena_planning() {
+    use svod_device::testing::MockHandleAllocator;
 
-    impl svod_device::Storage for NonViewableStorage {
-        fn size(&self) -> usize {
-            self.0
-        }
-
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-
-        fn supports_views(&self) -> bool {
-            false
-        }
-    }
-
-    #[derive(Debug)]
-    struct NonViewableAllocator;
-
-    impl svod_device::Allocator for NonViewableAllocator {
-        fn _alloc(
-            &self,
-            req: &svod_device::AllocSpec<'_>,
-            _zero: bool,
-        ) -> svod_device::Result<Box<dyn svod_device::Storage>> {
-            Ok(Box::new(NonViewableStorage(req.size)))
-        }
-
-        fn supports_views(&self) -> bool {
-            false
-        }
-
-        fn name(&self) -> &str {
-            "NONVIEW"
-        }
-
-        fn device_spec(&self) -> svod_dtype::DeviceSpec {
-            svod_dtype::DeviceSpec::indexed("NONVIEW", 0)
-        }
-    }
-
-    let alloc: Arc<dyn svod_device::Allocator> = Arc::new(NonViewableAllocator);
+    let dev = svod_dtype::DeviceSpec::indexed("NONVIEW", 0);
+    let alloc: Arc<dyn svod_device::Allocator> = Arc::new(MockHandleAllocator::new(dev).with_name("NONVIEW"));
     let make = || Buffer::new(Arc::clone(&alloc), DType::Float32, vec![64], Default::default());
     let [a, b, c, out] = [make(), make(), make(), make()];
     let mut schedule = vec![
@@ -794,9 +814,76 @@ fn non_viewable_storage_is_excluded_from_memory_planning(mode: PlannerMode) {
         make_program_item(503, vec![out.clone(), c.clone()], vec![603, 602]),
     ];
     chain_deps(&mut schedule);
-    let result = plan(&schedule, &HashSet::from([out.id().0]), mode);
+    let result = plan(&schedule, &HashSet::from([out.id().0]), PlannerMode::Arena);
 
-    assert!(result.buffer_replace.is_empty(), "non-viewable buffers must never be aliased or remapped");
+    assert!(result.buffer_replace.is_empty(), "non-viewable buffers must never be sub-aliased in Arena mode");
     assert_eq!(result.metrics.logical_allocations, 0);
     assert_eq!(result.metrics.exclusions[&PlannerExclusionReason::ViewsUnsupported].allocations, 4);
+}
+
+/// In `PlannerMode::Remap`, non-overlapping whole buffers on a `!supports_views()`
+/// allocator across chained `Op::OpaqueGraph` schedule items ARE reused when
+/// exact sizes match, while mismatched sizes (< 256B) are never swapped.
+#[test]
+fn non_viewable_opaque_graph_buffers_reuse_in_remap_mode() {
+    use svod_device::testing::MockHandleAllocator;
+
+    let dev = svod_dtype::DeviceSpec::indexed("HANDLE_NPU", 0);
+    let alloc: Arc<dyn svod_device::Allocator> = Arc::new(MockHandleAllocator::new(dev).with_name("HANDLE_NPU"));
+    let make = |numel| Buffer::new(Arc::clone(&alloc), DType::Float32, vec![numel], Default::default());
+
+    let [a, b, c, out] = [make(16), make(16), make(16), make(16)];
+    let mut schedule = vec![
+        make_opaque_item(dev, 700, vec![a.clone()], vec![800]),
+        make_opaque_item(dev, 701, vec![b.clone(), a.clone()], vec![801, 800]),
+        make_opaque_item(dev, 702, vec![c.clone(), b.clone()], vec![802, 801]),
+        make_opaque_item(dev, 703, vec![out.clone(), c.clone()], vec![803, 802]),
+    ];
+    chain_deps(&mut schedule);
+
+    let result = plan(&schedule, &HashSet::from([out.id().0]), PlannerMode::Remap);
+    assert!(!result.metrics.exclusions.contains_key(&PlannerExclusionReason::ViewsUnsupported));
+    assert!(!result.metrics.exclusions.contains_key(&PlannerExclusionReason::NonSinkOperation));
+    assert_eq!(result.buffers_reused, 1, "c at level 2..3 must reuse a freed after level 1");
+    assert_eq!(result.memory_saved, 64);
+    assert_eq!(result.buffer_replace.get(&BufferKey { kernel_idx: 2, buffer_idx: 0 }).unwrap().id(), a.id());
+    assert_eq!(result.buffer_replace.get(&BufferKey { kernel_idx: 3, buffer_idx: 1 }).unwrap().id(), a.id());
+
+    // Mismatched exact sizes (< 256B, so round_up would falsely match them) must NOT be swapped.
+    let [small, mid, big, out2] = [make(16), make(16), make(32), make(32)];
+    let mut mismatch_schedule = vec![
+        make_opaque_item(dev, 710, vec![small.clone()], vec![810]),
+        make_opaque_item(dev, 711, vec![mid.clone(), small.clone()], vec![811, 810]),
+        make_opaque_item(dev, 712, vec![big.clone(), mid.clone()], vec![812, 811]),
+        make_opaque_item(dev, 713, vec![out2.clone(), big.clone()], vec![813, 812]),
+    ];
+    chain_deps(&mut mismatch_schedule);
+    let mismatch = plan(&mismatch_schedule, &HashSet::from([out2.id().0]), PlannerMode::Remap);
+    assert_eq!(mismatch.buffers_reused, 0, "64B handle must never be remapped into a 128B slot");
+}
+
+/// In `PlannerMode::Arena` on a `supports_views() == true` allocator (CPU/GPU),
+/// arena-packed `OpaqueGraph` intermediate views must preserve logical `dtype`
+/// and `shape` (`Float32`, `[2, 4]`) rather than collapsing to `UInt8`, `[32]`.
+#[test]
+fn arena_mode_preserves_dtype_and_shape_on_opaque_graph_intermediates() {
+    let cpu = svod_device::registry::cpu().expect("cpu allocator");
+    let dev = DeviceSpec::cpu();
+    let make = || Buffer::new(Arc::clone(&cpu), DType::Float32, vec![2, 4], Default::default());
+    let [a, b, c, out] = [make(), make(), make(), make()];
+    let mut schedule = vec![
+        make_opaque_item(dev, 900, vec![a.clone()], vec![1000]),
+        make_opaque_item(dev, 901, vec![b.clone(), a.clone()], vec![1001, 1000]),
+        make_opaque_item(dev, 902, vec![c.clone(), b.clone()], vec![1002, 1001]),
+        make_opaque_item(dev, 903, vec![out.clone(), c.clone()], vec![1003, 1002]),
+    ];
+    chain_deps(&mut schedule);
+
+    let result = plan(&schedule, &HashSet::from([out.id().0]), PlannerMode::Arena);
+    assert!(!result.buffer_replace.is_empty(), "CPU OpaqueGraph intermediates must be arena-packed");
+    for view in result.buffer_replace.values() {
+        assert_eq!(view.dtype(), DType::Float32, "arena view must preserve Float32 dtype");
+        assert_eq!(view.shape(), &[2, 4], "arena view must preserve logical [2, 4] shape");
+        assert_eq!(view.size(), 32);
+    }
 }

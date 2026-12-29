@@ -254,3 +254,153 @@ fn the_pipeline_preserves_a_kernel_call_body_boundary() {
     let ops::Call { body, .. } = unwrap_op!(call_node, Op::Call(c) => c);
     assert!(has_op(body, |op| matches!(op, Op::Detach(..))), "must not rewrite inside a preserved kernel call body");
 }
+
+#[test]
+fn nested_non_precompile_functions_resolve_bottom_up_to_zero_functions() {
+    use svod_ir::{CallAttr, SInt};
+
+    let shape = smallvec![SInt::Const(8)];
+    // Inner: sigmoid(x) = reciprocal(1 + exp2(-x / ln2))
+    let sig_param = UOp::function_param(0, &shape, DType::Float32);
+    let sig_body = sig_param.neg().try_exp2().unwrap();
+    let make_sigmoid = |arg: Arc<UOp>| {
+        sig_body
+            .try_function(smallvec![arg], CallInfo { name: Some("svod.sigmoid".into()), ..CallInfo::default() })
+            .unwrap()
+            .try_gettuple(0)
+            .unwrap()
+    };
+
+    // Outer: tanh(x) = 2 * sigmoid(2 * x) - 1 (nested Function inside Function)
+    let tanh_param = UOp::function_param(0, &shape, DType::Float32);
+    let two = tanh_param.const_like(2.0f32);
+    let one = tanh_param.const_like(1.0f32);
+    let inner_sig = make_sigmoid(tanh_param.try_mul(&two).unwrap());
+    let tanh_body = two.try_mul(&inner_sig).unwrap().try_sub(&one).unwrap();
+
+    let actual = buffer8();
+    let outer = tanh_body
+        .try_function(
+            smallvec![actual.clone()],
+            CallInfo {
+                name: Some("svod.tanh".into()),
+                attrs: smallvec![("nested".into(), CallAttr::Bool(true))],
+                ..CallInfo::default()
+            },
+        )
+        .unwrap()
+        .try_gettuple(0)
+        .unwrap();
+
+    let resolved = resolve_calls(outer).expect("nested functions must resolve cleanly");
+    assert!(no_function(&resolved), "zero Function nodes may remain after resolve_calls:\n{}", resolved.tree());
+    assert!(
+        !has_op(&resolved, |op| matches!(op, Op::GetTuple(..))),
+        "zero GetTuple nodes may remain after resolve_calls:\n{}",
+        resolved.tree()
+    );
+    assert!(
+        !has_op(&resolved, |op| matches!(op, Op::Param(..))),
+        "all formal function params must be substituted:\n{}",
+        resolved.tree()
+    );
+    assert!(resolved.toposort().iter().any(|n| Arc::ptr_eq(n, &actual)));
+}
+
+#[test]
+fn graph_planner_runs_before_resolve_calls_and_preserves_claimed_functions() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use svod_device::{GraphPlanContext, GraphPlanner};
+    use svod_ir::{OpaqueGraphInfo, SInt};
+
+    struct InspectAndClaimPlanner {
+        saw_named_function: Arc<AtomicBool>,
+        claim: bool,
+    }
+
+    impl GraphPlanner for InspectAndClaimPlanner {
+        fn planner_id(&self) -> &str {
+            "inspect_fn_v1"
+        }
+
+        fn plan(&self, sink: Arc<UOp>, ctx: &GraphPlanContext) -> svod_device::Result<Arc<UOp>> {
+            let Op::Sink(ops::Sink { sources, .. }) = sink.op() else {
+                return Ok(sink);
+            };
+            let root = &sources[0];
+            let Op::GetTuple(ops::GetTuple { src: func, .. }) = root.op() else {
+                return Ok(sink);
+            };
+            let Op::Function(ops::Function { args, info, .. }) = func.op() else {
+                return Ok(sink);
+            };
+            if info.name.as_deref() == Some("svod.sigmoid") {
+                self.saw_named_function.store(true, Ordering::SeqCst);
+            }
+            if !self.claim {
+                return Ok(sink);
+            }
+            let out_buf = ctx.new_output_buffer(ctx.device, &[8], DType::Float32);
+            let formal_in = UOp::param(1, 8, DType::Float32, None);
+            let claimed_fn = func.with_sources(vec![
+                match func.op() {
+                    Op::Function(ops::Function { body, .. }) => body.clone(),
+                    _ => unreachable!(),
+                },
+                formal_in,
+            ]);
+            let subgraph = claimed_fn.try_gettuple(0).unwrap();
+            let opaque = UOp::opaque_graph(
+                subgraph,
+                OpaqueGraphInfo {
+                    target: ctx.device,
+                    planner_id: self.planner_id().into(),
+                    input_slots: vec![1],
+                    weight_slots: vec![],
+                    output_slots: vec![0],
+                    metadata: Vec::new(),
+                },
+            );
+            let call = opaque.call(smallvec![out_buf.clone(), args[0].clone()], CallInfo::default());
+            let after = out_buf.after(smallvec![call]);
+            Ok(UOp::sink(vec![after]))
+        }
+    }
+
+    let shape = smallvec![SInt::Const(8)];
+    let formal = UOp::function_param(0, &shape, DType::Float32);
+    let body = formal.neg().try_exp2().unwrap();
+    let input = buffer8();
+    let fn_out = body
+        .try_function(smallvec![input], CallInfo { name: Some("svod.sigmoid".into()), ..CallInfo::default() })
+        .unwrap()
+        .try_gettuple(0)
+        .unwrap();
+    let sink = UOp::sink(vec![fn_out]);
+
+    // 1. When planner declines, it still saw the Function and resolve_calls inlines it cleanly.
+    let saw_declined = Arc::new(AtomicBool::new(false));
+    let decliner: Arc<dyn GraphPlanner> =
+        Arc::new(InspectAndClaimPlanner { saw_named_function: Arc::clone(&saw_declined), claim: false });
+    let declined =
+        crate::rangeify::rangeify_with_planners(sink.clone(), &[(DeviceSpec::cpu(), decliner)], DeviceSpec::cpu())
+            .expect("declined plan must inline Function and rangeify");
+    assert!(saw_declined.load(Ordering::SeqCst), "planner must see named Function before resolve_calls");
+    assert!(no_function(&declined.sink), "declined Function must be inlined by resolve_calls");
+
+    // 2. When planner claims the Function into an OpaqueGraph, resolve_calls preserves it inside subgraph.
+    let saw_claimed = Arc::new(AtomicBool::new(false));
+    let claimer: Arc<dyn GraphPlanner> =
+        Arc::new(InspectAndClaimPlanner { saw_named_function: Arc::clone(&saw_claimed), claim: true });
+    let claimed = crate::rangeify::rangeify_with_planners(sink, &[(DeviceSpec::cpu(), claimer)], DeviceSpec::cpu())
+        .expect("claimed OpaqueGraph containing Function must pass convexity and rangeify");
+    assert!(saw_claimed.load(Ordering::SeqCst));
+    let opaque_has_fn = claimed.sink.toposort().iter().any(|node| {
+        matches!(
+            node.op(),
+            Op::OpaqueGraph(ops::OpaqueGraph { subgraph, .. })
+                if has_op(subgraph, |op| matches!(op, Op::Function(ops::Function { info, .. }) if info.name.as_deref() == Some("svod.sigmoid")))
+        )
+    });
+    assert!(opaque_has_fn, "claimed OpaqueGraph must retain semantic Op::Function for GraphCompiler");
+}

@@ -6,10 +6,12 @@
 use std::iter;
 
 use bon::bon;
+use smallvec::smallvec;
 use snafu::{ResultExt, ensure};
 use svod_dtype::DType;
-use svod_ir::{SInt, shape::Shape};
+use svod_ir::{CallAttr, SInt, shape::Shape};
 
+use crate::semantic::wrap_function;
 use crate::{Result, Tensor, UOpSnafu, error::*};
 
 impl Tensor {
@@ -183,28 +185,47 @@ impl Tensor {
         origin_call!("linear");
         let weight_shape = weight.shape()?;
 
-        // For 1D weight, use element-wise multiply (broadcast)
-        let result = if weight_shape.len() == 1 {
-            if let Some(dt) = dtype {
-                let casted = self.cast(dt);
-                casted.try_mul(weight)?
+        let build_linear = |x: &Tensor, w: &Tensor, b: Option<&Tensor>| -> Result<Tensor> {
+            let w_shape = w.shape()?;
+            // For 1D weight, use element-wise multiply (broadcast)
+            let result = if w_shape.len() == 1 {
+                if let Some(dt) = dtype.clone() {
+                    let casted = x.cast(dt);
+                    casted.try_mul(w)?
+                } else {
+                    x.try_mul(w)?
+                }
             } else {
-                self.try_mul(weight)?
+                // For 2D+ weight, transpose it first (PyTorch convention)
+                // PyTorch Linear layer: x @ weight.T
+                let weight_t = w.try_transpose(-1, -2)?;
+                x.matmul_with().other(&weight_t).maybe_dtype(dtype.clone()).call()?
+            };
+
+            // Add bias if provided
+            if let Some(bias_tensor) = b {
+                let result_shape = result.shape()?;
+                let bias_broadcasted = bias_tensor.broadcast_to(&result_shape)?;
+                result.try_add(&bias_broadcasted)
+            } else {
+                Ok(result)
             }
-        } else {
-            // For 2D+ weight, transpose it first (PyTorch convention)
-            // PyTorch Linear layer: x @ weight.T
-            let weight_t = weight.try_transpose(-1, -2)?;
-            self.matmul_with().other(&weight_t).maybe_dtype(dtype).call()?
         };
 
-        // Add bias if provided
-        if let Some(bias_tensor) = bias {
-            let result_shape = result.shape()?;
-            let bias_broadcasted = bias_tensor.broadcast_to(&result_shape)?;
-            result.try_add(&bias_broadcasted)
-        } else {
-            Ok(result)
+        if weight_shape.len() == 2 && dtype.as_ref().is_none_or(|dt| dt == &self.uop().dtype()) {
+            let has_bias = bias.is_some();
+            let mut args: smallvec::SmallVec<[&Tensor; 3]> = smallvec::smallvec![self, weight];
+            if let Some(b) = bias {
+                args.push(b);
+            }
+            return wrap_function(
+                "svod.linear",
+                smallvec![("has_bias".into(), CallAttr::Bool(has_bias))],
+                &args,
+                |a| build_linear(&a[0], &a[1], has_bias.then(|| &a[2])),
+            );
         }
+
+        build_linear(self, weight, bias)
     }
 }

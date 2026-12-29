@@ -202,6 +202,37 @@ cached_property! {
     }
 }
 
+cached_property! {
+    /// Cached "non-call-body backward slice contains multi-device sharding" predicate.
+    ///
+    /// True if `uop` or any non-call-body ancestor is `Op::Multi`, `Op::MStack`,
+    /// `Op::MSelect`, or an `Op::Param`/`Op::Buffer` with `arg.axis.is_some()`.
+    /// O(1) amortized per node across deep DAGs, avoiding O(N^2) per-op walks
+    /// in semantic `Op::Function` wrapping.
+    HasShardingProperty: bool {
+        cache_field: has_sharding_cache,
+        compute: |uop| {
+            match &uop.op {
+                Op::Multi(..) | Op::MStack(..) | Op::MSelect(..) => true,
+                Op::Param(crate::ops::Param { arg, .. }) | Op::Buffer(crate::ops::Buffer { arg, .. })
+                    if arg.axis.is_some() =>
+                {
+                    true
+                }
+                Op::Call(crate::ops::Call { args, .. }) | Op::Function(crate::ops::Function { args, .. }) => {
+                    args.iter().any(|arg| *HasShardingProperty::get(arg))
+                }
+                Op::Program(..) | Op::OpaqueGraph(..) => false,
+                _ => {
+                    let mut result = false;
+                    uop.op.map_child(|src| result |= *HasShardingProperty::get(src));
+                    result
+                }
+            }
+        }
+    }
+}
+
 // ============================================================================
 // Device / Address Space Properties
 // ============================================================================
