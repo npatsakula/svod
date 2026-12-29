@@ -485,13 +485,13 @@ fn tool(name: &str) -> Option<PathBuf> {
 
 /// PTX, `ptxas -v` and SASS; the SASS (else the PTX) for the histogram.
 fn cuda(out: &Path, ir: &str, arch: CudaArch) -> Result<Option<String>> {
-    let ptx = match svod_runtime::cuda::compile_ir_to_ptx(ir, arch) {
+    let ptx = match svod_cuda::compile_ir_to_ptx(ir, arch) {
         Ok(ptx) => ptx,
         Err(e) => return skip("PTX", &e.to_string()),
     };
     write(out, "kernel.ptx", &ptx)?;
     let Some(ptxas) = tool("ptxas") else { return skip("cubin, ptxas -v, SASS", "no ptxas") };
-    let march = svod_codegen::llvm::nvptx::march(arch);
+    let march = svod_cuda::nvptx::march(arch);
     let (ptx_path, cubin) = (out.join("kernel.ptx"), out.join("kernel.cubin"));
     let run = Command::new(ptxas)
         .arg(format!("-arch={march}"))

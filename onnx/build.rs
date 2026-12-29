@@ -45,16 +45,6 @@ mod {fn_name} {{
         }};
         {helper_call}
     }}
-
-    #[test]
-    {attr}fn cuda() {{
-        ::svod_schedule::testing::setup_test_tracing();
-        let Some(config) = svod_tensor::PrepareConfig::for_cuda_if_available() else {{
-            eprintln!(\"CUDA ONNX variant skipped: no active CUDA device\");
-            return;
-        }};
-        {helper_call}
-    }}
 }}
 
 "

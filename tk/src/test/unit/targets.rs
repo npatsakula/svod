@@ -367,7 +367,7 @@ fn every_group_attention_assembles_for_hopper() {
         assert!(!ir.contains("@llvm.nvvm.mma."), "{name}: a warp-level product");
         // Only the bias tile is gathered from shared memory into registers.
         assert!(mask.bias.is_some() || !ir.contains("ldmatrix"), "{name}: a key or value fragment load");
-        let compiled = built(svod_runtime::cuda::compile_ir_to_ptx(&ir, arch), NO_NVPTX);
+        let compiled = built(svod_cuda::compile_ir_to_ptx(&ir, arch), NO_NVPTX);
         let Some(ptx) = compiled.unwrap_or_else(|e| panic!("{name}: {e}")) else { return };
         let Some(ptxas) = &ptxas else { continue };
         let mut command = Command::new(ptxas);
@@ -416,7 +416,7 @@ fn a_bulk_store_under_a_branch_shares_its_election_with_a_later_one() {
         "two stores"
     );
     assert_eq!(ir.matches("fence.proxy.async.shared::cta;").count(), 2, "a fence a flush, every thread's");
-    built(svod_runtime::cuda::compile_ir_to_ptx(&ir, arch), NO_NVPTX).unwrap_or_else(|e| panic!("{e}"));
+    built(svod_cuda::compile_ir_to_ptx(&ir, arch), NO_NVPTX).unwrap_or_else(|e| panic!("{e}"));
 }
 
 /// The store's fence is every thread's and precedes the barrier, the copies
@@ -837,7 +837,7 @@ fn every_family_lowers_keeps_its_numbers_and_compiles(target: Target, facts: Fac
                 Ok(None) => {}
                 Err(e) => check(false, &e),
             },
-            GpuArch::Cuda(arch) => match built(svod_runtime::cuda::compile_ir_to_ptx(&ir, arch), NO_NVPTX) {
+            GpuArch::Cuda(arch) => match built(svod_cuda::compile_ir_to_ptx(&ir, arch), NO_NVPTX) {
                 Ok(Some(ptx)) => {
                     let sm = format!("sm_{}{}{}", arch.major, arch.minor, if arch.major >= 9 { "a" } else { "" });
                     check(String::from_utf8_lossy(&ptx).contains(&format!(".target {sm}")), &format!("not {sm}"));

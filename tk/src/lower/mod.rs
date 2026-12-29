@@ -189,7 +189,7 @@ impl Lowered {
     /// compiler is handed. Metal renders C, which has no text here.
     pub fn text(&self, target: &Target) -> Result<String> {
         let renderer = match target.arch {
-            GpuArch::Cuda(arch) => LlvmTextRenderer::nvptx(arch),
+            GpuArch::Cuda(arch) => svod_cuda::nvptx_renderer(arch),
             GpuArch::Amd(arch) => LlvmTextRenderer::amd(arch),
             GpuArch::Metal(_) => return UnsupportedSnafu { what: "Metal's LLVM text" }.fail(),
         }

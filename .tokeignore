@@ -1,4 +1,6 @@
 arch/src/test/
+backends/svod-cuda/src/test/
+backends/svod-cuda/tests/
 backends/svod-metal/src/test/
 backends/svod-metal/tests/
 codegen/src/test/

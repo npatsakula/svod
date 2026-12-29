@@ -1,7 +1,7 @@
 //! NVPTX instruction bodies: `ldmatrix` gathers, `ld.global.cg` loads and
 //! the warpgroup products over shared descriptors.
 
-use svod_codegen::llvm::nvptx::smem::{ld_global_cg_16, ldmatrix};
+use svod_cuda::nvptx::smem::{ld_global_cg_16, ldmatrix};
 use svod_ir::WmmaMetadata;
 
 use crate::layout::Dim::Lane;

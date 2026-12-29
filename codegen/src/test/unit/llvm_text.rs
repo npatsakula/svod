@@ -62,12 +62,6 @@ fn the_text_claims_exactly_the_aliasing_it_knows() {
     for (name, rendered) in [
         ("cpu", render(&linear, Some("cpu_alias")).expect("CPU render")),
         ("amdgcn", LlvmTextRenderer::amd(AmdArch::Gfx1201).render(&linear, Some("amd_alias")).expect("AMD render")),
-        (
-            "nvptx",
-            LlvmTextRenderer::nvptx(svod_dtype::CudaArch { major: 8, minor: 6 })
-                .render(&linear, Some("nvptx_alias"))
-                .expect("NVPTX render"),
-        ),
     ] {
         let define = rendered
             .code
@@ -1027,15 +1021,18 @@ fn a_custom_statement_on_an_index_writes_its_parameter() {
 }
 
 /// No other custom statement names memory: an address behind `specific_ptr`'s
-/// cast (every one `cp.async` and its kin take), or a statement ordering
-/// itself after a load or a store.
+/// cast, or a statement ordering itself after a load or a store.
 #[test]
 fn a_custom_statement_elsewhere_writes_nothing() {
-    use crate::llvm::nvptx::smem::cp_async_16;
+    use crate::llvm::common::gpu::specific_ptr;
     let param = |slot| UOp::param(slot, 16, DType::Int32, None);
     let at = |buf: std::sync::Arc<UOp>| UOp::index().buffer(buf).indices(vec![slotted_var("row", 3)]).call().unwrap();
     let local = UOp::committed_buffer(0, 16, DType::Int32, AddrSpace::Local);
-    let copy = cp_async_16(&at(local), &at(param(0)));
+    let copy = UOp::custom(
+        smallvec::smallvec![specific_ptr(&at(local), AddrSpace::Local), specific_ptr(&at(param(0)), AddrSpace::Global)],
+        "call void @copy(ptr addrspace(3) {0}, ptr addrspace(1) {1})".to_string(),
+        DType::Void,
+    );
     let sink = UOp::sink(vec![copy]);
     let info = svod_ir::ProgramInfo::from_sink(&sink, svod_dtype::DeviceSpec::cpu());
     assert!(info.outs.is_empty(), "a copy's source is no output: {:?}", info.outs);

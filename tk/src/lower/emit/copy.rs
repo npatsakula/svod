@@ -2,7 +2,7 @@
 //! shared and global memory, stores, and relayouts between register layouts.
 
 use svod_codegen::llvm::common::ldt;
-use svod_codegen::llvm::nvptx::smem::{cp_async_16, cp_async_16_zfill};
+use svod_cuda::nvptx::smem::{cp_async_16, cp_async_16_zfill};
 use svod_dtype::GpuArch;
 use svod_ir::ConstValue;
 

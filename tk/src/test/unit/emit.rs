@@ -758,7 +758,7 @@ fn slot_barriers_emit_on_hopper_alone(target: Target, barriers: bool) {
     if !barriers {
         return;
     }
-    let compiled = svod_runtime::cuda::compile_ir_to_ptx(&ir, arch);
+    let compiled = svod_cuda::compile_ir_to_ptx(&ir, arch);
     let Some(ptx) = super::targets::built(compiled, super::targets::NO_NVPTX).unwrap_or_else(|e| panic!("{e}")) else {
         return;
     };

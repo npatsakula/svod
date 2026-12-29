@@ -193,31 +193,6 @@ pub enum Error {
     #[snafu(display("group_segment too large: {requested} > device limit {limit} (lds_size_in_kb {lds_kb})"))]
     GroupSegmentTooLarge { requested: u32, limit: u32, lds_kb: u32 },
 
-    /// No CUDA GPU (driver loaded but `cuInit` failed, zero devices, or the
-    /// selected device index is out of range).
-    #[snafu(display("no CUDA GPU available: {reason}"))]
-    NoCudaGpu { reason: String },
-
-    /// CUDA driver API call failure, described by the driver itself.
-    #[snafu(display("CUDA {call} failed: {name} ({code}): {message}"))]
-    CudaDriver { call: &'static str, code: i32, name: String, message: String },
-
-    /// The driver JIT rejected a PTX module; `log` is its error log.
-    #[snafu(display("CUDA JIT of kernel {kernel:?} failed: {cause}\n{log}"))]
-    CudaJit { kernel: String, cause: String, log: String },
-
-    /// A kernel's static plus dynamic shared memory exceeds what one block
-    /// may opt into on this device.
-    #[snafu(display(
-        "CUDA kernel {kernel:?} needs {static_bytes} static + {dynamic_bytes} dynamic bytes of shared memory, \
-         above the device's {limit}-byte per-block opt-in limit"
-    ))]
-    CudaSharedMemoryExceeded { kernel: String, static_bytes: u32, dynamic_bytes: u32, limit: u32 },
-
-    /// CUDA allocation failure (VRAM exhaustion, unsupported memory kind).
-    #[snafu(display("CUDA allocation of {size} bytes failed: {reason}"))]
-    CudaAllocFailed { size: usize, reason: String },
-
     /// Device requested but unavailable on this host (wrong OS, missing libs).
     #[snafu(display("device unavailable: {reason}"))]
     DeviceUnavailable { reason: String },
@@ -308,6 +283,6 @@ impl Error {
     /// as is — releasing the pool for a poisoned context would only quarantine
     /// every block it held.
     pub fn is_out_of_memory(&self) -> bool {
-        matches!(self, Error::OutOfMemory { .. } | Error::AmdAllocFailed { .. } | Error::CudaAllocFailed { .. })
+        matches!(self, Error::OutOfMemory { .. } | Error::AmdAllocFailed { .. })
     }
 }

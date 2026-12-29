@@ -178,6 +178,7 @@ fn main() -> Result<(), Error> {
 /// threads and the BEAM workers, and set on this thread.
 fn select_device(spec: Option<&str>) -> Result<DeviceSpec, Error> {
     svod_metal::register();
+    svod_cuda::register();
     let Some(spec) = spec else { return Ok(default_device()) };
     let device = DeviceSpec::parse(spec)?;
     // Safety: single-threaded prologue, before any runtime threads spawn.
@@ -201,7 +202,12 @@ fn describe(device: &DeviceSpec) -> Result<String, Error> {
     let spec = device.canonicalize();
     Ok(match (device.base_type(), device.device_id()) {
         ("CUDA", Some(device_id)) => {
-            format!("{spec} ({}, {})", registry::resolve_cuda_name(device_id)?, registry::resolve_cuda_arch(device_id)?)
+            svod_cuda::register();
+            format!(
+                "{spec} ({}, {})",
+                svod_cuda::resolve_cuda_name(device_id)?,
+                svod_cuda::resolve_cuda_arch(device_id)?
+            )
         }
         ("AMD", Some(device_id)) => format!("{spec} ({:?})", registry::resolve_amd_arch_from_topology(device_id)?),
         _ => spec,

@@ -3715,6 +3715,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "svod-cuda"
+version = "0.6.0"
+dependencies = [
+ "bindgen",
+ "libloading 0.9.0",
+ "libtest-mimic",
+ "ndarray",
+ "object",
+ "parking_lot 0.12.5",
+ "sha2 0.11.0",
+ "smallvec",
+ "svod-codegen",
+ "svod-conformance",
+ "svod-device",
+ "svod-dtype",
+ "svod-ir",
+ "svod-runtime",
+ "svod-schedule",
+ "svod-tensor",
+ "tempfile",
+ "test-case",
+ "tracing",
+]
+
+[[package]]
 name = "svod-device"
 version = "0.6.0"
 dependencies = [
@@ -3831,6 +3856,7 @@ dependencies = [
  "serde_json",
  "snafu",
  "svod-arch",
+ "svod-cuda",
  "svod-device",
  "svod-dtype",
  "svod-ir",
@@ -3962,6 +3988,7 @@ dependencies = [
  "smallvec",
  "snafu",
  "svod-codegen",
+ "svod-cuda",
  "svod-device",
  "svod-dtype",
  "svod-ir",

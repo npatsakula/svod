@@ -32,7 +32,6 @@
 pub mod allocator;
 pub mod amd;
 pub mod buffer;
-pub mod cuda;
 pub mod device;
 pub mod error;
 pub mod graph_offload;

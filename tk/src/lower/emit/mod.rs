@@ -8,12 +8,12 @@ use std::sync::Arc;
 
 use smallvec::smallvec;
 use svod_codegen::llvm::Location;
-use svod_codegen::llvm::nvptx::ops::{shared_address, warp_barrier};
-use svod_codegen::llvm::nvptx::smem::{
+use svod_cuda::nvptx::ops::{shared_address, warp_barrier};
+use svod_cuda::nvptx::smem::{
     bulk_store_wait, bulk_tensor_load, bulk_tensor_store, cp_async_commit, cp_async_wait, map_address, mbarrier_arrive,
     mbarrier_arrive_expect, mbarrier_init, mbarrier_wait, proxy_fence,
 };
-use svod_codegen::llvm::nvptx::wgmma;
+use svod_cuda::nvptx::wgmma;
 use svod_dtype::{AddrSpace, DType, DeviceSpec, ScalarDType};
 use svod_ir::{AxisId, AxisType, BarrierFence, ConstValue, KernelInfo, Op, UOp};
 

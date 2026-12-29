@@ -1,0 +1,11 @@
+mod allocator;
+mod compile;
+mod cupti;
+mod graph;
+mod nvptx_ops;
+mod nvptx_probe;
+mod nvptx_smem;
+mod nvptx_wmma;
+mod program;
+mod registry;
+mod sys;

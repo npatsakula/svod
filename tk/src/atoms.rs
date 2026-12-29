@@ -588,8 +588,8 @@ impl Target {
         let mut limits = None;
         let arch = match (spec.base_type(), spec.device_id()) {
             ("CUDA", Some(device_id)) => {
-                limits = reg::resolve_cuda_limits(device_id).ok();
-                GpuArch::Cuda(reg::resolve_cuda_arch(device_id).ok()?)
+                limits = svod_cuda::resolve_cuda_limits(device_id).ok();
+                GpuArch::Cuda(svod_cuda::resolve_cuda_arch(device_id).ok()?)
             }
             ("AMD", Some(device_id)) => {
                 let arch = reg::resolve_amd_arch_from_topology(device_id).ok()?;
@@ -618,8 +618,8 @@ impl Target {
         if spec.base_type() == "CUDA"
             && let Some(device_id) = spec.device_id()
         {
-            target.memory_bytes = reg::resolve_cuda_memory(device_id).ok().map(|b| b as u64);
-            target.model = reg::resolve_cuda_name(device_id).ok().map(|name| model_of(&name));
+            target.memory_bytes = svod_cuda::resolve_cuda_memory(device_id).ok().map(|b| b as u64);
+            target.model = svod_cuda::resolve_cuda_name(device_id).ok().map(|name| model_of(&name));
         }
         if let Some(limits) = limits {
             target.smem_bytes = limits.shared_per_block_optin as usize;
