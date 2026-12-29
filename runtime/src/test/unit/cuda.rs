@@ -3,7 +3,7 @@
 //! Hardware tests self-skip on hosts without a CUDA device.
 
 use svod_device::Allocator;
-use svod_device::allocator::RawBuffer;
+use svod_device::allocator::AllocSpec;
 use svod_device::cuda::{CudaAllocator, CudaDevice, has_devices};
 use svod_device::device::{AbiParamDescriptor, AbiParamKind, GraphKernel, ProgramSpec};
 use svod_device::registry::{DeviceRegistry, resolve_cuda_arch};
@@ -171,25 +171,17 @@ fn run_vadd(program: &dyn svod_device::device::Program) -> Vec<f32> {
     let alloc = CudaAllocator::new(0).unwrap();
     let spec = svod_device::BufferSpec::default();
     const N: usize = 64;
-    let buffers: Vec<_> = (0..3).map(|_| alloc._alloc(N * 4, &spec, true).unwrap()).collect();
+    let buffers: Vec<_> = (0..3).map(|_| alloc._alloc(&AllocSpec::bytes(N * 4, spec), true).unwrap()).collect();
     let a: Vec<f32> = (0..N).map(|i| i as f32).collect();
     let b: Vec<f32> = (0..N).map(|i| 1000.0 + i as f32).collect();
-    alloc._copyin(&buffers[1], 0, bytemuck_cast(&a)).unwrap();
-    alloc._copyin(&buffers[2], 0, bytemuck_cast(&b)).unwrap();
-    let pointers: Vec<*mut u8> = buffers
-        .iter()
-        .map(|buffer| match buffer {
-            RawBuffer::Cuda { device_ptr, .. } => *device_ptr as *mut u8,
-            other => unreachable!("{other:?}"),
-        })
-        .collect();
-    // SAFETY: the pointers are live device allocations sized for 64 floats.
+    alloc._copyin(buffers[1].as_ref(), 0, bytemuck_cast(&a)).unwrap();
+    alloc._copyin(buffers[2].as_ref(), 0, bytemuck_cast(&b)).unwrap();
+    let pointers: Vec<u64> = buffers.iter().map(|buffer| buffer.device_address(0).unwrap()).collect();
+    // SAFETY: the addresses are live device allocations sized for 64 floats.
     unsafe { program.execute(&pointers, &[], Some([2, 1, 1]), Some([32, 1, 1]), true) }.unwrap();
     let mut out = vec![0u8; N * 4];
-    alloc._copyout(&mut out, &buffers[0], 0).unwrap();
-    for buffer in buffers {
-        alloc._free(buffer, &spec);
-    }
+    alloc._copyout(&mut out, buffers[0].as_ref(), 0).unwrap();
+    drop(buffers);
     out.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
 }
 
@@ -229,30 +221,24 @@ fn device_installs_graphs_that_replay_eager_results() {
     let alloc = CudaAllocator::new(0).unwrap();
     let spec = svod_device::BufferSpec::default();
     const N: usize = 64;
-    let buffers: Vec<_> = (0..3).map(|_| alloc._alloc(N * 4, &spec, true).unwrap()).collect();
+    let buffers: Vec<_> = (0..3).map(|_| alloc._alloc(&AllocSpec::bytes(N * 4, spec), true).unwrap()).collect();
     let a: Vec<f32> = (0..N).map(|i| i as f32).collect();
     let b: Vec<f32> = (0..N).map(|i| 1000.0 + i as f32).collect();
-    alloc._copyin(&buffers[1], 0, bytemuck_cast(&a)).unwrap();
-    alloc._copyin(&buffers[2], 0, bytemuck_cast(&b)).unwrap();
-    let pointers: Vec<*mut u8> = buffers
-        .iter()
-        .map(|buffer| match buffer {
-            RawBuffer::Cuda { device_ptr, .. } => *device_ptr as *mut u8,
-            other => unreachable!("{other:?}"),
-        })
-        .collect();
+    alloc._copyin(buffers[1].as_ref(), 0, bytemuck_cast(&a)).unwrap();
+    alloc._copyin(buffers[2].as_ref(), 0, bytemuck_cast(&b)).unwrap();
+    let pointers: Vec<u64> = buffers.iter().map(|buffer| buffer.device_address(0).unwrap()).collect();
     let expected: Vec<f32> = a.iter().zip(&b).map(|(x, y)| x + y).collect();
     let read_back = |alloc: &CudaAllocator| {
         let mut out = vec![0u8; N * 4];
-        alloc._copyout(&mut out, &buffers[0], 0).unwrap();
+        alloc._copyout(&mut out, buffers[0].as_ref(), 0).unwrap();
         out.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect::<Vec<_>>()
     };
 
-    // SAFETY: the pointers are live device allocations sized for 64 floats.
+    // SAFETY: the addresses are live device allocations sized for 64 floats.
     unsafe { program.execute(&pointers, &[], Some([2, 1, 1]), Some([32, 1, 1]), true) }.unwrap();
     assert_eq!(read_back(&alloc), expected, "eager launch");
 
-    alloc._copyin(&buffers[0], 0, &vec![0u8; N * 4]).unwrap();
+    alloc._copyin(buffers[0].as_ref(), 0, &vec![0u8; N * 4]).unwrap();
     let kernel = GraphKernel {
         program: program.as_ref(),
         buffers: pointers,
@@ -265,9 +251,7 @@ fn device_installs_graphs_that_replay_eager_results() {
     graph.replay(&[], &[]).unwrap();
     dev.synchronize().unwrap();
     assert_eq!(read_back(&alloc), expected, "graph replay");
-    for buffer in buffers {
-        alloc._free(buffer, &spec);
-    }
+    drop(buffers);
 }
 
 fn bytemuck_cast(values: &[f32]) -> &[u8] {

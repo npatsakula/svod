@@ -74,7 +74,10 @@ struct HcqLinkedPlan {
 }
 
 impl HcqLinkedPlan {
-    fn capture(operations: Vec<HcqPreparedOperation>) -> Result<Self> {
+    fn capture(
+        operations: Vec<HcqPreparedOperation>,
+        direct_foreign_access: HashSet<(DeviceSpec, DeviceSpec)>,
+    ) -> Result<Self> {
         let topology = operations
             .iter()
             .map(|operation| {
@@ -104,12 +107,12 @@ impl HcqLinkedPlan {
                 }
             })
             .collect::<Vec<_>>();
-        // No backend currently reports verified peer mappings. Cross-device
-        // resources therefore stage rather than assuming family-wide access.
+        // Only treat cross-device copies as direct when the destination allocator
+        // explicitly reports peer/unified-memory support (`supports_foreign_copy_from`).
         let lanes = svod_device::hcq::schedule_device_lanes(
             &topology,
             svod_device::hcq::QueueMergeLimits::NO_MERGE,
-            |executor, owner| executor == owner,
+            |executor, owner| executor == owner || direct_foreign_access.contains(&(*executor, *owner)),
         );
         let semantic = svod_device::hcq::SemanticLinkedPlan::from_lane_submissions(lanes, |_| {
             [
@@ -579,14 +582,22 @@ impl ExecutionPlan {
             return Ok(NativeReplayOutcome::Declined(NativeReplayDecline::NoCompiledProgram));
         };
 
+        let Some(first) = self.op_levels.iter().flatten().find_map(|&index| match &self.ops[index] {
+            PreparedOp::CompiledProgram(kernel) => Some(kernel.kernel.program.as_ref()),
+            _ => None,
+        }) else {
+            return Ok(NativeReplayOutcome::Declined(NativeReplayDecline::NoCompiledProgram));
+        };
+        let Some(ctx) = self.plan_ctx(first)? else {
+            return Ok(NativeReplayOutcome::Declined(NativeReplayDecline::NoPlanContext));
+        };
+
         // One walk over the plan's endpoints. Native linked replay submits every
         // kernel argument AND every copy endpoint through this context's
         // queues; until peer mappings are explicit, all of them must belong to
-        // that exact physical device. Rechecked on every replay so a
-        // replacement buffer cannot patch a foreign VA into a cached plan —
-        // hence the single up-front `NativeDevice::resolve`, which keeps the
-        // process-global AMD device-cache lock out of the per-buffer path.
-        let native = svod_device::buffer::NativeDevice::resolve(owner);
+        // that exact physical device. Rechecked on every replay via
+        // `PlanContext::owns_storage` so a replacement buffer cannot patch a
+        // foreign VA into a cached plan.
         for op in &self.ops {
             let (id, endpoints): (u64, Vec<(usize, Option<CopyEndpoint>)>) = match op {
                 PreparedOp::CompiledProgram(kernel) => {
@@ -624,7 +635,7 @@ impl ExecutionPlan {
                     }));
                 }
                 if !buffer
-                    .matches_native(&native)
+                    .with_storage(|storage| ctx.owns_storage(storage))
                     .context(ExecSnafu { context: format!("validate native operation {id} endpoint {argument}") })?
                 {
                     return Ok(NativeReplayOutcome::Declined(match endpoint {
@@ -642,15 +653,6 @@ impl ExecutionPlan {
                 }
             }
         }
-        let Some(first) = self.op_levels.iter().flatten().find_map(|&index| match &self.ops[index] {
-            PreparedOp::CompiledProgram(kernel) => Some(kernel.kernel.program.as_ref()),
-            _ => None,
-        }) else {
-            return Ok(NativeReplayOutcome::Declined(NativeReplayDecline::NoCompiledProgram));
-        };
-        let Some(ctx) = self.plan_ctx(first)? else {
-            return Ok(NativeReplayOutcome::Declined(NativeReplayDecline::NoPlanContext));
-        };
         let mut values = Vec::with_capacity(self.ops.len());
         for op in &self.ops {
             values.push(match op {
@@ -728,19 +730,13 @@ impl ExecutionPlan {
     }
 
     fn graph_endpoints_match_device(&self) -> Result<bool> {
-        // Resolve once per distinct kernel device instead of once per buffer:
-        // a captured chain is single-device, so this is one resolve per plan.
-        let mut resolved: Option<(DeviceSpec, svod_device::buffer::NativeDevice)> = None;
         for op in &self.ops {
             let PreparedOp::CompiledProgram(kernel) = op else { continue };
-            if resolved.as_ref().is_none_or(|(spec, _)| spec != &kernel.device) {
-                resolved = Some((kernel.device, svod_device::buffer::NativeDevice::resolve(&kernel.device)));
-            }
-            let native = &resolved.as_ref().expect("resolved above").1;
+            let program = kernel.kernel.program.as_ref();
             for &index in &kernel.buffer_indices {
                 if self.buffers[index].device_spec() != kernel.device
                     || !self.buffers[index]
-                        .matches_native(native)
+                        .with_storage(|storage| program.owns_storage(storage))
                         .context(ExecSnafu { context: format!("validate graph kernel {} endpoint", kernel.id) })?
                 {
                     return Ok(false);
@@ -748,6 +744,39 @@ impl ExecutionPlan {
             }
         }
         Ok(true)
+    }
+
+    fn graph_owns_endpoints(&self, graph: &dyn svod_device::Graph) -> Result<bool> {
+        for op in &self.ops {
+            let PreparedOp::CompiledProgram(kernel) = op else { continue };
+            for &index in &kernel.buffer_indices {
+                if !self.buffers[index]
+                    .with_storage(|storage| graph.owns_storage(storage))
+                    .context(ExecSnafu { context: format!("validate graph kernel {} ownership", kernel.id) })?
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn direct_foreign_copy_pairs(&self) -> HashSet<(DeviceSpec, DeviceSpec)> {
+        let mut pairs = HashSet::new();
+        for op in &self.ops {
+            let PreparedOp::BufferCopy(copy) = op else { continue };
+            let (Some(&dst_idx), Some(&src_idx)) = (copy.buffer_indices.first(), copy.buffer_indices.get(1)) else {
+                continue;
+            };
+            let (Some(dst), Some(src)) = (self.buffers.get(dst_idx), self.buffers.get(src_idx)) else {
+                continue;
+            };
+            let src_dev = src.device_spec();
+            if dst.allocator().supports_foreign_copy_from(&src_dev) {
+                pairs.insert((dst.device_spec(), src_dev));
+            }
+        }
+        pairs
     }
 
     fn hcq_operations(&self) -> Result<Vec<HcqPreparedOperation>> {
@@ -924,12 +953,11 @@ impl ExecutionPlan {
                         self.buffers[buffer]
                             .device_address()
                             .context(ExecSnafu { context: format!("resolve graph buffer for kernel {}", k.id) })
-                            .map(|address| address as usize)
                     })
                     .collect::<Result<Vec<_>>>()?;
                 // A zero-length view touches no bytes and can race with nothing.
                 let range_at = |j: usize| -> Option<Range<usize>> {
-                    let address = current_addresses.get(j).copied()?;
+                    let address = current_addresses.get(j).copied()? as usize;
                     let size = self.buffers[*k.buffer_indices.get(j)?].size();
                     (size > 0).then(|| address..address + size)
                 };
@@ -939,7 +967,7 @@ impl ExecutionPlan {
 
                 kernels.push(svod_device::GraphKernel {
                     program: k.kernel.program.as_ref(),
-                    buffers: current_addresses.iter().map(|&p| p as *mut u8).collect(),
+                    buffers: current_addresses,
                     vals: k.vals.clone(),
                     global_size,
                     local_size,
@@ -979,13 +1007,12 @@ impl ExecutionPlan {
         kernel: &PreparedKernel,
         profile: bool,
     ) -> Result<Option<Arc<dyn svod_device::DispatchTimestamps>>> {
-        let buffer_ptrs: SmallVec<[*mut u8; 8]> = kernel
+        let buffer_ptrs: SmallVec<[u64; 8]> = kernel
             .buffer_indices
             .iter()
             .map(|&index| {
                 self.buffers[index]
                     .device_address()
-                    .map(|address| address as *mut u8)
                     .context(ExecSnafu { context: format!("resolve replay buffer for kernel {}", kernel.id) })
             })
             .collect::<Result<_>>()?;
@@ -1357,7 +1384,10 @@ impl ExecutionPlan {
         // endpoint validation or native submit leaves the plan's timelines in
         // an unknown state, so it must not stay retryable.
         let result = (|| {
-            let graph = self.graph_endpoints_match_device()?.then(|| self.graph()).and_then(|graph| graph.as_deref());
+            let graph = match self.graph_endpoints_match_device()?.then(|| self.graph()).and_then(|g| g.as_deref()) {
+                Some(graph) if self.graph_owns_endpoints(graph)? => Some(graph),
+                _ => None,
+            };
             self.order_after_other_plans(graph)?;
             if graph.is_none()
                 && matches!(self.replay_native_linked_plan()?, svod_device::device::NativeReplayOutcome::Executed)
@@ -1467,7 +1497,10 @@ impl ExecutionPlan {
             let linked = self.hcq_linked.get().expect("HCQ plan linked by builder");
 
             let use_graph = !per_dispatch && self.graph_endpoints_match_device()?;
-            let graph = use_graph.then(|| self.graph()).and_then(|graph| graph.as_deref());
+            let graph = match use_graph.then(|| self.graph()).and_then(|graph| graph.as_deref()) {
+                Some(graph) if self.graph_owns_endpoints(graph)? => Some(graph),
+                _ => None,
+            };
             self.order_after_other_plans(graph)?;
             if let Some(graph) = graph {
                 let mut buffers = Vec::new();
@@ -2181,7 +2214,8 @@ impl ExecutionPlanBuilder {
             hcq_linked: std::sync::OnceLock::new(),
             hcq_poison: std::sync::OnceLock::new(),
         };
-        let linked = HcqLinkedPlan::capture(plan.hcq_operations()?)?;
+        let direct_foreign_access = plan.direct_foreign_copy_pairs();
+        let linked = HcqLinkedPlan::capture(plan.hcq_operations()?, direct_foreign_access)?;
         plan.hcq_linked.set(linked).map_err(|_| crate::error::Error::Execution {
             reason: "HCQ plan linked twice during preparation".into(),
         })?;

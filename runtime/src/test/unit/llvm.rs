@@ -20,7 +20,7 @@ fn llvm_kernel_compiles_and_executes(ir: &str, buffers: usize) {
     assert_eq!(kernel.name(), "kernel");
 
     let mut storage = vec![vec![0u8; 16]; buffers];
-    let pointers = storage.iter_mut().map(|buffer| buffer.as_mut_ptr()).collect::<Vec<_>>();
+    let pointers = storage.iter_mut().map(|buffer| buffer.as_mut_ptr() as usize as u64).collect::<Vec<_>>();
     unsafe { kernel.execute_with_vals(&pointers, &[]).unwrap() };
     drop(kernel);
 }

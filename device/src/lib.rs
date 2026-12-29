@@ -43,6 +43,8 @@ pub mod profile;
 pub mod registry;
 pub mod sqtt;
 pub mod sync;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 
 pub use buffer::{Buffer, BufferId, HostWrite, StorageWeak};
 pub use device::{
@@ -58,7 +60,7 @@ pub use sync::{CompletionToken, CpuTimelineSignal, DispatchTimestamps, TimelineS
 mod test;
 
 // Re-export commonly used types
-pub use allocator::{Allocator, BufferSpec, CpuAllocator};
+pub use allocator::{AllocSpec, Allocator, BufferSpec, CpuAllocator, CpuStorage, HostMapped, MmapStorage, Storage};
 pub use registry::{
     AllocatorFactory, DeviceClass, DeviceSpec, DeviceSpecExt, InstanceParser, cpu, device_class, get_device,
     register_allocator, register_device_class,

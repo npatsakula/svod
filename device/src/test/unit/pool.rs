@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use proptest::prelude::*;
 
-use crate::allocator::{Allocator, BufferPool, BufferSpec, CpuAllocator, RawBuffer};
+use crate::allocator::{AllocSpec, Allocator, BufferPool, BufferSpec, CpuAllocator, CpuStorage, Storage};
 use crate::error::Result;
 
 const KIB: usize = 1024;
@@ -28,27 +28,23 @@ struct CountingBackend {
 struct Counting(Arc<CountingBackend>);
 
 impl Allocator for Counting {
-    fn alloc(&self, size: usize, options: &BufferSpec, zero: bool) -> Result<RawBuffer> {
+    fn alloc(&self, req: &AllocSpec<'_>, zero: bool) -> Result<Box<dyn Storage>> {
         if self.0.released.load(Ordering::SeqCst) < self.0.refuse_until_released.load(Ordering::SeqCst) {
-            return crate::error::CudaAllocFailedSnafu { size, reason: "as told".to_string() }.fail();
+            return crate::error::OutOfMemorySnafu { size: req.size, reason: "as told".to_string() }.fail();
         }
-        self._alloc(size, options, zero)
+        self._alloc(req, zero)
     }
 
-    fn free(&self, buffer: RawBuffer, size: usize, options: &BufferSpec) {
+    fn free(&self, storage: Box<dyn Storage>, size: usize, _options: &BufferSpec) {
         self.0.released.fetch_add(size, Ordering::SeqCst);
         self.0.freed_sizes.lock().unwrap().push(size);
-        self._free(buffer, options);
-    }
-
-    fn _alloc(&self, size: usize, options: &BufferSpec, zero: bool) -> Result<RawBuffer> {
-        self.0.allocs.fetch_add(1, Ordering::SeqCst);
-        CpuAllocator._alloc(size, options, zero)
-    }
-
-    fn _free(&self, buffer: RawBuffer, _options: &BufferSpec) {
         self.0.frees.fetch_add(1, Ordering::SeqCst);
-        drop(buffer);
+        drop(storage);
+    }
+
+    fn _alloc(&self, req: &AllocSpec<'_>, zero: bool) -> Result<Box<dyn Storage>> {
+        self.0.allocs.fetch_add(1, Ordering::SeqCst);
+        CpuAllocator._alloc(req, zero)
     }
 
     fn name(&self) -> &str {
@@ -67,14 +63,15 @@ fn pooled(backend: Arc<CountingBackend>, budget: usize) -> (Arc<BufferPool>, Arc
 }
 
 fn round_trip(allocator: &dyn Allocator, size: usize, spec: BufferSpec) {
-    let buffer = allocator.alloc(size, &spec, false).expect("alloc");
+    let buffer = allocator.alloc(&AllocSpec::bytes(size, spec), false).expect("alloc");
     allocator.free(buffer, size, &spec);
 }
 
 /// Allocate `n` buffers of `size` at once — so none recycles another — then
 /// free them all: the pool holds `n` entries afterwards.
 fn fill(allocator: &dyn Allocator, n: usize, size: usize, spec: BufferSpec) {
-    let buffers: Vec<_> = (0..n).map(|_| allocator.alloc(size, &spec, false).expect("alloc")).collect();
+    let buffers: Vec<_> =
+        (0..n).map(|_| allocator.alloc(&AllocSpec::bytes(size, spec), false).expect("alloc")).collect();
     assert_eq!(allocator.stats().allocated_bytes, n * size);
     for buffer in buffers {
         allocator.free(buffer, size, &spec);
@@ -181,7 +178,8 @@ fn the_ladder_releases_the_older_half_then_everything() {
     // class fits goes to the backend, which refuses: the older half (1 + 2
     // KiB) is exactly enough, and the retry then succeeds.
     backend.refuse_until_released.store(3 * KIB, Ordering::SeqCst);
-    let buffer = allocator.alloc(16 * KIB, &BufferSpec::default(), false).expect("the ladder freed room");
+    let buffer =
+        allocator.alloc(&AllocSpec::bytes(16 * KIB, BufferSpec::default()), false).expect("the ladder freed room");
     assert_eq!(*backend.freed_sizes.lock().unwrap(), vec![KIB, 2 * KIB], "least recently freed first");
     allocator.free(buffer, 16 * KIB, &BufferSpec::default());
 
@@ -190,7 +188,9 @@ fn the_ladder_releases_the_older_half_then_everything() {
     backend.freed_sizes.lock().unwrap().clear();
     backend.released.store(0, Ordering::SeqCst);
     backend.refuse_until_released.store(usize::MAX, Ordering::SeqCst);
-    let error = allocator.alloc(32 * KIB, &BufferSpec::default(), false).expect_err("the backend never recovers");
+    let error = allocator
+        .alloc(&AllocSpec::bytes(32 * KIB, BufferSpec::default()), false)
+        .expect_err("the backend never recovers");
     assert_eq!(*backend.freed_sizes.lock().unwrap(), vec![4 * KIB, 8 * KIB, 16 * KIB]);
     assert!(error.to_string().contains("as told"), "{error}");
     assert_eq!(backend.frees.load(Ordering::SeqCst), 5, "every entry was released in the attempt");
@@ -203,10 +203,9 @@ fn direct_allocations_bypass_the_pool_and_its_accounting() {
     let (_, allocator) = pooled(backend.clone(), usize::MAX);
     round_trip(&*allocator, KIB, BufferSpec::default());
 
-    let buffer = allocator.alloc_direct(KIB, &BufferSpec::default(), false).expect("direct");
+    let buffer = allocator.alloc_direct(&AllocSpec::bytes(KIB, BufferSpec::default()), false).expect("direct");
     assert_eq!(backend.allocs.load(Ordering::SeqCst), 2, "never handed a recycled block");
-    allocator.free_direct(buffer, KIB, &BufferSpec::default());
-    assert_eq!(backend.frees.load(Ordering::SeqCst), 1, "straight to the backend");
+    drop(buffer);
     assert_eq!(allocator.stats().pool_entries, 1, "the pooled block is untouched");
     assert_eq!(allocator.stats().allocated_bytes, 0, "direct storage is outside the accounting");
 }
@@ -218,7 +217,7 @@ fn stats_track_what_is_handed_out_and_what_is_held() {
     let stats = allocator.stats();
     assert_eq!((stats.allocated_bytes, stats.pooled_bytes, stats.pool_entries), (0, 0, 0));
 
-    let buffer = allocator.alloc(3 * KIB, &BufferSpec::default(), false).expect("alloc");
+    let buffer = allocator.alloc(&AllocSpec::bytes(3 * KIB, BufferSpec::default()), false).expect("alloc");
     let stats = allocator.stats();
     assert_eq!((stats.allocated_bytes, stats.pooled_bytes), (3 * KIB, 0), "handed out at its request");
 
@@ -257,7 +256,7 @@ fn the_smallest_fitting_block_is_taken_not_the_largest() {
     let (_, allocator) = pooled(backend.clone(), usize::MAX);
     fill(&*allocator, 1, 2 * KIB, BufferSpec::default());
     fill(&*allocator, 1, 3 * KIB, BufferSpec::default());
-    let buffer = allocator.alloc(1536, &BufferSpec::default(), false).expect("alloc");
+    let buffer = allocator.alloc(&AllocSpec::bytes(1536, BufferSpec::default()), false).expect("alloc");
     allocator.free(buffer, 1536, &BufferSpec::default());
     assert_eq!(allocator.stats().pooled_bytes, 5 * KIB, "the 2 KiB block was taken and returned at its size");
     assert_eq!(backend.allocs.load(Ordering::SeqCst), 2, "both blocks were fresh once");
@@ -271,8 +270,8 @@ fn eviction_goes_by_time_freed_not_by_size() {
     let (_, allocator) = pooled(backend.clone(), 12 * KIB);
     let spec = BufferSpec::default();
     let sizes = [KIB, 2 * KIB, 4 * KIB, 8 * KIB];
-    let mut buffers: Vec<Option<RawBuffer>> =
-        sizes.iter().map(|&size| Some(allocator.alloc(size, &spec, false).unwrap())).collect();
+    let mut buffers: Vec<Option<Box<dyn Storage>>> =
+        sizes.iter().map(|&size| Some(allocator.alloc(&AllocSpec::bytes(size, spec), false).unwrap())).collect();
     for index in [3, 0, 1, 2] {
         allocator.free(buffers[index].take().unwrap(), sizes[index], &spec);
     }
@@ -304,7 +303,7 @@ fn a_recycled_hand_out_is_accounted_like_a_fresh_one() {
     let backend = Arc::new(CountingBackend::default());
     let (_, allocator) = pooled(backend.clone(), usize::MAX);
     round_trip(&*allocator, KIB, BufferSpec::default());
-    let buffer = allocator.alloc(KIB, &BufferSpec::default(), false).expect("alloc");
+    let buffer = allocator.alloc(&AllocSpec::bytes(KIB, BufferSpec::default()), false).expect("alloc");
     assert_eq!(allocator.stats().allocated_bytes, KIB, "the recycled block is handed out");
     allocator.free(buffer, KIB, &BufferSpec::default());
     assert_eq!(allocator.stats().allocated_bytes, 0);
@@ -315,16 +314,16 @@ fn a_recycled_block_is_zeroed_when_zero_was_asked() {
     let backend = Arc::new(CountingBackend::default());
     let (_, allocator) = pooled(backend, usize::MAX);
     let spec = BufferSpec::default();
-    let block = allocator.alloc(4 * KIB, &spec, false).expect("alloc");
-    if let RawBuffer::Cpu { data, .. } = &block {
-        unsafe { (*data.get()).fill(0xAA) };
+    let block = allocator.alloc(&AllocSpec::bytes(4 * KIB, spec), false).expect("alloc");
+    if let Some(cpu) = block.as_any().downcast_ref::<CpuStorage>() {
+        unsafe { cpu.as_mut_slice().fill(0xAA) };
     }
     allocator.free(block, 4 * KIB, &spec);
 
-    let zeroed = allocator.alloc(2 * KIB, &spec, true).expect("alloc");
-    let RawBuffer::Cpu { data, .. } = &zeroed else { panic!("cpu") };
+    let zeroed = allocator.alloc(&AllocSpec::bytes(2 * KIB, spec), true).expect("alloc");
+    let cpu = zeroed.as_any().downcast_ref::<CpuStorage>().expect("cpu");
     assert!(
-        unsafe { (&*data.get()).iter() }.all(|&b| b == 0),
+        unsafe { cpu.as_slice().iter() }.all(|&b| b == 0),
         "every byte of the recycled block, not just the request"
     );
 }
@@ -345,7 +344,7 @@ fn the_ladder_with_one_entry_tries_nothing_then_everything() {
     let (_, allocator) = pooled(backend.clone(), usize::MAX);
     fill(&*allocator, 1, KIB, BufferSpec::default());
     backend.refuse_until_released.store(usize::MAX, Ordering::SeqCst);
-    assert!(allocator.alloc(16 * KIB, &BufferSpec::default(), false).is_err());
+    assert!(allocator.alloc(&AllocSpec::bytes(16 * KIB, BufferSpec::default()), false).is_err());
     assert_eq!(backend.frees.load(Ordering::SeqCst), 1, "half of one entry is none, then all of it");
 }
 
@@ -368,4 +367,39 @@ fn a_zero_size_block_is_not_pooled_and_a_zero_budget_keeps_nothing() {
     assert_eq!(backend.allocs.load(Ordering::SeqCst), 1);
     round_trip(&*allocator, 4 * KIB, BufferSpec::default());
     assert_eq!(allocator.stats().pool_entries, 1, "only the newest block, until the next allocation");
+}
+
+#[test]
+fn non_oom_errors_do_not_evict_the_pool() {
+    #[derive(Debug)]
+    struct FailRuntime(AtomicUsize);
+
+    impl Allocator for FailRuntime {
+        fn _alloc(&self, req: &AllocSpec<'_>, zero: bool) -> Result<Box<dyn Storage>> {
+            if self.0.fetch_add(1, Ordering::SeqCst) >= 2 {
+                return Err(crate::Error::Runtime { message: "device poisoned".into() });
+            }
+            CpuAllocator._alloc(req, zero)
+        }
+
+        fn name(&self) -> &str {
+            "fail-runtime"
+        }
+
+        fn device_spec(&self) -> svod_dtype::DeviceSpec {
+            svod_dtype::DeviceSpec::cpu()
+        }
+    }
+
+    assert!(crate::Error::OutOfMemory { size: 64, reason: "oom".into() }.is_out_of_memory());
+    assert!(!crate::Error::Runtime { message: "not oom".into() }.is_out_of_memory());
+
+    let pool = BufferPool::with_budget(Arc::new(FailRuntime(AtomicUsize::new(0))), usize::MAX);
+    round_trip(&pool, KIB, BufferSpec::default());
+    round_trip(&pool, 4 * KIB, BufferSpec::default());
+    assert_eq!(pool.stats().pool_entries, 2);
+
+    let err = pool.alloc(&AllocSpec::bytes(16 * KIB, BufferSpec::default()), false).unwrap_err();
+    assert!(err.to_string().contains("device poisoned"), "{err}");
+    assert_eq!(pool.stats().pool_entries, 2, "non-OOM errors must leave pooled entries intact");
 }

@@ -69,5 +69,5 @@ fn metal4_stamps_match_command_buffer_timing() {
     }
     let ratio = total as f64 / legacy as f64;
     assert!((0.25..=4.0).contains(&ratio), "metal4 {total} ns vs command buffers {legacy} ns");
-    assert_eq!(super::program::download(&chain.alloc, &chain.out, super::graph::N), chain.expected());
+    assert_eq!(super::program::download(&chain.alloc, chain.out.as_ref(), super::graph::N), chain.expected());
 }

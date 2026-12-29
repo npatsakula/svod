@@ -95,7 +95,7 @@ impl LlvmKernel {
     ///
     /// Caller must ensure buffer pointers are valid/aligned and `vals` length
     /// matches `var_names`.
-    pub unsafe fn execute_with_vals(&self, buffers: &[*mut u8], vals: &[i64]) -> Result<()> {
+    pub unsafe fn execute_with_vals(&self, buffers: &[u64], vals: &[i64]) -> Result<()> {
         debug!(
             kernel.entry_point = %self.entry_point,
             kernel.num_buffers = buffers.len(),

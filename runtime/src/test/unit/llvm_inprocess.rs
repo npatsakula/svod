@@ -65,7 +65,7 @@ fn run_axpy(object: &[u8]) -> Vec<f32> {
         .expect("object loads through the jit loader");
     let (mut a, mut b) = axpy_inputs();
     let mut out = vec![0.0f32; N];
-    let buffers = [out.as_mut_ptr().cast::<u8>(), a.as_mut_ptr().cast(), b.as_mut_ptr().cast()];
+    let buffers = [out.as_mut_ptr() as usize as u64, a.as_mut_ptr() as usize as u64, b.as_mut_ptr() as usize as u64];
     unsafe { kernel.execute_with_vals(&buffers, &[N as i64]).expect("kernel executes") };
     out
 }

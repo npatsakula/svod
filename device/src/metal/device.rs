@@ -202,19 +202,19 @@ impl MetalDevice {
         self.registry.lock().remove(base)
     }
 
-    /// The `MTLBuffer` and byte offset a host pointer refers to. The returned
-    /// object is kept alive by the `RawBuffer` that owns the pointer.
-    pub(crate) fn resolve(&self, pointer: *mut u8) -> Result<(Id, NSUInteger)> {
+    /// The `MTLBuffer` and byte offset a host address refers to. The returned
+    /// object is kept alive by the `MetalStorage` that owns the address.
+    pub(crate) fn resolve(&self, address: u64) -> Result<(Id, NSUInteger)> {
         let registry = self.registry.lock();
-        let (buffer, offset) = registry.resolve(pointer as usize)?;
+        let (buffer, offset) = registry.resolve(address as usize)?;
         Ok((buffer.as_raw(), offset as NSUInteger))
     }
 
     /// [`Self::resolve`] plus an owning reference, for holders that outlive the
-    /// `RawBuffer` (an indirect command buffer keeps its bindings across frees).
-    pub(crate) fn resolve_retained(&self, pointer: *mut u8) -> Result<(ObjcId, NSUInteger)> {
+    /// `MetalStorage` (an indirect command buffer keeps its bindings across frees).
+    pub(crate) fn resolve_retained(&self, address: u64) -> Result<(ObjcId, NSUInteger)> {
         let registry = self.registry.lock();
-        let (buffer, offset) = registry.resolve(pointer as usize)?;
+        let (buffer, offset) = registry.resolve(address as usize)?;
         Ok((buffer.clone(), offset as NSUInteger))
     }
 

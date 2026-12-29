@@ -2,8 +2,9 @@ use super::test_support::{
     MockAmdCall, MockAmdIface, amd_alloc_or_skip, ensure_hw_signal_pool, install_signal_pool, mock_device, pool_queue,
     replay_dwords, require_multi_xcc, require_single_xcc, retire_lane, scripted_error,
 };
-use crate::allocator::RawBuffer;
+use crate::allocator::AllocSpec;
 use crate::amd::AmdAllocator;
+use crate::amd::allocator::AmdAllocation;
 use crate::amd::device::AmdDevice;
 use crate::amd::graph::AmdGraph;
 use crate::amd::iface::AllocKind;
@@ -114,7 +115,7 @@ fn load_mock_program_on(xccs: u32, bytes: &[u8], name: &str, abi: &[AbiParamDesc
     MockProgram { iface, device, allocator, program }
 }
 
-fn graph_kernel(program: &AmdProgram, buffers: Vec<*mut u8>, deps: Vec<usize>) -> GraphKernel<'_> {
+fn graph_kernel(program: &AmdProgram, buffers: Vec<u64>, deps: Vec<usize>) -> GraphKernel<'_> {
     GraphKernel { program, buffers, vals: Vec::new(), global_size: Some([1, 1, 1]), local_size: Some([1, 1, 1]), deps }
 }
 
@@ -249,7 +250,7 @@ entry:
 attributes #0 = { nounwind "amdgpu-flat-work-group-size"="1,1" }
 "#;
     let Some(mock) = mock_program(STORE_IR, "store_arg", &global_f32_buffer_abi(), true) else { return };
-    let kernels = [graph_kernel(&mock.program, vec![0x1000 as *mut u8], Vec::new())];
+    let kernels = [graph_kernel(&mock.program, vec![0x1000], Vec::new())];
     let graph = AmdGraph::capture_amd(&mock.allocator, &kernels).unwrap().expect("graph");
 
     assert_eq!(graph.kernarg_pack_probe(&[0x2000], &[]).unwrap(), 1);
@@ -543,7 +544,7 @@ impl Drop for Pm4GraphOverride<'_> {
 
 /// A host-visible output buffer plus the two addresses probes need.
 struct ProbeBuffer {
-    raw: RawBuffer,
+    _raw: AmdAllocation,
     gpu: u64,
     host: std::ptr::NonNull<u8>,
 }
@@ -551,10 +552,8 @@ struct ProbeBuffer {
 impl ProbeBuffer {
     fn new(alloc: &AmdAllocator) -> Self {
         let raw = alloc.alloc_uncached(64).expect("output buffer");
-        let RawBuffer::AmdDevice { gpu_addr, host_ptr: Some(host), .. } = &raw else {
-            panic!("output buffer must be host-visible")
-        };
-        Self { gpu: *gpu_addr, host: *host, raw }
+        let (gpu, host) = raw.require_host_ptr("output buffer").expect("output buffer must be host-visible");
+        Self { gpu, host, _raw: raw }
     }
 
     fn set(&self, value: f32) {
@@ -584,7 +583,7 @@ fn graph_capture_replay_probe(alloc: &AmdAllocator, mcpu: &str, count: usize, pr
         .expect("load program");
     let output = ProbeBuffer::new(alloc);
     let kernels = (0..count)
-        .map(|index| graph_kernel(&program, vec![output.gpu as *mut u8], Vec::from_iter(index.checked_sub(1))))
+        .map(|index| graph_kernel(&program, vec![output.gpu], Vec::from_iter(index.checked_sub(1))))
         .collect::<Vec<_>>();
     let Some(graph) = AmdGraph::capture(alloc, &kernels).expect("capture") else { return };
 
@@ -605,7 +604,7 @@ fn graph_capture_replay_probe(alloc: &AmdAllocator, mcpu: &str, count: usize, pr
     }
 
     drop(graph); // synchronize + free kernargs before the output buffer drops.
-    output.raw.free_amd_device_in_place();
+    let _ = output;
 }
 
 /// Kernel A stores 5.0, kernel B (declaring A as a dependency) loads, adds 1.0
@@ -619,17 +618,14 @@ fn graph_two_kernel_raw_probe(alloc: &AmdAllocator, mcpu: &str) {
     let output = ProbeBuffer::new(alloc);
     output.set(-99.0);
 
-    let kernels = vec![
-        graph_kernel(&set, vec![output.gpu as *mut u8], vec![]),
-        graph_kernel(&inc, vec![output.gpu as *mut u8], vec![0]),
-    ];
+    let kernels = vec![graph_kernel(&set, vec![output.gpu], vec![]), graph_kernel(&inc, vec![output.gpu], vec![0])];
     let Some(graph) = AmdGraph::capture(alloc, &kernels).expect("capture") else { return };
     graph.replay(&[], &[]).expect("replay");
     alloc.dev.core().synchronize_all().expect("sync");
     assert_eq!(output.get(), 6.0, "kernel B must observe kernel A's write inside the captured chain");
 
     drop(graph);
-    output.raw.free_amd_device_in_place();
+    let _ = output;
 }
 
 /// Run: `cargo test -p svod-device --lib aql_graph -- --ignored --nocapture --test-threads=1`
@@ -714,8 +710,7 @@ fn sleepy_graph(alloc: &AmdAllocator) -> Option<(Box<dyn crate::device::Graph>, 
     let program =
         AmdProgram::load(alloc.dev.clone(), alloc, &bytes, "sleepy", &global_f32_buffer_abi()).expect("load program");
     let output = ProbeBuffer::new(alloc);
-    let graph = AmdGraph::capture(alloc, &[graph_kernel(&program, vec![output.gpu as *mut u8], Vec::new())])
-        .expect("capture")?;
+    let graph = AmdGraph::capture(alloc, &[graph_kernel(&program, vec![output.gpu], Vec::new())]).expect("capture")?;
     Some((graph, program, output))
 }
 
@@ -800,7 +795,7 @@ fn graph_waiters_wake_as_the_replay_retires() {
         }
     }
     drop(graph);
-    output.raw.free_amd_device_in_place();
+    let _ = output;
 }
 
 /// Dispatch one kernel through the per-plan `PlanContext` with `profile=true`,
@@ -825,10 +820,9 @@ fn pm4_dispatch_timestamp_probe() {
     let ctx = program.new_exec_context().expect("exec context").expect("AMD yields a plan context");
     // profile=true: we hold `handle` across `synchronize`, so arming the probes
     // is safe (this is exactly the invariant the `profile` flag enforces).
-    let handle = unsafe {
-        ctx.dispatch(&program as &dyn Program, &[output.gpu as *mut u8], &[], Some([1, 1, 1]), Some([1, 1, 1]), true)
-    }
-    .expect("dispatch");
+    let handle =
+        unsafe { ctx.dispatch(&program as &dyn Program, &[output.gpu], &[], Some([1, 1, 1]), Some([1, 1, 1]), true) }
+            .expect("dispatch");
     ctx.synchronize().expect("synchronize");
 
     let (start, end) =
@@ -836,7 +830,7 @@ fn pm4_dispatch_timestamp_probe() {
     assert!(end > start, "end ts ({end}) must exceed start ts ({start})");
     assert!(end - start < 1_000_000_000, "a trivial kernel should run in < 1s, got {} ns", end - start);
 
-    output.raw.free_amd_device_in_place();
+    let _ = output;
 }
 
 /// `Program::execute_timed` on AMD returns the probes' GPU-clock span, not the
@@ -856,7 +850,7 @@ fn execute_timed_reports_the_gpu_span() {
     let output = ProbeBuffer::new(&alloc);
 
     let wall = std::time::Instant::now();
-    let gpu = unsafe { program.execute_timed(&[output.gpu as *mut u8], &[], Some([64, 1, 1]), Some([64, 1, 1])) }
+    let gpu = unsafe { program.execute_timed(&[output.gpu], &[], Some([64, 1, 1]), Some([64, 1, 1])) }
         .expect("timed dispatch")
         .expect("a profiled AMD dispatch stamps its own span");
     let wall = wall.elapsed();
@@ -864,7 +858,7 @@ fn execute_timed_reports_the_gpu_span() {
     assert!(gpu.as_nanos() > 0, "the 100 MHz clock must advance across a dispatch");
     assert!(gpu < wall, "gpu {gpu:?} must exclude the submit path the wall clock {wall:?} holds");
 
-    output.raw.free_amd_device_in_place();
+    let _ = output;
 }
 
 /// Forced-AQL timeline stress: 2000 asynchronous, 128 synchronous and 128
@@ -892,9 +886,8 @@ attributes #0 = { alwaysinline nounwind "amdgpu-flat-work-group-size"="1,64" }
         AmdProgram::load(alloc.dev.clone(), &alloc, &bytes, "aql_stress", &global_f32_buffer_abi()).expect("load");
     let output = ProbeBuffer::new(&alloc);
     let context = program.new_exec_context().expect("context").expect("AMD context");
-    let dispatch = |profile| unsafe {
-        context.dispatch(&program, &[output.gpu as *mut u8], &[], Some([1, 1, 1]), Some([1, 1, 1]), profile)
-    };
+    let dispatch =
+        |profile| unsafe { context.dispatch(&program, &[output.gpu], &[], Some([1, 1, 1]), Some([1, 1, 1]), profile) };
 
     for _ in 0..2_000 {
         dispatch(false).expect("asynchronous AQL dispatch");
@@ -918,7 +911,7 @@ attributes #0 = { alwaysinline nounwind "amdgpu-flat-work-group-size"="1,64" }
     }
 
     assert_eq!(output.get(), 1.0);
-    output.raw.free_amd_device_in_place();
+    let _ = output;
 }
 
 /// Lanes dispatching at once while the shared kernarg ring wraps. Each thread
@@ -959,17 +952,8 @@ attributes #0 = { alwaysinline nounwind "amdgpu-flat-work-group-size"="1,64" }
                 let context = program.new_exec_context().expect("context").expect("AMD context");
                 for _ in 0..ROUNDS {
                     for _ in 0..BURST {
-                        unsafe {
-                            context.dispatch(
-                                program,
-                                &[address as *mut u8],
-                                &[],
-                                Some([1, 1, 1]),
-                                Some([1, 1, 1]),
-                                false,
-                            )
-                        }
-                        .expect("dispatch");
+                        unsafe { context.dispatch(program, &[address], &[], Some([1, 1, 1]), Some([1, 1, 1]), false) }
+                            .expect("dispatch");
                     }
                     let arena = alloc.dev.core().kernarg_arena.lock().upgrade().expect("a lane holds the arena");
                     drop(arena.reserve(arena.size / 8, 16).expect("filler"));
@@ -980,7 +964,7 @@ attributes #0 = { alwaysinline nounwind "amdgpu-flat-work-group-size"="1,64" }
     });
     let counts = counters.iter().map(|counter| counter.get().to_bits()).collect::<Vec<_>>();
     for counter in counters {
-        counter.raw.free_amd_device_in_place();
+        let _ = counter;
     }
     assert!(counts.iter().all(|&count| count == (ROUNDS * BURST) as u32), "per-thread dispatch counts {counts:?}");
 }
@@ -1034,9 +1018,9 @@ fn a_dispatch_invalidates_caches_only_after_stores_behind_them(xccs: u32) {
     assert_eq!(dispatch(false).unwrap(), 0);
 
     let opts = crate::allocator::BufferSpec { cpu_access: true, ..Default::default() };
-    let buffer = mock.allocator.alloc(64, &opts, false).unwrap();
+    let buffer = mock.allocator.alloc(&AllocSpec::bytes(64, opts), false).unwrap();
     assert_eq!(dispatch(false).unwrap(), 0, "the host stored nothing yet");
-    mock.allocator._copyin(&buffer, 0, &[7; 16]).unwrap();
+    mock.allocator._copyin(buffer.as_ref(), 0, &[7; 16]).unwrap();
     assert_eq!(dispatch(false).unwrap(), 1, "the host stored into VRAM");
     assert_eq!(dispatch(false).unwrap(), 0);
 

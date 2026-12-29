@@ -735,3 +735,68 @@ fn a_partly_written_output_reads_the_arena_where_it_was_not_written() {
     assert_eq!(got[0], 9.0);
     assert!(got[1..].iter().all(|x| x.is_nan()), "the unwritten elements read the arena's pattern: {got:?}");
 }
+
+/// Handle-only non-viewable storage (`supports_views() == false`) must be
+/// excluded from both TLSF arena packing and size-based buffer remapping so
+/// non-offsettable NPU handles are never sub-aliased.
+#[test_case(PlannerMode::Arena; "arena mode")]
+#[test_case(PlannerMode::Remap; "remap mode")]
+fn non_viewable_storage_is_excluded_from_memory_planning(mode: PlannerMode) {
+    #[derive(Debug)]
+    struct NonViewableStorage(usize);
+
+    impl svod_device::Storage for NonViewableStorage {
+        fn size(&self) -> usize {
+            self.0
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn supports_views(&self) -> bool {
+            false
+        }
+    }
+
+    #[derive(Debug)]
+    struct NonViewableAllocator;
+
+    impl svod_device::Allocator for NonViewableAllocator {
+        fn _alloc(
+            &self,
+            req: &svod_device::AllocSpec<'_>,
+            _zero: bool,
+        ) -> svod_device::Result<Box<dyn svod_device::Storage>> {
+            Ok(Box::new(NonViewableStorage(req.size)))
+        }
+
+        fn supports_views(&self) -> bool {
+            false
+        }
+
+        fn name(&self) -> &str {
+            "NONVIEW"
+        }
+
+        fn device_spec(&self) -> svod_dtype::DeviceSpec {
+            svod_dtype::DeviceSpec::indexed("NONVIEW", 0)
+        }
+    }
+
+    let alloc: Arc<dyn svod_device::Allocator> = Arc::new(NonViewableAllocator);
+    let make = || Buffer::new(Arc::clone(&alloc), DType::Float32, vec![64], Default::default());
+    let [a, b, c, out] = [make(), make(), make(), make()];
+    let mut schedule = vec![
+        make_program_item(500, vec![a.clone()], vec![600]),
+        make_program_item(501, vec![b.clone(), a.clone()], vec![601, 600]),
+        make_program_item(502, vec![c.clone(), b.clone()], vec![602, 601]),
+        make_program_item(503, vec![out.clone(), c.clone()], vec![603, 602]),
+    ];
+    chain_deps(&mut schedule);
+    let result = plan(&schedule, &HashSet::from([out.id().0]), mode);
+
+    assert!(result.buffer_replace.is_empty(), "non-viewable buffers must never be aliased or remapped");
+    assert_eq!(result.metrics.logical_allocations, 0);
+    assert_eq!(result.metrics.exclusions[&PlannerExclusionReason::ViewsUnsupported].allocations, 4);
+}

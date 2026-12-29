@@ -97,7 +97,7 @@ pub fn round_robin_min(
 /// All buffer pointers must be valid for the duration of the run.
 pub unsafe fn time_kernel(
     kernel: &dyn Program,
-    buffers: &[*mut u8],
+    buffers: &[u64],
     vals: &[i64],
     global_size: Option<[usize; 3]>,
     local_size: Option<[usize; 3]>,

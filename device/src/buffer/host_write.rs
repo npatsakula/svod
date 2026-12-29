@@ -5,7 +5,6 @@ use std::ptr::NonNull;
 use std::sync::atomic::Ordering;
 
 use super::Buffer;
-use crate::allocator::RawBuffer;
 use crate::error::{HostWriteLiveSnafu, HostWriteRowSnafu, MisalignedHostWriteSnafu, Result, SizeMismatchSnafu};
 
 /// Exclusive host write access to a buffer as `[T]`, from
@@ -34,7 +33,11 @@ impl<'b, T: Copy> HostWrite<'b, T> {
         let claimed = buffer.data.host_writer.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed);
         snafu::ensure!(claimed.is_ok(), HostWriteLiveSnafu { op: "host_write", storage });
         let buffer = &*buffer;
+        let len = buffer.size / size_of::<T>();
         let ptr = buffer.host_write_ptr().and_then(|ptr| {
+            if len == 0 {
+                return Ok(NonNull::dangling());
+            }
             let align = align_of::<T>();
             snafu::ensure!(
                 (ptr as usize).is_multiple_of(align),
@@ -43,7 +46,7 @@ impl<'b, T: Copy> HostWrite<'b, T> {
             Ok(NonNull::new(ptr.cast::<T>()).expect("host mappings are non-null"))
         });
         match ptr {
-            Ok(ptr) => Ok(Self { buffer, ptr, len: buffer.size / size_of::<T>(), _elements: PhantomData }),
+            Ok(ptr) => Ok(Self { buffer, ptr, len, _elements: PhantomData }),
             Err(error) => {
                 buffer.data.host_writer.store(false, Ordering::Release);
                 Err(error)
@@ -100,10 +103,11 @@ impl<'b, T: Copy> HostWrite<'b, T> {
 
 impl<T> Drop for HostWrite<'_, T> {
     fn drop(&mut self) {
-        // Mark before releasing the flag: a launch that sees the flag clear
-        // also sees the deferred flush.
-        if let Some(RawBuffer::AmdDevice { vram: true, device, .. }) = self.buffer.data.raw.get() {
-            device.core().hdp().defer();
+        // Publish before releasing the flag: a launch that sees the flag clear
+        // also sees any deferred flush/sync (e.g. AMD VRAM HDP defer, ARM
+        // DMA_BUF_IOCTL_SYNC end-write).
+        if let Some(mapped) = self.buffer.data.raw.get().and_then(|storage| storage.host_mapped()) {
+            mapped.finish_host_write();
         }
         self.buffer.data.host_writer.store(false, Ordering::Release);
     }

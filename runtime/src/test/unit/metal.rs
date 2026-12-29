@@ -127,14 +127,9 @@ fn device_installs_indirect_command_buffer_graphs() {
     let program = create_metal_program(&dev, &compiled).unwrap();
     let alloc = svod_device::metal::MetalAllocator::new(0).unwrap();
     let spec = svod_device::BufferSpec::default();
-    let buffers: Vec<_> = (0..3).map(|_| alloc._alloc(256, &spec, true).unwrap()).collect();
-    let pointers: Vec<*mut u8> = buffers
-        .iter()
-        .map(|buffer| match buffer {
-            svod_device::allocator::RawBuffer::Metal { contents, .. } => contents.as_ptr(),
-            _ => unreachable!(),
-        })
-        .collect();
+    let buffers: Vec<_> =
+        (0..3).map(|_| alloc._alloc(&svod_device::AllocSpec::bytes(256, spec), true).unwrap()).collect();
+    let pointers: Vec<u64> = buffers.iter().map(|buffer| buffer.device_address(0).unwrap()).collect();
     let kernel = svod_device::device::GraphKernel {
         program: program.as_ref(),
         buffers: pointers,

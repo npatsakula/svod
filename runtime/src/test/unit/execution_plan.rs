@@ -2,7 +2,7 @@ use super::*;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use svod_device::allocator::{Allocator, BufferSpec, CpuAllocator, RawBuffer};
+use svod_device::allocator::{AllocSpec, Allocator, CpuAllocator, Storage};
 use svod_device::device::Program;
 use svod_device::device::{CopyEndpoint, NativeReplayDecline, NativeReplayOutcome, PlanCall, PlanContext};
 use svod_device::hcq::QueueKind;
@@ -85,14 +85,20 @@ struct Copy4F32Program {
 impl Program for Copy4F32Program {
     unsafe fn execute(
         &self,
-        buffers: &[*mut u8],
+        buffers: &[u64],
         _vals: &[i64],
         _global_size: Option<[usize; 3]>,
         _local_size: Option<[usize; 3]>,
         _wait: bool,
     ) -> svod_device::Result<()> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        unsafe { std::ptr::copy_nonoverlapping(buffers[1], buffers[0], 4 * std::mem::size_of::<f32>()) };
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                buffers[1] as usize as *const u8,
+                buffers[0] as usize as *mut u8,
+                4 * std::mem::size_of::<f32>(),
+            )
+        };
         Ok(())
     }
 
@@ -114,7 +120,7 @@ struct RejectDispatchProgram {
 impl Program for RejectDispatchProgram {
     unsafe fn execute(
         &self,
-        _buffers: &[*mut u8],
+        _buffers: &[u64],
         _vals: &[i64],
         _global_size: Option<[usize; 3]>,
         _local_size: Option<[usize; 3]>,
@@ -467,7 +473,7 @@ struct OrderRecorderProgram {
 impl Program for OrderRecorderProgram {
     unsafe fn execute(
         &self,
-        _buffers: &[*mut u8],
+        _buffers: &[u64],
         _vals: &[i64],
         _global_size: Option<[usize; 3]>,
         _local_size: Option<[usize; 3]>,
@@ -529,7 +535,7 @@ struct LaunchRecorder {
 impl Program for LaunchRecorder {
     unsafe fn execute(
         &self,
-        _buffers: &[*mut u8],
+        _buffers: &[u64],
         vals: &[i64],
         global_size: Option<[usize; 3]>,
         _local_size: Option<[usize; 3]>,
@@ -784,7 +790,7 @@ fn hcq_lane_waits_follow_cross_queue_hazards() {
     ];
 
     for (name, operations, operation, expected) in scenarios {
-        let plan = HcqLinkedPlan::capture(operations).unwrap();
+        let plan = HcqLinkedPlan::capture(operations, HashSet::new()).unwrap();
         let waits = &operation_submission(&plan, operation).waits;
         match expected {
             None => assert!(waits.is_empty(), "{name}: {waits:?}"),
@@ -966,14 +972,14 @@ struct ReplayRecorderProgram {
 impl Program for ReplayRecorderProgram {
     unsafe fn execute(
         &self,
-        buffers: &[*mut u8],
+        buffers: &[u64],
         vals: &[i64],
         _global_size: Option<[usize; 3]>,
         _local_size: Option<[usize; 3]>,
         _wait: bool,
     ) -> svod_device::Result<()> {
         self.calls.lock().push((buffers[0] as usize, buffers[1] as usize, vals[0]));
-        unsafe { std::ptr::copy_nonoverlapping(buffers[1], buffers[0], 4) };
+        unsafe { std::ptr::copy_nonoverlapping(buffers[1] as usize as *const u8, buffers[0] as usize as *mut u8, 4) };
         Ok(())
     }
 
@@ -1031,19 +1037,19 @@ fn repeated_normal_execution_repatches_vars_buffers_and_mixed_copy_plan() {
 struct TaggedCpuAllocator(DeviceSpec, Arc<AtomicUsize>);
 
 impl Allocator for TaggedCpuAllocator {
-    fn _alloc(&self, size: usize, options: &BufferSpec, zero: bool) -> svod_device::Result<RawBuffer> {
-        CpuAllocator._alloc(size, options, zero)
+    fn _alloc(&self, req: &AllocSpec<'_>, zero: bool) -> svod_device::Result<Box<dyn Storage>> {
+        CpuAllocator._alloc(req, zero)
     }
 
     fn name(&self) -> &str {
         "tagged-cpu"
     }
 
-    fn _copyin(&self, dest: &RawBuffer, dest_off: usize, src: &[u8]) -> svod_device::Result<()> {
+    fn _copyin(&self, dest: &dyn Storage, dest_off: usize, src: &[u8]) -> svod_device::Result<()> {
         CpuAllocator._copyin(dest, dest_off, src)
     }
 
-    fn _copyout(&self, dest: &mut [u8], src: &RawBuffer, src_off: usize) -> svod_device::Result<()> {
+    fn _copyout(&self, dest: &mut [u8], src: &dyn Storage, src_off: usize) -> svod_device::Result<()> {
         CpuAllocator._copyout(dest, src, src_off)
     }
 
@@ -1072,7 +1078,7 @@ struct NativeReplayProgram {
 impl Program for NativeReplayProgram {
     unsafe fn execute(
         &self,
-        _buffers: &[*mut u8],
+        _buffers: &[u64],
         _vals: &[i64],
         _global_size: Option<[usize; 3]>,
         _local_size: Option<[usize; 3]>,
@@ -1100,7 +1106,7 @@ impl PlanContext for NativeReplayContext {
     unsafe fn dispatch(
         &self,
         _program: &dyn Program,
-        _buffers: &[*mut u8],
+        _buffers: &[u64],
         _vals: &[i64],
         _global_size: Option<[usize; 3]>,
         _local_size: Option<[usize; 3]>,
@@ -1219,16 +1225,74 @@ fn native_replay_requires_program_endpoints_on_context_device() {
     assert_eq!(replays.load(Ordering::SeqCst), 0, "a foreign PROGRAM endpoint must not reach the native context");
 }
 
-/// Graph replay applies the same endpoint rule, and a decline falls back to
-/// semantic dispatch rather than reaching the graph backend.
+/// Graph replay and native linked replay apply the same physical ownership
+/// check (`PlanContext::owns_storage` / `Program::owns_storage`), and a decline
+/// falls back to semantic dispatch rather than reaching the graph backend.
 #[test]
 fn graph_replay_rejects_forged_amd_allocation_ownership() {
+    #[derive(Debug)]
+    struct RejectForeignOwnerProgram {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[derive(Debug)]
+    struct RejectForeignOwnerCtx;
+
+    impl PlanContext for RejectForeignOwnerCtx {
+        unsafe fn dispatch(
+            &self,
+            program: &dyn Program,
+            buffers: &[u64],
+            vals: &[i64],
+            global_size: Option<[usize; 3]>,
+            local_size: Option<[usize; 3]>,
+            _profile: bool,
+        ) -> svod_device::Result<Option<Arc<dyn svod_device::DispatchTimestamps>>> {
+            unsafe { program.execute(buffers, vals, global_size, local_size, false)? };
+            Ok(None)
+        }
+
+        fn owns_storage(&self, _storage: &dyn Storage) -> bool {
+            false
+        }
+
+        fn synchronize(&self) -> svod_device::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Program for RejectForeignOwnerProgram {
+        unsafe fn execute(
+            &self,
+            _buffers: &[u64],
+            _vals: &[i64],
+            _global_size: Option<[usize; 3]>,
+            _local_size: Option<[usize; 3]>,
+            _wait: bool,
+        ) -> svod_device::Result<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(svod_device::Error::Runtime { message: "semantic fallback reached".into() })
+        }
+
+        fn name(&self) -> &str {
+            "reject_foreign_owner"
+        }
+
+        fn owns_storage(&self, _storage: &dyn Storage) -> bool {
+            false
+        }
+
+        fn new_exec_context(&self) -> svod_device::Result<Option<Box<dyn PlanContext>>> {
+            Ok(Some(Box::new(RejectForeignOwnerCtx)))
+        }
+    }
+
     let calls = Arc::new(AtomicUsize::new(0));
     let replays = Arc::new(AtomicUsize::new(0));
     let amd = DeviceSpec::amd(0);
     let mut builder = ExecutionPlanBuilder::new(amd);
     let buffer_idx = builder.add_buffer(20_001, tagged_buffer(amd));
-    let mut kernel = cached(Box::new(RejectDispatchProgram { calls: Arc::clone(&calls) }), 1);
+    let mut kernel = cached(Box::new(RejectForeignOwnerProgram { calls: Arc::clone(&calls) }), 1);
     kernel.entry_point = "graph_endpoint_guard".into();
     let mut kernel = prepared(20_010, kernel, vec![buffer_idx]);
     kernel.device = amd;
@@ -1541,4 +1605,278 @@ fn storage_accesses_follow_rebound_buffers() {
     let replacement = cpu_buffer(DType::UInt8, 4);
     *plan.buffer_at_mut(alias_idx).unwrap() = replacement.clone();
     assert_eq!(ids(&plan), [(source.storage_id(), false), (replacement.storage_id(), true)]);
+}
+
+/// Two distinct allocators reporting the exact same `DeviceSpec` ("MOCKDEV:0"):
+/// `PlanContext::owns_storage`, `Program::owns_storage`, and `Graph::owns_storage`
+/// distinguish physical backing ownership rather than matching only the display
+/// `DeviceSpec`.
+#[test]
+fn two_allocators_same_spec_negative_ownership_test() {
+    #[derive(Debug)]
+    struct OwnedStorage {
+        owner_id: u64,
+        data: [u8; 4],
+    }
+
+    impl Storage for OwnedStorage {
+        fn size(&self) -> usize {
+            self.data.len()
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn device_address(&self, offset: usize) -> svod_device::Result<u64> {
+            Ok((self.data.as_ptr() as usize + offset) as u64)
+        }
+    }
+
+    #[derive(Debug)]
+    struct MockDeviceAllocator {
+        spec: DeviceSpec,
+        owner_id: u64,
+    }
+
+    impl Allocator for MockDeviceAllocator {
+        fn _alloc(&self, _req: &AllocSpec<'_>, _zero: bool) -> svod_device::Result<Box<dyn Storage>> {
+            Ok(Box::new(OwnedStorage { owner_id: self.owner_id, data: [0; 4] }))
+        }
+
+        fn name(&self) -> &str {
+            "mockdev"
+        }
+
+        fn device_spec(&self) -> DeviceSpec {
+            self.spec
+        }
+    }
+
+    #[derive(Debug)]
+    struct OwnerCheckedCtx {
+        owner_id: u64,
+        replays: Arc<AtomicUsize>,
+    }
+
+    impl PlanContext for OwnerCheckedCtx {
+        unsafe fn dispatch(
+            &self,
+            _program: &dyn Program,
+            _buffers: &[u64],
+            _vals: &[i64],
+            _global_size: Option<[usize; 3]>,
+            _local_size: Option<[usize; 3]>,
+            _profile: bool,
+        ) -> svod_device::Result<Option<Arc<dyn svod_device::DispatchTimestamps>>> {
+            Ok(None)
+        }
+
+        fn owns_storage(&self, storage: &dyn Storage) -> bool {
+            storage.as_any().downcast_ref::<OwnedStorage>().is_some_and(|s| s.owner_id == self.owner_id)
+        }
+
+        fn replay_linked_plan(
+            &self,
+            _plan: &svod_device::hcq::SemanticLinkedPlan,
+            _calls: &[PlanCall<'_>],
+        ) -> svod_device::Result<NativeReplayOutcome> {
+            self.replays.fetch_add(1, Ordering::SeqCst);
+            Ok(NativeReplayOutcome::Executed)
+        }
+
+        fn synchronize(&self) -> svod_device::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct OwnerCheckedProgram {
+        owner_id: u64,
+        replays: Arc<AtomicUsize>,
+    }
+
+    impl Program for OwnerCheckedProgram {
+        unsafe fn execute(
+            &self,
+            _buffers: &[u64],
+            _vals: &[i64],
+            _global_size: Option<[usize; 3]>,
+            _local_size: Option<[usize; 3]>,
+            _wait: bool,
+        ) -> svod_device::Result<()> {
+            Ok(())
+        }
+
+        fn name(&self) -> &str {
+            "owner_checked"
+        }
+
+        fn owns_storage(&self, storage: &dyn Storage) -> bool {
+            storage.as_any().downcast_ref::<OwnedStorage>().is_some_and(|s| s.owner_id == self.owner_id)
+        }
+
+        fn new_exec_context(&self) -> svod_device::Result<Option<Box<dyn PlanContext>>> {
+            Ok(Some(Box::new(OwnerCheckedCtx { owner_id: self.owner_id, replays: Arc::clone(&self.replays) })))
+        }
+    }
+
+    let spec = DeviceSpec::indexed("MOCKDEV", 0);
+    let alloc_a: Arc<dyn Allocator> = Arc::new(MockDeviceAllocator { spec, owner_id: 1 });
+    let alloc_b: Arc<dyn Allocator> = Arc::new(MockDeviceAllocator { spec, owner_id: 2 });
+    let buf = |alloc: &Arc<dyn Allocator>| Buffer::new(Arc::clone(alloc), DType::UInt8, vec![4], Default::default());
+
+    let replays = Arc::new(AtomicUsize::new(0));
+    let mut builder = ExecutionPlanBuilder::new(spec);
+    let kernel_idx = builder.add_buffer(40_001, buf(&alloc_a));
+    let dst_idx = builder.add_buffer(40_002, buf(&alloc_a));
+    let src_idx = builder.add_buffer(40_003, buf(&alloc_a));
+    let mut kernel = cached(Box::new(OwnerCheckedProgram { owner_id: 1, replays: Arc::clone(&replays) }), 1);
+    kernel.device = spec.to_string();
+    let mut op = prepared(40_010, kernel, vec![kernel_idx]);
+    op.device = spec;
+    builder.add_kernel(op);
+    builder.add_op(copy_op(40_011, vec![dst_idx, src_idx], vec![40_010]));
+    builder.set_output_buffer(dst_idx);
+    let mut plan = builder.build().unwrap();
+
+    // All buffers owned by allocator A: accepted.
+    assert_eq!(plan.replay_native_linked_plan().unwrap(), NativeReplayOutcome::Executed);
+    assert_eq!(replays.load(Ordering::SeqCst), 1);
+
+    // Swap program argument to allocator B (identical `MOCKDEV:0` spec): declined.
+    *plan.buffer_at_mut(kernel_idx).unwrap() = buf(&alloc_b);
+    assert_eq!(
+        plan.replay_native_linked_plan().unwrap(),
+        NativeReplayOutcome::Declined(NativeReplayDecline::IncompatibleProgramAllocation {
+            operation: 40_010,
+            argument: 0,
+            expected: spec,
+        })
+    );
+    assert_eq!(replays.load(Ordering::SeqCst), 1);
+
+    // Restore program argument, swap copy source to allocator B: declined.
+    *plan.buffer_at_mut(kernel_idx).unwrap() = buf(&alloc_a);
+    *plan.buffer_at_mut(src_idx).unwrap() = buf(&alloc_b);
+    assert_eq!(
+        plan.replay_native_linked_plan().unwrap(),
+        NativeReplayOutcome::Declined(NativeReplayDecline::IncompatibleCopyAllocation {
+            operation: 40_011,
+            endpoint: CopyEndpoint::Source,
+            expected: spec,
+        })
+    );
+    assert_eq!(replays.load(Ordering::SeqCst), 1);
+
+    // Swap copy destination to allocator B: declined.
+    *plan.buffer_at_mut(src_idx).unwrap() = buf(&alloc_a);
+    *plan.buffer_at_mut(dst_idx).unwrap() = buf(&alloc_b);
+    assert_eq!(
+        plan.replay_native_linked_plan().unwrap(),
+        NativeReplayOutcome::Declined(NativeReplayDecline::IncompatibleCopyAllocation {
+            operation: 40_011,
+            endpoint: CopyEndpoint::Destination,
+            expected: spec,
+        })
+    );
+    assert_eq!(replays.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn direct_foreign_copy_uses_direct_leg_and_invokes_try_copy_from_foreign() {
+    use svod_device::hcq::CopyLeg;
+
+    #[derive(Debug)]
+    struct DirectPeerStorage(std::sync::Mutex<Vec<u8>>);
+    impl svod_device::Storage for DirectPeerStorage {
+        fn size(&self) -> usize {
+            self.0.lock().unwrap().len()
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn supports_views(&self) -> bool {
+            false
+        }
+    }
+
+    #[derive(Debug)]
+    struct DirectPeerAllocator {
+        spec: DeviceSpec,
+        foreign_hits: Arc<AtomicUsize>,
+    }
+    impl svod_device::Allocator for DirectPeerAllocator {
+        fn name(&self) -> &str {
+            "DirectPeer"
+        }
+        fn device_spec(&self) -> DeviceSpec {
+            self.spec
+        }
+        fn supports_views(&self) -> bool {
+            false
+        }
+        fn _alloc(
+            &self,
+            req: &svod_device::AllocSpec<'_>,
+            _zero: bool,
+        ) -> svod_device::Result<Box<dyn svod_device::Storage>> {
+            Ok(Box::new(DirectPeerStorage(std::sync::Mutex::new(vec![0u8; req.size]))))
+        }
+        fn _copyin(&self, dst: &dyn svod_device::Storage, offset: usize, src: &[u8]) -> svod_device::Result<()> {
+            let s = dst.as_any().downcast_ref::<DirectPeerStorage>().unwrap();
+            s.0.lock().unwrap()[offset..offset + src.len()].copy_from_slice(src);
+            Ok(())
+        }
+        fn _copyout(&self, dst: &mut [u8], src: &dyn svod_device::Storage, offset: usize) -> svod_device::Result<()> {
+            let s = src.as_any().downcast_ref::<DirectPeerStorage>().unwrap();
+            dst.copy_from_slice(&s.0.lock().unwrap()[offset..offset + dst.len()]);
+            Ok(())
+        }
+        fn supports_foreign_copy_from(&self, src_device: &DeviceSpec) -> bool {
+            src_device.is_cpu()
+        }
+        fn try_copy_from_foreign(
+            &self,
+            dst: &dyn svod_device::Storage,
+            dst_off: usize,
+            src: &dyn svod_device::Storage,
+            src_off: usize,
+            size: usize,
+        ) -> svod_device::Result<bool> {
+            let Some(mapped) = src.host_mapped() else { return Ok(false) };
+            let ptr = mapped.host_read_ptr(src_off)?;
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, size) };
+            let s = dst.as_any().downcast_ref::<DirectPeerStorage>().unwrap();
+            s.0.lock().unwrap()[dst_off..dst_off + size].copy_from_slice(bytes);
+            self.foreign_hits.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        }
+    }
+
+    let peer_spec = DeviceSpec::indexed("PEER", 0);
+    let foreign_hits = Arc::new(AtomicUsize::new(0));
+    let peer_alloc: Arc<dyn svod_device::Allocator> =
+        Arc::new(DirectPeerAllocator { spec: peer_spec, foreign_hits: Arc::clone(&foreign_hits) });
+
+    let mut src_buf = Buffer::new(svod_device::registry::cpu().unwrap(), DType::UInt8, vec![4], Default::default());
+    src_buf.copyin(&[11, 22, 33, 44]).unwrap();
+    let dst_buf = Buffer::new(peer_alloc, DType::UInt8, vec![4], Default::default());
+
+    let mut builder = ExecutionPlanBuilder::new(peer_spec);
+    let dst = builder.add_buffer(55_001, dst_buf);
+    let src = builder.add_buffer(55_002, src_buf);
+    builder.add_op(copy_op(55_003, vec![dst, src], vec![]));
+    builder.set_output_buffer(dst);
+    let plan = builder.build().unwrap();
+
+    let legs: Vec<CopyLeg> =
+        plan.hcq_linked.get().unwrap().semantic.lanes().iter().map(|lane| lane.commands[0].copy_leg.unwrap()).collect();
+    assert_eq!(legs, [CopyLeg::Direct], "allocator declaring supports_foreign_copy_from must schedule CopyLeg::Direct");
+
+    plan.execute().unwrap();
+    assert_eq!(foreign_hits.load(Ordering::SeqCst), 1, "CopyLeg::Direct must invoke try_copy_from_foreign");
+    let mut out = [0u8; 4];
+    plan.output_buffer().unwrap().copyout(&mut out).unwrap();
+    assert_eq!(out, [11, 22, 33, 44]);
 }

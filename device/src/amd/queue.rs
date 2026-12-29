@@ -20,7 +20,8 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use tracing::debug;
 
-use crate::allocator::{Allocator, AmdBufferGuard, BufferSpec};
+use crate::amd::allocator::AmdAllocation;
+use crate::amd::va_registry::AllocTag;
 
 use crate::amd::AmdAllocator;
 use crate::amd::connector::{PoolQueue, SubmissionFinalizer};
@@ -965,16 +966,10 @@ enum QueueState {
 }
 
 struct StagingBuf {
-    _buf: crate::allocator::RawBuffer,
+    _buf: AmdAllocation,
     host: NonNull<u8>,
     gpu: u64,
     size: usize,
-}
-
-impl Drop for StagingBuf {
-    fn drop(&mut self) {
-        self._buf.free_amd_device_in_place();
-    }
 }
 
 // SAFETY: `host`/`gpu` address a stable GTT mapping owned by `_buf`; all access
@@ -1028,11 +1023,11 @@ struct QueueInner {
     /// Owned bookkeeping buffers we need to keep alive. The EOP and ctx-save
     /// buffers stay alive for the lifetime of the queue — KFD reads them
     /// asynchronously as part of the compute dispatch hardware state.
-    _ring_buf: crate::allocator::RawBuffer,
-    _gart_buf: crate::allocator::RawBuffer,
-    _eop_buf: Option<crate::allocator::RawBuffer>,
-    _ctx_buf: Option<crate::allocator::RawBuffer>,
-    _errors_buf: Option<crate::allocator::RawBuffer>,
+    _ring_buf: AmdAllocation,
+    _gart_buf: AmdAllocation,
+    _eop_buf: Option<AmdAllocation>,
+    _ctx_buf: Option<AmdAllocation>,
+    _errors_buf: Option<AmdAllocation>,
 }
 
 // SAFETY: ring/doorbell access goes through Mutex; underlying buffers are
@@ -1088,36 +1083,25 @@ impl Drop for ActivatedQueueGuard {
 }
 
 impl Drop for QueueInner {
-    /// Free the queue's KFD-allocated VRAM/GTT backings. `RawBuffer` itself
-    /// has no `Drop` (the existing `AmdAllocator::_free` consumes RawBuffer
-    /// by destructure), so a queue dropped directly — as happens for
-    /// pool queues — would otherwise leak ~50 MiB of ring + GART +
-    /// EOP + ctx-save every time. We call the in-place free path
-    /// (`RawBuffer::free_amd_device_in_place`) for each. `AmdComputeQueue::
-    /// Drop` has already invoked `kfd_destroy_queue` AND `PoolQueue::Drop`
-    /// has drained the queue, so the GPU is idle on these buffers.
-    ///
-    /// Skipped once the owning queue quarantined this backing, and during panic
-    /// unwind: `PoolQueue::Drop` and `AmdComputeQueue::Drop` both skip their
-    /// drain/destroy on panic, so the GPU's CP may still be reading the
-    /// ring/GART. Unmapping them here would fault the VM and could crash before
-    /// the panic's diagnostics flush. Accept the buffer leak — the OS reclaims
-    /// at process exit.
+    /// Quarantine the queue's KFD-allocated VRAM/GTT backings when the owning
+    /// queue quarantined them or during panic unwind: `PoolQueue::Drop` and
+    /// `AmdComputeQueue::Drop` skip their drain/destroy on panic, so the GPU's
+    /// CP may still be reading the ring/GART. Otherwise `AmdAllocation::drop`
+    /// frees each backing automatically.
     fn drop(&mut self) {
         if self.quarantined || std::thread::panicking() {
             tracing::warn!(queue_id = self.queue_id, "quarantined AMD queue: leaking ring/GART/EOP backing");
-            return;
-        }
-        self._ring_buf.free_amd_device_in_place();
-        self._gart_buf.free_amd_device_in_place();
-        if let Some(eop) = self._eop_buf.as_ref() {
-            eop.free_amd_device_in_place();
-        }
-        if let Some(ctx) = self._ctx_buf.as_ref() {
-            ctx.free_amd_device_in_place();
-        }
-        if let Some(errors) = self._errors_buf.as_ref() {
-            errors.free_amd_device_in_place();
+            self._ring_buf.quarantine();
+            self._gart_buf.quarantine();
+            if let Some(eop) = self._eop_buf.as_mut() {
+                eop.quarantine();
+            }
+            if let Some(ctx) = self._ctx_buf.as_mut() {
+                ctx.quarantine();
+            }
+            if let Some(errors) = self._errors_buf.as_mut() {
+                errors.quarantine();
+            }
         }
     }
 }
@@ -2516,14 +2500,9 @@ impl AmdCopyQueue {
             .ok_or_else(|| Error::AmdAllocFailed { reason: "copy queue needs the signal pool installed first".into() })?
             .acquire()?;
         let timeline = Timeline::new(Arc::new(signal));
-        let staging_buf = AmdBufferGuard::new(
-            allocator.alloc_uncached_tagged(STAGING_BYTES, crate::amd::va_registry::AllocTag::Staging)?,
-        );
-        let (gpu, host) = match staging_buf.buffer() {
-            crate::allocator::RawBuffer::AmdDevice { gpu_addr, host_ptr: Some(h), .. } => (*gpu_addr, *h),
-            _ => return Err(Error::NotHostVisible { what: "staging buffer" }),
-        };
-        let staging = Mutex::new(StagingBuf { _buf: staging_buf.into_inner(), host, gpu, size: STAGING_BYTES });
+        let staging_buf = allocator.alloc_uncached_tagged(STAGING_BYTES, AllocTag::Staging)?;
+        let (gpu, host) = staging_buf.require_host_ptr("staging buffer")?;
+        let staging = Mutex::new(StagingBuf { _buf: staging_buf, host, gpu, size: STAGING_BYTES });
         Ok(Arc::new(Self {
             inner: Mutex::new(inner.into_inner()),
             state: QueueState::Active,
@@ -2785,12 +2764,8 @@ fn create_queue(
     // Ring + GART are both GTT system memory with COHERENT | UNCACHED | PUBLIC
     // flags (`AllocKind::UncachedGtt`). Using plain VRAM (no UNCACHED) makes
     // KFD reject the create_queue ioctl with EINVAL.
-    let ring_buf =
-        AmdBufferGuard::new(allocator.alloc_uncached_tagged(ring_size, crate::amd::va_registry::AllocTag::QueueRing)?);
-    let (ring_gpu, ring_host) = match ring_buf.buffer() {
-        crate::allocator::RawBuffer::AmdDevice { gpu_addr, host_ptr: Some(h), .. } => (*gpu_addr, *h),
-        _ => return Err(Error::NotHostVisible { what: "queue ring" }),
-    };
+    let ring_buf = allocator.alloc_uncached_tagged(ring_size, AllocTag::QueueRing)?;
+    let (ring_gpu, ring_host) = ring_buf.require_host_ptr("queue ring")?;
     // Pre-fill every AQL ring slot's header with INVALID (ROCr does this) so the
     // packet processor never treats an unpublished slot (zeroed = VENDOR_SPECIFIC)
     // as a real packet if it reads ahead. PM4 rings don't use AQL headers.
@@ -2809,27 +2784,14 @@ fn create_queue(
     // rptr/wptr live at fixed offsets inside it; KFD reads the descriptor
     // when wiring up the queue. The GART page is a 0x100-byte uncached,
     // cpu-accessible allocation.
-    let gart_buf =
-        AmdBufferGuard::new(allocator.alloc_uncached_tagged(0x100, crate::amd::va_registry::AllocTag::QueueGart)?);
-    let (gart_gpu, gart_host) = match gart_buf.buffer() {
-        crate::allocator::RawBuffer::AmdDevice { gpu_addr, host_ptr: Some(h), .. } => (*gpu_addr, *h),
-        _ => return Err(Error::NotHostVisible { what: "GART page" }),
-    };
+    let gart_buf = allocator.alloc_uncached_tagged(0x100, AllocTag::QueueGart)?;
+    let (gart_gpu, gart_host) = gart_buf.require_host_ptr("GART page")?;
 
     // A compute queue's error words (see `QueueErrorWords`), both raising the
     // queue event as ROCr wires them, so a sleeping waiter wakes on either.
-    let errors_buf = needs_cwsr
-        .then(|| {
-            allocator
-                .alloc_uncached_tagged(QUEUE_ERROR_BYTES, crate::amd::va_registry::AllocTag::QueueInactive)
-                .map(AmdBufferGuard::new)
-        })
-        .transpose()?;
-    let errors_mem = match errors_buf.as_ref().map(AmdBufferGuard::buffer) {
-        Some(crate::allocator::RawBuffer::AmdDevice { gpu_addr, host_ptr: Some(h), .. }) => Some((*gpu_addr, *h)),
-        Some(_) => return Err(Error::NotHostVisible { what: "queue error words" }),
-        None => None,
-    };
+    let errors_buf =
+        needs_cwsr.then(|| allocator.alloc_uncached_tagged(QUEUE_ERROR_BYTES, AllocTag::QueueInactive)).transpose()?;
+    let errors_mem = errors_buf.as_ref().map(|buf| buf.require_host_ptr("queue error words")).transpose()?;
     let mailbox = dev.queue_event_mailbox();
     if let Some((_, host)) = errors_mem {
         // SAFETY: fresh QUEUE_ERROR_BYTES buffer. amd_signal_t: kind=USER@0,
@@ -2901,8 +2863,12 @@ fn create_queue(
         let xccs = dev.node.num_xcc.max(1) as usize;
         let ctx_save_restore_size = wg_data_size + ctl_stack_size;
         let cwsr_buffer_size = ((ctx_save_restore_size + debug_memory_size) * xccs).next_multiple_of(0x1000);
-        let plain = BufferSpec { cpu_access: false, ..Default::default() };
-        let eop_buf = AmdBufferGuard::new(allocator.alloc_direct(0x1000, &plain, /*zero=*/ false)?);
+        let eop_buf = allocator.alloc_vram_internal(
+            0x1000,
+            AllocTag::Vram,
+            /*cpu_accessible=*/ false,
+            /*zero_init=*/ false,
+        )?;
         // ctx-save MUST be host-visible and zeroed: we write the per-XCC CWSR
         // header (`HsaUserContextSaveAreaHeader`) the CP reads on every context
         // save/restore (MES preempts a busy queue as routine runlist scheduling).
@@ -2910,17 +2876,9 @@ fn create_queue(
         // and the queue silently strands (rptr frozen, no fault). Mirrors
         // libhsakmt `fill_cwsr_header`.
         // KFD takes this buffer at its exact size.
-        let ctx_buf = AmdBufferGuard::new(
-            allocator.alloc_host_visible_tagged(cwsr_buffer_size, crate::amd::va_registry::AllocTag::Vram)?,
-        );
-        let eop_gpu = match eop_buf.buffer() {
-            crate::allocator::RawBuffer::AmdDevice { gpu_addr, .. } => *gpu_addr,
-            _ => 0,
-        };
-        let (ctx_gpu, ctx_host) = match ctx_buf.buffer() {
-            crate::allocator::RawBuffer::AmdDevice { gpu_addr, host_ptr: Some(h), .. } => (*gpu_addr, *h),
-            _ => return Err(Error::NotHostVisible { what: "ctx-save buffer" }),
-        };
+        let ctx_buf = allocator.alloc_host_visible_tagged(cwsr_buffer_size, AllocTag::Vram)?;
+        let eop_gpu = eop_buf.gpu_addr();
+        let (ctx_gpu, ctx_host) = ctx_buf.require_host_ptr("ctx-save buffer")?;
         // Per-XCC `HsaUserContextSaveAreaHeader` (40 bytes): DebugOffset@16,
         // DebugSize@20, ErrorReason@24, ErrorEventId@32. KFD ORs a queue
         // exception's `KFD_EC_MASK` bits into the word ErrorReason points at
@@ -2997,11 +2955,11 @@ fn create_queue(
         quarantined: false,
         errors: errors_mem.map(|(_, base)| QueueErrorWords { queue_id, base }),
         hdp: Arc::clone(dev.hdp()),
-        _ring_buf: ring_buf.into_inner(),
-        _gart_buf: gart_buf.into_inner(),
-        _eop_buf: eop_buf.map(AmdBufferGuard::into_inner),
-        _ctx_buf: ctx_buf.map(AmdBufferGuard::into_inner),
-        _errors_buf: errors_buf.map(AmdBufferGuard::into_inner),
+        _ring_buf: ring_buf,
+        _gart_buf: gart_buf,
+        _eop_buf: eop_buf,
+        _ctx_buf: ctx_buf,
+        _errors_buf: errors_buf,
     })
 }
 

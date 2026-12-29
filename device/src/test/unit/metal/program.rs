@@ -3,8 +3,9 @@ use std::time::Instant;
 use svod_dtype::{AddrSpace, DType};
 
 use super::{SCALE_MSL, VADD_MSL, compile_for_test, metal_alloc_or_skip, metal_device_or_skip};
-use crate::allocator::{Allocator, BufferSpec, RawBuffer};
+use crate::allocator::{AllocSpec, Allocator, BufferSpec, Storage};
 use crate::device::{AbiParamDescriptor, AbiParamKind, Program};
+use crate::metal::allocator::MetalStorage;
 use crate::metal::{MetalAllocator, MetalProgram};
 
 fn storage(slot: usize) -> AbiParamDescriptor {
@@ -24,21 +25,20 @@ pub(crate) fn f32_bytes(values: &[f32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), std::mem::size_of_val(values)) }
 }
 
-pub(crate) fn upload(alloc: &MetalAllocator, values: &[f32]) -> RawBuffer {
-    let buffer = alloc._alloc(values.len() * 4, &BufferSpec::default(), false).unwrap();
-    alloc._copyin(&buffer, 0, f32_bytes(values)).unwrap();
+pub(crate) fn upload(alloc: &MetalAllocator, values: &[f32]) -> Box<dyn Storage> {
+    let buffer = alloc._alloc(&AllocSpec::bytes(values.len() * 4, BufferSpec::default()), false).unwrap();
+    alloc._copyin(buffer.as_ref(), 0, f32_bytes(values)).unwrap();
     buffer
 }
 
-pub(crate) fn download(alloc: &MetalAllocator, buffer: &RawBuffer, len: usize) -> Vec<f32> {
+pub(crate) fn download(alloc: &MetalAllocator, buffer: &dyn Storage, len: usize) -> Vec<f32> {
     let mut bytes = vec![0u8; len * 4];
     alloc._copyout(&mut bytes, buffer, 0).unwrap();
     bytes.as_chunks::<4>().0.iter().map(|chunk| f32::from_le_bytes(*chunk)).collect()
 }
 
-pub(crate) fn host_ptr(buffer: &RawBuffer) -> *mut u8 {
-    let RawBuffer::Metal { contents, .. } = buffer else { unreachable!() };
-    contents.as_ptr()
+pub(crate) fn host_addr(buffer: &dyn Storage) -> u64 {
+    buffer.device_address(0).unwrap()
 }
 
 #[test]
@@ -53,7 +53,7 @@ fn vector_add_executes_on_the_gpu() {
     let (out, a_buf, b_buf) = (upload(&alloc, &vec![0.0; N]), upload(&alloc, &a), upload(&alloc, &b));
     unsafe {
         program.execute(
-            &[host_ptr(&out), host_ptr(&a_buf), host_ptr(&b_buf)],
+            &[host_addr(out.as_ref()), host_addr(a_buf.as_ref()), host_addr(b_buf.as_ref())],
             &[],
             Some([N / 32, 1, 1]),
             Some([32, 1, 1]),
@@ -62,7 +62,7 @@ fn vector_add_executes_on_the_gpu() {
     }
     .expect("dispatch");
     let expected: Vec<f32> = (0..N).map(|i| (3 * i) as f32).collect();
-    assert_eq!(download(&alloc, &out, N), expected);
+    assert_eq!(download(&alloc, out.as_ref(), N), expected);
 }
 
 #[test]
@@ -73,16 +73,30 @@ fn scalar_argument_is_bound_with_set_bytes() {
     let program = MetalProgram::load(alloc.dev.clone(), &bytes, "scale", &abi).expect("load scale");
     let a: Vec<f32> = (0..64).map(|i| i as f32).collect();
     let (out, a_buf) = (upload(&alloc, &vec![0.0; 64]), upload(&alloc, &a));
-    unsafe { program.execute(&[host_ptr(&out), host_ptr(&a_buf)], &[5], Some([2, 1, 1]), Some([32, 1, 1]), true) }
-        .unwrap();
-    assert_eq!(download(&alloc, &out, 64), a.iter().map(|x| x * 5.0).collect::<Vec<_>>());
+    unsafe {
+        program.execute(
+            &[host_addr(out.as_ref()), host_addr(a_buf.as_ref())],
+            &[5],
+            Some([2, 1, 1]),
+            Some([32, 1, 1]),
+            true,
+        )
+    }
+    .unwrap();
+    assert_eq!(download(&alloc, out.as_ref(), 64), a.iter().map(|x| x * 5.0).collect::<Vec<_>>());
 
     let error = unsafe {
-        program.execute(&[host_ptr(&out), host_ptr(&a_buf)], &[i64::MAX], Some([2, 1, 1]), Some([32, 1, 1]), true)
+        program.execute(
+            &[host_addr(out.as_ref()), host_addr(a_buf.as_ref())],
+            &[i64::MAX],
+            Some([2, 1, 1]),
+            Some([32, 1, 1]),
+            true,
+        )
     }
     .expect_err("scalar must fit i32");
     assert!(format!("{error}").contains("does not fit i32"), "{error}");
-    let error = unsafe { program.execute(&[host_ptr(&out)], &[5], Some([2, 1, 1]), Some([32, 1, 1]), true) }
+    let error = unsafe { program.execute(&[host_addr(out.as_ref())], &[5], Some([2, 1, 1]), Some([32, 1, 1]), true) }
         .expect_err("arity is checked");
     assert!(matches!(error, crate::Error::ProgramAbiMismatch { .. }), "{error:?}");
 }
@@ -102,7 +116,7 @@ fn async_dispatches_are_drained_by_copyout() {
         unsafe {
             program
                 .execute(
-                    &[host_ptr(&mid), host_ptr(&a), host_ptr(&b)],
+                    &[host_addr(mid.as_ref()), host_addr(a.as_ref()), host_addr(b.as_ref())],
                     &[],
                     Some([N / 32, 1, 1]),
                     Some([32, 1, 1]),
@@ -111,7 +125,7 @@ fn async_dispatches_are_drained_by_copyout() {
                 .unwrap();
             program
                 .execute(
-                    &[host_ptr(&out), host_ptr(&mid), host_ptr(&b)],
+                    &[host_addr(out.as_ref()), host_addr(mid.as_ref()), host_addr(b.as_ref())],
                     &[],
                     Some([N / 32, 1, 1]),
                     Some([32, 1, 1]),
@@ -120,7 +134,7 @@ fn async_dispatches_are_drained_by_copyout() {
                 .unwrap();
         }
     }
-    assert!(download(&alloc, &out, N).iter().all(|value| *value == 3.0));
+    assert!(download(&alloc, out.as_ref(), N).iter().all(|value| *value == 3.0));
 }
 
 #[test]
@@ -133,7 +147,7 @@ fn wait_blocks_until_completion() {
     let started = Instant::now();
     unsafe {
         program.execute(
-            &[host_ptr(&out), host_ptr(&a), host_ptr(&b)],
+            &[host_addr(out.as_ref()), host_addr(a.as_ref()), host_addr(b.as_ref())],
             &[],
             Some([N / 32, 1, 1]),
             Some([32, 1, 1]),
@@ -143,7 +157,7 @@ fn wait_blocks_until_completion() {
     .unwrap();
     assert!(started.elapsed().as_nanos() > 0);
     // Completed work is visible without any further synchronization.
-    let RawBuffer::Metal { contents, .. } = &out else { unreachable!() };
+    let contents = out.as_any().downcast_ref::<MetalStorage>().unwrap().contents();
     assert_eq!(unsafe { *(contents.as_ptr() as *const f32).add(N - 1) }, 3.0);
 }
 
@@ -162,7 +176,13 @@ fn oversized_threadgroup_is_rejected_with_limits() {
     let program = MetalProgram::load(alloc.dev.clone(), &bytes, "vadd", &vadd_abi()).unwrap();
     let (out, a, b) = (upload(&alloc, &[0.0; 32]), upload(&alloc, &[0.0; 32]), upload(&alloc, &[0.0; 32]));
     let error = unsafe {
-        program.execute(&[host_ptr(&out), host_ptr(&a), host_ptr(&b)], &[], Some([1, 1, 1]), Some([2048, 1, 1]), true)
+        program.execute(
+            &[host_addr(out.as_ref()), host_addr(a.as_ref()), host_addr(b.as_ref())],
+            &[],
+            Some([1, 1, 1]),
+            Some([2048, 1, 1]),
+            true,
+        )
     }
     .expect_err("2048 threads exceed the pipeline limit");
     let message = format!("{error}");
@@ -185,10 +205,16 @@ fn non_contiguous_slots_load_and_execute() {
     let (a, b) = (upload(&alloc, &[1.0f32; 32]), upload(&alloc, &[2.0f32; 32]));
     let out = upload(&alloc, &[0.0f32; 32]);
     unsafe {
-        program.execute(&[host_ptr(&out), host_ptr(&a), host_ptr(&b)], &[], Some([1, 1, 1]), Some([32, 1, 1]), true)
+        program.execute(
+            &[host_addr(out.as_ref()), host_addr(a.as_ref()), host_addr(b.as_ref())],
+            &[],
+            Some([1, 1, 1]),
+            Some([32, 1, 1]),
+            true,
+        )
     }
     .expect("sparse-slot dispatch");
-    let host = download(&alloc, &out, 32);
+    let host = download(&alloc, out.as_ref(), 32);
     assert!(host.iter().all(|&v| v == 3.0), "positional binding paired the wrong buffers: {host:?}");
 }
 
@@ -210,7 +236,7 @@ fn unregistered_pointer_is_reported() {
     let mut host = vec![0f32; 32];
     let error = unsafe {
         program.execute(
-            &[host.as_mut_ptr().cast(), host_ptr(&a), host_ptr(&b)],
+            &[host.as_mut_ptr() as usize as u64, host_addr(a.as_ref()), host_addr(b.as_ref())],
             &[],
             Some([1, 1, 1]),
             Some([32, 1, 1]),
@@ -231,7 +257,7 @@ fn timed_execution_reports_gpu_duration() {
     let wall = Instant::now();
     let gpu = unsafe {
         program.execute_timed(
-            &[host_ptr(&out), host_ptr(&a), host_ptr(&b)],
+            &[host_addr(out.as_ref()), host_addr(a.as_ref()), host_addr(b.as_ref())],
             &[],
             Some([N / 32, 1, 1]),
             Some([32, 1, 1]),
@@ -241,7 +267,7 @@ fn timed_execution_reports_gpu_duration() {
     .expect("Metal stamps every command buffer");
     let wall = wall.elapsed();
     assert!(gpu.as_nanos() > 0 && gpu <= wall, "gpu {gpu:?} wall {wall:?}");
-    assert_eq!(download(&alloc, &out, N)[N - 1], 3.0);
+    assert_eq!(download(&alloc, out.as_ref(), N)[N - 1], 3.0);
 }
 
 /// Static limits come from the pipeline state: SIMD width, threadgroup memory

@@ -112,15 +112,7 @@ fn compile_and_run(device: &Device, program: Arc<UOp>, buffers: &[svod_device::B
     let (compiled_program, compiled) = program_pipeline::do_compile(&rendered, device.compiler.as_ref()).unwrap();
     let spec = ProgramSpec::from_uop(&compiled_program).unwrap();
     let dims = spec.launch_dims(&HashMap::new()).unwrap();
-    let ptrs: Vec<*mut u8> = spec
-        .globals
-        .iter()
-        .map(|&slot| {
-            buffers[slot].ensure_allocated().unwrap();
-            // SAFETY: allocated above and alive for the synchronous dispatch.
-            unsafe { buffers[slot].as_raw_ptr() }
-        })
-        .collect();
+    let ptrs: Vec<u64> = spec.globals.iter().map(|&slot| buffers[slot].device_address().unwrap()).collect();
     let program = (device.runtime)(&compiled).unwrap();
     // SAFETY: every pointer is a live allocation sized for the kernel.
     unsafe { program.execute(&ptrs, &[], Some(dims.global_size), dims.local_size, true).unwrap() };

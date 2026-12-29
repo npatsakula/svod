@@ -8,7 +8,7 @@ struct MockKernel {
 impl Program for MockKernel {
     unsafe fn execute(
         &self,
-        _buffers: &[*mut u8],
+        _buffers: &[u64],
         _vals: &[i64],
         _global_size: Option<[usize; 3]>,
         _local_size: Option<[usize; 3]>,
@@ -39,7 +39,7 @@ struct StampedKernel;
 impl Program for StampedKernel {
     unsafe fn execute(
         &self,
-        _buffers: &[*mut u8],
+        _buffers: &[u64],
         _vals: &[i64],
         _global_size: Option<[usize; 3]>,
         _local_size: Option<[usize; 3]>,
@@ -51,7 +51,7 @@ impl Program for StampedKernel {
 
     unsafe fn execute_timed(
         &self,
-        buffers: &[*mut u8],
+        buffers: &[u64],
         vals: &[i64],
         global_size: Option<[usize; 3]>,
         local_size: Option<[usize; 3]>,
@@ -71,7 +71,7 @@ struct FlakyStampKernel(std::sync::atomic::AtomicUsize);
 impl Program for FlakyStampKernel {
     unsafe fn execute(
         &self,
-        _buffers: &[*mut u8],
+        _buffers: &[u64],
         _vals: &[i64],
         _global_size: Option<[usize; 3]>,
         _local_size: Option<[usize; 3]>,
@@ -83,7 +83,7 @@ impl Program for FlakyStampKernel {
 
     unsafe fn execute_timed(
         &self,
-        buffers: &[*mut u8],
+        buffers: &[u64],
         vals: &[i64],
         global_size: Option<[usize; 3]>,
         local_size: Option<[usize; 3]>,

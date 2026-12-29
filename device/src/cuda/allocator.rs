@@ -11,6 +11,7 @@
 //! asynchronous on the copy lane, ordered after the producers by event and
 //! published as the new producer.
 
+use std::any::Any;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
@@ -21,12 +22,13 @@ use super::sys::{
     CU_MEM_ATTACH_GLOBAL, CU_MEMHOSTALLOC_DEVICEMAP, CU_MEMHOSTALLOC_PORTABLE, CU_POINTER_ATTRIBUTE_MEMORY_TYPE,
     CUdeviceptr, CUresult,
 };
-use crate::allocator::{Allocator, BufferSpec, RawBuffer};
+use crate::allocator::{AllocSpec, Allocator, BufferSpec, HostMapped, Storage};
 use crate::error::UnsupportedSnafu;
+use crate::sync::CompletionToken;
 use crate::{Error, Result};
 
-/// What backs a [`RawBuffer::Cuda`] allocation, which decides its free call
-/// and its host access path.
+/// What backs a [`CudaStorage`] allocation, which decides its free call and its
+/// host access path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CudaMemory {
     /// `cuMemAlloc`: device memory, no host mapping.
@@ -37,6 +39,129 @@ pub enum CudaMemory {
     /// `cuMemHostAlloc(DEVICEMAP)`: pinned host memory read by kernels over
     /// the bus.
     Pinned,
+}
+
+/// CUDA allocation. `device_ptr` is what kernels receive in their kernarg slot;
+/// `host_ptr` is `Some` for managed and pinned memory (`memory` says which),
+/// the CPU side of the same allocation.
+pub struct CudaStorage {
+    device_ptr: u64,
+    host_ptr: Option<NonNull<u8>>,
+    size: usize,
+    memory: CudaMemory,
+    device: Arc<CudaDevice>,
+}
+
+// SAFETY: CUDA buffer contents access is synchronized by the scheduler and
+// stream/storage fences.
+unsafe impl Send for CudaStorage {}
+unsafe impl Sync for CudaStorage {}
+
+impl std::fmt::Debug for CudaStorage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CudaStorage")
+            .field("device_ptr", &format_args!("{:#x}", self.device_ptr))
+            .field("size", &self.size)
+            .field("memory", &self.memory)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CudaStorage {
+    pub fn device_ptr(&self) -> u64 {
+        self.device_ptr
+    }
+
+    pub fn host_ptr(&self) -> Option<NonNull<u8>> {
+        self.host_ptr
+    }
+
+    pub fn memory(&self) -> CudaMemory {
+        self.memory
+    }
+
+    pub fn device(&self) -> &Arc<CudaDevice> {
+        &self.device
+    }
+}
+
+impl Drop for CudaStorage {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            tracing::warn!(size = self.size, "CudaStorage drop during panic unwind; allocation quarantined");
+            return;
+        }
+        // In-flight submissions may still reference the allocation; a failed
+        // wait (or a poisoned context) cannot propagate from Drop, so the
+        // allocation is quarantined instead.
+        if let Err(error) = self.device.wait_storage(self.device_ptr) {
+            tracing::warn!(?error, size = self.size, "CudaStorage::drop: wait failed; allocation quarantined");
+            return;
+        }
+        self.device.unregister_storage(self.device_ptr);
+        let api = self.device.api();
+        // SAFETY: the allocation this storage owns, freed by the call that made it.
+        let result = unsafe {
+            match self.memory {
+                CudaMemory::Device | CudaMemory::Managed => (api.mem_free)(self.device_ptr),
+                CudaMemory::Pinned => {
+                    (api.mem_free_host)(self.host_ptr.map_or(std::ptr::null_mut(), |p| p.as_ptr().cast()))
+                }
+            }
+        };
+        if let Err(error) = result.check("cuMemFree") {
+            tracing::warn!(?error, size = self.size, "CudaStorage::drop failed");
+        }
+    }
+}
+
+impl HostMapped for CudaStorage {
+    fn host_read_ptr(&self, offset: usize) -> Result<*const u8> {
+        let host_ptr = self.host_ptr.ok_or(Error::NotCpuAccessible)?;
+        self.device.wait_storage(self.device_ptr)?;
+        // SAFETY: the view offset is bounded by the allocation (`Buffer::view`).
+        Ok(unsafe { host_ptr.as_ptr().add(offset) })
+    }
+
+    fn host_write_ptr(&self, offset: usize) -> Result<*mut u8> {
+        let host_ptr = self.host_ptr.ok_or(Error::NotCpuAccessible)?;
+        self.device.wait_storage(self.device_ptr)?;
+        // SAFETY: the view offset is bounded by the allocation (`Buffer::view`).
+        Ok(unsafe { host_ptr.as_ptr().add(offset) })
+    }
+}
+
+impl Storage for CudaStorage {
+    fn size(&self) -> usize {
+        self.size
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn device_address(&self, offset: usize) -> Result<u64> {
+        Ok(self.device_ptr + offset as u64)
+    }
+
+    fn host_mapped(&self) -> Option<&dyn HostMapped> {
+        self.host_ptr.is_some().then_some(self)
+    }
+
+    fn fence_reuse(&self) -> Result<()> {
+        self.device.wait_storage(self.device_ptr)
+    }
+
+    fn try_zero_in_place(&self) -> Result<bool> {
+        // A device-side memset on the copy lane, ordered after the storage's
+        // in-flight producers; works for every CUDA memory kind.
+        self.device.zero(self.device_ptr, self.size.max(1))?;
+        Ok(true)
+    }
+
+    fn record_completion(&self, token: Arc<dyn CompletionToken>, writes: bool) {
+        self.device.record_producer(self.device_ptr, &token, writes);
+    }
 }
 
 #[derive(Clone)]
@@ -50,11 +175,11 @@ impl CudaAllocator {
         Ok(Self { dev: CudaDevice::open(device_id)?, device_id })
     }
 
-    fn cuda_buffer(&self, buffer: &RawBuffer) -> (CUdeviceptr, Option<NonNull<u8>>, usize, CudaMemory) {
-        match buffer {
-            RawBuffer::Cuda { device_ptr, host_ptr, size, memory, .. } => (*device_ptr, *host_ptr, *size, *memory),
-            other => unreachable!("CudaAllocator used with a non-CUDA buffer: {other:?}"),
-        }
+    fn cuda_storage(&self, storage: &dyn Storage) -> (CUdeviceptr, Option<NonNull<u8>>, usize, CudaMemory) {
+        let Some(cuda) = storage.as_any().downcast_ref::<CudaStorage>() else {
+            unreachable!("CudaAllocator used with a non-CUDA storage: {storage:?}");
+        };
+        (cuda.device_ptr, cuda.host_ptr, cuda.size, cuda.memory)
     }
 
     /// `host` → pinned; `cpu_access` → managed when host access to it is
@@ -98,10 +223,11 @@ impl std::fmt::Debug for CudaAllocator {
 
 impl Allocator for CudaAllocator {
     /// See `memory_kind`.
-    fn _alloc(&self, size: usize, options: &BufferSpec, zero: bool) -> Result<RawBuffer> {
+    fn _alloc(&self, req: &AllocSpec<'_>, zero: bool) -> Result<Box<dyn Storage>> {
+        let size = req.size;
         let api = self.dev.enter()?;
         let alloc_len = size.max(1);
-        let memory = Self::memory_kind(options, self.dev.limits().managed_memory);
+        let memory = Self::memory_kind(&req.spec, self.dev.limits().managed_memory);
         let mut device_ptr: CUdeviceptr = 0;
         let mut host_ptr = None;
         // SAFETY: out-pointers to live slots; flags per `cuda.h`.
@@ -131,39 +257,11 @@ impl Allocator for CudaAllocator {
             host_ptr = NonNull::new(device_ptr as usize as *mut u8);
         }
         self.dev.register_storage(device_ptr);
-        let buffer = RawBuffer::Cuda { device_ptr, host_ptr, size, memory, device: Arc::clone(&self.dev) };
-        if zero && let Err(error) = self.dev.zero(device_ptr, alloc_len) {
-            self._free(buffer, options);
-            return Err(error);
+        let storage = CudaStorage { device_ptr, host_ptr, size, memory, device: Arc::clone(&self.dev) };
+        if zero {
+            self.dev.zero(device_ptr, alloc_len)?;
         }
-        Ok(buffer)
-    }
-
-    fn _free(&self, buffer: RawBuffer, _options: &BufferSpec) {
-        let RawBuffer::Cuda { device_ptr, host_ptr, size, memory, device } = &buffer else {
-            tracing::debug!(?buffer, "CudaAllocator::free called with non-CUDA buffer; dropping");
-            return;
-        };
-        // In-flight submissions may still reference the allocation; a failed
-        // wait (or a poisoned context) cannot propagate from a free, so the
-        // allocation is quarantined instead.
-        if let Err(error) = device.wait_storage(*device_ptr) {
-            tracing::warn!(?error, size, "CudaAllocator::free: wait failed; allocation quarantined");
-            std::mem::forget(buffer);
-            return;
-        }
-        device.unregister_storage(*device_ptr);
-        let api = device.api();
-        // SAFETY: the allocation this buffer owns, freed by the call that made it.
-        let result = unsafe {
-            match memory {
-                CudaMemory::Device | CudaMemory::Managed => (api.mem_free)(*device_ptr),
-                CudaMemory::Pinned => (api.mem_free_host)(host_ptr.map_or(std::ptr::null_mut(), |p| p.as_ptr().cast())),
-            }
-        };
-        if let Err(error) = result.check("cuMemFree") {
-            tracing::warn!(?error, size, "CudaAllocator::free failed");
-        }
+        Ok(Box::new(storage))
     }
 
     /// Host access is not ordered against the lanes, so the storage's
@@ -172,8 +270,8 @@ impl Allocator for CudaAllocator {
     /// device and managed memory take one copy-lane `cuMemcpyHtoDAsync` up
     /// to the bounce size, published as the storage's producer so later
     /// launches on any lane wait its DMA, and chunked pinned staging above it.
-    fn _copyin(&self, dest: &RawBuffer, dest_off: usize, src: &[u8]) -> Result<()> {
-        let (device_ptr, host_ptr, _, memory) = self.cuda_buffer(dest);
+    fn _copyin(&self, dest: &dyn Storage, dest_off: usize, src: &[u8]) -> Result<()> {
+        let (device_ptr, host_ptr, _, memory) = self.cuda_storage(dest);
         self.dev.wait_storage(device_ptr)?;
         if src.is_empty() {
             return Ok(());
@@ -228,8 +326,8 @@ impl Allocator for CudaAllocator {
     }
 
     /// Mirror of [`Self::_copyin`].
-    fn _copyout(&self, dest: &mut [u8], src: &RawBuffer, src_off: usize) -> Result<()> {
-        let (device_ptr, host_ptr, _, memory) = self.cuda_buffer(src);
+    fn _copyout(&self, dest: &mut [u8], src: &dyn Storage, src_off: usize) -> Result<()> {
+        let (device_ptr, host_ptr, _, memory) = self.cuda_storage(src);
         self.dev.wait_storage(device_ptr)?;
         if dest.is_empty() {
             return Ok(());
@@ -269,12 +367,20 @@ impl Allocator for CudaAllocator {
     /// it must wait). Every later launch waits the copy. An overlapping
     /// range within one allocation (memory planning) bounces through a
     /// temporary so it keeps memmove semantics.
-    fn _transfer(&self, dest: &RawBuffer, dest_off: usize, src: &RawBuffer, src_off: usize, sz: usize) -> Result<()> {
-        if !matches!((dest, src), (RawBuffer::Cuda { .. }, RawBuffer::Cuda { .. })) {
+    fn _transfer(
+        &self,
+        dest: &dyn Storage,
+        dest_off: usize,
+        src: &dyn Storage,
+        src_off: usize,
+        sz: usize,
+    ) -> Result<()> {
+        if dest.as_any().downcast_ref::<CudaStorage>().is_none() || src.as_any().downcast_ref::<CudaStorage>().is_none()
+        {
             return UnsupportedSnafu { op: "transfer" }.fail();
         }
-        let (dst_base, ..) = self.cuda_buffer(dest);
-        let (src_base, ..) = self.cuda_buffer(src);
+        let (dst_base, ..) = self.cuda_storage(dest);
+        let (src_base, ..) = self.cuda_storage(src);
         let dst = dst_base + dest_off as u64;
         let source = src_base + src_off as u64;
         if sz == 0 || dst == source {
@@ -284,7 +390,9 @@ impl Allocator for CudaAllocator {
         let stream = self.dev.copy_stream();
         let overlaps = dst < source + sz as u64 && source < dst + sz as u64;
         let bounce = overlaps
-            .then(|| self._alloc(sz, &BufferSpec { cpu_access: false, ..BufferSpec::default() }, false))
+            .then(|| {
+                self._alloc(&AllocSpec::bytes(sz, BufferSpec { cpu_access: false, ..BufferSpec::default() }), false)
+            })
             .transpose()?;
         let mut bases: smallvec::SmallVec<[u64; 3]> = smallvec::smallvec![dst_base];
         if src_base != dst_base {
@@ -294,7 +402,7 @@ impl Allocator for CudaAllocator {
             dev.order_copies_after(&bases)?;
             match &bounce {
                 Some(bounce) => {
-                    let (tmp, ..) = self.cuda_buffer(bounce);
+                    let (tmp, ..) = self.cuda_storage(bounce.as_ref());
                     bases.push(tmp);
                     // SAFETY: three device ranges of `sz` bytes each, bounded by the caller.
                     unsafe {
@@ -309,10 +417,8 @@ impl Allocator for CudaAllocator {
             }
             dev.record_copy(&bases)
         });
-        if let Some(bounce) = bounce {
-            // Waits the copies out of the bounce before releasing it.
-            self._free(bounce, &BufferSpec::default());
-        }
+        // Dropping `bounce` waits its recorded copies before releasing it.
+        drop(bounce);
         result
     }
 

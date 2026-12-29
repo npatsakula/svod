@@ -18,7 +18,7 @@ fn plan_context_dispatches_in_order_with_timestamps() {
         let first = unsafe {
             ctx.dispatch(
                 &program,
-                &[device_ptr(&mid), device_ptr(&a), device_ptr(&a)],
+                &[device_ptr(mid.as_ref()), device_ptr(a.as_ref()), device_ptr(a.as_ref())],
                 &[],
                 Some([N / 32, 1, 1]),
                 Some([32, 1, 1]),
@@ -30,7 +30,7 @@ fn plan_context_dispatches_in_order_with_timestamps() {
         let second = unsafe {
             ctx.dispatch(
                 &program,
-                &[device_ptr(&out), device_ptr(&mid), device_ptr(&a)],
+                &[device_ptr(out.as_ref()), device_ptr(mid.as_ref()), device_ptr(a.as_ref())],
                 &[],
                 Some([N / 32, 1, 1]),
                 Some([32, 1, 1]),
@@ -45,7 +45,7 @@ fn plan_context_dispatches_in_order_with_timestamps() {
     ctx.synchronize().unwrap();
     assert!(token.retired());
     token.wait(1000).unwrap();
-    assert!(download(&alloc, &out, N).iter().all(|value| *value == 3.0));
+    assert!(download(&alloc, out.as_ref(), N).iter().all(|value| *value == 3.0));
     let mut previous_end = 0;
     for handle in handles {
         let (start, end) = handle.timestamps_ns().expect("completed dispatch has stamps");
@@ -68,7 +68,7 @@ fn timestamps_are_none_until_the_dispatch_retires() {
         let handle = unsafe {
             ctx.dispatch(
                 &program,
-                &[device_ptr(&out), device_ptr(&a), device_ptr(&a)],
+                &[device_ptr(out.as_ref()), device_ptr(a.as_ref()), device_ptr(a.as_ref())],
                 &[],
                 Some([N / 256, 1, 1]),
                 Some([256, 1, 1]),
@@ -125,7 +125,7 @@ fn plan_context_captures_hardware_counters() {
     let handle = unsafe {
         ctx.dispatch(
             &program,
-            &[device_ptr(&out), device_ptr(&a), device_ptr(&a)],
+            &[device_ptr(out.as_ref()), device_ptr(a.as_ref()), device_ptr(a.as_ref())],
             &[],
             Some([N / BLOCK, 1, 1]),
             Some([BLOCK, 1, 1]),
@@ -152,7 +152,7 @@ fn plan_context_captures_hardware_counters() {
     let plain = unsafe {
         ctx.dispatch(
             &program,
-            &[device_ptr(&out), device_ptr(&a), device_ptr(&a)],
+            &[device_ptr(out.as_ref()), device_ptr(a.as_ref()), device_ptr(a.as_ref())],
             &[],
             Some([N / BLOCK, 1, 1]),
             Some([BLOCK, 1, 1]),
@@ -163,5 +163,5 @@ fn plan_context_captures_hardware_counters() {
     .expect("profiled dispatch stamps");
     ctx.synchronize().unwrap();
     assert!(plain.counters().is_none(), "a disarmed dispatch reports no counters");
-    assert_eq!(download(&alloc, &out, N)[0], 2.0, "the counted kernel still computed");
+    assert_eq!(download(&alloc, out.as_ref(), N)[0], 2.0, "the counted kernel still computed");
 }

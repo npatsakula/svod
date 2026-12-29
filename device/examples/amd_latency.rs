@@ -14,7 +14,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use svod_device::allocator::{Allocator, BufferSpec, RawBuffer};
+use svod_device::allocator::Storage;
 use svod_device::amd::{AmdAllocator, AmdGraph, AmdProgram, SignalPool};
 use svod_device::device::{AbiParamDescriptor, AbiParamKind, GraphKernel, Program};
 
@@ -124,12 +124,11 @@ fn load(alloc: &AmdAllocator, ir: &str, name: &str) -> AmdProgram {
     AmdProgram::load(Arc::clone(&alloc.dev), alloc, &compile(alloc, ir), name, &abi).expect("program load")
 }
 
-/// A host-visible 64-byte output buffer: its raw handle and GPU address.
-fn output(alloc: &AmdAllocator) -> (RawBuffer, *mut u8) {
-    let raw = alloc.alloc_uncached(64).expect("output buffer");
-    let RawBuffer::AmdDevice { gpu_addr, .. } = &raw else { unreachable!("an AMD allocation") };
-    let gpu = *gpu_addr as *mut u8;
-    (raw, gpu)
+/// A host-visible 64-byte output buffer: its backing storage and GPU address.
+fn output(alloc: &AmdAllocator) -> (Box<dyn Storage>, u64) {
+    let storage = alloc.alloc_uncached_storage(64).expect("output buffer");
+    let gpu = storage.device_address(0).expect("AMD GPU address");
+    (storage, gpu)
 }
 
 /// Per thread count: the round trip of one dispatch and its drain, and the cost
@@ -144,15 +143,14 @@ fn dispatch(alloc: &AmdAllocator, threads: usize) {
         let results = std::thread::scope(|scope| {
             let workers = outputs[..count]
                 .iter()
-                .map(|&(_, gpu)| {
-                    let gpu = gpu as usize;
+                .map(|(_, gpu)| {
+                    let gpu = *gpu;
                     let program = &program;
                     scope.spawn(move || {
                         let context = program.new_exec_context().expect("context").expect("an AMD context");
                         let launch = || {
                             let one = Some([1, 1, 1]);
-                            unsafe { context.dispatch(program, &[gpu as *mut u8], &[], one, one, false) }
-                                .expect("dispatch");
+                            unsafe { context.dispatch(program, &[gpu], &[], one, one, false) }.expect("dispatch");
                         };
                         let round_trip = best_of(ROUNDS, || {
                             let start = Instant::now();
@@ -178,9 +176,7 @@ fn dispatch(alloc: &AmdAllocator, threads: usize) {
             println!("{count} threads, #{thread}: async dispatch {}", summary(burst));
         }
     }
-    for (raw, _) in outputs {
-        alloc._free(raw, &BufferSpec::default());
-    }
+    drop(outputs);
 }
 
 /// CPU time the calling thread has used. Zero off Linux: `RUSAGE_THREAD` is
@@ -256,5 +252,5 @@ fn graph_wait(alloc: &AmdAllocator) {
         println!("short wait, GPU {span:?}: {}", summary(&walls));
     }
     drop(long);
-    alloc._free(raw, &BufferSpec::default());
+    drop(raw);
 }

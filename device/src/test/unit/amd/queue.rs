@@ -468,19 +468,10 @@ struct GttAllocator(crate::amd::AmdAllocator);
 impl crate::allocator::Allocator for GttAllocator {
     fn _alloc(
         &self,
-        size: usize,
-        _: &crate::allocator::BufferSpec,
+        req: &crate::allocator::AllocSpec<'_>,
         _: bool,
-    ) -> crate::Result<crate::allocator::RawBuffer> {
-        let raw = self.0.alloc_uncached(size)?;
-        if let crate::allocator::RawBuffer::AmdDevice { gpu_addr, .. } = &raw {
-            self.0.dev.core().register_storage(*gpu_addr);
-        }
-        Ok(raw)
-    }
-
-    fn _free(&self, buffer: crate::allocator::RawBuffer, options: &crate::allocator::BufferSpec) {
-        crate::allocator::Allocator::_free(&self.0, buffer, options)
+    ) -> crate::Result<Box<dyn crate::allocator::Storage>> {
+        self.0.alloc_uncached_storage(req.size)
     }
 
     fn name(&self) -> &str {
@@ -1340,7 +1331,8 @@ fn hcq_aql_timeline_completion_never_uses_the_aql_completion_signal(profile: Opt
 /// rather than hanging.
 #[test]
 fn sdma_device_local_roundtrip() {
-    use crate::allocator::{Allocator, BufferSpec, RawBuffer};
+    use crate::allocator::{AllocSpec, Allocator, BufferSpec};
+    use crate::amd::allocator::AmdStorage;
     let Some(alloc) = amd_alloc_or_skip() else { return };
     let core = alloc.dev.core();
     ensure_hw_signal_pool(&alloc);
@@ -1352,23 +1344,26 @@ fn sdma_device_local_roundtrip() {
     let spec = BufferSpec { cpu_access: false, ..Default::default() };
     // Span > staging size (4 MiB) to exercise multi-chunk staging.
     let n = 5 * 1024 * 1024usize;
-    let buf = alloc._alloc(n, &spec, false).expect("device-local alloc");
-    assert!(matches!(buf, RawBuffer::AmdDevice { host_ptr: None, .. }), "buffer must be device-only");
+    let buf = alloc._alloc(&AllocSpec::bytes(n, spec), false).expect("device-local alloc");
+    assert!(
+        buf.as_any().downcast_ref::<AmdStorage>().is_some_and(|amd| amd.host_ptr().is_none()),
+        "buffer must be device-only"
+    );
 
     let src: Vec<u8> = (0..n).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
-    alloc._copyin(&buf, 0, &src).expect("copyin");
+    alloc._copyin(buf.as_ref(), 0, &src).expect("copyin");
     let mut out = vec![0u8; n];
-    alloc._copyout(&mut out, &buf, 0).expect("copyout");
+    alloc._copyout(&mut out, buf.as_ref(), 0).expect("copyout");
     assert_eq!(src, out, "SDMA host↔device roundtrip must preserve bytes");
 
-    let buf2 = alloc._alloc(n, &spec, false).expect("device-local alloc 2");
-    alloc._transfer(&buf2, 0, &buf, 0, n).expect("transfer");
+    let buf2 = alloc._alloc(&AllocSpec::bytes(n, spec), false).expect("device-local alloc 2");
+    alloc._transfer(buf2.as_ref(), 0, buf.as_ref(), 0, n).expect("transfer");
     let mut out2 = vec![0u8; n];
-    alloc._copyout(&mut out2, &buf2, 0).expect("copyout 2");
+    alloc._copyout(&mut out2, buf2.as_ref(), 0).expect("copyout 2");
     assert_eq!(src, out2, "SDMA device→device transfer must preserve bytes");
 
-    alloc._free(buf, &spec);
-    alloc._free(buf2, &spec);
+    drop(buf);
+    drop(buf2);
 }
 
 /// On real AQL hardware (multi-XCC CDNA, or gfx11+ under `SVOD_AMD_AQL=1`),

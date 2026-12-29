@@ -6,7 +6,6 @@
 
 use super::sqtt::{Packet, decode, writes};
 use super::test_support::{MockAmdIface, mock_device, mock_device_queues};
-use crate::allocator::RawBuffer;
 use crate::amd::connector::{OwnerCtx, SubmissionFinalizer};
 use crate::amd::pmc::{PmcGrid, PmcHandle, build_streams, check_target, readback_bytes};
 use crate::amd::regwrite::RegWriter;
@@ -102,10 +101,7 @@ fn mock_pmc_handle()
     let signal = Arc::new(pool.acquire().unwrap());
     let finalizer = SubmissionFinalizer::timeline(Arc::clone(&signal), 1, None);
     let buffer = allocator.alloc_uncached(64).unwrap();
-    let host = match &buffer {
-        RawBuffer::AmdDevice { host_ptr: Some(host), .. } => *host,
-        other => panic!("unexpected readback buffer: {other:?}"),
-    };
+    let (_, host) = buffer.require_host_ptr("PMC readback buffer").unwrap();
     let handle = PmcHandle::new(Arc::clone(&signal), finalizer, buffer, host, Vec::new(), 0);
     (iface, pool, handle, signal)
 }

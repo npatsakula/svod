@@ -15,10 +15,11 @@ use object::read::elf::FileHeader;
 use object::{LittleEndian, Object, ObjectSection, ObjectSymbol, RelocationFlags, RelocationTarget};
 use tracing::debug;
 
-use crate::allocator::{Allocator, AmdBufferGuard, BufferSpec, RawBuffer};
 use crate::amd::AmdAllocator;
+use crate::amd::allocator::{AmdAllocation, AmdStorage};
 use crate::amd::device::AmdDevice;
 use crate::amd::sys::hsa::AmdHsaKernelDescriptor;
+use crate::amd::va_registry::AllocTag;
 use crate::device::Program;
 use crate::error::{Error, Result};
 
@@ -265,13 +266,7 @@ pub fn parse_kernel(bytes: &[u8], kernel_name: &str) -> Result<ParsedKernel> {
 /// program safely services any number of plans on the same physical AMD:N.
 #[derive(Debug)]
 pub(crate) struct CodeObject {
-    buffer: RawBuffer,
-}
-
-impl Drop for CodeObject {
-    fn drop(&mut self) {
-        self.buffer.free_amd_device_in_place();
-    }
+    _buffer: AmdAllocation,
 }
 
 pub struct AmdProgram {
@@ -344,12 +339,13 @@ impl AmdProgram {
         // Allocate VRAM for the code object (EXECUTABLE flag is set on every
         // AmdAllocator alloc; clang's amdgcn output runs on the GPU side).
         let size = parsed.image.len().next_multiple_of(0x1000);
-        let opts = BufferSpec { cpu_access: true, ..Default::default() };
-        let code_buf = AmdBufferGuard::new(allocator.alloc_direct(size, &opts, /*zero=*/ false)?);
-        let (code_gpu, code_host) = match code_buf.buffer() {
-            RawBuffer::AmdDevice { gpu_addr, host_ptr: Some(h), .. } => (*gpu_addr, *h),
-            _ => return Err(Error::NotHostVisible { what: "code object" }),
-        };
+        let code_buf = allocator.alloc_vram_internal(
+            size,
+            AllocTag::Vram,
+            /*cpu_accessible=*/ true,
+            /*zero_init=*/ false,
+        )?;
+        let (code_gpu, code_host) = code_buf.require_host_ptr("code object")?;
         // SAFETY: code_host points to size bytes we just mmapped exclusively.
         unsafe { std::ptr::copy_nonoverlapping(parsed.image.as_ptr(), code_host.as_ptr(), parsed.image.len()) };
         device.core().hdp().flush();
@@ -502,7 +498,7 @@ impl AmdProgram {
             buf_count,
             var_count,
             abi,
-            code: Arc::new(CodeObject { buffer: code_buf.into_inner() }),
+            code: Arc::new(CodeObject { _buffer: code_buf }),
             image,
         })
     }
@@ -628,7 +624,7 @@ impl AmdProgram {
         &self,
         owner: &crate::amd::connector::OwnerCtx,
         pool: &crate::amd::connector::PoolQueue,
-        buffers: &[*mut u8],
+        buffers: &[u64],
         vals: &[i64],
         global_size: Option<[usize; 3]>,
         local_size: Option<[usize; 3]>,
@@ -677,9 +673,8 @@ impl AmdProgram {
 
         // Packed here, placed in the kernarg ring by the queue: the ring slot
         // is reserved and published within the one submission that reads it.
-        let addresses: smallvec::SmallVec<[u64; 8]> = buffers.iter().map(|p| *p as u64).collect();
         let mut kernargs = smallvec::SmallVec::<[u8; 256]>::from_elem(0, self.kernarg_size());
-        layout.pack(&mut kernargs, &addresses, vals)?;
+        layout.pack(&mut kernargs, buffers, vals)?;
 
         // 2. Submit sequence:
         //   PM4: wait(counter, prev) → [memory_barrier] → exec → signal(counter, next)
@@ -688,8 +683,7 @@ impl AmdProgram {
         let l = local_size.unwrap_or([1, 1, 1]);
 
         if std::env::var("SVOD_DEBUG_DISPATCH").is_ok() {
-            let bufs_str: Vec<String> =
-                buffers.iter().enumerate().map(|(i, b)| format!("buf{}={:#x}", i, *b as u64)).collect();
+            let bufs_str: Vec<String> = buffers.iter().enumerate().map(|(i, b)| format!("buf{}={:#x}", i, b)).collect();
             eprintln!(
                 "[dispatch tv={}] kernel={} grid=[{}, {}, {}] local=[{}, {}, {}] is_pm4={} scratch={:#x} {}",
                 pool.pm4_value(),
@@ -715,12 +709,8 @@ impl AmdProgram {
         } else {
             let grid = crate::amd::pmc::PmcGrid::from_node(&self.dev.node);
             let bytes = crate::amd::pmc::readback_bytes(pmc_counters.len(), &grid);
-            let buf =
-                AmdBufferGuard::new(crate::amd::AmdAllocator::new(self.device_id)?.alloc_uncached(bytes.max(64))?);
-            let (gpu, host) = match buf.buffer() {
-                crate::allocator::RawBuffer::AmdDevice { gpu_addr, host_ptr: Some(h), .. } => (*gpu_addr, *h),
-                _ => return Err(Error::Runtime { message: "PMC readback buffer not host-visible".into() }),
-            };
+            let buf = crate::amd::AmdAllocator::new(self.device_id)?.alloc_uncached(bytes.max(64))?;
+            let (gpu, host) = buf.require_host_ptr("PMC readback buffer")?;
             let (start, read) = crate::amd::pmc::build_streams(self.dev.arch, &pmc_counters, &grid, gpu);
             Some((buf, host, grid, start, read))
         };
@@ -805,7 +795,7 @@ impl AmdProgram {
                 (Some(sig), Some((buf, host, grid, _, _))) => Some(Arc::new(crate::amd::pmc::PmcHandle::new(
                     sig,
                     Arc::clone(&result.finalizer),
-                    buf.into_inner(),
+                    buf,
                     host,
                     pmc_counters,
                     grid.instances(),
@@ -828,7 +818,7 @@ impl AmdProgram {
 impl Program for AmdProgram {
     unsafe fn execute(
         &self,
-        buffers: &[*mut u8],
+        buffers: &[u64],
         vals: &[i64],
         global_size: Option<[usize; 3]>,
         local_size: Option<[usize; 3]>,
@@ -884,7 +874,7 @@ impl Program for AmdProgram {
     /// Same contract as [`Program::execute`].
     unsafe fn execute_timed(
         &self,
-        buffers: &[*mut u8],
+        buffers: &[u64],
         vals: &[i64],
         global_size: Option<[usize; 3]>,
         local_size: Option<[usize; 3]>,
@@ -915,6 +905,13 @@ impl Program for AmdProgram {
     /// the indirect-buffer dispatch chain. Mirrors `Program::as_any`'s contract.
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+
+    fn owns_storage(&self, storage: &dyn crate::allocator::Storage) -> bool {
+        storage
+            .as_any()
+            .downcast_ref::<AmdStorage>()
+            .is_some_and(|amd| Arc::ptr_eq(amd.device().core(), self.dev.core()))
     }
 
     /// Create logical per-plan state. Hardware queue ownership is acquired by

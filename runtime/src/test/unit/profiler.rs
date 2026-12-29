@@ -308,7 +308,7 @@ struct NamedProgram(&'static str);
 impl Program for NamedProgram {
     unsafe fn execute(
         &self,
-        _buffers: &[*mut u8],
+        _buffers: &[u64],
         _vals: &[i64],
         _global_size: Option<[usize; 3]>,
         _local_size: Option<[usize; 3]>,

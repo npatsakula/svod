@@ -56,6 +56,11 @@ pub enum Error {
     #[snafu(display("host write view at byte offset {offset} is not aligned to {align}"))]
     MisalignedHostWrite { offset: usize, align: usize },
 
+    /// A `bool` buffer contained a byte other than `0` or `1`, which would be
+    /// undefined behavior to interpret as `&[bool]`.
+    #[snafu(display("invalid bool byte {value:#04x} at byte offset {offset} (expected 0 or 1)"))]
+    InvalidBoolBuffer { offset: usize, value: u8 },
+
     /// Runtime execution error. Free-form catch-all; prefer the structured
     /// variants below when the data is structured.
     #[snafu(display("runtime error: {message}"))]
@@ -213,9 +218,13 @@ pub enum Error {
     #[snafu(display("device unavailable: {reason}"))]
     DeviceUnavailable { reason: String },
 
+    /// Backend ran out of device memory (triggers `BufferPool` eviction and retry).
+    #[snafu(display("out of device memory allocating {size} bytes: {reason}"))]
+    OutOfMemory { size: usize, reason: String },
+
     /// Allocator does not implement an optional operation (e.g. `_transfer`,
-    /// `_offset`, `_map`); the `Allocator` base defaults these to unsupported.
-    /// Reachable only via cross-backend misuse, never on the CPU path.
+    /// `device_address`, `view`); the `Allocator`/`Storage` base defaults these
+    /// to unsupported.
     #[snafu(display("allocator does not support operation: {op}"))]
     Unsupported { op: &'static str },
 
@@ -286,6 +295,6 @@ impl Error {
     /// as is — releasing the pool for a poisoned context would only quarantine
     /// every block it held.
     pub fn is_out_of_memory(&self) -> bool {
-        matches!(self, Error::AmdAllocFailed { .. } | Error::CudaAllocFailed { .. })
+        matches!(self, Error::OutOfMemory { .. } | Error::AmdAllocFailed { .. } | Error::CudaAllocFailed { .. })
     }
 }

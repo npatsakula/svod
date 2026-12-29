@@ -70,7 +70,7 @@ fn jit_loader_runs_kernels_over_buffers_and_vars() {
     )
     .unwrap();
     let (mut a, mut b, mut out) = ([1.0f32], [2.0f32], [0.0f32]);
-    let buffers = [a.as_mut_ptr().cast::<u8>(), b.as_mut_ptr().cast(), out.as_mut_ptr().cast()];
+    let buffers = [a.as_mut_ptr() as usize as u64, b.as_mut_ptr() as usize as u64, out.as_mut_ptr() as usize as u64];
     unsafe { kernel.execute_with_vals(&buffers, &[]).unwrap() };
     assert_eq!(out[0], 3.0);
 
@@ -82,7 +82,7 @@ fn jit_loader_runs_kernels_over_buffers_and_vars() {
     )
     .unwrap();
     let (mut input, mut out) = ([9.0f32], [0.0f32]);
-    let buffers = [input.as_mut_ptr().cast::<u8>(), out.as_mut_ptr().cast()];
+    let buffers = [input.as_mut_ptr() as usize as u64, out.as_mut_ptr() as usize as u64];
     unsafe { kernel.execute_with_vals(&buffers, &[]).unwrap() };
     assert!((out[0] - 3.0).abs() < 1e-6, "{}", out[0]);
 
@@ -94,7 +94,7 @@ fn jit_loader_runs_kernels_over_buffers_and_vars() {
     )
     .unwrap();
     let mut out = [-1.0f32; 8];
-    let buffers = [out.as_mut_ptr().cast::<u8>()];
+    let buffers = [out.as_mut_ptr() as usize as u64];
     unsafe { kernel.execute_with_vals(&buffers, &[5]).unwrap() };
     assert_eq!(out, [0.0, 1.0, 2.0, 3.0, 4.0, -1.0, -1.0, -1.0]);
 }
