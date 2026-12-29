@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use smallvec::SmallVec;
 use svod_ir::uop::{reaching, reaching_each};
-use svod_ir::{AxisId, AxisType, BinaryOp, Op, RendererDevice, TernaryOp, UOp};
+use svod_ir::{AxisId, AxisType, BinaryOp, Op, TernaryOp, UOp};
 
 use crate::optimizer::config::{HeuristicsConfig, TcOpt};
 use crate::optimizer::error::OptError;
@@ -812,12 +812,11 @@ struct MatvecTile {
 
 impl MatvecTile {
     fn resolve(config: &HeuristicsConfig, renderer: &Renderer, elem_bytes: usize) -> Self {
-        let amd = matches!(
-            renderer.device,
-            RendererDevice::AmdRdna3 | RendererDevice::AmdRdna4 | RendererDevice::AmdCdna3 | RendererDevice::AmdCdna4
-        );
-        let (lanes, rows, unroll) =
-            if amd { (renderer.wave_size(), 1, renderer.access_bytes() / elem_bytes.max(1)) } else { (8, 4, 0) };
+        let (lanes, rows, unroll) = if renderer.profile.wave_matvec {
+            (renderer.wave_size(), 1, renderer.access_bytes() / elem_bytes.max(1))
+        } else {
+            (8, 4, 0)
+        };
         Self {
             block: config.matvec_blocksize.unwrap_or(4),
             lanes: config.threads_per_row.unwrap_or(lanes),

@@ -69,8 +69,8 @@ fn traversal_sources(node: &Arc<UOp>, mode: TraversalMode) -> SmallVec<[&Arc<UOp
 
     match node.op() {
         Op::Call(ops::Call { args, .. }) | Op::Function(ops::Function { args, .. }) => args.iter().collect(),
-        // PROGRAM is opaque when preserving call bodies.
-        Op::Program(..) => SmallVec::new(),
+        // PROGRAM and OPAQUE_GRAPH are opaque when preserving call bodies.
+        Op::Program(..) | Op::OpaqueGraph(..) => SmallVec::new(),
         _ => node.op().children(),
     }
 }
@@ -619,6 +619,7 @@ impl UOp {
             | Op::GetAddr(ops::GetAddr { device, .. }) => Some(*device),
             Op::Stage(ops::Stage { opts, .. }) if opts.device.is_some() => opts.device,
             Op::Program(ops::Program { info, .. }) => Some(info.target),
+            Op::OpaqueGraph(ops::OpaqueGraph { info, .. }) => Some(info.target),
             // Children are memoised, so this is a single level, not a re-walk.
             _ => self.op().children().iter().find_map(|child| child.device_spec()),
         }
@@ -1485,6 +1486,10 @@ impl UOp {
                 kind: kind.clone(),
                 attrs: new_srcs.iter().cloned().collect(),
             }),
+            Op::OpaqueGraph(ops::OpaqueGraph { info, .. }) => {
+                assert_eq!(new_srcs.len(), 1);
+                Op::OpaqueGraph(ops::OpaqueGraph { subgraph: src(0), info: info.clone() })
+            }
             Op::CustomI(ops::CustomI { code, .. }) => {
                 Op::CustomI(ops::CustomI { deps: new_srcs.iter().cloned().collect(), code: code.clone() })
             }

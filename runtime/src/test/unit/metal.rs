@@ -60,7 +60,8 @@ fn compiler_emits_loadable_bytes_with_launch_dims() {
         return;
     }
     let device = create_metal_device(&DeviceRegistry::default(), 0).unwrap();
-    let compiled = device.compiler.compile(&vadd_spec()).expect("compile MSL");
+    let kernel = device.require_kernel().unwrap();
+    let compiled = kernel.compiler.compile(&vadd_spec()).expect("compile MSL");
     assert!(compiled.src.is_none() && !compiled.bytes.is_empty());
     svod_device::metal::compile::validate_metallib(&compiled.bytes, "vadd").unwrap();
     let dev = MetalDevice::open(0).unwrap();
@@ -69,7 +70,7 @@ fn compiler_emits_loadable_bytes_with_launch_dims() {
 
     let mut broken = vadd_spec();
     broken.src = "kernel void vadd() { nonsense }".into();
-    assert!(device.compiler.compile(&broken).is_err(), "MSL diagnostics must fail the compile stage");
+    assert!(kernel.compiler.compile(&broken).is_err(), "MSL diagnostics must fail the compile stage");
 }
 
 #[test]
@@ -94,12 +95,13 @@ fn runtime_factory_rejects_empty_bytes_and_bad_abi() {
     }
     let dev = MetalDevice::open(0).unwrap();
     let device = create_metal_device(&DeviceRegistry::default(), 0).unwrap();
-    let mut compiled = device.compiler.compile(&vadd_spec()).unwrap();
+    let kernel = device.require_kernel().unwrap();
+    let mut compiled = kernel.compiler.compile(&vadd_spec()).unwrap();
     compiled.bytes.clear();
     let Err(error) = create_metal_program(&dev, &compiled) else { panic!("empty bytes must be rejected") };
     assert!(format!("{error}").contains("empty metallib bytes"), "{error}");
 
-    let mut compiled = device.compiler.compile(&vadd_spec()).unwrap();
+    let mut compiled = kernel.compiler.compile(&vadd_spec()).unwrap();
     compiled.buf_count = 2;
     let Err(error) = create_metal_program(&dev, &compiled) else { panic!("ABI projection mismatch must be rejected") };
     assert!(matches!(error, svod_device::Error::ProgramAbiMismatch { .. }), "{error:?}");
@@ -121,8 +123,9 @@ fn device_installs_indirect_command_buffer_graphs() {
         return;
     }
     let device = create_metal_device(&DeviceRegistry::default(), 0).unwrap();
-    let factory = device.graph.clone().expect("Metal devices graph static plans");
-    let compiled = device.compiler.compile(&vadd_spec()).unwrap();
+    let kernel = device.require_kernel().unwrap();
+    let factory = kernel.graph.clone().expect("Metal devices graph static plans");
+    let compiled = kernel.compiler.compile(&vadd_spec()).unwrap();
     let dev = MetalDevice::open(0).unwrap();
     let program = create_metal_program(&dev, &compiled).unwrap();
     let alloc = svod_device::metal::MetalAllocator::new(0).unwrap();

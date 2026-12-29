@@ -42,6 +42,7 @@ pub fn dtype_from_op(op: &Op) -> Option<DType> {
         | Op::Linear(..)
         | Op::Source(..)
         | Op::CustomFunction(..)
+        | Op::OpaqueGraph(..)
         | Op::Store(..)
         | Op::Unique(_)
         | Op::LUnique(_) => Some(DType::Void),

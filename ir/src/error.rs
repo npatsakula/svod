@@ -278,4 +278,8 @@ pub enum Error {
     /// A swizzled tensor map's box row is wider than its swizzle span.
     #[snafu(display("tensor map: a tile row of {bytes} bytes exceeds its {span}-byte swizzle span"))]
     TensorMapSwizzleSpan { bytes: u64, span: u64 },
+
+    /// A pre-rangeify `GraphPlanner` failed or violated structural/convexity invariants.
+    #[snafu(display("graph planner '{planner_id}' violation: {reason}"))]
+    GraphPlanViolation { planner_id: String, reason: String },
 }

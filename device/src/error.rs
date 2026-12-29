@@ -218,6 +218,15 @@ pub enum Error {
     #[snafu(display("device unavailable: {reason}"))]
     DeviceUnavailable { reason: String },
 
+    /// Device does not provide a SIMT kernel compilation/execution backend
+    /// (e.g. graph-only NPU accelerators with `Device::kernel == None`).
+    #[snafu(display("device {device} does not support kernel compilation/execution"))]
+    UnsupportedKernelBackend { device: svod_dtype::DeviceSpec },
+
+    /// Graph-offload planning or compilation failed.
+    #[snafu(display("graph offload failed: {reason}"))]
+    GraphOffload { reason: String },
+
     /// Backend ran out of device memory (triggers `BufferPool` eviction and retry).
     #[snafu(display("out of device memory allocating {size} bytes: {reason}"))]
     OutOfMemory { size: usize, reason: String },

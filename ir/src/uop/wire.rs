@@ -131,7 +131,10 @@ impl OptimizerWireGraph {
                     node.op()
                 )));
             }
-            if matches!(node.op(), Op::Program(..) | Op::Linear(..) | Op::Source(..) | Op::ProgramBinary(..)) {
+            if matches!(
+                node.op(),
+                Op::Program(..) | Op::Linear(..) | Op::Source(..) | Op::ProgramBinary(..) | Op::OpaqueGraph(..)
+            ) {
                 return Err(wire_error(format!("executable-stage op {:?} is not a legal optimizer input", node.op())));
             }
             stack.push((node.clone(), true));
@@ -269,7 +272,7 @@ impl OptimizerWireOp {
             }
             Op::Store(ops::Store { gate, .. }) => Self::Store { gated: gate.is_some() },
             Op::Ins(ops::Ins { arg, .. }) => Self::Ins(arg.clone()),
-            Op::Program(..) | Op::Linear(..) | Op::Source(..) | Op::ProgramBinary(..) => {
+            Op::Program(..) | Op::Linear(..) | Op::Source(..) | Op::ProgramBinary(..) | Op::OpaqueGraph(..) => {
                 return Err(wire_error(format!("executable-stage op {op:?} is not a legal optimizer input")));
             }
         })

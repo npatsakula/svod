@@ -14,9 +14,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use svod_device::Buffer;
-use svod_device::device::Device;
 use svod_device::registry;
+use svod_device::{Allocator, Buffer};
 use svod_ir::{CustomFunctionKind, Op, UOp};
 use tracing::{debug, trace};
 
@@ -1273,11 +1272,11 @@ pub fn create_schedule(
 /// graphs that exist only as safetensors mmaps before realization), we fall
 /// back to CPU so the kernel still has somewhere to run; the runtime then
 /// arranges the disk→CPU copies via the normal Copy ops.
-fn find_first_input_buffer_device(
+fn find_first_input_buffer_allocator(
     sources: &[Arc<UOp>],
     input_buffers: &InputBuffers,
     allocated_buffers: &HashMap<u64, Buffer>,
-) -> Result<Arc<Device>> {
+) -> Result<Arc<dyn Allocator>> {
     let alloc_registry = registry::registry();
 
     for src in sources {
@@ -1288,24 +1287,13 @@ fn find_first_input_buffer_device(
                 if device_spec.is_disk() {
                     continue;
                 }
-                return svod_runtime::DEVICE_FACTORIES
-                    .device(&device_spec, alloc_registry)
-                    .context(DeviceFactorySnafu)
-                    .map_err(Into::into);
+                return Ok(buffer.allocator_arc());
             }
         }
     }
 
-    // Fallback to the active default device if no input buffers found. Routes
-    // to `SVOD_DEVICE` / `set_default_device` instead of always picking CPU,
-    // so JIT placeholders (`Tensor::zeros` + `realize`) materialize on the
-    // current target. Critical for ending up with a uniform device per
-    // kernel (otherwise `KernelSplitMixedDevices` fires when AMD weights meet
-    // a CPU-allocated placeholder).
-    svod_runtime::DEVICE_FACTORIES
-        .device(&svod_dtype::default_device::default_device(), alloc_registry)
-        .context(DeviceFactorySnafu)
-        .map_err(Into::into)
+    // Fallback to the active default device's allocator if no input buffers found.
+    alloc_registry.get(&svod_dtype::default_device::default_device()).context(DeviceSnafu).map_err(Into::into)
 }
 
 /// Collect buffers for a callable from its sources.
@@ -1321,22 +1309,17 @@ fn find_first_input_buffer_device(
 /// For shared buffers (AFTER nodes), we look up the buffer using buf_uop()
 /// which walks through AFTER chains to get the underlying buffer ID.
 ///
-/// Output/intermediate buffers are allocated on the same device as the first
-/// input buffer. Newly allocated buffers are tracked in `allocated_buffers`.
+/// Output/intermediate buffers are allocated on their declared device (or the
+/// first non-disk input buffer's allocator when undeclared). Newly allocated
+/// buffers are tracked in `allocated_buffers`.
 fn collect_callable_buffers(
     sources: &[Arc<UOp>],
     input_buffers: &InputBuffers,
     allocated_buffers: &mut HashMap<u64, Buffer>,
     output_ids: &HashSet<u64>,
 ) -> Result<CallableBuffers> {
-    // Get target device from the first input buffer.
-    let target_device = find_first_input_buffer_device(sources, input_buffers, allocated_buffers)?;
-    // Device-local intermediates are only meaningful where the backend has a
-    // host-visible/device-local split (queried as an allocator capability).
-    // Elsewhere keep the default spec — e.g. the CPU allocator turns
-    // `cpu_access: false` into a non-host-readable buffer, which would break
-    // kernels that access it directly.
-    let device_local_backend = target_device.allocator.supports_device_local();
+    let default_allocator = find_first_input_buffer_allocator(sources, input_buffers, allocated_buffers)?;
+    let alloc_registry = registry::registry();
 
     let mut buffers = Vec::new();
     let mut uop_ids = Vec::new();
@@ -1435,13 +1418,26 @@ fn collect_callable_buffers(
                     // or an internal intermediate (device-local on AMD).
                     trace!(src.id = canonical_src.id, canonical_id, size, "Allocating output BUFFER/PARAM");
                     let scalar_dtype = canonical_src.dtype();
+                    let allocator = match canonical_src.device_spec() {
+                        Some(dev) if !dev.is_disk() && dev != default_allocator.device_spec() => {
+                            alloc_registry.get(&dev).context(DeviceSnafu)?
+                        }
+                        _ => default_allocator.clone(),
+                    };
+                    let shape = canonical_src
+                        .shape()
+                        .ok()
+                        .flatten()
+                        .and_then(svod_ir::shape::to_static)
+                        .map(|s| s.to_vec())
+                        .unwrap_or_else(|| vec![size]);
 
-                    let spec = if device_local_backend && !output_ids.contains(&canonical_id) {
+                    let spec = if allocator.supports_device_local() && !output_ids.contains(&canonical_id) {
                         svod_device::BufferSpec { cpu_access: false, ..Default::default() }
                     } else {
                         Default::default()
                     };
-                    let buffer = Buffer::new(target_device.allocator.clone(), scalar_dtype.clone(), vec![size], spec);
+                    let buffer = Buffer::new(allocator, scalar_dtype.clone(), shape, spec);
 
                     // Track in allocated_buffers
                     allocated_buffers.insert(canonical_id, buffer.clone());

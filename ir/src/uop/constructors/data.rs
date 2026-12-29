@@ -163,6 +163,12 @@ impl UOp {
         Self::buffer(slot, size, dtype, svod_dtype::AddrSpace::Global, Some(device))
     }
 
+    /// Create a new global buffer preserving an explicit shape UOp.
+    pub fn new_buffer_with_shape(device: DeviceSpec, shape: Arc<Self>, dtype: DType) -> Arc<Self> {
+        let slot = next_unique_id();
+        Self::buffer_shaped(shape, slot, dtype, svod_dtype::AddrSpace::Global, Some(device))
+    }
+
     /// Create structured BUFFER storage with one shape source and ParamArg metadata.
     pub fn buffer(
         slot: usize,

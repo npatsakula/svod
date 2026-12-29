@@ -148,6 +148,10 @@ impl Allocator for MockHandleAllocator {
         }))
     }
 
+    fn supports_foreign_copy_from(&self, src_device: &DeviceSpec) -> bool {
+        self.allow_foreign_copy.load(Ordering::SeqCst) && src_device.is_cpu()
+    }
+
     fn try_copy_from_foreign(
         &self,
         dst: &dyn Storage,

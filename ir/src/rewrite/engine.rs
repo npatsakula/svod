@@ -80,12 +80,13 @@ fn traversal_children<'a>(node: &'a Arc<UOp>, mode: TraversalMode) -> (Children<
         Op::Call(ops::Call { body, args, .. }) | Op::Function(ops::Function { body, args, .. }) => {
             (args.iter().collect(), smallvec![body])
         }
-        // PROGRAM is opaque when preserving call bodies.
+        // PROGRAM and OPAQUE_GRAPH are opaque when preserving call bodies.
         Op::Program(ops::Program { sink, linear, source, binary, .. }) => {
             let mut skipped: Children<'a> = smallvec![sink];
             skipped.extend(linear.iter().chain(source.iter()).chain(binary.iter()));
             (SmallVec::new(), skipped)
         }
+        Op::OpaqueGraph(ops::OpaqueGraph { subgraph, .. }) => (SmallVec::new(), smallvec![subgraph]),
         _ => (node.op().children(), SmallVec::new()),
     }
 }

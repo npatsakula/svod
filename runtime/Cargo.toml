@@ -34,6 +34,7 @@ gimli = { version = "0.34", default-features = false, features = ["read"] }
 strum = { version = "0.28", features = ["derive"] }
 
 [dev-dependencies]
+svod-device = { path = "../device", version = "=0.6.0", features = ["testing"] }
 test-case = "3.3.1"
 tempfile = "3"
 proptest = "1.9"

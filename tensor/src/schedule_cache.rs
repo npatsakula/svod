@@ -25,15 +25,9 @@ pub(crate) fn content_hash(uop: &UOp) -> u64 {
 /// Cache key: `(content hash of normalized sink, sorted dedup device schedule identities)`.
 pub(crate) type ScheduleCacheKey = (u64, Vec<String>);
 
-/// Collect deterministic, sorted, deduplicated schedule-relevant device identities
+/// Collect deterministic, sorted, deduplicated non-disk participating devices
 /// from a normalized sink graph.
-///
-/// Rangeify and kernel-graph extraction depend only on the normalized graph and
-/// its participating devices' structural limits (e.g. `max_buffers`, and in the
-/// future pre-rangeify graph planners) — never on compiler toolchains or
-/// process-local `uop.id` ordering. Skips `DISK` devices and falls back to
-/// [`svod_dtype::default_device::default_device`] for bufferless/all-disk graphs.
-pub(crate) fn schedule_device_identities(normalized: &Arc<UOp>) -> Vec<String> {
+pub(crate) fn schedule_devices(normalized: &Arc<UOp>) -> Vec<svod_dtype::DeviceSpec> {
     let mut devices: Vec<svod_dtype::DeviceSpec> = Vec::new();
     for node in normalized.toposort() {
         let dev = match node.op() {
@@ -43,6 +37,7 @@ pub(crate) fn schedule_device_identities(normalized: &Arc<UOp>) -> Vec<String> {
             | Op::GetAddr(ops::GetAddr { device, .. }) => Some(*device),
             Op::Stage(ops::Stage { opts, .. }) => opts.device,
             Op::Program(ops::Program { info, .. }) => Some(info.target),
+            Op::OpaqueGraph(ops::OpaqueGraph { info, .. }) => Some(info.target),
             _ => None,
         };
         if let Some(spec) = dev
@@ -60,12 +55,84 @@ pub(crate) fn schedule_device_identities(normalized: &Arc<UOp>) -> Vec<String> {
     devices.sort_unstable();
     devices.dedup();
     devices
+}
+
+/// Resolve the active companion compute device for graph-only accelerators.
+///
+/// Uses `default_device()` when it has a SIMT `KernelBackend` (e.g. `METAL:0`
+/// or `CPU`), otherwise falls back to `CPU` (e.g. when `default_device()` is
+/// `ANE:0` or `DISK`).
+pub(crate) fn resolve_companion_device() -> svod_dtype::DeviceSpec {
+    let default_dev = svod_dtype::default_device::default_device();
+    if default_dev.is_disk() || !svod_device::has_kernel_backend(&default_dev) {
+        svod_dtype::DeviceSpec::cpu()
+    } else {
+        default_dev
+    }
+}
+
+fn format_device_identity(spec: &svod_dtype::DeviceSpec, planner_id: Option<&str>) -> String {
+    let base = match spec.max_buffers() {
+        Some(limit) => format!("{}#max_buf={limit}", spec.canonical()),
+        None => format!("{}#max_buf=none", spec.canonical()),
+    };
+    let with_kernel = if svod_device::has_kernel_backend(spec) {
+        base
+    } else {
+        format!("{base}#graph_only#companion={}", resolve_companion_device().canonical())
+    };
+    match planner_id {
+        Some(id) => format!("{with_kernel}#planner={id}"),
+        None => with_kernel,
+    }
+}
+
+fn append_default_device_if_needed(identities: &mut Vec<String>, normalized: &Arc<UOp>) {
+    let default_dev = svod_dtype::default_device::default_device();
+    let has_bufferless_root = match normalized.op() {
+        Op::Sink(ops::Sink { sources, .. }) => sources.iter().any(|s| s.device_spec().is_none()),
+        _ => normalized.device_spec().is_none(),
+    };
+    if has_bufferless_root || (!default_dev.is_disk() && !svod_device::has_kernel_backend(&default_dev)) {
+        identities.push(format!(
+            "@default={}#companion={}",
+            default_dev.canonical(),
+            resolve_companion_device().canonical()
+        ));
+    }
+}
+
+/// Collect deterministic, sorted, deduplicated schedule-relevant device identities
+/// from a normalized sink graph (without config-specific planner overrides).
+#[cfg(test)]
+pub(crate) fn schedule_device_identities(normalized: &Arc<UOp>) -> Vec<String> {
+    let mut ids: Vec<String> = schedule_devices(normalized)
         .into_iter()
-        .map(|spec| match spec.max_buffers() {
-            Some(limit) => format!("{}#max_buf={limit}", spec.canonical()),
-            None => format!("{}#max_buf=none", spec.canonical()),
+        .map(|spec| {
+            let planner = svod_runtime::DEVICE_FACTORIES.graph_planner(&spec);
+            format_device_identity(&spec, planner.as_deref().map(svod_device::GraphPlanner::planner_id))
         })
-        .collect()
+        .collect();
+    append_default_device_if_needed(&mut ids, normalized);
+    ids
+}
+
+/// Collect deterministic, sorted, deduplicated schedule-relevant device +
+/// planner identities from a normalized sink graph using `config` (without
+/// calling `DeviceResolver::resolve()`).
+pub(crate) fn schedule_device_identities_with_config(
+    normalized: &Arc<UOp>,
+    config: &crate::PrepareConfig,
+) -> Vec<String> {
+    let mut ids: Vec<String> = schedule_devices(normalized)
+        .into_iter()
+        .map(|spec| {
+            let planner = config.graph_planner(&spec);
+            format_device_identity(&spec, planner.as_deref().map(svod_device::GraphPlanner::planner_id))
+        })
+        .collect();
+    append_default_device_if_needed(&mut ids, normalized);
+    ids
 }
 
 /// Cached output of rangeify + try_get_kernel_graph pipeline.
@@ -98,19 +165,26 @@ pub(crate) fn schedule_flight() -> &'static crate::singleflight::Singleflight<Sc
     FLIGHT.get_or_init(crate::singleflight::Singleflight::new)
 }
 
-/// Compute the schedule cache key for a normalized sink.
+/// Compute the schedule cache key for a normalized sink using default planner discovery.
+#[cfg(test)]
 pub(crate) fn key_for_normalized(normalized: &Arc<UOp>) -> ScheduleCacheKey {
     (content_hash(normalized), schedule_device_identities(normalized))
+}
+
+/// Compute the schedule cache key for a normalized sink including any
+/// participating devices' `GraphPlanner::planner_id()`.
+pub(crate) fn key_for_normalized_with_config(normalized: &Arc<UOp>, config: &crate::PrepareConfig) -> ScheduleCacheKey {
+    (content_hash(normalized), schedule_device_identities_with_config(normalized, config))
 }
 
 /// Compute the cache key for a tensor.
 ///
 /// Uses pre-schedule cache normalization (BUFFER->PARAM + strip BIND
 /// runtime values), then pairs the structural content hash with the
-/// deterministic device schedule identities.
+/// deterministic device + planner schedule identities.
 #[cfg(test)]
-pub(crate) fn cache_key_for(tensor: &crate::Tensor, _config: &crate::PrepareConfig) -> Option<ScheduleCacheKey> {
+pub(crate) fn cache_key_for(tensor: &crate::Tensor, config: &crate::PrepareConfig) -> Option<ScheduleCacheKey> {
     let sink = UOp::sink(vec![tensor.uop().contiguous()]);
     let normalized = crate::realize::normalize_for_schedule_cache(&sink).ok()?;
-    Some(key_for_normalized(&normalized.normalized))
+    Some(key_for_normalized_with_config(&normalized.normalized, config))
 }

@@ -35,6 +35,7 @@ pub mod buffer;
 pub mod cuda;
 pub mod device;
 pub mod error;
+pub mod graph_offload;
 pub mod hcq;
 pub mod inprocess;
 pub mod isa;
@@ -48,10 +49,14 @@ pub mod testing;
 
 pub use buffer::{Buffer, BufferId, HostWrite, StorageWeak};
 pub use device::{
-    CopyEndpoint, Graph, GraphFactory, GraphKernel, NativeReplayDecline, NativeReplayOutcome, PlanCall, PlanContext,
-    Program,
+    CopyEndpoint, Graph, GraphFactory, GraphKernel, KernelBackend, NativeReplayDecline, NativeReplayOutcome,
+    OptimizerProfile, PlanCall, PlanContext, Program, TcTilePolicy,
 };
 pub use error::{Error, Result};
+pub use graph_offload::{
+    CompiledGraph, EmptyGraphReplayState, GraphBatchItem, GraphCompileRequest, GraphCompileSession, GraphCompiler,
+    GraphPlanContext, GraphPlanner, GraphReplayState, GraphStreamExecutor, PLANNER_LOCAL_BUFFER_SLOT_BASE,
+};
 pub use inprocess::claim_inprocess_llvm;
 pub use profile::{AmdCounter, CounterSet, CudaCounter, KernelResources, PmcCounter};
 pub use sync::{CompletionToken, CpuTimelineSignal, DispatchTimestamps, TimelineSignal};
@@ -63,5 +68,5 @@ mod test;
 pub use allocator::{AllocSpec, Allocator, BufferSpec, CpuAllocator, CpuStorage, HostMapped, MmapStorage, Storage};
 pub use registry::{
     AllocatorFactory, DeviceClass, DeviceSpec, DeviceSpecExt, InstanceParser, cpu, device_class, get_device,
-    register_allocator, register_device_class,
+    has_kernel_backend, register_allocator, register_device_class,
 };

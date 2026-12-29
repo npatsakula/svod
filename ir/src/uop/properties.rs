@@ -102,9 +102,9 @@ cached_property! {
             // beats a hash table and the inline buffer avoids a heap allocation
             // per node.
             let mut result = crate::uop::core::RangeIds::new();
-            // A PROGRAM is a closed kernel and its LINEAR list closes RANGEs by
-            // position, not by an END edge, so no range leaks out of either.
-            if matches!(uop.op, Op::Linear(..) | Op::Program(..)) {
+            // A PROGRAM or OPAQUE_GRAPH is a closed boundary and a LINEAR list
+            // closes RANGEs by position, not by an END edge, so no range leaks out.
+            if matches!(uop.op, Op::Linear(..) | Op::Program(..) | Op::OpaqueGraph(..)) {
                 return result;
             }
 

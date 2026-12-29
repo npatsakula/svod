@@ -91,7 +91,7 @@ fn verification_sources(node: &Arc<UOp>, include_call_bodies: bool) -> Vec<(usiz
         Op::Call(ops::Call { args, .. }) | Op::Function(ops::Function { args, .. }) => {
             args.iter().cloned().enumerate().map(|(index, arg)| (index + 1, arg)).collect()
         }
-        Op::Program(..) => Vec::new(),
+        Op::Program(..) | Op::OpaqueGraph(..) => Vec::new(),
         _ => node.op().sources().into_iter().enumerate().collect(),
     }
 }
@@ -759,7 +759,7 @@ fn rule_tensor_call_function_tuple() -> SpecRule {
     Box::new(|u| match u.op() {
         // CustomFunctionKind is a closed enum, so the Python `isinstance(arg,
         // str)` construction check is enforced by the Rust schema.
-        Op::CustomFunction(..) => Some(Ok(())),
+        Op::CustomFunction(..) | Op::OpaqueGraph(..) => Some(Ok(())),
         Op::Call(ops::Call { body, .. })
             if u.dtype() == DType::Void
                 && matches!(
@@ -770,6 +770,7 @@ fn rule_tensor_call_function_tuple() -> SpecRule {
                         | Op::Copy(..)
                         | Op::Slice(..)
                         | Op::CustomFunction(..)
+                        | Op::OpaqueGraph(..)
                 ) =>
         {
             Some(Ok(()))
@@ -903,6 +904,12 @@ pub fn spec_tensor() -> Spec {
 }
 
 fn call_arguments_match_body(body: &Arc<UOp>, args: &[Arc<UOp>]) -> bool {
+    if let Op::OpaqueGraph(ops::OpaqueGraph { info, .. }) = body.op() {
+        let num_buffer_args = args.iter().filter(|arg| !matches!(arg.op(), Op::Bind(..))).count();
+        if info.validate(num_buffer_args).is_err() {
+            return false;
+        }
+    }
     let mut slots = HashSet::new();
     for formal in body.toposort_call_aware(false) {
         let Op::Param(ops::Param { arg, .. }) = formal.op() else { continue };
@@ -930,8 +937,16 @@ fn call_arguments_match_body(body: &Arc<UOp>, args: &[Arc<UOp>]) -> bool {
 
 fn supported_kernel_call_body(body: &Arc<UOp>) -> bool {
     match body.op() {
-        Op::Sink(..) | Op::Linear(..) | Op::Program(..) | Op::Copy(..) | Op::Slice(..) | Op::CustomFunction(..) => true,
-        Op::End(ops::End { computation, .. }) => matches!(computation.op(), Op::Copy(..) | Op::Slice(..)),
+        Op::Sink(..)
+        | Op::Linear(..)
+        | Op::Program(..)
+        | Op::Copy(..)
+        | Op::Slice(..)
+        | Op::CustomFunction(..)
+        | Op::OpaqueGraph(..) => true,
+        Op::End(ops::End { computation, .. }) => {
+            matches!(computation.op(), Op::Copy(..) | Op::Slice(..) | Op::OpaqueGraph(..))
+        }
         _ => false,
     }
 }

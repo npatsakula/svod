@@ -25,7 +25,7 @@ pub use kernel::{KernelGraphError, LocalAddBufferContext, RangeifyBufferContext}
 
 // Entry points
 pub use kernel::{kernel_graph_pre_cut, try_get_kernel_graph};
-pub use transforms::{RangeifyResult, rangeify, rangeify_with_map};
+pub use transforms::{RangeifyResult, rangeify, rangeify_with_map, rangeify_with_planners};
 
 // Configuration
 pub use kernel::SplitReduceOpConfig;

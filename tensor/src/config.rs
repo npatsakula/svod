@@ -17,6 +17,13 @@ use crate::memory_planner::PlannerMode;
 /// `DEVICE_FACTORIES` singleton (which bakes one backend per device spec).
 pub trait DeviceResolver: Send + Sync {
     fn resolve(&self, spec: &DeviceSpec, registry: &DeviceRegistry) -> crate::Result<Arc<Device>>;
+
+    /// Optional pre-rangeify graph planner for `spec`, resolved without opening
+    /// SIMT compilers or hardware contexts (used during `SCHEDULE_CACHE` keying
+    /// and pre-rangeify planning).
+    fn graph_planner(&self, spec: &DeviceSpec) -> Option<Arc<dyn svod_device::GraphPlanner>> {
+        svod_runtime::DEVICE_FACTORIES.graph_planner(spec)
+    }
 }
 
 /// Default resolver: delegates to `DEVICE_FACTORIES` singleton (reads env vars
@@ -234,6 +241,11 @@ impl PrepareConfig {
     /// Resolve a `DeviceSpec` into a `Device` using this config's resolver.
     pub fn resolve_device(&self, spec: &DeviceSpec, registry: &DeviceRegistry) -> crate::Result<Arc<Device>> {
         self.resolver.resolve(spec, registry)
+    }
+
+    /// Look up a pre-rangeify `GraphPlanner` for `spec` without opening the device.
+    pub fn graph_planner(&self, spec: &DeviceSpec) -> Option<Arc<dyn svod_device::GraphPlanner>> {
+        self.resolver.graph_planner(spec)
     }
 }
 

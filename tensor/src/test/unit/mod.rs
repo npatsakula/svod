@@ -36,6 +36,7 @@ pub mod triangular;
 pub mod variable;
 
 mod attention_helpers;
+mod graph_offload;
 mod jit;
 mod jit_props;
 mod layers;

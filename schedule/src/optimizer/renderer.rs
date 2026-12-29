@@ -5,6 +5,7 @@
 //! and provides tensor core configurations for hardware-accelerated matrix multiplication.
 
 use smallvec::SmallVec;
+pub use svod_device::device::{OptimizerProfile, RDNA4_LANE_ACCUM_MAX, TcTilePolicy};
 use svod_dtype::{AmdArch, CudaArch, DType, MetalFamily, ScalarDType};
 use svod_ir::{RendererDevice, RendererOps, TypedPatternMatcher};
 
@@ -73,42 +74,6 @@ impl std::fmt::Display for SwizzleAxis {
     }
 }
 
-/// How the hand heuristic sizes the per-warp output tile after a tensor core.
-///
-/// See [`Renderer::tc_tile_policy`] for which target picks which.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TcTilePolicy {
-    /// Tinygrad's fixed step, and the default: UPCAST M then N by the first of
-    /// `[5, 4, 3, 2]` that divides the leftover extent, then LOCAL N by the
-    /// first of `[4, 2]`.
-    FixedStep,
-    /// Grow the warp tile towards square until the lane holds `accum_max`
-    /// output elements, until the grid runs out of warp tiles, or until the K
-    /// loop is too short to amortise the accumulator — whichever binds first —
-    /// and stack warps into a block only up to one wave.
-    LaneBudget {
-        /// Output elements one lane may hold as tensor-core accumulators. The
-        /// post-TC warp tile is register-resident (one accumulator per output
-        /// element per lane, on top of the A/B fragments, the operand addresses
-        /// and the K-loop pipeline), so this is what bounds the tile.
-        accum_max: usize,
-    },
-}
-
-/// Output elements an RDNA4 lane may hold as tensor-core accumulators.
-///
-/// gfx12 allocates VGPRs out of a 1536-register SIMD file in granules of 24,
-/// wave32, so a wave costing `v` registers leaves `1536 / (ceil(v / 24) * 24)`
-/// of the SIMD's 16 waves resident. The accumulators are f32 and live across
-/// the whole K loop, so they set the floor under `v`; the A/B fragments, the
-/// operand addresses and the pipeline sit on top of them, and a lane addresses
-/// no more than 256 VGPRs before the rest spills to scratch.
-///
-/// The value is the near edge of the plateau a sweep found (96 to 120; at 128
-/// kernels spill again), so a kernel whose fragments and addressing cost more
-/// than a convolution's still has somewhere to put them.
-const RDNA4_LANE_ACCUM_MAX: usize = 96;
-
 /// Backend renderer capabilities.
 ///
 /// Describes what features and optimizations a particular backend supports.
@@ -117,6 +82,9 @@ const RDNA4_LANE_ACCUM_MAX: usize = 96;
 pub struct Renderer {
     /// Backend device identifier.
     pub device: RendererDevice,
+
+    /// Data-driven optimizer & benchmark profile replacing closed device switches.
+    pub profile: OptimizerProfile,
 
     /// Exact target within the broad renderer family, such as `gfx1151`.
     target: Option<String>,
@@ -211,10 +179,7 @@ impl Renderer {
     /// else (CUDA warps, Metal SIMD-groups, RDNA wave32). A block whose size
     /// is not a multiple leaves its last wave partly idle.
     pub fn wave_size(&self) -> usize {
-        match self.device {
-            RendererDevice::AmdCdna3 | RendererDevice::AmdCdna4 => 64,
-            _ => 32,
-        }
+        self.profile.wave_size
     }
 
     /// Bytes one vector global access may move on this target: 16 on the LLVM GPU
@@ -222,39 +187,31 @@ impl Renderer {
     /// `ld.global.v4.b32`; 8 for a 16-bit type elsewhere, where the source
     /// languages stop at four lanes. Read by the late memory coalescing.
     pub fn access_bytes(&self) -> usize {
-        match self.device {
-            RendererDevice::AmdRdna3
-            | RendererDevice::AmdRdna4
-            | RendererDevice::AmdCdna3
-            | RendererDevice::AmdCdna4
-            | RendererDevice::CudaSm75
-            | RendererDevice::CudaSm80
-            | RendererDevice::CudaSm89 => 16,
-            RendererDevice::Cpu | RendererDevice::Metal | RendererDevice::IntelXe | RendererDevice::WebGpu => 8,
-        }
+        self.profile.access_bytes
     }
 
     /// How the hand heuristic sizes the per-warp output tile once a tensor core
     /// has landed.
-    ///
-    /// [`TcTilePolicy::LaneBudget`] is the measured policy, and a target opts in
-    /// once its register file has been measured on hardware:
-    ///
-    /// * **CUDA** — 128 accumulators per lane, half of the 255 registers an
-    ///   NVIDIA lane addresses.
-    /// * **RDNA4** — [`RDNA4_LANE_ACCUM_MAX`].
-    ///
-    /// Everything else keeps [`TcTilePolicy::FixedStep`], which grows the tile
-    /// by the first of `[5, 4, 3, 2]` that divides each side and so is bounded
-    /// by the extents rather than by the registers they cost.
     pub fn tc_tile_policy(&self) -> TcTilePolicy {
-        match self.device {
-            RendererDevice::CudaSm75 | RendererDevice::CudaSm80 | RendererDevice::CudaSm89 => {
-                TcTilePolicy::LaneBudget { accum_max: 128 }
-            }
-            RendererDevice::AmdRdna4 => TcTilePolicy::LaneBudget { accum_max: RDNA4_LANE_ACCUM_MAX },
-            _ => TcTilePolicy::FixedStep,
-        }
+        self.profile.tc_tile_policy
+    }
+
+    /// Whether the target drops its clock between dispatches and needs warm-up
+    /// load before benchmark timing.
+    pub fn idles_its_clock(&self) -> bool {
+        self.profile.idles_its_clock
+    }
+
+    /// Whether software host-memory streaming evicts the cache the timed kernel
+    /// runs against (CPU only).
+    pub fn benchmark_evicts_via_host_stream(&self) -> bool {
+        self.profile.benchmark_evicts_via_host_stream
+    }
+
+    /// Override the data-driven optimizer & benchmark profile.
+    pub fn with_optimizer_profile(mut self, profile: OptimizerProfile) -> Self {
+        self.profile = profile;
+        self
     }
 
     fn dtype_set(dtypes: &[ScalarDType]) -> std::collections::HashSet<ScalarDType> {
@@ -296,6 +253,7 @@ impl Renderer {
     pub fn cpu() -> Self {
         Self {
             device: RendererDevice::Cpu,
+            profile: OptimizerProfile::cpu(),
             target: None,
             has_local: false,
             has_shared: false,
@@ -325,6 +283,7 @@ impl Renderer {
     pub fn tinygrad_base_cpu() -> Self {
         Self {
             device: RendererDevice::Cpu,
+            profile: OptimizerProfile::cpu(),
             target: None,
             has_local: true,
             has_shared: true,
@@ -379,6 +338,7 @@ impl Renderer {
     pub fn cuda_sm75() -> Self {
         Self {
             device: RendererDevice::CudaSm75,
+            profile: OptimizerProfile::cuda(),
             target: None,
             has_local: true,
             has_shared: true,
@@ -404,6 +364,7 @@ impl Renderer {
     pub fn cuda_sm80(allow_tf32: bool) -> Self {
         Self {
             device: RendererDevice::CudaSm80,
+            profile: OptimizerProfile::cuda(),
             target: None,
             has_local: true,
             has_shared: true,
@@ -430,6 +391,7 @@ impl Renderer {
     pub fn cuda_sm89(allow_tf32: bool) -> Self {
         Self {
             device: RendererDevice::CudaSm89,
+            profile: OptimizerProfile::cuda(),
             target: None,
             has_local: true,
             has_shared: true,
@@ -468,6 +430,7 @@ impl Renderer {
     pub fn metal() -> Self {
         Self {
             device: RendererDevice::Metal,
+            profile: OptimizerProfile::metal(),
             target: None,
             has_local: true,
             has_shared: true,
@@ -495,6 +458,7 @@ impl Renderer {
     pub fn amd_rdna3() -> Self {
         Self {
             device: RendererDevice::AmdRdna3,
+            profile: OptimizerProfile::amd_rdna3(),
             target: None,
             has_local: true,
             has_shared: true,
@@ -520,6 +484,7 @@ impl Renderer {
     pub fn amd_rdna4() -> Self {
         Self {
             device: RendererDevice::AmdRdna4,
+            profile: OptimizerProfile::amd_rdna4(),
             target: None,
             has_local: true,
             has_shared: true,
@@ -545,6 +510,7 @@ impl Renderer {
     pub fn amd_cdna3() -> Self {
         Self {
             device: RendererDevice::AmdCdna3,
+            profile: OptimizerProfile::amd_cdna3(),
             target: None,
             has_local: true,
             has_shared: true,
@@ -572,6 +538,7 @@ impl Renderer {
     pub fn amd_cdna4() -> Self {
         Self {
             device: RendererDevice::AmdCdna4,
+            profile: OptimizerProfile::amd_cdna4(),
             target: None,
             has_local: true,
             has_shared: true,
@@ -599,11 +566,7 @@ impl Renderer {
     /// This is distinct from [`local_max`](Self::local_max), which caps the
     /// product of all local axes.
     pub fn local_max_axes(&self) -> Option<[usize; 3]> {
-        match self.device {
-            RendererDevice::CudaSm75 | RendererDevice::CudaSm80 | RendererDevice::CudaSm89 => Some([1024, 1024, 64]),
-            RendererDevice::WebGpu => Some([256, 256, 64]),
-            _ => None,
-        }
+        self.profile.local_max_axes
     }
 
     /// Select the AMD optimizer profile matching a gfx arch. CDNA gfx942 maps
@@ -642,6 +605,7 @@ impl Renderer {
     pub fn intel_xe() -> Self {
         Self {
             device: RendererDevice::IntelXe,
+            profile: OptimizerProfile::intel_xe(),
             target: None,
             has_local: true,
             has_shared: true,
@@ -667,6 +631,7 @@ impl Renderer {
     pub fn webgpu() -> Self {
         Self {
             device: RendererDevice::WebGpu,
+            profile: OptimizerProfile::webgpu(),
             target: None,
             has_local: true,
             has_shared: true,
@@ -695,33 +660,9 @@ impl Renderer {
         self.decomposition_matcher = renderer.decompositor();
         self.extra_matcher = renderer.extra_matcher();
         self.target = renderer.gpu_arch().map(svod_dtype::GpuArch::target_name);
-        self.decomposition_profile = if self.decomposition_matcher.is_some() {
-            match self.device {
-                RendererDevice::AmdRdna3
-                | RendererDevice::AmdRdna4
-                | RendererDevice::AmdCdna3
-                | RendererDevice::AmdCdna4 => "amd-decomposition-v1",
-                RendererDevice::CudaSm75 | RendererDevice::CudaSm80 | RendererDevice::CudaSm89 => {
-                    "nvptx-decomposition-v1"
-                }
-                _ => "backend-decomposition-v1",
-            }
-        } else {
-            "none"
-        };
-        self.extra_profile = if self.extra_matcher.is_some() {
-            match self.device {
-                RendererDevice::Cpu => "llvm-cpu-extra-v1",
-                RendererDevice::AmdRdna3
-                | RendererDevice::AmdRdna4
-                | RendererDevice::AmdCdna3
-                | RendererDevice::AmdCdna4 => "llvm-amd-fp8-extra-v1",
-                RendererDevice::CudaSm75 | RendererDevice::CudaSm80 | RendererDevice::CudaSm89 => "llvm-nvptx-extra-v1",
-                _ => "backend-extra-v1",
-            }
-        } else {
-            "none"
-        };
+        self.decomposition_profile =
+            if self.decomposition_matcher.is_some() { self.profile.decomposition_profile } else { "none" };
+        self.extra_profile = if self.extra_matcher.is_some() { self.profile.extra_profile } else { "none" };
         self
     }
 
@@ -748,7 +689,8 @@ impl Renderer {
 
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         1u32.hash(&mut hasher);
-        self.device.hash(&mut hasher);
+        self.device.canonical().hash(&mut hasher);
+        self.profile.hash(&mut hasher);
         self.target.hash(&mut hasher);
         self.has_local.hash(&mut hasher);
         self.has_shared.hash(&mut hasher);
@@ -804,8 +746,7 @@ impl Renderer {
     /// `v_cvt_*_fp8` instructions (RDNA3 has none and decomposes FP8 fully).
     pub fn supports_alu_dtype(&self, dtype: ScalarDType) -> bool {
         self.supports_dtype(dtype)
-            && !(matches!(self.device, RendererDevice::AmdCdna3 | RendererDevice::AmdCdna4 | RendererDevice::AmdRdna4)
-                && matches!(dtype, ScalarDType::FP8E4M3 | ScalarDType::FP8E5M2))
+            && !(self.profile.emulate_fp8_alu && matches!(dtype, ScalarDType::FP8E4M3 | ScalarDType::FP8E5M2))
     }
 
     pub fn supports_matrix_dtype(&self, dtype: ScalarDType) -> bool {

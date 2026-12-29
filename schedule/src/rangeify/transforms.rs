@@ -115,8 +115,8 @@ fn resolve_traversal_sources(node: &Arc<UOp>) -> Vec<Arc<UOp>> {
         // A precompiled FUNCTION is equally opaque. In particular, do not
         // resolve nested FUNCTIONs from its implementation body.
         Op::Function(ops::Function { args, info, .. }) if info.precompile => args.iter().cloned().collect(),
-        // PROGRAM internals are also boundaries in this pass.
-        Op::Program(..) => Vec::new(),
+        // PROGRAM and OPAQUE_GRAPH internals are also boundaries in this pass.
+        Op::Program(..) | Op::OpaqueGraph(..) => Vec::new(),
         _ => node.op().sources().into_iter().collect(),
     }
 }
@@ -221,12 +221,499 @@ pub struct RangeifyResult {
 /// Like `rangeify`, but also returns a `becomes_map` that tracks which
 /// original nodes were transformed. This is essential for global graph
 /// coordination when multiple tensors share subgraphs.
+#[tracing::instrument(skip_all)]
+pub fn rangeify_with_map(sink: Arc<UOp>) -> svod_ir::Result<RangeifyResult> {
+    rangeify_with_planners(sink, &[], svod_dtype::default_device::default_device())
+}
+
+fn is_graph_only_device(device: svod_dtype::DeviceSpec) -> bool {
+    !device.is_disk() && !svod_device::has_kernel_backend(&device)
+}
+
+fn is_graph_only_external_leaf(node: &Arc<UOp>) -> bool {
+    match node.op() {
+        Op::Buffer(..)
+        | Op::Copy(..)
+        | Op::After(..)
+        | Op::Call(..)
+        | Op::Const(_)
+        | Op::VConst(..)
+        | Op::Bind(..)
+        | Op::Unique(_)
+        | Op::LUnique(_)
+        | Op::MStack(..)
+        | Op::MSelect(..) => true,
+        Op::Reshape(ops::Reshape { src, .. }) => is_graph_only_external_leaf(src),
+        Op::Param(ops::Param { arg, .. }) => arg.addrspace.is_some() || arg.device.is_some(),
+        _ => false,
+    }
+}
+
+/// Route any unclaimed ops remaining on graph-only (`has_kernel_backend == false`)
+/// devices onto `companion_device`, inserting explicit `Op::Copy` boundaries at
+/// contiguous external leaves, `Op::OpaqueGraph` call arguments, and `SINK` roots.
+///
+/// This pass is owned by core scheduling so individual [`svod_device::GraphPlanner`]
+/// implementations only claim supported convex subgraphs and never duplicate
+/// fallback routing, `default_device()` checks, or bufferless-generator handling.
+fn route_unclaimed_for_graph_only_devices(sink: Arc<UOp>, companion_device: svod_dtype::DeviceSpec) -> Arc<UOp> {
+    let default_dev = svod_dtype::default_device::default_device();
+    let has_graph_only = is_graph_only_device(default_dev)
+        || super::patterns::extract_devices_from_graph(&sink).into_iter().any(is_graph_only_device);
+    if !has_graph_only {
+        return sink;
+    }
+    let Op::Sink(ops::Sink { sources: orig_sources, info: orig_info }) = sink.op() else {
+        return sink;
+    };
+
+    let nodes = sink.toposort_call_aware(false);
+    let mut rewritten: HashMap<UOpKey, Arc<UOp>> = HashMap::with_capacity(nodes.len());
+
+    for node in nodes {
+        if matches!(node.op(), Op::Sink(..)) {
+            continue;
+        }
+        let key = UOpKey(Arc::clone(&node));
+        let mapped = |src: &Arc<UOp>, rewritten: &HashMap<UOpKey, Arc<UOp>>| -> Arc<UOp> {
+            rewritten.get(&UOpKey(Arc::clone(src))).cloned().unwrap_or_else(|| Arc::clone(src))
+        };
+
+        let out = match node.op() {
+            Op::Buffer(..)
+            | Op::Param(..)
+            | Op::Const(_)
+            | Op::VConst(..)
+            | Op::Bind(..)
+            | Op::Unique(_)
+            | Op::LUnique(_)
+            | Op::MStack(..)
+            | Op::MSelect(..) => Arc::clone(&node),
+
+            Op::Copy(ops::Copy { src, device }) => {
+                let new_src = mapped(src, &rewritten);
+                if new_src.device_spec() == Some(*device) {
+                    new_src
+                } else if Arc::ptr_eq(&new_src, src) {
+                    Arc::clone(&node)
+                } else {
+                    node.with_sources(vec![new_src])
+                }
+            }
+
+            Op::Call(ops::Call { body, args, .. }) => {
+                let opaque_info = match body.op() {
+                    Op::OpaqueGraph(ops::OpaqueGraph { info, .. }) => Some(info),
+                    _ => None,
+                };
+                let mut new_args: Vec<Arc<UOp>> = Vec::with_capacity(args.len());
+                let mut changed = false;
+                let mut buf_pos = 0usize;
+                for arg in args {
+                    if matches!(arg.op(), Op::Bind(..)) {
+                        new_args.push(Arc::clone(arg));
+                        continue;
+                    }
+                    let is_opaque_output = opaque_info.is_some_and(|info| info.output_slots.contains(&buf_pos));
+                    buf_pos += 1;
+                    if is_opaque_output {
+                        new_args.push(Arc::clone(arg));
+                        continue;
+                    }
+                    let mut new_arg = mapped(arg, &rewritten);
+                    if let Some(info) = opaque_info
+                        && new_arg.device_spec() != Some(info.target)
+                    {
+                        new_arg = new_arg.copy_to_device(info.target);
+                    }
+                    if !Arc::ptr_eq(&new_arg, arg) {
+                        changed = true;
+                    }
+                    new_args.push(new_arg);
+                }
+                if changed {
+                    let mut all_srcs = Vec::with_capacity(1 + new_args.len());
+                    all_srcs.push(Arc::clone(body));
+                    all_srcs.extend(new_args);
+                    node.with_sources(all_srcs)
+                } else {
+                    Arc::clone(&node)
+                }
+            }
+
+            Op::After(ops::After { passthrough, deps }) => {
+                let mut new_deps = Vec::with_capacity(deps.len());
+                let mut changed = false;
+                for dep in deps {
+                    let new_dep = mapped(dep, &rewritten);
+                    if !Arc::ptr_eq(&new_dep, dep) {
+                        changed = true;
+                    }
+                    new_deps.push(new_dep);
+                }
+                if changed {
+                    let mut all_srcs = Vec::with_capacity(1 + new_deps.len());
+                    all_srcs.push(Arc::clone(passthrough));
+                    all_srcs.extend(new_deps);
+                    node.with_sources(all_srcs)
+                } else {
+                    Arc::clone(&node)
+                }
+            }
+
+            Op::Reshape(ops::Reshape { src, new_shape }) => {
+                let new_src = mapped(src, &rewritten);
+                if is_graph_only_external_leaf(&new_src) && new_src.device_spec().is_some_and(is_graph_only_device) {
+                    if Arc::ptr_eq(&new_src, src) {
+                        Arc::clone(&node)
+                    } else {
+                        node.with_sources(vec![new_src, Arc::clone(new_shape)])
+                    }
+                } else if new_src.device_spec().is_some_and(is_graph_only_device) {
+                    let adapted = new_src.copy_to_device(companion_device);
+                    node.with_sources(vec![adapted, Arc::clone(new_shape)])
+                } else if Arc::ptr_eq(&new_src, src) {
+                    Arc::clone(&node)
+                } else {
+                    node.with_sources(vec![new_src, Arc::clone(new_shape)])
+                }
+            }
+
+            Op::Contiguous(ops::Contiguous { src, opts }) => {
+                let new_src = mapped(src, &rewritten);
+                if opts.is_empty()
+                    && is_graph_only_external_leaf(&new_src)
+                    && new_src.device_spec().is_some_and(is_graph_only_device)
+                {
+                    new_src
+                } else if new_src.device_spec().is_some_and(is_graph_only_device) {
+                    let adapted = new_src.copy_to_device(companion_device);
+                    node.with_sources(vec![adapted])
+                } else if Arc::ptr_eq(&new_src, src) {
+                    Arc::clone(&node)
+                } else {
+                    node.with_sources(vec![new_src])
+                }
+            }
+
+            Op::Store(ops::Store { index, value, gate }) => {
+                let new_val = mapped(value, &rewritten);
+                let new_gate = gate.as_ref().map(|g| mapped(g, &rewritten));
+                let val_changed = !Arc::ptr_eq(&new_val, value);
+                let gate_changed =
+                    gate.as_ref().zip(new_gate.as_ref()).is_some_and(|(old, new)| !Arc::ptr_eq(old, new));
+                if val_changed || gate_changed {
+                    let mut all_srcs = vec![Arc::clone(index), new_val];
+                    if let Some(g) = new_gate {
+                        all_srcs.push(g);
+                    }
+                    node.with_sources(all_srcs)
+                } else {
+                    Arc::clone(&node)
+                }
+            }
+
+            _ => {
+                let old_sources = node.op().sources();
+                if old_sources.is_empty() {
+                    Arc::clone(&node)
+                } else {
+                    let mut new_sources = Vec::with_capacity(old_sources.len());
+                    let mut changed = false;
+                    for src in &old_sources {
+                        let mut new_src = mapped(src, &rewritten);
+                        if new_src.device_spec().is_some_and(is_graph_only_device) {
+                            new_src = new_src.copy_to_device(companion_device);
+                        }
+                        if !Arc::ptr_eq(&new_src, src) {
+                            changed = true;
+                        }
+                        new_sources.push(new_src);
+                    }
+                    if changed { node.with_sources(new_sources) } else { Arc::clone(&node) }
+                }
+            }
+        };
+
+        rewritten.insert(key, out);
+    }
+
+    let mut new_sink_sources = Vec::with_capacity(orig_sources.len());
+    let mut sink_changed = false;
+    for old_src in orig_sources {
+        let mut new_src = rewritten.get(&UOpKey(Arc::clone(old_src))).cloned().unwrap_or_else(|| Arc::clone(old_src));
+        let expected_dev = old_src.device_spec().or_else(|| is_graph_only_device(default_dev).then_some(default_dev));
+        if let Some(target) = expected_dev
+            && is_graph_only_device(target)
+            && new_src.device_spec() != Some(target)
+            && !matches!(new_src.op(), Op::Const(_) | Op::VConst(..))
+        {
+            new_src = new_src.copy_to_device(target);
+        }
+        if !Arc::ptr_eq(&new_src, old_src) {
+            sink_changed = true;
+        }
+        new_sink_sources.push(new_src);
+    }
+
+    if !sink_changed {
+        return sink;
+    }
+
+    match orig_info {
+        Some(info) => UOp::sink_with_info(new_sink_sources, (**info).clone()),
+        None => UOp::sink(new_sink_sources),
+    }
+}
+
+fn verify_opaque_graph_convexity(root: &Arc<UOp>, planner_id: &str) -> svod_ir::Result<()> {
+    let nodes = root.toposort_call_aware(false);
+    let mut node_by_id: HashMap<u64, Arc<UOp>> = HashMap::with_capacity(nodes.len());
+    // Buffer identity (`buf_uop().id`) -> opaque-graph CALL ids that write it.
+    let mut producer_of_buf: HashMap<u64, Vec<u64>> = HashMap::new();
+    // Opaque-graph CALL id -> non-output argument node ids (inputs, weights, binds).
+    let mut opaque_inputs: HashMap<u64, Vec<u64>> = HashMap::new();
+    let mut opaque_calls: Vec<u64> = Vec::new();
+
+    for node in &nodes {
+        node_by_id.insert(node.id, node.clone());
+        if let Op::Call(ops::Call { body, args, .. }) = node.op()
+            && let Op::OpaqueGraph(ops::OpaqueGraph { subgraph, info }) = body.op()
+        {
+            let buffer_args: Vec<&Arc<UOp>> = args.iter().filter(|arg| !matches!(arg.op(), Op::Bind(..))).collect();
+            if let Err(reason) = info.validate(buffer_args.len()) {
+                return Err(svod_ir::Error::GraphPlanViolation { planner_id: planner_id.to_string(), reason });
+            }
+
+            // Verify formal storage PARAM slots inside `subgraph` do not refer out of bounds.
+            for formal in subgraph.toposort_call_aware(false) {
+                if let Op::Param(ops::Param { arg, .. }) = formal.op()
+                    && arg.slot != usize::MAX
+                    && arg.slot >= args.len()
+                {
+                    return Err(svod_ir::Error::GraphPlanViolation {
+                        planner_id: planner_id.to_string(),
+                        reason: format!(
+                            "OpaqueGraph formal PARAM slot {} out of range for {} CALL args",
+                            arg.slot,
+                            args.len()
+                        ),
+                    });
+                }
+            }
+
+            let output_slot_set: HashSet<usize> = info.output_slots.iter().copied().collect();
+            let mut output_buf_ids: HashSet<u64> = HashSet::with_capacity(info.output_slots.len());
+            for &slot in &info.output_slots {
+                let buf_id = buffer_args[slot].buf_uop().id;
+                output_buf_ids.insert(buf_id);
+                producer_of_buf.entry(buf_id).or_default().push(node.id);
+            }
+
+            for &slot in info.input_slots.iter().chain(&info.weight_slots) {
+                let buf_id = buffer_args[slot].buf_uop().id;
+                if output_buf_ids.contains(&buf_id) {
+                    return Err(svod_ir::Error::GraphPlanViolation {
+                        planner_id: planner_id.to_string(),
+                        reason: format!(
+                            "OpaqueGraph call {} aliases output buffer identity {buf_id} with input/weight slot {slot}",
+                            node.id
+                        ),
+                    });
+                }
+            }
+
+            let mut non_output_args = Vec::new();
+            let mut buf_pos = 0usize;
+            for arg in args {
+                if matches!(arg.op(), Op::Bind(..)) {
+                    non_output_args.push(arg.id);
+                } else {
+                    if !output_slot_set.contains(&buf_pos) {
+                        non_output_args.push(arg.id);
+                    }
+                    buf_pos += 1;
+                }
+            }
+            opaque_inputs.insert(node.id, non_output_args);
+            opaque_calls.push(node.id);
+        }
+    }
+
+    // Also record AFTER(passthrough, [.., opaque_call, ..]) producer edges.
+    for node in &nodes {
+        if let Op::After(ops::After { passthrough, deps }) = node.op() {
+            for dep in deps {
+                if opaque_inputs.contains_key(&dep.id) {
+                    let buf_id = passthrough.buf_uop().id;
+                    let producers = producer_of_buf.entry(buf_id).or_default();
+                    if !producers.contains(&dep.id) {
+                        producers.push(dep.id);
+                    }
+                }
+            }
+        }
+    }
+
+    if opaque_calls.is_empty() {
+        return Ok(());
+    }
+
+    // 3-color DFS over the contracted graph:
+    //   0 = unvisited, 1 = visiting (on active DFS stack), 2 = visited.
+    // An OpaqueGraph CALL's outgoing dependency edges are ONLY its non-output
+    // args; any Buffer/Param node written by an OpaqueGraph CALL has an edge to
+    // its producing CALL(s). Any back-edge means a non-convex claim or cycle.
+    let mut color: HashMap<u64, u8> = HashMap::with_capacity(nodes.len());
+
+    fn dfs(
+        id: u64,
+        node_by_id: &HashMap<u64, Arc<UOp>>,
+        opaque_inputs: &HashMap<u64, Vec<u64>>,
+        producer_of_buf: &HashMap<u64, Vec<u64>>,
+        color: &mut HashMap<u64, u8>,
+        planner_id: &str,
+    ) -> svod_ir::Result<()> {
+        match color.get(&id).copied().unwrap_or(0) {
+            2 => return Ok(()),
+            1 => {
+                return Err(svod_ir::Error::GraphPlanViolation {
+                    planner_id: planner_id.to_string(),
+                    reason: format!("non-convex claim or dependency cycle detected at UOp id={id}"),
+                });
+            }
+            _ => {}
+        }
+        color.insert(id, 1);
+
+        if let Some(inputs) = opaque_inputs.get(&id) {
+            for &child_id in inputs {
+                dfs(child_id, node_by_id, opaque_inputs, producer_of_buf, color, planner_id)?;
+            }
+        } else if let Some(node) = node_by_id.get(&id) {
+            match node.op() {
+                Op::Call(ops::Call { args, .. }) => {
+                    for arg in args {
+                        dfs(arg.id, node_by_id, opaque_inputs, producer_of_buf, color, planner_id)?;
+                    }
+                }
+                Op::Buffer(..) | Op::Param(..) => {
+                    if let Some(producers) = producer_of_buf.get(&node.buf_uop().id) {
+                        for &producer_id in producers {
+                            dfs(producer_id, node_by_id, opaque_inputs, producer_of_buf, color, planner_id)?;
+                        }
+                    }
+                }
+                _ => {
+                    for child in node.op().children() {
+                        dfs(child.id, node_by_id, opaque_inputs, producer_of_buf, color, planner_id)?;
+                    }
+                }
+            }
+        }
+
+        color.insert(id, 2);
+        Ok(())
+    }
+
+    for &call_id in &opaque_calls {
+        dfs(call_id, &node_by_id, &opaque_inputs, &producer_of_buf, &mut color, planner_id)?;
+    }
+    dfs(root.id, &node_by_id, &opaque_inputs, &producer_of_buf, &mut color, planner_id)?;
+    Ok(())
+}
+
+fn apply_graph_planners(
+    mut sink: Arc<UOp>,
+    planners: &[(svod_dtype::DeviceSpec, Arc<dyn svod_device::GraphPlanner>)],
+    companion_device: svod_dtype::DeviceSpec,
+) -> svod_ir::Result<Arc<UOp>> {
+    if planners.is_empty() {
+        return Ok(sink);
+    }
+
+    let graph_devices = super::patterns::extract_devices_from_graph(&sink);
+    let mut slot_seq = 0usize;
+
+    for (device, planner) in planners {
+        let planner_id = planner.planner_id();
+        let ctx =
+            svod_device::GraphPlanContext::with_slot_start(*device, companion_device, graph_devices.clone(), slot_seq);
+        let rewritten = planner.plan(sink.clone(), &ctx).map_err(|err| svod_ir::Error::GraphPlanViolation {
+            planner_id: planner_id.to_string(),
+            reason: err.to_string(),
+        })?;
+        slot_seq = ctx.next_slot_seq();
+
+        // Transactional decline: unchanged graph skips acceptance checks.
+        if Arc::ptr_eq(&rewritten, &sink) {
+            continue;
+        }
+
+        // Acceptance: verify output structure preservation (graph is still tag-free).
+        let Op::Sink(ops::Sink { sources: old_sources, info: old_info }) = sink.op() else {
+            return Err(svod_ir::Error::GraphPlanViolation {
+                planner_id: planner_id.to_string(),
+                reason: "pre-rangeify planner input is not a SINK".into(),
+            });
+        };
+        let Op::Sink(ops::Sink { sources: new_sources, .. }) = rewritten.op() else {
+            return Err(svod_ir::Error::GraphPlanViolation {
+                planner_id: planner_id.to_string(),
+                reason: format!("planner returned {:?} instead of SINK", rewritten.op()),
+            });
+        };
+        if old_sources.len() != new_sources.len() {
+            return Err(svod_ir::Error::GraphPlanViolation {
+                planner_id: planner_id.to_string(),
+                reason: format!(
+                    "planner changed SINK output count from {} to {}",
+                    old_sources.len(),
+                    new_sources.len()
+                ),
+            });
+        }
+        for (idx, (old_src, new_src)) in old_sources.iter().zip(new_sources.iter()).enumerate() {
+            if old_src.dtype() != new_src.dtype() {
+                return Err(svod_ir::Error::GraphPlanViolation {
+                    planner_id: planner_id.to_string(),
+                    reason: format!(
+                        "planner changed output {idx} dtype from {:?} to {:?}",
+                        old_src.dtype(),
+                        new_src.dtype()
+                    ),
+                });
+            }
+            if let (Ok(Some(old_shape)), Ok(Some(new_shape))) = (old_src.shape(), new_src.shape())
+                && let (Some(old_static), Some(new_static)) =
+                    (svod_ir::shape::to_static(old_shape), svod_ir::shape::to_static(new_shape))
+                && old_static != new_static
+            {
+                return Err(svod_ir::Error::GraphPlanViolation {
+                    planner_id: planner_id.to_string(),
+                    reason: format!("planner changed output {idx} shape from {old_static:?} to {new_static:?}"),
+                });
+            }
+        }
+
+        let rewritten = match old_info {
+            Some(info) => UOp::sink_with_info(new_sources.iter().cloned().collect(), (**info).clone()),
+            None => UOp::sink(new_sources.iter().cloned().collect()),
+        };
+        verify_opaque_graph_convexity(&rewritten, planner_id)?;
+        sink = rewritten;
+    }
+
+    Ok(sink)
+}
+
+/// Main rangeify transformation entry point with pre-rangeify [`svod_device::GraphPlanner`] hooks.
 ///
 /// # Pipeline
 ///
 /// **Pre-stage**: multi_pm + allreduce lowering, add_tags, resolve_function +
-/// supported-subset validation, then one bottom-up pass of movement ops,
-/// early rewrites and reduction splitting
+/// supported-subset validation, pre-rangeify `GraphPlanner` hooks + convexity verification,
+/// then one bottom-up pass of movement ops, early rewrites and reduction splitting
 /// **Stage 0**: Range assignment (run_rangeify)
 /// **Fixpoint**: symbolic + reduce-simplify + movement ops + const folding +
 /// dead-axis pruning + stage removal
@@ -236,7 +723,11 @@ pub struct RangeifyResult {
 /// range simplification run later in `optimizer::apply_pre_optimization`,
 /// followed by `apply_opts`.
 #[tracing::instrument(skip_all)]
-pub fn rangeify_with_map(sink: Arc<UOp>) -> svod_ir::Result<RangeifyResult> {
+pub fn rangeify_with_planners(
+    sink: Arc<UOp>,
+    planners: &[(svod_dtype::DeviceSpec, Arc<dyn svod_device::GraphPlanner>)],
+    companion_device: svod_dtype::DeviceSpec,
+) -> svod_ir::Result<RangeifyResult> {
     // Scheduling is not part of any caller's scope: a graph realized inside one must
     // not stamp that scope onto the compiler artifacts this pipeline mints. Node
     // attribution already sits on the graph and is carried forward explicitly.
@@ -257,11 +748,82 @@ pub fn rangeify_with_map(sink: Arc<UOp>) -> svod_ir::Result<RangeifyResult> {
         elapsed_ms = t_stage.elapsed().as_millis() as u64,
         "pre-rangeify multi-device resolution complete"
     );
-    // add_tags: assign sequential integer tags to UOps.
-    // Tags track tensor identity after shard-local structure is normalized.
+    // resolve_function before pre-planner canonicalization and graph planners.
+    let t_stage = std::time::Instant::now();
+    sink = resolve_calls(sink)?;
+    crate::multi::validate_supported_subset(&sink)?;
+    tracing::debug!(
+        node_count = sink.node_count(),
+        elapsed_ms = t_stage.elapsed().as_millis() as u64,
+        "resolve_function complete"
+    );
+
+    // Pre-planner cleanup: remove Detach/ContiguousBackward, fold redundant
+    // Contiguous(realized|Copy) and same-device Copy, merge adjacent Reshapes,
+    // without splitting reductions or rewriting movement ops yet.
+    {
+        let t_stage = std::time::Instant::now();
+        static PRE_PLANNER_CLEANUP: LazyLock<crate::TypedPatternMatcher> =
+            LazyLock::new(super::patterns::early_rewrites_pre_planner);
+        sink = crate::rewrite::graph_rewrite_bottom_up_preserve_calls(&*PRE_PLANNER_CLEANUP, sink, &mut ());
+        tracing::debug!(
+            node_count = sink.node_count(),
+            elapsed_ms = t_stage.elapsed().as_millis() as u64,
+            "pre-planner cleanup complete"
+        );
+    }
+
+    // Pre-rangeify GraphPlanner hooks (structural, weight-value-free, tag-free, transactional).
+    if !planners.is_empty() {
+        let t_stage = std::time::Instant::now();
+        sink = apply_graph_planners(sink, planners, companion_device)?;
+        tracing::debug!(
+            node_count = sink.node_count(),
+            elapsed_ms = t_stage.elapsed().as_millis() as u64,
+            "pre-rangeify graph planners complete"
+        );
+    }
+
+    // Core fallback routing for graph-only devices (`has_kernel_backend == false`):
+    // any unclaimed op on a graph-only device (including when its planner declined)
+    // is routed to `companion_device` with explicit `Op::Copy` boundaries.
+    {
+        let t_stage = std::time::Instant::now();
+        sink = route_unclaimed_for_graph_only_devices(sink, companion_device);
+        tracing::debug!(
+            node_count = sink.node_count(),
+            elapsed_ms = t_stage.elapsed().as_millis() as u64,
+            "graph-only companion routing complete"
+        );
+    }
+
+    // Combined earliest bottom-up rewrite, including reduction splitting.
+    let t_stage = std::time::Instant::now();
+    static EARLY_COMBINED: LazyLock<crate::TypedPatternMatcher<super::kernel::SplitReduceOpConfig>> =
+        LazyLock::new(|| {
+            super::patterns::movement_op_patterns().with_context::<super::kernel::SplitReduceOpConfig>()
+                + super::patterns::early_rewrites().with_context::<super::kernel::SplitReduceOpConfig>()
+                + super::patterns::split_reduceop_patterns()
+        });
+    let mut split_config = super::kernel::SplitReduceOpConfig::default();
+    sink = crate::rewrite::graph_rewrite_bottom_up_preserve_calls(&*EARLY_COMBINED, sink, &mut split_config);
+    tracing::debug!(
+        uop.tree = sink.tree(),
+        node_count = sink.node_count(),
+        elapsed_ms = t_stage.elapsed().as_millis() as u64,
+        "earliest rewrites complete"
+    );
+
+    // add_tags: assign sequential integer tags to final pre-rangeify UOps so
+    // SINK outputs survive rangeify + MEGA_PASS cleanly without leaking tags
+    // into OpaqueGraph subgraphs or losing tags during early_rewrites.
     let t_stage = std::time::Instant::now();
     let mut tag_ctx = AddTagsCtx::new();
     sink = crate::rewrite::graph_rewrite_bottom_up_preserve_calls(&add_tags_patterns(), sink, &mut tag_ctx);
+    let expected_sink_outputs = match sink.op() {
+        Op::Sink(ops::Sink { sources, .. }) => sources.len(),
+        _ => 1,
+    };
     let output_tag_order: HashMap<usize, usize> = match sink.op() {
         Op::Sink(ops::Sink { sources, .. }) => sources
             .iter()
@@ -281,40 +843,15 @@ pub fn rangeify_with_map(sink: Arc<UOp>) -> svod_ir::Result<RangeifyResult> {
         "add_tags complete"
     );
 
-    // resolve_function before heavy range/movement stages.
-    let t_stage = std::time::Instant::now();
-    sink = resolve_calls(sink)?;
-    crate::multi::validate_supported_subset(&sink)?;
-    tracing::debug!(
-        node_count = sink.node_count(),
-        elapsed_ms = t_stage.elapsed().as_millis() as u64,
-        "resolve_function complete"
-    );
-
-    // Combined earliest bottom-up rewrite, including reduction splitting.
-    let t_stage = std::time::Instant::now();
-    static EARLY_COMBINED: LazyLock<crate::TypedPatternMatcher<super::kernel::SplitReduceOpConfig>> =
-        LazyLock::new(|| {
-            super::patterns::movement_op_patterns().with_context::<super::kernel::SplitReduceOpConfig>()
-                + super::patterns::early_rewrites().with_context::<super::kernel::SplitReduceOpConfig>()
-                + super::patterns::split_reduceop_patterns()
-        });
-    let mut split_config = super::kernel::SplitReduceOpConfig::default();
-    sink = crate::rewrite::graph_rewrite_bottom_up_preserve_calls(&*EARLY_COMBINED, sink, &mut split_config);
-    tracing::debug!(
-        uop.tree = sink.tree(),
-        node_count = sink.node_count(),
-        elapsed_ms = t_stage.elapsed().as_millis() as u64,
-        "earliest rewrites complete"
-    );
-
     // =========================================================================
     // Stage 0: Range assignment + apply rangeify patterns.
     // Includes pm_generate_realize_map, assign loop, and pm_apply_rangeify
     // (REDUCE_AXIS→REDUCE, PAD→WHERE, STAGE+INDEX).
     // =========================================================================
     let t_stage = std::time::Instant::now();
-    let (rangeified, mut indexing_ctx) = super::indexing::run_rangeify(sink)?;
+    let default_dev = svod_dtype::default_device::default_device();
+    let default_compute_device = if is_graph_only_device(default_dev) { companion_device } else { default_dev };
+    let (rangeified, mut indexing_ctx) = super::indexing::run_rangeify_with_device(sink, default_compute_device)?;
     sink = rangeified;
     tracing::debug!(
         uop.tree = sink.tree(),
@@ -375,7 +912,39 @@ pub fn rangeify_with_map(sink: Arc<UOp>) -> svod_ir::Result<RangeifyResult> {
                 valid_op && output
             })
             .collect();
-        if !filtered.is_empty() {
+        if filtered.len() == expected_sink_outputs && !filtered.is_empty() {
+            filtered.sort_by_key(|node| {
+                node.tag()
+                    .as_ref()
+                    .and_then(|tags| tags.iter().filter_map(|tag| output_tag_order.get(tag)).min().copied())
+                    .unwrap_or(usize::MAX)
+            });
+            tracing::debug!(filtered = filtered.len(), "SINK rebuilt from tagged backward slice");
+            sink = UOp::sink(filtered);
+        } else if !filtered.is_empty()
+            && let Op::Sink(ops::Sink { sources: cur_sources, .. }) = sink.op()
+            && cur_sources.len() == expected_sink_outputs
+        {
+            // Preserve untagged direct SINK roots (e.g. `Param`/`Const` left after
+            // `Contiguous(Param)` folding) in their exact output slot while replacing
+            // tagged slots with their rangeified Stage/After node.
+            let mut by_pos: HashMap<usize, Arc<UOp>> = HashMap::with_capacity(filtered.len());
+            for node in filtered {
+                if let Some(pos) = node
+                    .tag()
+                    .as_ref()
+                    .and_then(|tags| tags.iter().filter_map(|tag| output_tag_order.get(tag)).min().copied())
+                {
+                    by_pos.entry(pos).or_insert(node);
+                }
+            }
+            let merged: Vec<Arc<UOp>> = cur_sources
+                .iter()
+                .enumerate()
+                .map(|(pos, cur)| by_pos.remove(&pos).unwrap_or_else(|| Arc::clone(cur)))
+                .collect();
+            sink = UOp::sink(merged);
+        } else if !filtered.is_empty() {
             filtered.sort_by_key(|node| {
                 node.tag()
                     .as_ref()
@@ -772,8 +1341,10 @@ pub(crate) fn transform_single_source(
             removable = removable,
             "STAGE decision"
         );
-        // Propagate source device to STAGE opts.
-        let device = src.device_spec();
+        // Propagate source device to STAGE opts; for global stages of device-agnostic
+        // graphs (e.g. `zeros`/`arange`), capture the explicit compute device.
+        let device =
+            src.device_spec().or_else(|| (addrspace == AddrSpace::Global).then_some(ctx.default_compute_device));
         let opts = BufferizeOpts { device, local_axis: None, addrspace, removable };
 
         // tag=s.tag if GLOBAL, else None.

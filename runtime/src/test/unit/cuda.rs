@@ -70,7 +70,7 @@ fn factory_registered_iff_device_present() {
             assert!(has_devices());
             assert_eq!(device.device, spec);
             assert_eq!(device.base_device_key(), "CUDA");
-            assert!(device.graph.is_some(), "CUDA devices replay static plans as graphs");
+            assert!(device.require_kernel().unwrap().graph.is_some(), "CUDA devices replay static plans as graphs");
         }
         Err(error) => {
             assert!(!has_devices(), "factory missing although a device exists: {error}");
@@ -85,7 +85,8 @@ fn factory_registered_iff_device_present() {
 fn compiler_emits_a_loadable_kernel_for_the_device_arch() {
     let Some(arch) = arch_or_skip() else { return };
     let device = create_cuda_device(&DeviceRegistry::default(), 0, arch).unwrap();
-    let compiled = device.compiler.compile(&vadd_spec()).expect("compile NVPTX IR");
+    let kernel = device.require_kernel().unwrap();
+    let compiled = kernel.compiler.compile(&vadd_spec()).expect("compile NVPTX IR");
     assert!(compiled.src.is_none() && !compiled.bytes.is_empty());
     let ptxas = Ptxas::discover(None);
     assert_eq!(svod_device::cuda::is_cubin(&compiled.bytes), ptxas.is_some());
@@ -100,7 +101,7 @@ fn compiler_emits_a_loadable_kernel_for_the_device_arch() {
 
     let mut broken = vadd_spec();
     broken.src = "define ptx_kernel void @vadd() { nonsense }".into();
-    assert!(device.compiler.compile(&broken).is_err(), "clang diagnostics must fail the compile stage");
+    assert!(kernel.compiler.compile(&broken).is_err(), "clang diagnostics must fail the compile stage");
 }
 
 #[test]
@@ -153,7 +154,8 @@ fn cubin_from_ptxas_loads_and_runs() {
         return;
     }
     let device = create_cuda_device(&DeviceRegistry::default(), 0, arch).unwrap();
-    let compiled = device.compiler.compile(&vadd_spec()).unwrap();
+    let kernel = device.require_kernel().unwrap();
+    let compiled = kernel.compiler.compile(&vadd_spec()).unwrap();
     assert!(svod_device::cuda::is_cubin(&compiled.bytes));
     let dev = CudaDevice::open(0).unwrap();
     let program = create_cuda_program(&dev, &compiled).unwrap();
@@ -161,7 +163,7 @@ fn cubin_from_ptxas_loads_and_runs() {
     let mut narrow = vadd_spec();
     narrow.abi.truncate(2);
     narrow.buf_count = 2;
-    let error = device.compiler.compile(&narrow).expect_err("two ABI slots for a three-parameter entry");
+    let error = kernel.compiler.compile(&narrow).expect_err("two ABI slots for a three-parameter entry");
     assert!(format!("{error}").contains("3 parameters"), "{error}");
 }
 
@@ -190,12 +192,13 @@ fn runtime_factory_rejects_empty_bytes_and_bad_abi() {
     let Some(arch) = arch_or_skip() else { return };
     let dev = CudaDevice::open(0).unwrap();
     let device = create_cuda_device(&DeviceRegistry::default(), 0, arch).unwrap();
-    let mut compiled = device.compiler.compile(&vadd_spec()).unwrap();
+    let kernel = device.require_kernel().unwrap();
+    let mut compiled = kernel.compiler.compile(&vadd_spec()).unwrap();
     compiled.bytes.clear();
     let Err(error) = create_cuda_program(&dev, &compiled) else { panic!("empty bytes must be rejected") };
     assert!(format!("{error}").contains("empty kernel image"), "{error}");
 
-    let mut compiled = device.compiler.compile(&vadd_spec()).unwrap();
+    let mut compiled = kernel.compiler.compile(&vadd_spec()).unwrap();
     compiled.buf_count = 2;
     let Err(error) = create_cuda_program(&dev, &compiled) else { panic!("ABI projection mismatch must be rejected") };
     assert!(matches!(error, svod_device::Error::ProgramAbiMismatch { .. }), "{error:?}");
@@ -214,8 +217,9 @@ fn cuda_spec_round_trips_through_registry_parse() {
 fn device_installs_graphs_that_replay_eager_results() {
     let Some(arch) = arch_or_skip() else { return };
     let device = create_cuda_device(&DeviceRegistry::default(), 0, arch).unwrap();
-    let factory = device.graph.clone().expect("CUDA devices graph static plans");
-    let compiled = device.compiler.compile(&vadd_spec()).unwrap();
+    let kernel = device.require_kernel().unwrap();
+    let factory = kernel.graph.clone().expect("CUDA devices graph static plans");
+    let compiled = kernel.compiler.compile(&vadd_spec()).unwrap();
     let dev = CudaDevice::open(0).unwrap();
     let program = create_cuda_program(&dev, &compiled).unwrap();
     let alloc = CudaAllocator::new(0).unwrap();

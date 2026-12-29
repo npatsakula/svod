@@ -21,7 +21,6 @@ use svod_ir::ops;
 type UOpRanges = (Vec<Arc<UOp>>, Vec<Arc<UOp>>);
 
 /// Context for range assignment during rangeify.
-#[derive(Default)]
 pub struct IndexingContext {
     /// Maps UOps to realize status: Some(axes) = needs realization on axes.
     pub realize_map: HashMap<UOpKey, Option<Vec<usize>>>,
@@ -31,12 +30,32 @@ pub struct IndexingContext {
     pub range_map: HashMap<UOpKey, UOpRanges>,
     /// Counter for generating unique range IDs.
     range_idx: usize,
+    /// Compute device for global stages of device-agnostic graphs (e.g. `zeros`/`arange`).
+    pub default_compute_device: svod_dtype::DeviceSpec,
+}
+
+impl Default for IndexingContext {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl IndexingContext {
-    /// Create a new indexing context.
+    /// Create a new indexing context targeting the active default device.
     pub fn new() -> Self {
-        Self::default()
+        Self::with_default_compute_device(svod_dtype::default_device::default_device())
+    }
+
+    /// Create a new indexing context with an explicit compute device for
+    /// bufferless device-agnostic stages.
+    pub fn with_default_compute_device(default_compute_device: svod_dtype::DeviceSpec) -> Self {
+        Self {
+            realize_map: HashMap::new(),
+            non_removable_realizes: HashSet::new(),
+            range_map: HashMap::new(),
+            range_idx: 0,
+            default_compute_device,
+        }
     }
 
     /// Create new RANGE with unique ID. Returns const 0 if size is 1.
@@ -206,7 +225,17 @@ fn cached<K: Eq + std::hash::Hash>(memo: &Memo<K>, key: K, f: impl FnOnce() -> V
 /// Run range assignment on a UOp graph. Returns (transformed_sink, context).
 #[instrument(skip(sink), fields(sink_id = sink.id))]
 pub fn run_rangeify(sink: Arc<UOp>) -> svod_ir::Result<(Arc<UOp>, IndexingContext)> {
-    let mut ctx = IndexingContext::new();
+    run_rangeify_with_device(sink, svod_dtype::default_device::default_device())
+}
+
+/// Run range assignment on a UOp graph with an explicit compute device for
+/// bufferless device-agnostic global stages.
+#[instrument(skip(sink), fields(sink_id = sink.id))]
+pub fn run_rangeify_with_device(
+    sink: Arc<UOp>,
+    default_compute_device: svod_dtype::DeviceSpec,
+) -> svod_ir::Result<(Arc<UOp>, IndexingContext)> {
+    let mut ctx = IndexingContext::with_default_compute_device(default_compute_device);
 
     // Step 1: Generate realize map via pattern matcher (pm_generate_realize_map)
     // bottom_up=True — patterns see ORIGINAL children
@@ -351,7 +380,7 @@ pub(crate) fn pm_generate_realize_map() -> &'static crate::TypedPatternMatcher<I
         // reads its inputs through PARAM slots, so each one must already be a
         // buffer — and must stay one, hence non-removable.
         _c @ Call { body, args, info: _ }
-            if matches!(body.op(), Op::Sink(..) | Op::Program(..)) => {
+            if matches!(body.op(), Op::Sink(..) | Op::Program(..) | Op::OpaqueGraph(..)) => {
             for arg in args {
                 let src = through_reshapes(arg);
                 if !is_always_contiguous(src) {

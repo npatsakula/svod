@@ -57,8 +57,8 @@ use svod_ir::pattern::is_any_const;
 use svod_ir::{DeviceSpec, Op, UOp, UOpKey};
 use svod_runtime::kernel_cache::CachedKernel;
 use svod_runtime::{
-    ExecutionPlan, ExecutionPlanBuilder, PreparedCopy, PreparedCustomFunction, PreparedKernel, PreparedOp,
-    ProfileOptions, RunProfile,
+    ExecutionPlan, ExecutionPlanBuilder, PreparedCopy, PreparedCustomFunction, PreparedGraph, PreparedKernel,
+    PreparedOp, ProfileOptions, RunProfile,
 };
 
 fn collect_pending_indices(tensors: &[&Tensor]) -> Vec<usize> {
@@ -681,6 +681,16 @@ fn schedule_cache_disabled_by_env() -> bool {
     *DISABLED.get_or_init(|| std::env::var("SVOD_DISABLE_SCHEDULE_CACHE").as_deref() == Ok("1"))
 }
 
+type DeviceGraphPlanners = Vec<(DeviceSpec, Arc<dyn svod_device::GraphPlanner>)>;
+
+fn resolve_graph_planners(normalized: &Arc<UOp>, config: &PrepareConfig) -> (DeviceGraphPlanners, DeviceSpec) {
+    let devices = crate::schedule_cache::schedule_devices(normalized);
+    let planners: Vec<(DeviceSpec, Arc<dyn svod_device::GraphPlanner>)> =
+        devices.iter().filter_map(|spec| config.graph_planner(spec).map(|planner| (*spec, planner))).collect();
+    let companion_device = crate::schedule_cache::resolve_companion_device();
+    (planners, companion_device)
+}
+
 fn schedule_result_from_sink_with_cache(
     sink: Arc<UOp>,
     mut var_vals: HashMap<String, i64>,
@@ -698,7 +708,7 @@ fn schedule_result_from_sink_with_cache(
     let normalization = normalize_for_schedule_cache(&sink)?;
     merge_var_vals_checked(&mut var_vals, &normalization.var_vals, "schedule cache normalization")?;
 
-    let sched_key = crate::schedule_cache::key_for_normalized(&normalization.normalized);
+    let sched_key = crate::schedule_cache::key_for_normalized_with_config(&normalization.normalized, config);
 
     let cache = crate::schedule_cache::schedule_cache();
     // Winner-computes: N threads missing the same key run rangeify once;
@@ -710,8 +720,10 @@ fn schedule_result_from_sink_with_cache(
             cache.get(&sched_key, &guard).cloned()
         },
         || {
+            let (planners, companion_device) = resolve_graph_planners(&normalization.normalized, config);
             let rangeify_result =
-                svod_schedule::rangeify_with_map(normalization.normalized.clone()).context(RangeifySnafu)?;
+                svod_schedule::rangeify_with_planners(normalization.normalized.clone(), &planners, companion_device)
+                    .context(RangeifySnafu)?;
             let (kernel_graph, _) =
                 svod_schedule::try_get_kernel_graph(rangeify_result.sink).context(KernelGraphSnafu)?;
             let kernel_graph = wrap_scan_loops_verified(kernel_graph)?;
@@ -744,7 +756,10 @@ fn schedule_result_from_sink_uncached(
     let _detached = svod_ir::origin::OriginScope::suspend();
     let normalization = normalize_for_schedule_cache(&sink)?;
     merge_var_vals_checked(&mut var_vals, &normalization.var_vals, "uncached schedule normalization")?;
-    let rangeify_result = svod_schedule::rangeify_with_map(normalization.normalized.clone()).context(RangeifySnafu)?;
+    let (planners, companion_device) = resolve_graph_planners(&normalization.normalized, config);
+    let rangeify_result =
+        svod_schedule::rangeify_with_planners(normalization.normalized.clone(), &planners, companion_device)
+            .context(RangeifySnafu)?;
     let (kernel_graph, _) = svod_schedule::try_get_kernel_graph(rangeify_result.sink).context(KernelGraphSnafu)?;
     let kernel_graph = wrap_scan_loops_verified(kernel_graph)?;
     let pre_schedule = crate::schedule::create_pre_schedule(kernel_graph)?;
@@ -927,7 +942,7 @@ pub(crate) fn restore_post_schedule_cache(root: &Arc<UOp>, normalization: &Sched
                     subs.insert(UOpKey(node.clone()), restored_original);
                 }
             }
-            Op::Buffer(ops::Buffer { arg, .. }) => {
+            Op::Buffer(ops::Buffer { shape, arg }) => {
                 let schedule_local = node
                     .tag()
                     .as_ref()
@@ -940,8 +955,10 @@ pub(crate) fn restore_post_schedule_cache(root: &Arc<UOp>, normalization: &Sched
                     existing.clone()
                 } else {
                     let Some(device) = arg.device else { continue };
-                    let Some(size) = node.buffer_size() else { continue };
-                    let fresh = UOp::new_buffer(device, size, arg.dtype.clone());
+                    if node.buffer_size().is_none() {
+                        continue;
+                    }
+                    let fresh = UOp::new_buffer_with_shape(device, shape.clone(), arg.dtype.clone());
                     lunique_buffers.insert(slot, fresh.clone());
                     fresh
                 };
@@ -1254,11 +1271,12 @@ impl KernelSite {
             .find(|spec| !spec.is_disk())
             .unwrap_or_else(svod_dtype::default_device::default_device);
         let device = config.resolve_device(&device_spec, svod_device::registry::registry())?;
-        let renderer = get_optimizer_renderer(&device);
+        let kernel = device.require_kernel().context(DeviceSnafu)?;
+        let renderer = get_optimizer_renderer(&device)?;
         let key = optimized_kernel_key(
             &item.ast,
             &device.device,
-            device.compiler.cache_key(),
+            kernel.compiler.cache_key(),
             renderer.cache_fingerprint(),
             optimizer_fingerprint,
         );
@@ -1271,7 +1289,7 @@ impl KernelSite {
     }
 
     fn codegen(&self) -> &str {
-        self.device.compiler.cache_key()
+        self.device.kernel().expect("KernelSite requires kernel backend").compiler.cache_key()
     }
 
     /// Optimize with the kernel name left un-suffixed (`finalize_kernel_name`
@@ -1312,8 +1330,9 @@ impl KernelSite {
     /// `key`; an `ephemeral` prepare reads the compiled-program cache but
     /// publishes in neither.
     fn compile(&self, optimized: Arc<UOp>, ephemeral: bool) -> Result<Arc<CachedKernel>> {
+        let kernel = self.device.require_kernel().context(DeviceSnafu)?;
         let program =
-            svod_codegen::program_pipeline::program_from_sink_with_renderer(optimized, self.device.renderer.as_ref())
+            svod_codegen::program_pipeline::program_from_sink_with_renderer(optimized, kernel.renderer.as_ref())
                 .context(RenderKernelSnafu)?;
         let codegen = self.codegen();
         debug_assert!(
@@ -1324,10 +1343,10 @@ impl KernelSite {
         let compile = || {
             let (spec, compiled) = compile_with_program_pipeline_components(
                 program.clone(),
-                self.device.renderer.as_ref(),
-                self.device.compiler.as_ref(),
+                kernel.renderer.as_ref(),
+                kernel.compiler.as_ref(),
             )?;
-            let program = (self.device.runtime)(&compiled).context(CreateProgramSnafu)?;
+            let program = (kernel.runtime)(&compiled).context(CreateProgramSnafu)?;
             Ok::<_, Error>(CachedKernel {
                 program,
                 device: codegen.to_string(),
@@ -1433,7 +1452,9 @@ fn compile_missing_kernels(
 
 pub(crate) fn runtime_effect_ast(ast: &Arc<UOp>) -> &Arc<UOp> {
     match ast.op() {
-        Op::End(ops::End { computation, .. }) if matches!(computation.op(), Op::Copy(..) | Op::CustomFunction(..)) => {
+        Op::End(ops::End { computation, .. })
+            if matches!(computation.op(), Op::Copy(..) | Op::CustomFunction(..) | Op::OpaqueGraph(..)) =>
+        {
             computation
         }
         _ => ast,
@@ -1537,7 +1558,14 @@ fn prepare_execution_plan(
             .iter()
             .flat_map(|item| item.buffers.iter().map(|b| b.allocator().device_spec()))
             .chain(schedule_result.alias_output_buffers.values().map(|b| b.allocator().device_spec()))
-            .find(|spec| !spec.is_disk())
+            .find(|spec| !spec.is_disk() && svod_device::has_kernel_backend(spec))
+            .or_else(|| {
+                schedule_items
+                    .iter()
+                    .flat_map(|item| item.buffers.iter().map(|b| b.allocator().device_spec()))
+                    .chain(schedule_result.alias_output_buffers.values().map(|b| b.allocator().device_spec()))
+                    .find(|spec| !spec.is_disk())
+            })
             .or_else(|| schedule_result.alias_output_buffers.values().next().map(|b| b.allocator().device_spec()))
             .unwrap_or_else(svod_dtype::default_device::default_device);
         config.resolve_device(&device_spec, alloc_registry)?
@@ -1602,16 +1630,17 @@ fn prepare_execution_plan(
     }
 
     // Step 2: Compile callable kernels and create prepared runtime ops.
-    // COPY and CUSTOM_FUNCTION items need no compilation; everything else
-    // resolves to a kernel site whose cache misses are compiled off the loop.
+    // COPY, CUSTOM_FUNCTION, and OPAQUE_GRAPH items bypass SIMT kernel compilation;
+    // everything else resolves to a kernel site whose cache misses compile off-loop.
     let sites = schedule_items
         .iter()
         .map(|item| match runtime_effect_ast(&item.ast).op() {
-            Op::Copy(..) | Op::CustomFunction(..) => Ok(None),
+            Op::Copy(..) | Op::CustomFunction(..) | Op::OpaqueGraph(..) => Ok(None),
             _ => KernelSite::resolve(item, config, optimizer_fingerprint).map(Some),
         })
         .collect::<Result<Vec<_>>>()?;
     let compiled = compile_missing_kernels(&sites, config)?;
+    let mut graph_sessions: HashMap<DeviceSpec, Box<dyn svod_device::GraphCompileSession>> = HashMap::new();
 
     for (item, site) in schedule_items.iter().zip(&sites) {
         let runtime_ast = runtime_effect_ast(&item.ast);
@@ -1639,6 +1668,7 @@ fn prepare_execution_plan(
         // consistently with Copy above.
         if let Op::CustomFunction(ops::CustomFunction { kind, attrs }) = runtime_ast.op() {
             let buffer_indices = resolve_item_buffer_indices(item, &uop_id_to_idx)?;
+            let output_indices = svod_runtime::custom_function::output_indices_for(kind, attrs, buffer_indices.len());
             let runtime_vars = attrs.iter().flat_map(svod_runtime::execution_plan::collect_runtime_vars).collect();
             builder.add_op_with_instance_dependencies(
                 PreparedOp::CustomFunction(PreparedCustomFunction {
@@ -1646,7 +1676,81 @@ fn prepare_execution_plan(
                     kind: kind.clone(),
                     attrs: attrs.clone(),
                     buffer_indices,
+                    output_indices,
                     fixedvars: item.fixedvars.clone(),
+                    dependencies: item.dependencies.clone(),
+                    runtime_vars,
+                    origin: item.origin(),
+                    origins: item.origins().clone(),
+                }),
+                item.instance_dependencies.clone(),
+            );
+            continue;
+        }
+
+        // CALL bodies rooted at OPAQUE_GRAPH compile through the target device's
+        // GraphCompiler session and lower to PreparedOp::CompiledGraph.
+        if let Op::OpaqueGraph(ops::OpaqueGraph { subgraph, info }) = runtime_ast.op() {
+            let buffer_indices = resolve_item_buffer_indices(item, &uop_id_to_idx)?;
+            info.validate(buffer_indices.len()).map_err(|details| IrConstructionSnafu { details }.build())?;
+
+            // Seal baked weight buffers immutable and record their storage IDs
+            // so post-prepare host writes or buffer replacements fail loudly.
+            let mut bound_weight_storage_ids = Vec::with_capacity(info.weight_slots.len());
+            for &slot in &info.weight_slots {
+                let buf_idx = buffer_indices[slot];
+                let buffer = &builder.buffers()[buf_idx];
+                buffer.mark_immutable();
+                bound_weight_storage_ids.push((buf_idx, buffer.storage_id()));
+            }
+
+            let session = match graph_sessions.entry(info.target) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let device = config.resolve_device(&info.target, alloc_registry)?;
+                    let compiler = device
+                        .graph_compiler()
+                        .ok_or_else(|| svod_device::Error::GraphOffload {
+                            reason: format!("device {} has no GraphCompiler for OpaqueGraph", info.target),
+                        })
+                        .context(DeviceSnafu)?;
+                    builder.register_graph_compiler(info.target, Arc::clone(compiler));
+                    entry.insert(compiler.begin_session().context(DeviceSnafu)?)
+                }
+            };
+
+            let plan_buffers = builder.buffers();
+            let buf_refs: Vec<&Buffer> = buffer_indices.iter().map(|&idx| &plan_buffers[idx]).collect();
+            let request = svod_device::GraphCompileRequest {
+                target: info.target,
+                planner_id: &info.planner_id,
+                subgraph,
+                buffers: &buf_refs,
+                input_slots: &info.input_slots,
+                weight_slots: &info.weight_slots,
+                output_slots: &info.output_slots,
+                metadata: &info.metadata,
+                fixedvars: &item.fixedvars,
+            };
+            let compiled_graph = session.compile(&request).context(DeviceSnafu)?;
+            let replay_state = compiled_graph.new_replay_state().context(DeviceSnafu)?;
+            let vals = initial_var_values(subgraph, item, compiled_graph.var_names())?;
+            let non_overridable_fixedvars = collect_non_overridable_fixedvars(item);
+            let runtime_vars = svod_runtime::execution_plan::collect_runtime_vars(subgraph);
+
+            builder.add_op_with_instance_dependencies(
+                PreparedOp::CompiledGraph(PreparedGraph {
+                    id: item.kernel.id,
+                    device: info.target,
+                    graph: compiled_graph,
+                    replay_state: std::sync::Mutex::new(replay_state),
+                    buffer_indices,
+                    input_indices: info.input_slots.clone(),
+                    weight_indices: info.weight_slots.clone(),
+                    output_indices: info.output_slots.clone(),
+                    bound_weight_storage_ids,
+                    vals,
+                    fixedvars: non_overridable_fixedvars,
                     dependencies: item.dependencies.clone(),
                     runtime_vars,
                     origin: item.origin(),
@@ -1711,6 +1815,10 @@ fn prepare_execution_plan(
             PreparedOp::CompiledProgram(prepared),
             item.instance_dependencies.clone(),
         );
+    }
+
+    for (_, session) in graph_sessions {
+        session.finish().context(DeviceSnafu)?;
     }
 
     // 1:1 op↔item emission is the invariant that makes the planner's
@@ -1784,8 +1892,12 @@ fn collect_non_overridable_fixedvars(item: &ScheduleItem) -> HashMap<String, i64
 }
 
 fn initial_kernel_var_values(item: &ScheduleItem, var_names: &[String]) -> Result<Vec<i64>> {
+    initial_var_values(&item.ast, item, var_names)
+}
+
+fn initial_var_values(root: &Arc<UOp>, item: &ScheduleItem, var_names: &[String]) -> Result<Vec<i64>> {
     let mut bounds = HashMap::new();
-    for node in item.ast.toposort() {
+    for node in root.toposort() {
         match node.op() {
             Op::DefineVar(ops::DefineVar { name, min_val, max_val }) => {
                 bounds.insert(name.clone(), (*min_val, *max_val));
@@ -1844,17 +1956,18 @@ fn compile_with_program_pipeline_components(
     Ok((spec, compiled))
 }
 
-/// Get the optimizer renderer for a device.
-pub(crate) fn get_optimizer_renderer(device: &Device) -> svod_schedule::OptimizerRenderer {
+/// Get the optimizer renderer for a device's kernel backend.
+pub(crate) fn get_optimizer_renderer(device: &Device) -> Result<svod_schedule::OptimizerRenderer> {
+    let kernel = device.require_kernel().context(DeviceSnafu)?;
     let renderer = match device.device.base_type() {
         "CPU" => svod_schedule::OptimizerRenderer::cpu(),
-        "CUDA" => device
+        "CUDA" => kernel
             .renderer
             .gpu_arch()
             .and_then(svod_dtype::GpuArch::cuda)
             .map(svod_schedule::OptimizerRenderer::for_cuda_arch)
             .unwrap_or_else(svod_schedule::OptimizerRenderer::cuda),
-        "METAL" => device
+        "METAL" => kernel
             .renderer
             .gpu_arch()
             .and_then(svod_dtype::GpuArch::metal)
@@ -1863,7 +1976,7 @@ pub(crate) fn get_optimizer_renderer(device: &Device) -> svod_schedule::Optimize
         // AMD picks the profile (wave size, LDS, WMMA/MFMA tensor cores) from
         // the opened device's arch, exposed via the renderer. Falls back to
         // RDNA3 if the renderer can't report arch.
-        "AMD" => device
+        "AMD" => kernel
             .renderer
             .gpu_arch()
             .and_then(svod_dtype::GpuArch::amd)
@@ -1871,7 +1984,7 @@ pub(crate) fn get_optimizer_renderer(device: &Device) -> svod_schedule::Optimize
             .unwrap_or_else(svod_schedule::OptimizerRenderer::amd_rdna3),
         _ => svod_schedule::OptimizerRenderer::cpu(),
     };
-    renderer.with_codegen_renderer(device.renderer.as_ref())
+    Ok(renderer.with_optimizer_profile(kernel.optimizer_profile).with_codegen_renderer(kernel.renderer.as_ref()))
 }
 
 /// Optimize a kernel AST using beam search auto-tuning.
@@ -1946,7 +2059,8 @@ fn beam_search_optimize(
     let buffers: Vec<Buffer> = buffers.to_vec();
 
     // Clone device components for the closure
-    let dev_compiler = device.compiler.clone();
+    let kernel = device.require_kernel().context(DeviceSnafu)?;
+    let dev_compiler = kernel.compiler.clone();
 
     // When `BEAM_LOG_SURPASS_MAX` is set, every dropped candidate prints
     // one line with the failure reason, applied-opt chain, and (for "too
@@ -1970,7 +2084,7 @@ fn beam_search_optimize(
         protocol_version: crate::beam_worker::BEAM_WORKER_PROTOCOL_VERSION,
         graph: wire_graph,
         device: device.device,
-        gpu_arch: device.renderer.gpu_arch(),
+        gpu_arch: kernel.renderer.gpu_arch(),
         compiler_key: dev_compiler.cache_key().to_string(),
         renderer_fingerprint: renderer.cache_fingerprint(),
         base_opt_count: scheduler.applied_opts.len(),
@@ -2046,9 +2160,9 @@ fn beam_search_optimize(
             .map_err(|error| svod_schedule::optimizer::OptError::BeamWorker { message: error.to_string() })
     };
 
-    let dev_runtime = device.runtime.clone();
-    let lifts_clock = renderer.device.idles_its_clock();
-    let evict_host_cache = renderer.device.benchmark_evicts_via_host_stream();
+    let dev_runtime = kernel.runtime.clone();
+    let lifts_clock = renderer.idles_its_clock();
+    let evict_host_cache = renderer.benchmark_evicts_via_host_stream();
     // A batch is loaded whole, the clock lifted on its first member, and the
     // members timed in rounds, each keeping its minimum — the search's
     // `TimingBatch` says why one at a time ranked the clock, not the kernels.
@@ -2125,7 +2239,7 @@ fn beam_search_optimize(
     let result = beam_search_cached_remote(
         scheduler,
         beam_config,
-        device.compiler.cache_key(),
+        dev_compiler.cache_key(),
         behavior_fingerprint,
         compile_wave,
         benchmark,

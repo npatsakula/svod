@@ -904,7 +904,7 @@ pub fn infer_shape_from_op(uop: &UOp) -> crate::Result<Option<Shape>> {
 
         Op::After(ops::After { passthrough, .. }) => passthrough.shape()?.cloned(),
 
-        Op::Custom(..) | Op::CustomI(..) | Op::CustomFunction(..) => None,
+        Op::Custom(..) | Op::CustomI(..) | Op::CustomFunction(..) | Op::OpaqueGraph(..) => None,
 
         // Graph organization operations have no shape
         Op::Sink(..) | Op::Group(..) => None,

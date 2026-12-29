@@ -14,7 +14,7 @@ use svod_dtype::DType;
 
 use crate::op::Op;
 use crate::ops;
-use crate::types::{CallInfo, CustomFunctionKind, KernelInfo};
+use crate::types::{CallInfo, CustomFunctionKind, KernelInfo, OpaqueGraphInfo};
 use crate::uop::UOp;
 use crate::{Error, Result};
 
@@ -24,7 +24,13 @@ use crate::{Error, Result};
 fn is_opaque_call_body(op: &Op) -> bool {
     matches!(
         op,
-        Op::Sink(..) | Op::Program(..) | Op::Linear(..) | Op::Copy(..) | Op::Slice(..) | Op::CustomFunction(..)
+        Op::Sink(..)
+            | Op::Program(..)
+            | Op::Linear(..)
+            | Op::Copy(..)
+            | Op::Slice(..)
+            | Op::CustomFunction(..)
+            | Op::OpaqueGraph(..)
     )
 }
 
@@ -169,6 +175,12 @@ impl UOp {
     /// runtime buffer arguments.
     pub fn custom_function(kind: CustomFunctionKind, attrs: SmallVec<[Arc<Self>; 4]>) -> Arc<Self> {
         Self::new(Op::CustomFunction(ops::CustomFunction { kind, attrs }), DType::Void)
+    }
+
+    /// Create an opaque compiled-graph body for whole-subgraph accelerator offload
+    /// inside an `Op::Call`.
+    pub fn opaque_graph(subgraph: Arc<Self>, info: OpaqueGraphInfo) -> Arc<Self> {
+        Self::new(Op::OpaqueGraph(ops::OpaqueGraph { subgraph, info: Box::new(info) }), DType::Void)
     }
 
     /// Inject custom code as an inline expression.

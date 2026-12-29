@@ -35,6 +35,14 @@ pub struct DeviceClass {
     pub create_allocator: AllocatorFactory,
     /// Whether [`DeviceRegistry`] wraps the allocator in [`BufferPool`].
     pub use_buffer_pool: bool,
+    /// Whether devices in this class provide a SIMT `KernelBackend`.
+    ///
+    /// `true` for CPU, GPU (CUDA/AMD/Metal/WebGPU), and hybrid accelerators that
+    /// compile both kernels and whole subgraphs. `false` for graph-only NPUs
+    /// (e.g. Apple Neural Engine) and storage-only classes (`DISK`): Svod's
+    /// core scheduler automatically routes any unclaimed ops on `false`
+    /// devices to `companion_device` with explicit `Op::Copy` boundaries.
+    pub has_kernel_backend: bool,
 }
 
 impl std::fmt::Debug for DeviceClass {
@@ -44,6 +52,7 @@ impl std::fmt::Debug for DeviceClass {
             .field("aliases", &self.aliases)
             .field("max_buffers", &self.max_buffers)
             .field("use_buffer_pool", &self.use_buffer_pool)
+            .field("has_kernel_backend", &self.has_kernel_backend)
             .finish_non_exhaustive()
     }
 }
@@ -147,6 +156,12 @@ impl DeviceRegistry {
         self.classes.read().get(spec.base_type()).map(|class| class.max_buffers)
     }
 
+    /// Query whether `spec`'s registered [`DeviceClass`] provides a SIMT
+    /// `KernelBackend` (defaults to `true` for unregistered test classes).
+    pub fn has_kernel_backend(&self, spec: &DeviceSpec) -> bool {
+        self.classes.read().get(spec.base_type()).is_none_or(|class| class.has_kernel_backend)
+    }
+
     /// Get or create a device allocator.
     pub fn get(&self, spec: &DeviceSpec) -> Result<Arc<dyn Allocator>> {
         let slot = {
@@ -219,6 +234,7 @@ fn register_builtin_classes(reg: &DeviceRegistry) {
         parse_instance: Some(parse_cpu_instance),
         create_allocator: Arc::new(|_| Ok(Arc::new(CpuAllocator))),
         use_buffer_pool: true,
+        has_kernel_backend: true,
     });
 
     reg.register_class(DeviceClass {
@@ -231,6 +247,7 @@ fn register_builtin_classes(reg: &DeviceRegistry) {
             Ok(Arc::new(crate::cuda::CudaAllocator::new(device_id)?))
         }),
         use_buffer_pool: true,
+        has_kernel_backend: true,
     });
 
     reg.register_class(DeviceClass {
@@ -243,6 +260,7 @@ fn register_builtin_classes(reg: &DeviceRegistry) {
             Ok(Arc::new(crate::amd::AmdAllocator::new(device_id)?))
         }),
         use_buffer_pool: true,
+        has_kernel_backend: true,
     });
 
     reg.register_class(DeviceClass {
@@ -255,6 +273,7 @@ fn register_builtin_classes(reg: &DeviceRegistry) {
             Ok(Arc::new(crate::metal::MetalAllocator::new(device_id)?))
         }),
         use_buffer_pool: true,
+        has_kernel_backend: true,
     });
 
     reg.register_class(DeviceClass {
@@ -266,6 +285,7 @@ fn register_builtin_classes(reg: &DeviceRegistry) {
             DeviceUnavailableSnafu { reason: "WebGPU allocator is not yet implemented" }.fail()
         }),
         use_buffer_pool: false,
+        has_kernel_backend: true,
     });
 
     reg.register_class(DeviceClass {
@@ -278,6 +298,7 @@ fn register_builtin_classes(reg: &DeviceRegistry) {
             Ok(Arc::new(DiskAllocator::new(path.to_path_buf())))
         }),
         use_buffer_pool: false,
+        has_kernel_backend: false,
     });
 }
 
@@ -313,6 +334,12 @@ pub fn register_device_class(class: DeviceClass) {
 /// Look up a registered [`DeviceClass`] by name or alias in the global registry.
 pub fn device_class(name: &str) -> Option<Arc<DeviceClass>> {
     registry().class(name)
+}
+
+/// Query whether `spec`'s registered [`DeviceClass`] provides a SIMT
+/// `KernelBackend` (defaults to `true` for unregistered test classes).
+pub fn has_kernel_backend(spec: &DeviceSpec) -> bool {
+    registry().has_kernel_backend(spec)
 }
 
 /// Directly register an allocator instance for `spec` in the global registry.

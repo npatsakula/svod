@@ -199,14 +199,15 @@ fn fallback_engages_when_library_is_missing() {
     if std::env::var_os(HELPER).is_some() {
         let registry = DeviceRegistry::default();
         let device = crate::devices::cpu::create_cpu_device_with_backend(&registry, crate::CpuBackend::Llvm).unwrap();
-        assert!(device.compiler.cache_key().starts_with("cpu-llvm-clang:"), "{}", device.compiler.cache_key());
+        let kernel = device.require_kernel().unwrap();
+        assert!(kernel.compiler.cache_key().starts_with("cpu-llvm-clang:"), "{}", kernel.compiler.cache_key());
         let spec = ProgramSpec::new(
             "axpy_sqrt".into(),
             AXPY_SQRT_IR.into(),
             svod_dtype::DeviceSpec::cpu(),
             svod_ir::UOp::sink(vec![]),
         );
-        let compiled = device.compiler.compile(&spec).unwrap();
+        let compiled = kernel.compiler.compile(&spec).unwrap();
         let out = run_axpy(&compiled.bytes);
         let (a, b) = axpy_inputs();
         assert!((out[N - 1] - (a[N - 1] * b[N - 1] + a[N - 1].sqrt())).abs() < 1e-2);

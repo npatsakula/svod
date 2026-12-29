@@ -236,6 +236,7 @@ fn custom_function_over_an_absent_buffer(builder: &mut ExecutionPlanBuilder) -> 
         kind: CustomFunctionKind::EncDec,
         attrs: smallvec::smallvec![],
         buffer_indices: vec![dst, dst + 1],
+        output_indices: vec![0, 1],
         fixedvars: HashMap::new(),
         dependencies: Vec::new(),
         runtime_vars: Vec::new(),
@@ -351,6 +352,7 @@ fn test_execute_custom_function_op_returns_unsupported() {
         kind: CustomFunctionKind::EncDec,
         attrs: smallvec::smallvec![svod_ir::UOp::index_const(3)],
         buffer_indices: vec![dst_idx, src_idx],
+        output_indices: vec![0, 1],
         fixedvars: HashMap::new(),
         dependencies: Vec::new(),
         runtime_vars: Vec::new(),
@@ -384,6 +386,7 @@ fn test_execution_plan_runs_host_allreduce_numerically() {
         kind: CustomFunctionKind::AllReduce { reduce_op: svod_ir::ReduceOp::Add },
         attrs: smallvec::smallvec![],
         buffer_indices: vec![output, shard0, shard1],
+        output_indices: vec![0],
         fixedvars: HashMap::new(),
         dependencies: Vec::new(),
         runtime_vars: Vec::new(),
@@ -1786,78 +1789,11 @@ fn two_allocators_same_spec_negative_ownership_test() {
 #[test]
 fn direct_foreign_copy_uses_direct_leg_and_invokes_try_copy_from_foreign() {
     use svod_device::hcq::CopyLeg;
-
-    #[derive(Debug)]
-    struct DirectPeerStorage(std::sync::Mutex<Vec<u8>>);
-    impl svod_device::Storage for DirectPeerStorage {
-        fn size(&self) -> usize {
-            self.0.lock().unwrap().len()
-        }
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-        fn supports_views(&self) -> bool {
-            false
-        }
-    }
-
-    #[derive(Debug)]
-    struct DirectPeerAllocator {
-        spec: DeviceSpec,
-        foreign_hits: Arc<AtomicUsize>,
-    }
-    impl svod_device::Allocator for DirectPeerAllocator {
-        fn name(&self) -> &str {
-            "DirectPeer"
-        }
-        fn device_spec(&self) -> DeviceSpec {
-            self.spec
-        }
-        fn supports_views(&self) -> bool {
-            false
-        }
-        fn _alloc(
-            &self,
-            req: &svod_device::AllocSpec<'_>,
-            _zero: bool,
-        ) -> svod_device::Result<Box<dyn svod_device::Storage>> {
-            Ok(Box::new(DirectPeerStorage(std::sync::Mutex::new(vec![0u8; req.size]))))
-        }
-        fn _copyin(&self, dst: &dyn svod_device::Storage, offset: usize, src: &[u8]) -> svod_device::Result<()> {
-            let s = dst.as_any().downcast_ref::<DirectPeerStorage>().unwrap();
-            s.0.lock().unwrap()[offset..offset + src.len()].copy_from_slice(src);
-            Ok(())
-        }
-        fn _copyout(&self, dst: &mut [u8], src: &dyn svod_device::Storage, offset: usize) -> svod_device::Result<()> {
-            let s = src.as_any().downcast_ref::<DirectPeerStorage>().unwrap();
-            dst.copy_from_slice(&s.0.lock().unwrap()[offset..offset + dst.len()]);
-            Ok(())
-        }
-        fn supports_foreign_copy_from(&self, src_device: &DeviceSpec) -> bool {
-            src_device.is_cpu()
-        }
-        fn try_copy_from_foreign(
-            &self,
-            dst: &dyn svod_device::Storage,
-            dst_off: usize,
-            src: &dyn svod_device::Storage,
-            src_off: usize,
-            size: usize,
-        ) -> svod_device::Result<bool> {
-            let Some(mapped) = src.host_mapped() else { return Ok(false) };
-            let ptr = mapped.host_read_ptr(src_off)?;
-            let bytes = unsafe { std::slice::from_raw_parts(ptr, size) };
-            let s = dst.as_any().downcast_ref::<DirectPeerStorage>().unwrap();
-            s.0.lock().unwrap()[dst_off..dst_off + size].copy_from_slice(bytes);
-            self.foreign_hits.fetch_add(1, Ordering::SeqCst);
-            Ok(true)
-        }
-    }
+    use svod_device::testing::MockHandleAllocator;
 
     let peer_spec = DeviceSpec::indexed("PEER", 0);
-    let foreign_hits = Arc::new(AtomicUsize::new(0));
-    let peer_alloc: Arc<dyn svod_device::Allocator> =
-        Arc::new(DirectPeerAllocator { spec: peer_spec, foreign_hits: Arc::clone(&foreign_hits) });
+    let peer_raw = Arc::new(MockHandleAllocator::new(peer_spec).with_name("DirectPeer").with_foreign_copy(true));
+    let peer_alloc: Arc<dyn svod_device::Allocator> = Arc::clone(&peer_raw) as Arc<dyn svod_device::Allocator>;
 
     let mut src_buf = Buffer::new(svod_device::registry::cpu().unwrap(), DType::UInt8, vec![4], Default::default());
     src_buf.copyin(&[11, 22, 33, 44]).unwrap();
@@ -1875,8 +1811,451 @@ fn direct_foreign_copy_uses_direct_leg_and_invokes_try_copy_from_foreign() {
     assert_eq!(legs, [CopyLeg::Direct], "allocator declaring supports_foreign_copy_from must schedule CopyLeg::Direct");
 
     plan.execute().unwrap();
-    assert_eq!(foreign_hits.load(Ordering::SeqCst), 1, "CopyLeg::Direct must invoke try_copy_from_foreign");
+    assert_eq!(
+        peer_raw.foreign_fast_copies.load(Ordering::SeqCst),
+        1,
+        "CopyLeg::Direct must invoke try_copy_from_foreign"
+    );
     let mut out = [0u8; 4];
     plan.output_buffer().unwrap().copyout(&mut out).unwrap();
     assert_eq!(out, [11, 22, 33, 44]);
+}
+
+#[derive(Debug)]
+struct TestReplayState {
+    id: usize,
+    invocations: usize,
+}
+
+impl svod_device::GraphReplayState for TestReplayState {
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+/// Mock `CompiledGraph`: computes `out[i] = input[i] * weight[i] + bucket`
+/// using typed `&[&Buffer]` (via `copyout`/`copyin`, never `device_address`).
+struct MockCompiledGraph {
+    name: String,
+    var_names: Vec<String>,
+    next_state_id: AtomicUsize,
+    state_ids_seen: Mutex<Vec<usize>>,
+    timed_us: Option<u64>,
+    flops: Option<u64>,
+}
+
+impl svod_device::CompiledGraph for MockCompiledGraph {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn new_replay_state(&self) -> svod_device::Result<Box<dyn svod_device::GraphReplayState>> {
+        let id = self.next_state_id.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(TestReplayState { id, invocations: 0 }))
+    }
+
+    fn var_names(&self) -> &[String] {
+        &self.var_names
+    }
+
+    fn est_flops(&self) -> Option<u64> {
+        self.flops
+    }
+
+    fn execute(
+        &self,
+        buffers: &[&Buffer],
+        vals: &[i64],
+        state: &mut dyn svod_device::GraphReplayState,
+    ) -> svod_device::Result<()> {
+        let state = state.as_any_mut().downcast_mut::<TestReplayState>().expect("TestReplayState");
+        state.invocations += 1;
+        self.state_ids_seen.lock().unwrap().push(state.id);
+
+        let mut in_bytes = vec![0u8; buffers[1].size()];
+        let mut w_bytes = vec![0u8; buffers[2].size()];
+        buffers[1].copyout(&mut in_bytes)?;
+        buffers[2].copyout(&mut w_bytes)?;
+        let bias = vals.first().copied().unwrap_or(0) as f32;
+
+        let out: Vec<u8> = in_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(w_bytes.as_chunks::<4>().0.iter())
+            .flat_map(|(a, b)| (f32::from_le_bytes(*a) * f32::from_le_bytes(*b) + bias).to_le_bytes())
+            .collect();
+        let mut dst = buffers[0].clone();
+        dst.copyin(&out)
+    }
+
+    fn execute_timed(
+        &self,
+        buffers: &[&Buffer],
+        vals: &[i64],
+        state: &mut dyn svod_device::GraphReplayState,
+    ) -> svod_device::Result<Option<std::time::Duration>> {
+        self.execute(buffers, vals, state)?;
+        Ok(self.timed_us.map(std::time::Duration::from_micros))
+    }
+}
+
+fn handle_f32_buffer(alloc: &Arc<dyn svod_device::Allocator>, values: &[f32]) -> Buffer {
+    let mut buf = Buffer::new(Arc::clone(alloc), DType::Float32, vec![values.len()], Default::default());
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    buf.copyin(&bytes).unwrap();
+    buf
+}
+
+struct MockGraphPlan {
+    plan: ExecutionPlan,
+    alloc: Arc<svod_device::testing::MockHandleAllocator>,
+    graph: Arc<MockCompiledGraph>,
+    in_idx: usize,
+    w_idx: usize,
+    out_idx: usize,
+    w_buf: Buffer,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_mock_graph_plan(
+    spec: DeviceSpec,
+    name: &str,
+    id_base: u64,
+    input: &[f32],
+    weight: &[f32],
+    var_names: Vec<String>,
+    vals: Vec<i64>,
+    runtime_vars: Vec<RuntimeVar>,
+    timed_us: Option<u64>,
+    flops: Option<u64>,
+    origin: Option<svod_ir::OriginId>,
+) -> MockGraphPlan {
+    use svod_device::CompiledGraph;
+    let raw_alloc = Arc::new(svod_device::testing::MockHandleAllocator::new(spec));
+    let alloc: Arc<dyn svod_device::Allocator> = Arc::clone(&raw_alloc) as Arc<dyn svod_device::Allocator>;
+    let out_buf = handle_f32_buffer(&alloc, &vec![0.0; input.len()]);
+    let in_buf = handle_f32_buffer(&alloc, input);
+    let w_buf = handle_f32_buffer(&alloc, weight);
+
+    let graph = Arc::new(MockCompiledGraph {
+        name: name.into(),
+        var_names,
+        next_state_id: AtomicUsize::new(1),
+        state_ids_seen: Mutex::new(Vec::new()),
+        timed_us,
+        flops,
+    });
+
+    let mut builder = ExecutionPlanBuilder::new(spec);
+    let out_idx = builder.add_buffer(id_base + 1, out_buf);
+    let in_idx = builder.add_buffer(id_base + 2, in_buf);
+    let w_idx = builder.add_buffer(id_base + 3, w_buf.clone());
+    builder.add_op(PreparedOp::CompiledGraph(PreparedGraph {
+        id: id_base + 10,
+        device: spec,
+        graph: Arc::clone(&graph) as Arc<dyn svod_device::CompiledGraph>,
+        replay_state: Mutex::new(graph.new_replay_state().unwrap()),
+        buffer_indices: vec![out_idx, in_idx, w_idx],
+        input_indices: vec![1],
+        weight_indices: vec![2],
+        output_indices: vec![0],
+        bound_weight_storage_ids: Vec::new(),
+        vals,
+        fixedvars: HashMap::new(),
+        dependencies: vec![],
+        runtime_vars,
+        origin,
+        origins: origin.into_iter().collect(),
+    }));
+    builder.set_output_buffer(out_idx);
+    let plan = builder.build().expect("handle-only CompiledGraph must build without device_address()");
+    MockGraphPlan { plan, alloc: raw_alloc, graph, in_idx, w_idx, out_idx, w_buf }
+}
+
+#[test]
+fn compiled_graph_baked_weights_sealed_and_replacement_rejected() {
+    let spec = DeviceSpec::indexed("GRAPHDEV", 0);
+    let mut ctx = build_mock_graph_plan(
+        spec,
+        "npu_mul",
+        50_000,
+        &[1.0, 2.0, 3.0, 4.0],
+        &[10.0, 20.0, 30.0, 40.0],
+        vec![],
+        vec![],
+        vec![],
+        Some(150),
+        Some(8),
+        None,
+    );
+
+    // Weight buffer must be sealed immutable.
+    let err = ctx.w_buf.copyin(&[0u8; 16]).expect_err("baked weight must refuse host copyin");
+    assert!(matches!(err, svod_device::Error::ImmutableBuffer { .. }), "{err:?}");
+
+    // Normal execution works numerically.
+    ctx.plan.execute().unwrap();
+    assert_eq!(read_f32(ctx.plan.output_buffer().unwrap()), vec![10.0, 40.0, 90.0, 160.0]);
+
+    // Replacing the baked weight buffer via buffer_at_mut must fail loudly on execute & execute_profiled.
+    let alloc: Arc<dyn svod_device::Allocator> = Arc::clone(&ctx.alloc) as Arc<dyn svod_device::Allocator>;
+    *ctx.plan.buffer_at_mut(ctx.w_idx).unwrap() = handle_f32_buffer(&alloc, &[1.0, 1.0, 1.0, 1.0]);
+    let err = ctx.plan.execute().expect_err("replacing baked weight must fail loudly");
+    assert!(matches!(err, crate::Error::Execution { reason } if reason.contains("baked weight")));
+    let err = ctx.plan.execute_profiled().expect_err("replacing baked weight must fail profiled execute too");
+    assert!(matches!(err, crate::Error::Execution { reason } if reason.contains("baked weight")));
+}
+
+#[test]
+fn compiled_graph_replicate_concurrency_and_handle_only_storage() {
+    let spec = DeviceSpec::indexed("GRAPHDEV", 1);
+    let mut ctx = build_mock_graph_plan(
+        spec,
+        "npu_concurrent",
+        51_000,
+        &[2.0, 3.0],
+        &[5.0, 7.0],
+        vec![],
+        vec![],
+        vec![],
+        None,
+        None,
+        None,
+    );
+    ctx.plan.declare_input(ctx.in_idx).unwrap();
+
+    let mut plan_b = ctx.plan.replicate().expect("replicate handle-only CompiledGraph plan");
+    assert!(ctx.alloc.replicate_calls.load(Ordering::SeqCst) >= 2, "input + output must fork via replicate_storage");
+    // Baked weights stay shared; outputs and declared inputs are distinct.
+    assert_eq!(ctx.plan.buffers()[ctx.w_idx].storage_id(), plan_b.buffers()[ctx.w_idx].storage_id());
+    assert_ne!(ctx.plan.buffers()[ctx.out_idx].storage_id(), plan_b.buffers()[ctx.out_idx].storage_id());
+    assert_ne!(ctx.plan.buffers()[ctx.in_idx].storage_id(), plan_b.buffers()[ctx.in_idx].storage_id());
+
+    // Write distinct inputs to plan_a and plan_b and execute concurrently on two threads.
+    let bytes_b: Vec<u8> = [10.0f32, 20.0f32].iter().flat_map(|v| v.to_le_bytes()).collect();
+    plan_b.buffer_at_mut(ctx.in_idx).unwrap().copyin(&bytes_b).unwrap();
+
+    let (res_a, res_b) = std::thread::scope(|s| {
+        let plan_a = &ctx.plan;
+        let ta = s.spawn(|| {
+            for _ in 0..8 {
+                plan_a.execute().unwrap();
+            }
+            read_f32(plan_a.output_buffer().unwrap())
+        });
+        let tb = s.spawn(|| {
+            for _ in 0..8 {
+                plan_b.execute().unwrap();
+            }
+            read_f32(plan_b.output_buffer().unwrap())
+        });
+        (ta.join().unwrap(), tb.join().unwrap())
+    });
+
+    assert_eq!(res_a, vec![10.0, 21.0]);
+    assert_eq!(res_b, vec![50.0, 140.0]);
+    let seen: HashSet<usize> = ctx.graph.state_ids_seen.lock().unwrap().iter().copied().collect();
+    assert_eq!(seen.len(), 2, "each replica must execute with its own freshly minted GraphReplayState: {seen:?}");
+}
+
+#[test]
+fn compiled_graph_execute_with_vars_selects_bucket_and_checks_bounds() {
+    let spec = DeviceSpec::indexed("GRAPHDEV", 2);
+    let mut ctx = build_mock_graph_plan(
+        spec,
+        "npu_bucketed",
+        52_000,
+        &[2.0, 3.0],
+        &[1.0, 1.0],
+        vec!["bucket".into()],
+        vec![1],
+        vec![RuntimeVar { name: "bucket".into(), min_val: 1, max_val: 8 }],
+        None,
+        None,
+        None,
+    );
+
+    ctx.plan.execute_with_vars(&[("bucket", 2)]).unwrap();
+    assert_eq!(read_f32(ctx.plan.output_buffer().unwrap()), vec![4.0, 5.0]);
+
+    ctx.plan.execute_with_vars(&[("bucket", 6)]).unwrap();
+    assert_eq!(read_f32(ctx.plan.output_buffer().unwrap()), vec![8.0, 9.0]);
+
+    let err = ctx.plan.execute_with_vars(&[("bucket", 99)]).expect_err("out-of-bounds bucket must be rejected");
+    assert!(matches!(err, crate::Error::Execution { reason } if reason.contains("outside bounds")));
+}
+
+#[test]
+fn compiled_graph_profiling_and_origin_attribution() {
+    let _capture = svod_ir::origin::capture_for_thread(true);
+    let _scope = svod_ir::origin::OriginScope::module("npu_block");
+    let origin = svod_ir::origin::current();
+    assert!(origin.is_some());
+
+    let spec = DeviceSpec::indexed("GRAPHDEV", 3);
+    let ctx = build_mock_graph_plan(
+        spec,
+        "ane_conv_block",
+        53_000,
+        &[1.0, 2.0],
+        &[3.0, 4.0],
+        vec![],
+        vec![],
+        vec![],
+        Some(250),
+        Some(4096),
+        origin,
+    );
+
+    let report = ctx.plan.profile(&ProfileOptions { iters: 1, static_analysis: true, ..Default::default() }).unwrap();
+    assert_eq!(report.stages.len(), 1);
+    assert_eq!(report.stages[0].kernels.len(), 1);
+    let kp = &report.stages[0].kernels[0];
+    assert_eq!(kp.kernel.entry_point, "ane_conv_block");
+    assert_eq!(kp.device, spec);
+    assert_eq!(kp.num_buffers, 3);
+    assert_eq!(kp.gpu_or_wall(), std::time::Duration::from_micros(250));
+    assert_eq!(kp.origin, origin);
+    let info = kp.static_info.as_ref().expect("static_analysis should populate CompiledGraph static_info");
+    assert_eq!(info.est_flops, Some(4096));
+    assert_eq!(info.est_bytes, 24);
+
+    let table = report.render_table();
+    assert!(table.contains("npu_block"), "origin rollup must include npu_block:\n{table}");
+}
+
+#[test]
+fn immutable_buffer_device_writes_are_rejected_at_plan_build() {
+    use svod_device::CompiledGraph;
+
+    // 1. Kernel write targeting a mark_immutable() buffer is rejected.
+    let sealed_out = f32_buffer(&[0.0; 4]);
+    sealed_out.mark_immutable();
+    let src = f32_buffer(&[1.0; 4]);
+    let mut b = ExecutionPlanBuilder::new(DeviceSpec::cpu());
+    let out_idx = b.add_buffer(56_001, sealed_out);
+    let src_idx = b.add_buffer(56_002, src);
+    let kernel = cached(Box::new(Copy4F32Program { calls: Arc::new(AtomicUsize::new(0)) }), 2);
+    b.add_op(PreparedOp::CompiledProgram(prepared(56_010, kernel, vec![out_idx, src_idx])));
+    b.set_output_buffer(out_idx);
+    let err = b.build().expect_err("kernel writing immutable buffer must fail build()");
+    assert!(matches!(err, crate::Error::Exec { source: svod_device::Error::ImmutableBuffer { .. }, .. }), "{err:?}");
+
+    // 2. CompiledGraph write targeting a mark_immutable() buffer is rejected.
+    let spec = DeviceSpec::indexed("GRAPHDEV", 4);
+    let alloc: Arc<dyn svod_device::Allocator> = Arc::new(svod_device::testing::MockHandleAllocator::new(spec));
+    let sealed_gout = handle_f32_buffer(&alloc, &[0.0, 0.0]);
+    sealed_gout.mark_immutable();
+    let graph = Arc::new(MockCompiledGraph {
+        name: "write_sealed".into(),
+        var_names: vec![],
+        next_state_id: AtomicUsize::new(1),
+        state_ids_seen: Mutex::new(Vec::new()),
+        timed_us: None,
+        flops: None,
+    });
+    let mut gb = ExecutionPlanBuilder::new(spec);
+    let weight_buf = handle_f32_buffer(&alloc, &[3.0, 4.0]);
+    let go = gb.add_buffer(56_101, sealed_gout);
+    let gi = gb.add_buffer(56_102, handle_f32_buffer(&alloc, &[1.0, 2.0]));
+    let gw = gb.add_buffer(56_103, weight_buf.clone());
+    gb.add_op(PreparedOp::CompiledGraph(PreparedGraph {
+        id: 56_110,
+        device: spec,
+        graph: Arc::clone(&graph) as Arc<dyn svod_device::CompiledGraph>,
+        replay_state: Mutex::new(graph.new_replay_state().unwrap()),
+        buffer_indices: vec![go, gi, gw],
+        input_indices: vec![1],
+        weight_indices: vec![2],
+        output_indices: vec![0],
+        bound_weight_storage_ids: Vec::new(),
+        vals: vec![],
+        fixedvars: HashMap::new(),
+        dependencies: vec![],
+        runtime_vars: vec![],
+        origin: None,
+        origins: Default::default(),
+    }));
+    gb.set_output_buffer(go);
+    let err = gb.build().expect_err("CompiledGraph writing immutable buffer must fail build()");
+    assert!(matches!(err, crate::Error::Exec { source: svod_device::Error::ImmutableBuffer { .. }, .. }), "{err:?}");
+    assert!(!weight_buf.is_immutable(), "failing build() must not mutate caller weight buffers");
+}
+
+#[test]
+fn post_build_mark_immutable_on_write_target_is_rejected_at_execute() {
+    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::cpu());
+    let dst_buf = f32_buffer(&[0.0, 0.0]);
+    let src_buf = f32_buffer(&[1.0, 2.0]);
+    let dst = builder.add_buffer(56_201, dst_buf.clone());
+    let src = builder.add_buffer(56_202, src_buf);
+    builder.add_op(copy_op(56_203, vec![dst, src], vec![]));
+    builder.set_output_buffer(dst);
+    let plan = builder.build().unwrap();
+
+    plan.execute().unwrap();
+
+    // Sealing an op write target after build() must be rejected by both
+    // execute() and execute_profiled().
+    dst_buf.mark_immutable();
+    let err = plan.execute().expect_err("execute() must reject post-build immutable write target");
+    assert!(matches!(err, crate::Error::Exec { source: svod_device::Error::ImmutableBuffer { .. }, .. }), "{err:?}");
+
+    let err_profiled =
+        plan.execute_profiled().expect_err("execute_profiled() must reject post-build immutable write target");
+    assert!(
+        matches!(err_profiled, crate::Error::Exec { source: svod_device::Error::ImmutableBuffer { .. }, .. }),
+        "{err_profiled:?}"
+    );
+}
+
+#[test]
+fn custom_function_explicit_output_indices_keep_inputs_readonly_and_validate_bounds() {
+    let mut builder = ExecutionPlanBuilder::new(DeviceSpec::cpu());
+    let out = builder.add_buffer(54_001, f32_buffer(&[0.0, 0.0]));
+    let s0 = builder.add_buffer(54_002, f32_buffer(&[1.0, 2.0]));
+    let s1 = builder.add_buffer(54_003, f32_buffer(&[3.0, 4.0]));
+    builder.add_op(PreparedOp::CustomFunction(PreparedCustomFunction {
+        id: 54_010,
+        kind: CustomFunctionKind::AllReduce { reduce_op: svod_ir::ReduceOp::Add },
+        attrs: smallvec::smallvec![],
+        buffer_indices: vec![out, s0, s1],
+        output_indices: vec![0],
+        fixedvars: HashMap::new(),
+        dependencies: vec![],
+        runtime_vars: vec![],
+        origin: None,
+        origins: Default::default(),
+    }));
+    builder.set_output_buffer(out);
+    let plan = builder.build().unwrap();
+
+    let written = plan.written_storage_ids();
+    assert!(written.contains(&plan.buffers()[out].storage_id()));
+    assert!(!written.contains(&plan.buffers()[s0].storage_id()), "read-only shard0 must not be marked written");
+    assert!(!written.contains(&plan.buffers()[s1].storage_id()), "read-only shard1 must not be marked written");
+
+    let replica = plan.replicate().unwrap();
+    assert_ne!(plan.buffers()[out].storage_id(), replica.buffers()[out].storage_id());
+    assert_eq!(plan.buffers()[s0].storage_id(), replica.buffers()[s0].storage_id());
+    assert_eq!(plan.buffers()[s1].storage_id(), replica.buffers()[s1].storage_id());
+
+    // Out-of-range output_indices rejected at build time.
+    let mut bad = ExecutionPlanBuilder::new(DeviceSpec::cpu());
+    let b0 = bad.add_buffer(54_101, f32_buffer(&[0.0]));
+    bad.add_op(PreparedOp::CustomFunction(PreparedCustomFunction {
+        id: 54_110,
+        kind: CustomFunctionKind::AllReduce { reduce_op: svod_ir::ReduceOp::Add },
+        attrs: smallvec::smallvec![],
+        buffer_indices: vec![b0],
+        output_indices: vec![2],
+        fixedvars: HashMap::new(),
+        dependencies: vec![],
+        runtime_vars: vec![],
+        origin: None,
+        origins: Default::default(),
+    }));
+    bad.set_output_buffer(b0);
+    assert!(bad.build().is_err(), "out-of-range CustomFunction output_indices must fail build()");
 }

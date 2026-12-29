@@ -128,6 +128,40 @@ fn widens_int_product(a: &Arc<UOp>, b: &Arc<UOp>, wide: &DType) -> bool {
         })
 }
 
+/// Pre-planner canonicalization rewrites that clean up wrapper/identity ops
+/// without splitting reductions or materializing cross-device `COPY` views
+/// before [`svod_device::GraphPlanner`] hooks inspect the graph.
+pub fn early_rewrites_pre_planner() -> TypedPatternMatcher {
+    crate::patterns! {
+        Cast { src: Mul(a, b), dtype: wide } if widens_int_product(a, b, wide)
+            => a.cast(wide.clone()).try_mul(&b.cast(wide.clone())).ok(),
+        x @ Reshape { src: x2, new_shape } if x.tag().is_none() && x2.tag().is_none() && matches!(x2.op(), Op::Reshape(..)) => {
+            let Op::Reshape(ops::Reshape { src, .. }) = x2.op() else { return None };
+            Some(UOp::new(Op::Reshape(ops::Reshape { src: src.clone(), new_shape: new_shape.clone() }), x.dtype()))
+        },
+        Detach { src: x } => x.clone(),
+        ContiguousBackward { src: x } => x.clone(),
+        Contiguous { src, opts }
+            if opts.is_empty() && (UOp::realized_base(src).is_some() || matches!(src.op(), Op::Copy(..))) =>
+        {
+            src.clone()
+        },
+        Copy { src, device } if src.device_spec().as_ref() == Some(device)
+            => src.clone(),
+        reduce @ Reduce { src: x, ranges: _, reduce_op: _, num_axes: _ }
+            if has_zero_size(x) && !has_zero_size(reduce) => {
+            let Op::Reduce(ops::Reduce { reduce_op, .. }) = reduce.op() else { return None };
+            let identity = crate::symbolic::dce::reduce_identity(*reduce_op, reduce.dtype());
+            let Op::Const(value) = identity.op() else { unreachable!("reduction identity must be constant") };
+            Some(reduce.const_like(value.0))
+        },
+        x if !matches!(x.op(), Op::Sink(..)) && has_zero_size(x) => {
+            let replacement = x.const_like(0).rtag(x.tag().clone()).rorigin(x.origin());
+            (!Arc::ptr_eq(&replacement, x)).then_some(replacement)
+        }
+    }
+}
+
 /// Pattern matcher for early cleanup rewrites during scheduling.
 ///
 /// This handles schedule-specific cleanup:
@@ -155,7 +189,11 @@ pub fn early_rewrites() -> TypedPatternMatcher {
         // that node: its bytes already sit in a buffer, and copying them would
         // add a kernel per op-layer fallback (tinygrad: contiguous of
         // buffer/copy/assign is already contiguous).
-        Contiguous { src, opts } if opts.is_empty() && UOp::realized_base(src).is_some() => src.clone(),
+        Contiguous { src, opts }
+            if opts.is_empty() && (UOp::realized_base(src).is_some() || matches!(src.op(), Op::Copy(..))) =>
+        {
+            src.clone()
+        },
         // A COPY transfers one contiguous range, so a source that is resized or
         // reordered by a movement op must be materialised first (tinygrad
         // `schedule/rangeify.py:149`). Without this the transfer is sized by the
@@ -357,8 +395,10 @@ pub fn buffer_folding() -> TypedPatternMatcher {
                     None
                 }
             },
-        Index { buffer: buf @ Stage { compute, ranges, .. }, indices }
-            if ranges_equal(ranges, indices) && !matches!(compute.op(), Op::Slice(..))
+        Index { buffer: buf @ Stage { compute, ranges, opts }, indices }
+            if opts.removable
+                && ranges_equal(ranges, indices)
+                && !matches!(compute.op(), Op::Slice(..) | Op::Copy(..))
             => {
                 // Merge tags, shrink to stage shape.
                 let mut merged = SmallVec::<[usize; 2]>::new();
@@ -1110,6 +1150,9 @@ pub fn extract_device_from_graph(root: &Arc<UOp>) -> Option<DeviceSpec> {
             Op::Program(ops::Program { info, .. }) => {
                 return Some(info.target);
             }
+            Op::OpaqueGraph(ops::OpaqueGraph { info, .. }) => {
+                return Some(info.target);
+            }
             _ => {}
         }
 
@@ -1137,6 +1180,7 @@ pub fn extract_devices_from_graph(root: &Arc<UOp>) -> Vec<DeviceSpec> {
             | Op::GetAddr(ops::GetAddr { device, .. }) => Some(*device),
             Op::Stage(ops::Stage { opts, .. }) => opts.device,
             Op::Program(ops::Program { info, .. }) => Some(info.target),
+            Op::OpaqueGraph(ops::OpaqueGraph { info, .. }) => Some(info.target),
             _ => None,
         };
         if let Some(spec) = dev
@@ -1315,7 +1359,8 @@ fn force_bufferize(src: &Arc<UOp>, ctx: &mut IndexingContext) -> Arc<UOp> {
         .map(|(old, new)| (UOpKey(old.clone()), new.clone()))
         .collect();
     let compute = src.substitute(&substitutions);
-    let opts = BufferizeOpts { device: None, local_axis: None, addrspace: AddrSpace::Global, removable: true };
+    let opts =
+        BufferizeOpts { device: src.device_spec(), local_axis: None, addrspace: AddrSpace::Global, removable: true };
     let bufferized = UOp::stage(compute, end_ranges, opts);
     UOp::index().buffer(bufferized).indices(original_ranges).call().unwrap_or_else(|_| Arc::clone(src))
 }

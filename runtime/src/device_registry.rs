@@ -43,6 +43,9 @@ pub struct DeviceFactoryRegistry {
     factories: RwLock<HashMap<String, DeviceFactory>>,
     /// Registered codegen-only factories (uppercase device family -> codegen factory)
     codegen_factories: RwLock<HashMap<String, CodegenFactory>>,
+    /// Registered pre-rangeify graph planners (uppercase device family -> planner),
+    /// queried during `SCHEDULE_CACHE` keying without opening hardware contexts.
+    graph_planners: RwLock<HashMap<String, Arc<dyn svod_device::GraphPlanner>>>,
 }
 
 impl DeviceFactoryRegistry {
@@ -53,6 +56,7 @@ impl DeviceFactoryRegistry {
             devices: RwLock::new(HashMap::new()),
             factories: RwLock::new(HashMap::new()),
             codegen_factories: RwLock::new(HashMap::new()),
+            graph_planners: RwLock::new(HashMap::new()),
         };
 
         register_builtin_factories(&registry);
@@ -75,6 +79,30 @@ impl DeviceFactoryRegistry {
     /// Register a device-disabled codegen factory for a device family (used by BEAM workers).
     pub fn register_codegen_factory(&self, device_type: &str, factory: CodegenFactory) {
         self.codegen_factories.write().insert(device_type.to_ascii_uppercase(), factory);
+    }
+
+    /// Register a pre-rangeify graph planner for a device family (case-insensitive).
+    ///
+    /// Queried by schedule caching and pre-rangeify planning without opening
+    /// heavy SIMT compilers or hardware contexts.
+    pub fn register_graph_planner(&self, device_type: &str, planner: Arc<dyn svod_device::GraphPlanner>) {
+        self.graph_planners.write().insert(device_type.to_ascii_uppercase(), planner);
+    }
+
+    /// Remove any registered pre-rangeify graph planner for `device_type`.
+    pub fn unregister_graph_planner(&self, device_type: &str) {
+        self.graph_planners.write().remove(&device_type.to_ascii_uppercase());
+    }
+
+    /// Look up a pre-rangeify graph planner for `spec` without opening or
+    /// constructing an uninitialized device.
+    pub fn graph_planner(&self, spec: &DeviceSpec) -> Option<Arc<dyn svod_device::GraphPlanner>> {
+        if let Some(planner) = self.graph_planners.read().get(spec.base_type()).cloned() {
+            return Some(planner);
+        }
+        let slot = self.devices.read().get(spec).cloned()?;
+        let cell = slot.lock();
+        cell.as_ref().and_then(|device| device.graph_planner().cloned())
     }
 
     /// Whether a device factory is registered for `device_type` (case-insensitive).
