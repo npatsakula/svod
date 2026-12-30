@@ -206,7 +206,7 @@ Rust से, `svod_runtime::sqtt::Analysis::load(dir)` वही analysis लौ
 
 ## Report पढ़ना {/* #reading-the-report */}
 
-`rdna4_nearest_split` fixture (`device/src/test/fixtures/sqtt/svod/`) एक gfx1201 nearest कर्नेल है,
+`rdna4_nearest_split` fixture (`crates/device/src/test/fixtures/sqtt/svod/`) एक gfx1201 nearest कर्नेल है,
 n4096 d128 k16। संक्षेप में, उसकी report ऐसी है:
 
 ```text
@@ -247,7 +247,7 @@ traced     se0 sa0 wgp0 simd0 (2 waves), se1 sa0 wgp0 simd1 (2 waves) of 2 SEs
 
 ## Verdict classes और उनके levers {/* #verdict-classes-and-their-levers */}
 
-Thresholds heuristics हैं, जो `runtime/src/sqtt/verdict.rs` में constants के रूप में रखे गए हैं।
+Thresholds heuristics हैं, जो `crates/runtime/src/sqtt/verdict.rs` में constants के रूप में रखे गए हैं।
 
 | Class | कब fire होती है | Knob | tk lever |
 |---|---|---|---|
@@ -338,7 +338,7 @@ capture में कोई main loop नहीं, उसके पास align
 
 सीधे पढ़ी जाने वाली attention bias tile उसी step में load होती थी जिसके scores उसे इस्तेमाल करते थे,
 इसलिए उसका wait load के ठीक पीछे बैठता था। यही वह pattern है जिसे `load_exposed` `move_use` के साथ नाम
-देता है। अब कर्नेल हर tile को एक step पहले load करता है (`tk/src/kernels/attention.rs` में
+देता है। अब कर्नेल हर tile को एक step पहले load करता है (`crates/tk/src/kernels/attention.rs` में
 `pipeline_with` उसे अगले step में ले जाता है), इसलिए load के पास पहुँचने के लिए पूरा एक step होता है।
 PR #230 ने d128 पर −19% और d64 पर −7% मापा।
 

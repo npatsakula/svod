@@ -28,7 +28,7 @@ Svod एक प्लगेबल बैकएंड आर्किटेक्
 
 ## ओपन `DeviceId` / `DeviceSpec` और डिवाइस चुनना
 
-डिवाइस पहचान (`dtype/src/device_id.rs`) एक बंद enum की बजाय एक ओपन, interned `DeviceId`
+डिवाइस पहचान (`crates/dtype/src/device_id.rs`) एक बंद enum की बजाय एक ओपन, interned `DeviceId`
 (जिसका उपनाम `DeviceSpec` है) है, इसलिए out-of-tree बैकएंड `svod-dtype` को संपादित किए
 बिना नए डिवाइस परिवार जोड़ सकते हैं:
 
@@ -66,7 +66,7 @@ Svod एक प्लगेबल बैकएंड आर्किटेक्
 बाइंडिंग्स `cfg(unix)` हैं)। हर क्रेट एक idempotent `register()` प्रवेश बिंदु देता है
 (जिसे एप्लिकेशन, टेस्ट या `svod_examples::init()` कॉल करते हैं):
 
-1. `svod_device::register_device_class` के ज़रिए अपना [`DeviceClass`](https://github.com/npatsakula/svod/blob/main/device/src/registry.rs)
+1. `svod_device::register_device_class` के ज़रिए अपना [`DeviceClass`](https://github.com/npatsakula/svod/blob/main/crates/device/src/registry.rs)
    पंजीकृत करता है (कैनोनिकल नाम, उपनाम, `max_buffers`, एलोकेटर फ़ैक्टरी,
    `use_buffer_pool`, `has_kernel_backend`, और स्टोरेज/कंप्यूट dtype हुक्स)।
 2. अपने side-effect-free, memoized `has_devices()` प्रोब को कॉल करता है; यदि हार्डवेयर
@@ -85,7 +85,7 @@ Svod एक प्लगेबल बैकएंड आर्किटेक्
 
 ## क्षमता-आधारित `Storage` और `Allocator`
 
-हर एलोकेटर एक क्षमता-आधारित `Box<dyn Storage>` (`device/src/allocator.rs`) लौटाता है
+हर एलोकेटर एक क्षमता-आधारित `Box<dyn Storage>` (`crates/device/src/allocator.rs`) लौटाता है
 जो वैकल्पिक हार्डवेयर क्षमताएँ उजागर करता है:
 
 | क्षमता | मेथड | भूमिका |
@@ -102,7 +102,7 @@ Svod एक प्लगेबल बैकएंड आर्किटेक्
 
 ## संयोज्य `Device` आर्किटेक्चर
 
-एक `Device` (`device/src/device.rs`) एक `Allocator` को वैकल्पिक कर्नेल-स्तर और/या
+एक `Device` (`crates/device/src/device.rs`) एक `Allocator` को वैकल्पिक कर्नेल-स्तर और/या
 ग्राफ़-स्तर एक्ज़ीक्यूशन क्षमताओं के साथ जोड़ता है:
 
 ```rust
@@ -132,7 +132,7 @@ pub struct Device {
 | `PlanContext` | एसिंक क्यूज़, कंप्लीशन टोकन, टाइमस्टैम्प, PMC/SQTT प्रोफ़ाइलिंग, और नेटिव लिंक्ड रीप्ले के लिए प्रति-प्लान स्टेट |
 | `GraphFactory` / `Graph` | स्टैटिक कर्नेल चेन का वैकल्पिक कैप्चर/रीप्ले (CUDA Graphs, AMD AQL/PM4, Metal ICBs) |
 
-### ग्राफ़ ऑफ़लोड (`device/src/graph_offload.rs`)
+### ग्राफ़ ऑफ़लोड (`crates/device/src/graph_offload.rs`)
 
 | ट्रेट | चरण | भूमिका |
 |---|---|---|
@@ -145,17 +145,17 @@ pub struct Device {
 
 बैकएंड कोर क्रेट्स में बदलाव किए बिना साझा कंपाइलर इन्फ़्रास्ट्रक्चर से जुड़ते हैं:
 
-- **`OptimizerSpec` और `OptimizerProfile`** (`device/src/device.rs`): प्योर-डेटा
+- **`OptimizerSpec` और `OptimizerProfile`** (`crates/device/src/device.rs`): प्योर-डेटा
   टारगेट स्पेसिफ़िकेशन (वेव साइज़, वेक्टर एक्सेस चौड़ाई, टेंसर-कोर शेप्स,
   लोकल/शेयर्ड सीमाएँ, टाइल नीति, BEAM पैरेलल कंपाइल फ़्लैग) जो
   `Renderer::optimizer_spec()` से लौटता है।
-- **`CDialectHooks`** (`codegen/src/c/dialect.rs`): `CRenderer::with_hooks` के
+- **`CDialectHooks`** (`crates/codegen/src/c/dialect.rs`): `CRenderer::with_hooks` के
   ज़रिए `CRenderer` को विशेषीकृत करता है (`svod-metal` इसे MSL के लिए उपयोग करता है)।
-- **`LlvmTargetHooks`** (`codegen/src/llvm/common/target.rs`):
+- **`LlvmTargetHooks`** (`crates/codegen/src/llvm/common/target.rs`):
   `LlvmTextRenderer::with_hooks` के ज़रिए `LlvmTextRenderer` को विशेषीकृत करता है
   (`svod-amd` और `svod-cuda` द्वारा उपयोग किया जाता है)।
 - **`CodegenFactory` और `unsafe fn register_worker_init_symbol`**
-  (`runtime/src/device_registry.rs`): स्पॉन की गई BEAM वर्कर प्रोसेसों को `main()` से
+  (`crates/runtime/src/device_registry.rs`): स्पॉन की गई BEAM वर्कर प्रोसेसों को `main()` से
   पहले `dlsym` के ज़रिए बैकएंड पंजीकृत करने और हार्डवेयर कॉन्टेक्स्ट खोले बिना कैंडिडेट्स
   कंपाइल करने देता है।
 
@@ -163,7 +163,7 @@ pub struct Device {
 
 ## अनुरूपता और हार्डवेयर टेस्टिंग
 
-`svod-conformance` (`conformance/`) एक क्षमता-संचालित टेस्ट हार्नेस (`libtest-mimic`)
+`svod-conformance` (`crates/conformance/`) एक क्षमता-संचालित टेस्ट हार्नेस (`libtest-mimic`)
 प्रदान करता है जिसे हर इन-ट्री और आउट-ऑफ़-ट्री बैकएंड साझा करता है। बैकएंड
 `ConformanceTarget` लागू करता है जो `BackendCapabilities` (समर्थित `DTypeSet`,
 `FeatureFlags`, संख्यात्मक सहनशीलताएँ, और स्पष्ट `unsupported_cases`) लौटाता है और

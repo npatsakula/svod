@@ -207,7 +207,7 @@ cargo run --release -p svod-tk --example tk_bench -- sqtt --load DIR [--json] [-
 
 ## Чтение отчёта {/* #reading-the-report */}
 
-Фикстура `rdna4_nearest_split` (`device/src/test/fixtures/sqtt/svod/`) — ядро nearest на gfx1201,
+Фикстура `rdna4_nearest_split` (`crates/device/src/test/fixtures/sqtt/svod/`) — ядро nearest на gfx1201,
 n4096 d128 k16. В сокращении её отчёт выглядит так:
 
 ```text
@@ -248,7 +248,7 @@ traced     se0 sa0 wgp0 simd0 (2 waves), se1 sa0 wgp0 simd1 (2 waves) of 2 SEs
 
 ## Классы вердикта и их рычаги {/* #verdict-classes-and-their-levers */}
 
-Пороги эвристические и хранятся как константы в `runtime/src/sqtt/verdict.rs`.
+Пороги эвристические и хранятся как константы в `crates/runtime/src/sqtt/verdict.rs`.
 
 | Класс | Срабатывает, когда | Рычаг (`knob`) | Рычаг в tk |
 |---|---|---|---|
@@ -342,7 +342,7 @@ cargo run --release -p svod-tk --example tk_bench -- sqtt --compare A B [--json]
 Тайл смещения внимания, читаемый напрямую, загружался на том же шаге, чьи оценки его использовали,
 так что его ожидание стояло прямо за загрузкой. Это тот шаблон, который `load_exposed` называет
 через `move_use`. Теперь ядро загружает каждый тайл на шаг раньше (`pipeline_with` переносит его в
-следующий шаг в `tk/src/kernels/attention.rs`), так что у загрузки есть целый шаг, чтобы
+следующий шаг в `crates/tk/src/kernels/attention.rs`), так что у загрузки есть целый шаг, чтобы
 завершиться. PR #230 измерил −19% при d128 и −7% при d64.
 
 ### Nearest: разделение барьера на RDNA4 {/* #nearest-splitting-the-barrier-on-rdna4 */}

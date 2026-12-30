@@ -39,7 +39,7 @@ Linux 机器只是 `dlopen` 失败，从不注册运行时设备工厂。内核�
 `METAL[:N]` 是唯一的写法（AMD 和 CUDA 有 `HIP` 式别名，Metal 没有）。在 macOS 上它
 也是**平台默认值**：没有任何东西选择设备时，`default_device()` 解析为 `METAL:0`，
 因此在 Mac 上通过 `SVOD_DEVICE=CPU` 重新选用 CPU 后端
-（`dtype/src/default_device.rs`）。
+（`crates/dtype/src/default_device.rs`）。
 
 ```bash
 SVOD_DEVICE=METAL:0 cargo run --release -p svod-examples --bin gigaam_infer -- ./audio.wav

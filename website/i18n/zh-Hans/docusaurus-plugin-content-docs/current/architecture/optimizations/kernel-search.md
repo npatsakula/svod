@@ -4,7 +4,7 @@ sidebar_label: 内核搜索
 
 # 内核搜索：启发式、BEAM 与 Tensor Core
 
-经过 `apply_pre_optimization` 之后，内核是一个由 `Weak` 和 `Reduce` range 构成的循环嵌套。优化器通过对 `Scheduler` 应用 `Opt` 来决定这些循环如何执行 —— 哪些成为网格维度、工作组、warp、向量 lane、展开的循环体或 tensor core fragment。有两种策略来挑选 opt：手写启发式（默认）和 BEAM 搜索。源码：`schedule/src/optimizer/{scheduler,opts,heuristics,beam,tc,renderer,config}.rs`、`ir/src/opt.rs`。
+经过 `apply_pre_optimization` 之后，内核是一个由 `Weak` 和 `Reduce` range 构成的循环嵌套。优化器通过对 `Scheduler` 应用 `Opt` 来决定这些循环如何执行 —— 哪些成为网格维度、工作组、warp、向量 lane、展开的循环体或 tensor core fragment。有两种策略来挑选 opt：手写启发式（默认）和 BEAM 搜索。源码：`crates/schedule/src/optimizer/{scheduler,opts,heuristics,beam,tc,renderer,config}.rs`、`crates/ir/src/opt.rs`。
 
 ## 调度器与动作空间
 

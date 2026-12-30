@@ -5,11 +5,11 @@ sidebar_position: 0
 
 # The Pattern Engine
 
-Nearly every pass in Svod is a `graph_rewrite` over a matcher built with the `patterns!` macro: the rangeify stages, the symbolic simplifier, the expander, the devectorizer, the decompositions, the gate movement. The exceptions are a few plain graph walks (`memory_coalescing`, `merge_register_read_ends`, `linearize`) and the line rewrite that runs over the linear instruction list. This page is the reference for the macro and the engine. Source: `macros/src/patterns/`, `ir/src/pattern/`, `ir/src/rewrite/engine.rs`; the Tinygrad counterparts are `UPat` and `graph_rewrite` in `tinygrad/uop/ops.py`.
+Nearly every pass in Svod is a `graph_rewrite` over a matcher built with the `patterns!` macro: the rangeify stages, the symbolic simplifier, the expander, the devectorizer, the decompositions, the gate movement. The exceptions are a few plain graph walks (`memory_coalescing`, `merge_register_read_ends`, `linearize`) and the line rewrite that runs over the linear instruction list. This page is the reference for the macro and the engine. Source: `crates/macros/src/patterns/`, `crates/ir/src/pattern/`, `crates/ir/src/rewrite/engine.rs`; the Tinygrad counterparts are `UPat` and `graph_rewrite` in `tinygrad/uop/ops.py`.
 
 ## The `patterns!` DSL
 
-A block is a list of `pattern [if guard] => body` rules, optionally preceded by `@context Type;`. The left-hand side is Rust pattern syntax extended with what a Rust pattern cannot say across an `Arc<UOp>` edge. Real rules from `schedule/src/symbolic/patterns.rs`:
+A block is a list of `pattern [if guard] => body` rules, optionally preceded by `@context Type;`. The left-hand side is Rust pattern syntax extended with what a Rust pattern cannot say across an `Arc<UOp>` edge. Real rules from `crates/schedule/src/symbolic/patterns.rs`:
 
 ```rust
 // constant folding over thirteen binary ops, one rule body
@@ -35,7 +35,7 @@ Cast { src: Cast { src: x, dtype: intermediate }, dtype: outer }
     => x.clone(),
 ```
 
-A stateful matcher, from `schedule/src/expand.rs`:
+A stateful matcher, from `crates/schedule/src/expand.rs`:
 
 ```rust
 crate::cached_patterns! {
@@ -80,7 +80,7 @@ crate::cached_patterns! {
 
 ## The rewrite engine
 
-`ir/src/rewrite/engine.rs` is a stack-based port of Tinygrad's `unified_rewrite`. Each node goes through three stages:
+`crates/ir/src/rewrite/engine.rs` is a stack-based port of Tinygrad's `unified_rewrite`. Each node goes through three stages:
 
 | Stage | What happens |
 |-------|--------------|
@@ -110,7 +110,7 @@ Matchers are composed by `+` in a fixed order, and the order carries meaning. `s
 
 ## Verifying rewrites with Z3
 
-`schedule/src/z3/` (feature `z3`, optional dependency `z3 = "0.21"`, system `libz3`; the nix flake provides it) checks rewrites instead of trusting them:
+`crates/schedule/src/z3/` (feature `z3`, optional dependency `z3 = "0.21"`, system `libz3`; the nix flake provides it) checks rewrites instead of trusting them:
 
 - `convert.rs` translates a UOp tree into a Z3 term: `CONST` (int, uint, bool; floats and `Invalid` are rejected), `DefineVar` as a bounded integer, `RANGE` as a fresh variable with `0 <= r < end`, `Neg`, the integer binary ops `Add, Sub, Mul, FloorDiv, FloorMod, CDiv, CMod, Max, Lt, Eq, Ne` (`And`/`Or` on bools), `WHERE` and `MulAcc` on integers, and `CAST` as a dtype-bounded fresh variable tied to its source when the source range fits. `alu.rs` gives `CDiv`/`CMod` C truncation semantics; floor division is built on them. Anything else is a `ConversionError`.
 - `verify_equivalence(original, simplified)` converts both into one context and asserts `original != simplified`: `UNSAT` proves the rewrite, `SAT` returns `CounterExample::Found { model, .. }`, a timeout `Unknown`.
@@ -127,6 +127,6 @@ fn z3_verify_identity_add_zero(x in arb_var_uop(DType::Int32)) {
 }
 ```
 
-What is covered (`schedule/src/test/`): hand-written rows through `symbolic_simple` (`unit/z3/symbolic_patterns.rs`), proptest oracles over `arb_arithmetic_tree_bounded_up_to` and `arb_known_property_graph` through `symbolic_simple` and `symbolic` (`property/oracles.rs`, 300–500 cases each), and a dual run of the structural symbolic tests that re-checks each row with Z3 when it converts (`unit/symbolic/mod.rs`). Only `Found` fails a test; `Unknown` and `ConversionFailed` are tolerated, and a liveness test guards that the arithmetic core still converts. Run it with `cargo test -p svod-schedule --features z3,proptest`; CI runs the same features through `nix flake check`.
+What is covered (`crates/schedule/src/test/`): hand-written rows through `symbolic_simple` (`unit/z3/symbolic_patterns.rs`), proptest oracles over `arb_arithmetic_tree_bounded_up_to` and `arb_known_property_graph` through `symbolic_simple` and `symbolic` (`property/oracles.rs`, 300–500 cases each), and a dual run of the structural symbolic tests that re-checks each row with Z3 when it converts (`unit/symbolic/mod.rs`). Only `Found` fails a test; `Unknown` and `ConversionFailed` are tolerated, and a liveness test guards that the arithmetic core still converts. Run it with `cargo test -p svod-schedule --features z3,proptest`; CI runs the same features through `nix flake check`.
 
 The proof is over unbounded integers on sampled expressions of a limited op subset — a strong regression net for the index simplifier, not a verification of every pattern.

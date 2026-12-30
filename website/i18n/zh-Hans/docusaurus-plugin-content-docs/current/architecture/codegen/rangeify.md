@@ -4,7 +4,7 @@ sidebar_label: Rangeify 与内核切分
 
 # Rangeify、内核切分与预优化
 
-本页的所有内容都在优化器看到内核之前运行。源码：`schedule/src/rangeify/` 以及 `schedule/src/optimizer/mod.rs` 中的 `apply_pre_optimization`。
+本页的所有内容都在优化器看到内核之前运行。源码：`crates/schedule/src/rangeify/` 以及 `crates/schedule/src/optimizer/mod.rs` 中的 `apply_pre_optimization`。
 
 ## Rangeify（`rangeify_with_map`）
 

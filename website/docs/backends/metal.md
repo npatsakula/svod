@@ -44,7 +44,7 @@ enumeration is a follow-up (`backends/svod-metal/src/device.rs`).
 `METAL[:N]` is the only spelling (`HIP`-style aliases exist for AMD and CUDA,
 none for Metal). On macOS it is also the **platform default**: `default_device()`
 resolves to `METAL:0` when nothing selects a device, so `SVOD_DEVICE=CPU` is
-how a Mac opts back into the CPU backend (`dtype/src/default_device.rs`).
+how a Mac opts back into the CPU backend (`crates/dtype/src/default_device.rs`).
 
 ```bash
 SVOD_DEVICE=METAL:0 cargo run --release -p svod-examples --bin gigaam_infer -- ./audio.wav

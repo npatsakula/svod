@@ -4,7 +4,7 @@ sidebar_label: बीजगणितीय सरलीकरण
 
 # बीजगणितीय सरलीकरण (Algebraic Simplification) {#algebraic-simplification}
 
-सिम्बॉलिक सरलीकारक (symbolic simplifier) `schedule/src/symbolic/patterns.rs` में तीन नेस्टेड मैचरों से बना है। कौन-सा स्तर (tier) कहाँ चलता है:
+सिम्बॉलिक सरलीकारक (symbolic simplifier) `crates/schedule/src/symbolic/patterns.rs` में तीन नेस्टेड मैचरों से बना है। कौन-सा स्तर (tier) कहाँ चलता है:
 
 | मैचर | संरचना | कहाँ चलता है |
 |---------|-------------|---------|
@@ -169,7 +169,7 @@ Unary: `Sqrt, Exp2, Log2, Sin, Reciprocal, Trunc` (`Neg` यहाँ कोई 
 
 ### Comparisons (`comparison_dsl_patterns`) {#comparisons-comparison_dsl_patterns}
 
-सभी छह comparisons के लिए: non-floats पर `x op x` fold होता है (`Lt/Gt/Ne` → `false`, `Le/Ge/Eq` → `true`); स्थिरांक operands fold होते हैं; अन्यथा `ComparisonAnalyzer::analyze` (`ir/src/uop/comparison_analysis.rs`) sound bounds से `true` या `false` सिद्ध करता है — दोनों केवल non-weak dtypes के लिए। फिर: `Lt(Add[c0, x], c1)` → `Lt(x, c1 - c0)`; `Lt(Mul[x, -1], Mul[y, -1])` → `Lt(y, x)`; `Lt(FloorDiv(x, d), c)` → `Lt(x, c * d)` `d > 0` के लिए no-wrap जाँच के तहत (floor division के लिए सटीक, `c` का कोई भी चिह्न); `WeakInt` के लिए: `Lt(Mul[c0, x], c1)` → `±x < ceil(c1 / |c0|)` और GCD fold `lt_folding` (`x = d*q + r`, `r ∈ [0, d)`, `d | c` ⇒ `x < c ⇔ q < c/d`)।
+सभी छह comparisons के लिए: non-floats पर `x op x` fold होता है (`Lt/Gt/Ne` → `false`, `Le/Ge/Eq` → `true`); स्थिरांक operands fold होते हैं; अन्यथा `ComparisonAnalyzer::analyze` (`crates/ir/src/uop/comparison_analysis.rs`) sound bounds से `true` या `false` सिद्ध करता है — दोनों केवल non-weak dtypes के लिए। फिर: `Lt(Add[c0, x], c1)` → `Lt(x, c1 - c0)`; `Lt(Mul[x, -1], Mul[y, -1])` → `Lt(y, x)`; `Lt(FloorDiv(x, d), c)` → `Lt(x, c * d)` `d > 0` के लिए no-wrap जाँच के तहत (floor division के लिए सटीक, `c` का कोई भी चिह्न); `WeakInt` के लिए: `Lt(Mul[c0, x], c1)` → `±x < ceil(c1 / |c0|)` और GCD fold `lt_folding` (`x = d*q + r`, `r ∈ [0, d)`, `d | c` ⇒ `x < c ⇔ q < c/d`)।
 
 ### Ranges और भाग {#ranges-and-division}
 

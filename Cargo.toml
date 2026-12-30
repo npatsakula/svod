@@ -1,26 +1,26 @@
 [workspace]
 resolver = "3"
 members = [
-  "arch",
   "backends/svod-amd",
   "backends/svod-ane",
   "backends/svod-cpu",
   "backends/svod-cuda",
   "backends/svod-metal",
-  "codegen",
-  "conformance",
-  "device",
-  "dtype",
+  "crates/arch",
+  "crates/codegen",
+  "crates/conformance",
+  "crates/device",
+  "crates/dtype",
+  "crates/ir",
+  "crates/macros",
+  "crates/model",
+  "crates/onnx",
+  "crates/ops",
+  "crates/runtime",
+  "crates/schedule",
+  "crates/tensor",
+  "crates/tk",
   "examples",
-  "ir",
-  "macros",
-  "model",
-  "onnx",
-  "ops",
-  "runtime",
-  "schedule",
-  "tensor",
-  "tk",
 ]
 exclude = ["submodules"]
 
@@ -38,23 +38,23 @@ repository = "https://github.com/npatsakula/svod"
 # Internal workspace crates
 svod-amd = { path = "backends/svod-amd", version = "=0.6.0" }
 svod-ane = { path = "backends/svod-ane", version = "=0.6.0" }
-svod-arch = { path = "arch", version = "=0.6.0" }
-svod-codegen = { path = "codegen", version = "=0.6.0" }
-svod-conformance = { path = "conformance", version = "=0.6.0" }
+svod-arch = { path = "crates/arch", version = "=0.6.0" }
+svod-codegen = { path = "crates/codegen", version = "=0.6.0" }
+svod-conformance = { path = "crates/conformance", version = "=0.6.0" }
 svod-cpu = { path = "backends/svod-cpu", version = "=0.6.0" }
 svod-cuda = { path = "backends/svod-cuda", version = "=0.6.0" }
-svod-device = { path = "device", version = "=0.6.0" }
-svod-dtype = { path = "dtype", version = "=0.6.0" }
-svod-ir = { path = "ir", version = "=0.6.0" }
-svod-macros = { path = "macros", version = "=0.6.0" }
+svod-device = { path = "crates/device", version = "=0.6.0" }
+svod-dtype = { path = "crates/dtype", version = "=0.6.0" }
+svod-ir = { path = "crates/ir", version = "=0.6.0" }
+svod-macros = { path = "crates/macros", version = "=0.6.0" }
 svod-metal = { path = "backends/svod-metal", version = "=0.6.0" }
-svod-model = { path = "model", version = "=0.6.0" }
-svod-onnx = { path = "onnx", version = "=0.6.0" }
-svod-ops = { path = "ops", version = "=0.6.0" }
-svod-runtime = { path = "runtime", version = "=0.6.0" }
-svod-schedule = { path = "schedule", version = "=0.6.0" }
-svod-tensor = { path = "tensor", version = "=0.6.0" }
-svod-tk = { path = "tk", version = "=0.6.0" }
+svod-model = { path = "crates/model", version = "=0.6.0" }
+svod-onnx = { path = "crates/onnx", version = "=0.6.0" }
+svod-ops = { path = "crates/ops", version = "=0.6.0" }
+svod-runtime = { path = "crates/runtime", version = "=0.6.0" }
+svod-schedule = { path = "crates/schedule", version = "=0.6.0" }
+svod-tensor = { path = "crates/tensor", version = "=0.6.0" }
+svod-tk = { path = "crates/tk", version = "=0.6.0" }
 
 # Shared external dependencies
 bindgen = "0.73"

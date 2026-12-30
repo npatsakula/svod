@@ -43,7 +43,7 @@ The simplest architecture often wins. This chapter explains how one carefully de
 
 A **UOp** (micro-operation) is a node in a computation graph. But unlike nodes in other IRs, a UOp can represent operations at *any* abstraction level—from high-level tensor reshapes down to individual CPU instructions.
 
-Here's the key insight: instead of having separate IRs for "tensor operations" and "loop structures" and "memory accesses", we put them all in one enum (`ir/src/op.rs`):
+Here's the key insight: instead of having separate IRs for "tensor operations" and "loop structures" and "memory accesses", we put them all in one enum (`crates/ir/src/op.rs`):
 
 ```rust
 pub enum Op {
@@ -133,10 +133,10 @@ constant independently, so an origin there would only split a node the cut merge
 [Kernel Origins](./kernel-origins.md#costs-and-trade-offs).
 :::
 
-The intern table (`ir/src/uop/hash_consing.rs`) is a lock-free `papaya::HashMap` whose keys hold a precomputed structural hash plus a `Weak<UOp>`, so an unreferenced node leaves the table when its last `Arc` drops instead of leaking:
+The intern table (`crates/ir/src/uop/hash_consing.rs`) is a lock-free `papaya::HashMap` whose keys hold a precomputed structural hash plus a `Weak<UOp>`, so an unreferenced node leaves the table when its last `Arc` drops instead of leaking:
 
 ```rust
-// Simplified from ir/src/uop/hash_consing.rs
+// Simplified from crates/ir/src/uop/hash_consing.rs
 struct InternKey { hash: u64, node: Weak<UOp> }
 static UOPS: OnceLock<papaya::HashMap<InternKey, (), PrecomputedHash>>;
 

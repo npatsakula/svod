@@ -4,7 +4,7 @@ sidebar_label: Range 与归约
 
 # Range 与归约优化
 
-这些规则决定哪些循环存在：拆分、合并和收窄 range，把归约折叠为闭式解，内联或物化中间结果。它们位于 `schedule/src/rangeify/{patterns,transforms,kernel}.rs`，在 rangeify 的 mega-pass、内核切分以及 `apply_pre_optimization` 中运行（顺序见 [Rangeify](../codegen/rangeify.md)）。Tinygrad：`schedule/rangeify.py`、`codegen/simplify.py`。
+这些规则决定哪些循环存在：拆分、合并和收窄 range，把归约折叠为闭式解，内联或物化中间结果。它们位于 `crates/schedule/src/rangeify/{patterns,transforms,kernel}.rs`，在 rangeify 的 mega-pass、内核切分以及 `apply_pre_optimization` 中运行（顺序见 [Rangeify](../codegen/rangeify.md)）。Tinygrad：`schedule/rangeify.py`、`codegen/simplify.py`。
 
 ## Range 拆分（`pm_split_ranges`）
 

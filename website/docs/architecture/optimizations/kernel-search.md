@@ -4,7 +4,7 @@ sidebar_label: Kernel search
 
 # Kernel Search: Heuristics, BEAM and Tensor Cores
 
-After `apply_pre_optimization` a kernel is a loop nest of `Weak` and `Reduce` ranges. The optimizer decides how those loops execute — which become grid dimensions, workgroups, warps, vector lanes, unrolled bodies or tensor-core fragments — by applying `Opt`s to a `Scheduler`. Two strategies pick the opts: the hand-coded heuristics (default) and BEAM search. Source: `schedule/src/optimizer/{scheduler,opts,heuristics,beam,tc,renderer,config}.rs`, `ir/src/opt.rs`.
+After `apply_pre_optimization` a kernel is a loop nest of `Weak` and `Reduce` ranges. The optimizer decides how those loops execute — which become grid dimensions, workgroups, warps, vector lanes, unrolled bodies or tensor-core fragments — by applying `Opt`s to a `Scheduler`. Two strategies pick the opts: the hand-coded heuristics (default) and BEAM search. Source: `crates/schedule/src/optimizer/{scheduler,opts,heuristics,beam,tc,renderer,config}.rs`, `crates/ir/src/opt.rs`.
 
 ## The scheduler and the action space
 

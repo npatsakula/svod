@@ -4,7 +4,7 @@ sidebar_label: Op Bestiary
 
 # Op Bestiary: A Field Guide to UOp Operations
 
-When debugging Svod IR dumps, you'll encounter operations that aren't obvious from their names. This chapter documents the non-trivial operations with their exact fields (as declared in `ir/src/op.rs`), the metadata structs they carry (`ir/src/types.rs`), and examples.
+When debugging Svod IR dumps, you'll encounter operations that aren't obvious from their names. This chapter documents the non-trivial operations with their exact fields (as declared in `crates/ir/src/op.rs`), the metadata structs they carry (`crates/ir/src/types.rs`), and examples.
 
 **What's covered:** Operations that require explanation—loop control, reductions, memory operations, kernel structure, vectorization, tensor cores.
 
@@ -373,7 +373,7 @@ Program {
 ```
 
 Carries a kernel through the `SINK → LINEAR → SOURCE → PROGRAM_BINARY`
-staging enforced by `codegen/src/program_pipeline.rs`
+staging enforced by `crates/codegen/src/program_pipeline.rs`
 (`do_linearize`/`do_render`/`do_compile`/`get_program`). Each stage fills in
 the next field. `ProgramInfo` holds `name`, the symbolic `global_size` /
 `local_size`, the `vars` the kernel takes, the `globals` / `outs` / `ins`

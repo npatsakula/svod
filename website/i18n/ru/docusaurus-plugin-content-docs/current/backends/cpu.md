@@ -10,8 +10,8 @@ CPU-бэкенд компилирует каждое ядро в нативны�
 
 | `SVOD_CPU_BACKEND` | Рендерер | Компилятор | Бэкенд кэша |
 |---|---|---|---|
-| `llvm` (по умолчанию; выбирается и при пустом или незаданном значении) | Текст LLVM IR (`codegen/src/llvm/cpu/`) | libLLVM, привязанный в процессе, или `clang -x ir`, если его не удаётся загрузить | `cpu-llvm-inprocess` / `cpu-llvm-clang` |
-| `clang` | Исходник на C (`codegen/src/c/`, диалект Clang) | подпроцесс `clang -x c` | `cpu-clang` |
+| `llvm` (по умолчанию; выбирается и при пустом или незаданном значении) | Текст LLVM IR (`crates/codegen/src/llvm/cpu/`) | libLLVM, привязанный в процессе, или `clang -x ir`, если его не удаётся загрузить | `cpu-llvm-inprocess` / `cpu-llvm-clang` |
+| `clang` | Исходник на C (`crates/codegen/src/c/`, диалект Clang) | подпроцесс `clang -x c` | `cpu-clang` |
 
 Принимаются только эти два написания и их формы в верхнем регистре
 (`CpuBackend::parse`); всё остальное пишет предупреждение в лог и выбирает
@@ -118,7 +118,7 @@ clang -c -x c -O2 <cpu flag> -fPIC -ffreestanding -fno-math-errno -fno-stack-pro
 посмотреть, что делает ядро, не читая LLVM IR.
 
 `clang` ищется только в `PATH` (`svod_runtime::clang::ClangToolchain::discover`
-в `runtime/src/clang.rs`); переопределения через `SVOD_CLANG` или `CC` нет.
+в `crates/runtime/src/clang.rs`); переопределения через `SVOD_CLANG` или `CC` нет.
 Компиляция C и проверка объектов на стороне CPU находятся в
 `backends/svod-cpu/src/clang.rs`. Его идентичность для кэша объектов —
 `path=...;sha256=<binary digest>;version=<clang --version>`, а путь C
@@ -158,7 +158,7 @@ Cargo-фича `dlopen-fallback` крейта `svod-cpu` заменяет ELF-з
 который параллельно компилирует промахи кэша ядер и исполняет CPU-ядра, и он же
 является **разбиением по `core_id`** по умолчанию для каждого CPU-ядра:
 
-- THREAD-опт оптимизатора (`schedule/src/optimizer/opts.rs`) переносит одну
+- THREAD-опт оптимизатора (`crates/schedule/src/optimizer/opts.rs`) переносит одну
   глобальную ось цикла в самую внешнюю позицию и разбивает её; эвристика
   пробует 32, 16, 12, 8, 6, 5, 4, 3 и 2 части, ограниченные бюджетом и одной
   частью на 131072 элемента, и берёт первое число, делящее ось (иначе ось
@@ -199,7 +199,7 @@ Cargo-фича `dlopen-fallback` крейта `svod-cpu` заменяет ELF-з
 
 ## Кэш объектов
 
-Скомпилированные объекты кэшируются на диске (`runtime/src/object_cache.rs`)
+Скомпилированные объекты кэшируются на диске (`crates/runtime/src/object_cache.rs`)
 в `SVOD_OBJECT_CACHE_DIR`, иначе в `$XDG_CACHE_HOME/svod/objects`, иначе в
 `~/.cache/svod/objects`; `SVOD_OBJECT_CACHE=0` отключает его, а
 `SVOD_OBJECT_CACHE_MAX_BYTES` задаёт бюджет (по умолчанию 1 GiB, вытеснение

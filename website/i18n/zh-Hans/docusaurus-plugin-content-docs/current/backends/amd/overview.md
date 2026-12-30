@@ -22,7 +22,7 @@ Driver）接口。
 ## 支持的 GPU
 
 当一个节点的 KFD `gfx_target_version` 能映射到某个 `AmdArch` 时，该节点即受支持
-（`dtype/src/amd_arch.rs`；编码为十进制的 `major*10000 + minor*100 + step`）：
+（`crates/dtype/src/amd_arch.rs`；编码为十进制的 `major*10000 + minor*100 + step`）：
 
 | `gfx_target_version` | `AmdArch` | 系列 | Wave 大小 | 矩阵核心 |
 |---|---|---|---|---|

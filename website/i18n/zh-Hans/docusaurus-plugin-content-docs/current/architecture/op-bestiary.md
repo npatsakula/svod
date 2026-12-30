@@ -4,7 +4,7 @@ sidebar_label: 操作图鉴
 
 # 操作图鉴：UOp 操作速查手册
 
-调试 Svod 的 IR 转储时，你会遇到一些从名字上看不出含义的操作。本章记录这些非平凡操作的确切字段（以 `ir/src/op.rs` 中的声明为准）、它们携带的元数据结构（`ir/src/types.rs`）以及示例。
+调试 Svod 的 IR 转储时，你会遇到一些从名字上看不出含义的操作。本章记录这些非平凡操作的确切字段（以 `crates/ir/src/op.rs` 中的声明为准）、它们携带的元数据结构（`crates/ir/src/types.rs`）以及示例。
 
 **涵盖范围：** 需要额外解释的操作——循环控制、规约、内存操作、内核结构、向量化、张量核心。
 
@@ -366,7 +366,7 @@ Program {
 }
 ```
 
-携带内核走完由 `codegen/src/program_pipeline.rs`
+携带内核走完由 `crates/codegen/src/program_pipeline.rs`
 （`do_linearize`/`do_render`/`do_compile`/`get_program`）强制执行的
 `SINK → LINEAR → SOURCE → PROGRAM_BINARY` 阶段。每个阶段填充下一个字段。
 `ProgramInfo` 包含 `name`、符号化的 `global_size` /

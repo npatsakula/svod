@@ -23,7 +23,7 @@ The code lives in the `svod-amd` crate under `backends/svod-amd/`.
 ## Supported GPUs
 
 A node is supported when its KFD `gfx_target_version` maps to an `AmdArch`
-(`dtype/src/amd_arch.rs`; the encoding is `major*10000 + minor*100 + step`,
+(`crates/dtype/src/amd_arch.rs`; the encoding is `major*10000 + minor*100 + step`,
 decimal):
 
 | `gfx_target_version` | `AmdArch` | Family | Wave size | Matrix cores |

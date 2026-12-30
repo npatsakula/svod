@@ -197,7 +197,7 @@ From Rust, `svod_runtime::sqtt::Analysis::load(dir)` returns the same analysis.
 
 ## Reading the report
 
-The `rdna4_nearest_split` fixture (`device/src/test/fixtures/sqtt/svod/`) is a gfx1201 nearest
+The `rdna4_nearest_split` fixture (`crates/device/src/test/fixtures/sqtt/svod/`) is a gfx1201 nearest
 kernel, n4096 d128 k16. Abridged, its report reads:
 
 ```text
@@ -238,7 +238,7 @@ bucket, the top stalls, the waits with the loads that bound them, and the hottes
 
 ## Verdict classes and their levers
 
-The thresholds are heuristics, kept as constants in `runtime/src/sqtt/verdict.rs`.
+The thresholds are heuristics, kept as constants in `crates/runtime/src/sqtt/verdict.rs`.
 
 | Class | Fires when | Knob | The tk lever |
 |---|---|---|---|
@@ -332,7 +332,7 @@ with no main loop has nothing to align.
 A directly read attention bias tile was loaded in the step whose scores used it, so its wait sat
 right behind the load. That is the pattern `load_exposed` names with `move_use`. The kernel now
 loads each tile one step ahead (`pipeline_with` carries it into the next step in
-`tk/src/kernels/attention.rs`), so the load has a whole step to land. PR #230 measured −19% at
+`crates/tk/src/kernels/attention.rs`), so the load has a whole step to land. PR #230 measured −19% at
 d128 and −7% at d64.
 
 ### Nearest: splitting the barrier on RDNA4

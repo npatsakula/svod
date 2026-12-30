@@ -13,14 +13,14 @@ A tensor expression reaches the hardware through four pieces of code, all in the
 | Per-kernel optimization | `optimize_kernel_with_naming` / `beam_search_cached_remote` (`optimizer/`) | Kernel AST → optimized kernel AST (`apply_pre_optimization`, the heuristics or BEAM, `apply_post_optimization_configured_with_capture`) |
 | Program boundary | `program_from_sink` + `do_linearize` (`svod-codegen`, `program_pipeline.rs`) | Kernel AST → control-flow edges → linear instruction list → source / binary |
 
-`tensor/src/realize.rs` chains them: `rangeify_with_map` → `try_get_kernel_graph` → per kernel `optimize_kernel_with_naming` (or BEAM) → `program_from_sink` → `do_linearize` → `do_render` → compile.
+`crates/tensor/src/realize.rs` chains them: `rangeify_with_map` → `try_get_kernel_graph` → per kernel `optimize_kernel_with_naming` (or BEAM) → `program_from_sink` → `do_linearize` → `do_render` → compile.
 
 Every pass is a `graph_rewrite` over a `patterns!` matcher (see [the pattern engine](../optimizations/pattern-system.md)); the handful of exceptions (`memory_coalescing`, `merge_register_read_ends`, `linearize`) are plain graph walks. Matchers run to a fixpoint, then the next pass starts.
 
 ## Vocabulary
 
 - **UOp** — one hash-consed node (`Arc<UOp>`): an op, a dtype, sources. Identical subtrees are the same pointer, so `Arc::ptr_eq` is structural equality.
-- **RANGE** — a loop variable `[0, end)`. Its `AxisType` says how it executes: `Weak` (not yet classified), `Loop`, `Global`/`Thread` (grid / CPU core), `Warp`, `Local` (workgroup), `GroupReduce`, `Reduce`, `Upcast`, `Unroll`, `Device` (bound at launch). `AxisType::priority()` orders them outer to inner: Device −2, Weak/Loop −1, Global/Thread 0, Warp 1, Local/GroupReduce 2, Upcast 3, Reduce 4, Unroll 5 (`ir/src/types.rs`).
+- **RANGE** — a loop variable `[0, end)`. Its `AxisType` says how it executes: `Weak` (not yet classified), `Loop`, `Global`/`Thread` (grid / CPU core), `Warp`, `Local` (workgroup), `GroupReduce`, `Reduce`, `Upcast`, `Unroll`, `Device` (bound at launch). `AxisType::priority()` orders them outer to inner: Device −2, Weak/Loop −1, Global/Thread 0, Warp 1, Local/GroupReduce 2, Upcast 3, Reduce 4, Unroll 5 (`crates/ir/src/types.rs`).
 - **END(x, ranges)** closes ranges; **AFTER(buf, deps)** orders a buffer read after `deps`; **STAGE(compute, ranges, opts)** is "materialize this into a buffer" before the kernel cut decides whether to.
 - **STACK** collects lanes into a shaped value; **INDEX(STACK(..), c)** selects one. There is no separate vector op.
 - **WeakInt** is the index dtype until `pm_lower_index_dtype` commits it to `i32`/`i64`.

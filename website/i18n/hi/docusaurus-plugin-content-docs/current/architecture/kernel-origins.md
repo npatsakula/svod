@@ -52,7 +52,7 @@ Origin frames का एक path है — root सबसे पहले। �
 | `Module` | `encoder.layers.3.ffn1` | model code, हर module पर एक segment (`OriginScope::module`) |
 | `Label` | `vad`, `GigaAmCtcJit`, `initializer` | pipeline stages, हर `jit_wrapper!` build, ONNX importer |
 | `Onnx` | `/encoder/Conv` या `#12:MatMul` | ONNX importer, हर node पर एक: node का नाम, या नाम न हो तो `#index:op_type` |
-| `Call` | `@ linear model/src/gigaam/encoder.rs:43` | हर public `Tensor` op, अपने entry पर `origin_call!` के ज़रिए |
+| `Call` | `@ linear crates/model/src/gigaam/encoder.rs:43` | हर public `Tensor` op, अपने entry पर `origin_call!` के ज़रिए |
 
 नाम वाले frames `.` से जुड़ते हैं; `Call` frame एक space के बाद आता है। यह module path के नीचे
 बैठी flat file:line layer है: कोई op इसे तभी खोलता है जब मौजूदा frame पहले से call न हो (सबसे
@@ -83,7 +83,7 @@ fn forward(&self, x: &Tensor) -> Result<Tensor> {
 करता है, उन loop bodies के लिए जो closures नहीं बन सकतीं। हर module सिर्फ़ अपना segment खोलता है;
 nesting से पूरा path फिर बन जाता है, इसलिए profile में जो path छपता है वह उन weights के state-dict
 key prefix के बराबर होता है जिन्हें उसने छुआ। GigaAM और Whisper इसी तरह instrument किए गए हैं, और
-`model/src/test/unit/origin.rs` assert करता है कि paths के दोनों sets मेल खाते हैं।
+`crates/model/src/test/unit/origin.rs` assert करता है कि paths के दोनों sets मेल खाते हैं।
 
 Pipeline stages root segment हैं। GigaAM JIT build को module scope में लपेटता है, `arch` pipeline
 label इस्तेमाल करती है — दोनों ही तरह stage का नाम अंदर बने हर path की शुरुआत में रहता है:
@@ -111,7 +111,7 @@ Initializers और graph inputs `initializer` और `input` के नीच�
 
 हाथ से लिखा एक कर्नेल (`tk`) उसी scope के खाते में जाता है जो उसे बनाते समय सक्रिय था — वही नियम जो graph
 कर्नेल पर लागू है। Scheduler उसकी body कभी नहीं देखता, इसलिए `UOp::custom_kernel` construction के
-समय ही उसे harvest करके हटा देता है (`ir/src/uop/constructors/graph.rs`); एक ही हाथ के कर्नेल को
+समय ही उसे harvest करके हटा देता है (`crates/ir/src/uop/constructors/graph.rs`); एक ही हाथ के कर्नेल को
 launch करने वाली दो layers अब भी एक ही compiled program साझा करती हैं। जिन inputs को यह copy
 करता है, वे अपने producer का origin विरासत में पाते हैं।
 
@@ -182,7 +182,7 @@ section जोड़ते हैं, उसी depth पर काटा हु
     "name": "ctc_head", "wall_ms": 463.8, "gpu_ms": 444.2, "dispatches": 519, "meta": {},
     "kernels": [{
       "name": "r_128_3_32_4_2_2_2_4_4_192_2", "count": 1, "total_ms": 6.3, "mean_us": 6269.1,
-      "origin": "ctc_head.GigaAmCtcJit.layers.3 @ add model/src/gigaam/encoder.rs:596",
+      "origin": "ctc_head.GigaAmCtcJit.layers.3 @ add crates/model/src/gigaam/encoder.rs:596",
       "origin_id": 41, "origins": ["…"], "origin_ids": [41, 39]
     }],
     "origins_exclusive": [{ "path": "ctc_head.GigaAmCtcJit.layers.3", "count": 32, "total_ms": 27.8, "mean_us": 869.8, "percent": 6.3, "kernels": [] }],

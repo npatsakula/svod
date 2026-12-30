@@ -34,10 +34,10 @@ bugs, hardest), or codegen (final tree right, IR/source wrong). Then compare the
 
 ## Pipeline map
 
-`tensor/src/realize.rs` chains: `rangeify_with_map` (`schedule/src/rangeify/transforms.rs`, once per SINK) →
+`crates/tensor/src/realize.rs` chains: `rangeify_with_map` (`crates/schedule/src/rangeify/transforms.rs`, once per SINK) →
 `try_get_kernel_graph` (`rangeify/kernel.rs`, STAGE → STORE/END/AFTER, one `CALL(SINK[KERNEL])` per kernel) → per kernel
 `apply_pre_optimization` → heuristics or BEAM → `apply_post_optimization_configured_with_capture` (`optimizer/mod.rs`) →
-`program_from_sink` → `do_linearize` → `do_render` → `do_compile` (`codegen/src/program_pipeline.rs`).
+`program_from_sink` → `do_linearize` → `do_render` → `do_compile` (`crates/codegen/src/program_pipeline.rs`).
 
 Two numberings exist for post-opt stages: the `SVOD_DUMP_STAGE` label (also `[per-stage]` lines, follows Tinygrad's
 `codegen/__init__.py`) and the `tracing` message. Both listed; `tracing` trees arrive as JSON fields.
@@ -140,22 +140,22 @@ Other useful accessors: `uop.node_count()`, `uop.toposort()`, `uop.shape()? -> O
 - Wrong numbers, CPU: diff `::clang` against `::llvm`; then `SVOD_NOOPT=1`; then bisect post-opt with `SVOD_DUMP_STAGE=` and look at `14-devectorize` (lane layout, `STACK`/`INDEX(STACK, c)`), `19e` (gates moved onto `LOAD`/`STORE`), `20`.
 - Wrong numbers, ONNX model: `RUST_LOG=svod_onnx::importer=trace`, compare `first5` per node with onnxruntime, fix the first diverging op.
 - Crash / SIGSEGV: `SVOD_DUMP_LLVM_IR` + inspect the index arithmetic at `17-pm_lower_index_dtype` (i32 overflow) and `PARAM` sizes vs buffer sizes; try `SVOD_LLVM_INPROCESS=0`.
-- Spec failure at a boundary: `SVOD_SPEC_DEBUG=1`, read `schedule/src/spec.rs` for the rule that rejected.
+- Spec failure at a boundary: `SVOD_SPEC_DEBUG=1`, read `crates/schedule/src/spec.rs` for the rule that rejected.
 - Slow compile or BEAM stall: `SVOD_PER_STAGE_UOPS=1` for node blow-up per pass; `BEAM_DEBUG=1`, `BEAM_TIMEOUT_SEC`, `PARALLEL`.
 
 ## Key files
 
 | File | Purpose |
 |------|---------|
-| `tensor/src/realize.rs` | pipeline driver, schedule cache, BEAM dispatch |
-| `schedule/src/rangeify/{transforms,indexing,kernel,patterns}.rs` | rangeify, range assignment, kernel cut |
-| `schedule/src/optimizer/mod.rs` | pre-opt, post-opt stages, `SVOD_DUMP_STAGE`/`SVOD_PER_STAGE_UOPS` |
-| `schedule/src/optimizer/{heuristics,beam,config}.rs` | opt selection and env knobs |
-| `schedule/src/{expand,devectorize,gpudims}.rs`, `schedule/src/late/` | expander, devectorizer, gates, coalescing |
-| `schedule/src/spec.rs` | type verification (`SVOD_SPEC`) |
-| `codegen/src/program_pipeline.rs` | `program_from_sink`, `do_linearize` (`SVOD_DUMP_LINEAR`), `do_render`, `do_compile` |
-| `codegen/src/llvm/text/mod.rs`, `codegen/src/c/mod.rs` | renderers (`render()`), `generated_code` trace |
-| `runtime/src/llvm.rs`, `runtime/src/{amd,cuda}/compile.rs` | `SVOD_DUMP_LLVM_IR`, `SVOD_DUMP_POST_O2_IR`, `SVOD_DUMP_AMD_IR`, `SVOD_DUMP_AMD_ASM`, `SVOD_DUMP_NVPTX_IR` |
-| `ir/src/uop/tree.rs`, `ir/src/uop/canonical.rs` | tree rendering, canonical JSON dump |
-| `schedule/src/testing.rs`, `tensor/src/config.rs` | `setup_test_tracing`, `codegen_tests!` |
+| `crates/tensor/src/realize.rs` | pipeline driver, schedule cache, BEAM dispatch |
+| `crates/schedule/src/rangeify/{transforms,indexing,kernel,patterns}.rs` | rangeify, range assignment, kernel cut |
+| `crates/schedule/src/optimizer/mod.rs` | pre-opt, post-opt stages, `SVOD_DUMP_STAGE`/`SVOD_PER_STAGE_UOPS` |
+| `crates/schedule/src/optimizer/{heuristics,beam,config}.rs` | opt selection and env knobs |
+| `crates/schedule/src/{expand,devectorize,gpudims}.rs`, `crates/schedule/src/late/` | expander, devectorizer, gates, coalescing |
+| `crates/schedule/src/spec.rs` | type verification (`SVOD_SPEC`) |
+| `crates/codegen/src/program_pipeline.rs` | `program_from_sink`, `do_linearize` (`SVOD_DUMP_LINEAR`), `do_render`, `do_compile` |
+| `crates/codegen/src/llvm/text/mod.rs`, `crates/codegen/src/c/mod.rs` | renderers (`render()`), `generated_code` trace |
+| `crates/runtime/src/llvm.rs`, `crates/runtime/src/{amd,cuda}/compile.rs` | `SVOD_DUMP_LLVM_IR`, `SVOD_DUMP_POST_O2_IR`, `SVOD_DUMP_AMD_IR`, `SVOD_DUMP_AMD_ASM`, `SVOD_DUMP_NVPTX_IR` |
+| `crates/ir/src/uop/tree.rs`, `crates/ir/src/uop/canonical.rs` | tree rendering, canonical JSON dump |
+| `crates/schedule/src/testing.rs`, `crates/tensor/src/config.rs` | `setup_test_tracing`, `codegen_tests!` |
 | `scripts/extract-ir.sh` | JSON trace → readable per-stage file |

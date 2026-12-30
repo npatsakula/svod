@@ -79,7 +79,7 @@ The first one is the important trap: a misspelt `llvm.nvvm.*` intrinsic is
 not a clang error, it becomes an external call. The fix is in
 `backends/svod-cuda/src/nvptx/` (including `NvptxTargetHooks::target_intrinsic_declarations`
 in `backends/svod-cuda/src/nvptx/mod.rs`) or the shared intrinsic declaration
-table in `codegen/src/llvm/text/mod.rs`.
+table in `crates/codegen/src/llvm/text/mod.rs`.
 
 A cubin entry is checked instead by `validate_cubin` (a little-endian ELF64
 for `EM_CUDA` defining the entry as code), and its `.param` list is checked

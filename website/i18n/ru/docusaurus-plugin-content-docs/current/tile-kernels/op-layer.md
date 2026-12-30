@@ -124,7 +124,7 @@ GEMM поворачивает их при записи, когда таблиц�
 
 ## В модели {#in-a-model}
 
-Self-attention из Nemotron-3-Diarization, `model/src/nemotron_diar/model.rs`: одна общая
+Self-attention из Nemotron-3-Diarization, `crates/model/src/nemotron_diar/model.rs`: одна общая
 проекция QKV, слитый пролог с RoPE, внимание с длинами ключей и выходная проекция с residual в
 эпилоге.
 

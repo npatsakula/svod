@@ -4,7 +4,7 @@ sidebar_label: Range & reduce
 
 # Range and Reduce Optimization
 
-The rules that decide which loops exist: splitting, merging and narrowing ranges, collapsing reductions to closed forms, inlining or materializing intermediates. They live in `schedule/src/rangeify/{patterns,transforms,kernel}.rs` and run in the rangeify mega-pass, at the kernel cut and in `apply_pre_optimization` (see [Rangeify](../codegen/rangeify.md) for the order). Tinygrad: `schedule/rangeify.py`, `codegen/simplify.py`.
+The rules that decide which loops exist: splitting, merging and narrowing ranges, collapsing reductions to closed forms, inlining or materializing intermediates. They live in `crates/schedule/src/rangeify/{patterns,transforms,kernel}.rs` and run in the rangeify mega-pass, at the kernel cut and in `apply_pre_optimization` (see [Rangeify](../codegen/rangeify.md) for the order). Tinygrad: `schedule/rangeify.py`, `codegen/simplify.py`.
 
 ## Range splitting (`pm_split_ranges`)
 

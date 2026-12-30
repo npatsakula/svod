@@ -4,7 +4,7 @@ sidebar_label: Алгебраическое упрощение
 
 # Алгебраическое упрощение
 
-Символьный упроститель — это три вложенных матчера в `schedule/src/symbolic/patterns.rs`. Какой уровень где выполняется:
+Символьный упроститель — это три вложенных матчера в `crates/schedule/src/symbolic/patterns.rs`. Какой уровень где выполняется:
 
 | Матчер | Состав | Где выполняется |
 |---------|-------------|---------|
@@ -169,7 +169,7 @@ sym() = symbolic + tier 3
 
 ### Сравнения (`comparison_dsl_patterns`)
 
-Для всех шести сравнений: `x op x` на не-float сворачивается (`Lt/Gt/Ne` → `false`, `Le/Ge/Eq` → `true`); константные операнды сворачиваются; иначе `ComparisonAnalyzer::analyze` (`ir/src/uop/comparison_analysis.rs`) доказывает `true` или `false` по надёжным границам — оба только для неслабых dtype. Далее: `Lt(Add[c0, x], c1)` → `Lt(x, c1 - c0)`; `Lt(Mul[x, -1], Mul[y, -1])` → `Lt(y, x)`; `Lt(FloorDiv(x, d), c)` → `Lt(x, c * d)` для `d > 0` при проверке отсутствия переполнения (точно для деления с округлением вниз, при любом знаке `c`); для `WeakInt`: `Lt(Mul[c0, x], c1)` → `±x < ceil(c1 / |c0|)` и GCD-свёртка `lt_folding` (`x = d*q + r`, `r ∈ [0, d)`, `d | c` ⇒ `x < c ⇔ q < c/d`).
+Для всех шести сравнений: `x op x` на не-float сворачивается (`Lt/Gt/Ne` → `false`, `Le/Ge/Eq` → `true`); константные операнды сворачиваются; иначе `ComparisonAnalyzer::analyze` (`crates/ir/src/uop/comparison_analysis.rs`) доказывает `true` или `false` по надёжным границам — оба только для неслабых dtype. Далее: `Lt(Add[c0, x], c1)` → `Lt(x, c1 - c0)`; `Lt(Mul[x, -1], Mul[y, -1])` → `Lt(y, x)`; `Lt(FloorDiv(x, d), c)` → `Lt(x, c * d)` для `d > 0` при проверке отсутствия переполнения (точно для деления с округлением вниз, при любом знаке `c`); для `WeakInt`: `Lt(Mul[c0, x], c1)` → `±x < ceil(c1 / |c0|)` и GCD-свёртка `lt_folding` (`x = d*q + r`, `r ∈ [0, d)`, `d | c` ⇒ `x < c ⇔ q < c/d`).
 
 ### Диапазоны и деление
 

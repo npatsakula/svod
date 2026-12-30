@@ -4,7 +4,7 @@ sidebar_label: Rangeify और कर्नेल कट
 
 # Rangeify, कर्नेल कट और प्री-ऑप्टिमाइज़ेशन
 
-इस पेज पर सब कुछ ऑप्टिमाइज़र के कर्नेल देखने से पहले चलता है। स्रोत: `schedule/src/rangeify/` और `schedule/src/optimizer/mod.rs` में `apply_pre_optimization`।
+इस पेज पर सब कुछ ऑप्टिमाइज़र के कर्नेल देखने से पहले चलता है। स्रोत: `crates/schedule/src/rangeify/` और `crates/schedule/src/optimizer/mod.rs` में `apply_pre_optimization`।
 
 ## Rangeify (`rangeify_with_map`)
 

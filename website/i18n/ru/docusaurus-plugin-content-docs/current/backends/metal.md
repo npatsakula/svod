@@ -46,7 +46,7 @@ Apple9, языковые стандарты `metal3.x` / `metal2.0`), реали
 CUDA, для Metal их нет). На macOS это ещё и **платформенное устройство по
 умолчанию**: `default_device()` разрешается в `METAL:0`, когда устройство ничем
 не выбрано, поэтому `SVOD_DEVICE=CPU` — это способ вернуть Mac на CPU-бэкенд
-(`dtype/src/default_device.rs`).
+(`crates/dtype/src/default_device.rs`).
 
 ```bash
 SVOD_DEVICE=METAL:0 cargo run --release -p svod-examples --bin gigaam_infer -- ./audio.wav

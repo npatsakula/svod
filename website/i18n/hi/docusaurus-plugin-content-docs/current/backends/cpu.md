@@ -9,8 +9,8 @@ CPU बैकएंड हर कर्नेल को run time पर native m
 
 | `SVOD_CPU_BACKEND` | Renderer | Compiler | Cache backend |
 |---|---|---|---|
-| `llvm` (default; unset या खाली होने पर यही चुना जाता है) | LLVM IR text (`codegen/src/llvm/cpu/`) | process में bound libLLVM, या load न हो तो `clang -x ir` | `cpu-llvm-inprocess` / `cpu-llvm-clang` |
-| `clang` | C source (`codegen/src/c/`, Clang dialect) | `clang -x c` subprocess | `cpu-clang` |
+| `llvm` (default; unset या खाली होने पर यही चुना जाता है) | LLVM IR text (`crates/codegen/src/llvm/cpu/`) | process में bound libLLVM, या load न हो तो `clang -x ir` | `cpu-llvm-inprocess` / `cpu-llvm-clang` |
+| `clang` | C source (`crates/codegen/src/c/`, Clang dialect) | `clang -x c` subprocess | `cpu-clang` |
 
 केवल ये दो spellings और उनके upper-case रूप स्वीकार होते हैं (`CpuBackend::parse`); कुछ भी
 और एक warning log करता है और LLVM चुनता है। दोनों paths एक relocatable ELF object बनाते हैं,
@@ -108,7 +108,7 @@ clang -c -x c -O2 <cpu flag> -fPIC -ffreestanding -fno-math-errno -fno-stack-pro
 करता है।
 
 `clang` केवल `PATH` पर resolve होता है (`svod_runtime::clang::ClangToolchain::discover`,
-`runtime/src/clang.rs` में); कोई `SVOD_CLANG` या `CC` override नहीं है। CPU-साइड C
+`crates/runtime/src/clang.rs` में); कोई `SVOD_CLANG` या `CC` override नहीं है। CPU-साइड C
 कंपाइल और ऑब्जेक्ट वैलिडेशन `backends/svod-cpu/src/clang.rs` में रहते हैं। object cache
 के लिए इसकी identity `path=...;sha256=<binary digest>;version=<clang --version>` है, और C
 path अतिरिक्त रूप से `clang -###` से resolved `-target-cpu` और features record करता है
@@ -145,7 +145,7 @@ LLVM path अपने supported ops से `Erf` हटा देता है 
 budget है। यह rayon के global pool का आकार तय करता है, जो कर्नेल cache misses को parallel में
 compile करता है और CPU कर्नेल चलाता है, और यह हर CPU कर्नेल का default **`core_id` split** है:
 
-- optimizer का THREAD opt (`schedule/src/optimizer/opts.rs`) एक global loop axis को सबसे
+- optimizer का THREAD opt (`crates/schedule/src/optimizer/opts.rs`) एक global loop axis को सबसे
   बाहरी स्थिति में ले जाता है और उसे split करता है; heuristic 32, 16, 12, 8, 6, 5, 4, 3 और 2
   chunks आज़माता है, budget और प्रति 131072 elements एक chunk से सीमित, और पहली ऐसी count
   चुनता है जो किसी axis को divide करे (अन्यथा एक को pad करता है)। split कर्नेल और उसकी cache
@@ -181,7 +181,7 @@ synchronous call है, `wait` ignore होता है, और profiler क�
 
 ## Object cache
 
-compiled objects disk पर cache होते हैं (`runtime/src/object_cache.rs`)
+compiled objects disk पर cache होते हैं (`crates/runtime/src/object_cache.rs`)
 `SVOD_OBJECT_CACHE_DIR` के अंतर्गत, अन्यथा `$XDG_CACHE_HOME/svod/objects`, अन्यथा
 `~/.cache/svod/objects`; `SVOD_OBJECT_CACHE=0` इसे disable करता है और
 `SVOD_OBJECT_CACHE_MAX_BYTES` budget set करता है (default 1 GiB, mtime के अनुसार

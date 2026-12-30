@@ -4,7 +4,7 @@ sidebar_label: 强度削减
 
 # 强度削减与后期分解
 
-后期重写把操作替换为更廉价的等价形式，并把后端缺少的操作替换为它具备的操作。它们在索引降级之后运行，即 [post-optimization 流水线](../codegen/linearizer.md)的 `19b`–`20` 阶段，因为更早的 pass 需要原始结构：`Add(Mul(a, b), c)` 在变成 `MulAcc` 之前必须对项合并保持可见。源码：`schedule/src/optimizer/mod.rs` 中的 `early_decomposition_patterns`、`get_late_rewrite_patterns`、`pm_mod_to_idiv`；`schedule/src/rangeify/patterns.rs` 和 `schedule/src/symbolic/fast_div.rs` 中的规则；`ir/src/decompositions/`。Tinygrad：`codegen/decomp/op.py`（`get_late_rewrite_patterns`、`fast_idiv`）。
+后期重写把操作替换为更廉价的等价形式，并把后端缺少的操作替换为它具备的操作。它们在索引降级之后运行，即 [post-optimization 流水线](../codegen/linearizer.md)的 `19b`–`20` 阶段，因为更早的 pass 需要原始结构：`Add(Mul(a, b), c)` 在变成 `MulAcc` 之前必须对项合并保持可见。源码：`crates/schedule/src/optimizer/mod.rs` 中的 `early_decomposition_patterns`、`get_late_rewrite_patterns`、`pm_mod_to_idiv`；`crates/schedule/src/rangeify/patterns.rs` 和 `crates/schedule/src/symbolic/fast_div.rs` 中的规则；`crates/ir/src/decompositions/`。Tinygrad：`codegen/decomp/op.py`（`get_late_rewrite_patterns`、`fast_idiv`）。
 
 ## 组合
 
@@ -37,7 +37,7 @@ sidebar_label: 强度削减
 
 ## 向下取整除法转截断除法
 
-`divmod_decomposition_patterns`（`ir/src/decompositions/mod.rs`）把 `FloorDiv`/`FloorMod` 降级为每个后端都具备的 C 风格 `CDiv`/`CMod`，并添加符号修正 `q - (r != 0 && (a < 0) != (b < 0))` / `r + (correction ? b : 0)`，除非两个操作数可证明位于零的同一侧（`same_truncating_bucket`）。下面所有 2 的幂规则和魔数规则都匹配 `CDiv`/`CMod`（`pm_mod_to_and` 则匹配 `FloorMod`，它也在 `19b` 中运行，使 2 的幂取模在降级之前就被折叠）。
+`divmod_decomposition_patterns`（`crates/ir/src/decompositions/mod.rs`）把 `FloorDiv`/`FloorMod` 降级为每个后端都具备的 C 风格 `CDiv`/`CMod`，并添加符号修正 `q - (r != 0 && (a < 0) != (b < 0))` / `r + (correction ? b : 0)`，除非两个操作数可证明位于零的同一侧（`same_truncating_bucket`）。下面所有 2 的幂规则和魔数规则都匹配 `CDiv`/`CMod`（`pm_mod_to_and` 则匹配 `FloorMod`，它也在 `19b` 中运行，使 2 的幂取模在降级之前就被折叠）。
 
 ## 2 的幂规则
 
@@ -88,7 +88,7 @@ sidebar_label: 强度削减
 - `pm_max_decomposition`：`Max(a, b)` → `WHERE(a < b, b, a)`。
 - `pm_erf_decomposition`：Abramowitz–Stegun 7.1.26，`erf(x) = sign(x) * (1 - t * P(t) * exp(-x²))`，其中 `t = 1 / (1 + 0.3275911 |x|)`，`P` 是系数为 `1.061405429, -1.453152027, 1.421413741, -0.284496736, 0.254829592` 的 Horner 多项式；最大误差约 1.5e-7。`Erf` 一直保持为 UOp 直到这里，因为 `@llvm.erf` 是 libm 调用，而进程内 JIT 不会链接它。
 - `pm_threefry_decomp`：Threefry2x32，以 `u32` 运算执行五轮。
-- `get_transcendental_patterns`：针对 f16/f32/f64，`Exp2`/`Log2`/`Sin` → `xexp2`/`xlog2`/`xsin`（`ir/src/decompositions/transcendentals.rs`），其他浮点类型经由 f32；`Sqrt` → `xpow(x, 0.5)`；每项仅在 renderer 缺少该算子时启用，`TRANSCENDENTAL=2` 时全部启用。
+- `get_transcendental_patterns`：针对 f16/f32/f64，`Exp2`/`Log2`/`Sin` → `xexp2`/`xlog2`/`xsin`（`crates/ir/src/decompositions/transcendentals.rs`），其他浮点类型经由 f32；`Sqrt` → `xpow(x, 0.5)`；每项仅在 renderer 缺少该算子时启用，`TRANSCENDENTAL=2` 时全部启用。
 - 设备的 `decompositor()`（Metal：`amd_decomposition_patterns` —— 基于原生 `exp2`/`log2` 实现 `Exp`、`Log`、`Cos`、`Tan`、二元 `Pow`）。
 
 ## dtype 模拟（`19c`）

@@ -20,7 +20,7 @@ Svod 通过可插拔后端架构将核心编译与执行和硬件驱动解耦。
 
 ## 开放的 `DeviceId` / `DeviceSpec` 与选择设备
 
-设备标识（`dtype/src/device_id.rs`）是一个开放的驻留类型 `DeviceId`（别名为 `DeviceSpec`），而非封闭枚举，因此树外后端无需修改 `svod-dtype` 即可引入新的设备家族：
+设备标识（`crates/dtype/src/device_id.rs`）是一个开放的驻留类型 `DeviceId`（别名为 `DeviceSpec`），而非封闭枚举，因此树外后端无需修改 `svod-dtype` 即可引入新的设备家族：
 
 - 内置便捷构造函数：`DeviceSpec::cpu()`、`DeviceSpec::metal(0)`、`DeviceSpec::cuda(0)`、`DeviceSpec::amd(0)`、`DeviceSpec::disk(path)`、`DeviceSpec::webgpu()`。
 - 面向任意后端的通用构造函数：`DeviceSpec::indexed("ANE", 0)`、`DeviceSpec::singleton("ASCEND")`、`DeviceSpec::named("MYNPU", "Core/A")`。
@@ -44,7 +44,7 @@ Svod 通过可插拔后端架构将核心编译与执行和硬件驱动解耦。
 
 每个后端 crate 都能在任意宿主上编译（`svod-metal`、`svod-cuda` 和 `svod-ane` 在运行时通过 `libloading` 绑定系统库；`svod-amd` 的 KFD 绑定采用 `cfg(unix)`）。每个 crate 都暴露一个幂等的 `register()` 入口（由应用程序、测试或 `svod_examples::init()` 调用）：
 
-1. 通过 `svod_device::register_device_class` 注册其 [`DeviceClass`](https://github.com/npatsakula/svod/blob/main/device/src/registry.rs)（规范名称、别名、`max_buffers`、分配器工厂、`use_buffer_pool`、`has_kernel_backend` 以及存储/计算数据类型钩子）。
+1. 通过 `svod_device::register_device_class` 注册其 [`DeviceClass`](https://github.com/npatsakula/svod/blob/main/crates/device/src/registry.rs)（规范名称、别名、`max_buffers`、分配器工厂、`use_buffer_pool`、`has_kernel_backend` 以及存储/计算数据类型钩子）。
 2. 调用其无副作用且带记忆化的 `has_devices()` 探测；如果存在对应硬件，则通过 `DEVICE_FACTORIES.register_factory` 注册 `DeviceFactory`。
 3. 对 SIMT 后端注册不打开设备的 `CodegenFactory`（以及供派生的 BEAM 工作进程使用的 `unsafe fn register_worker_init_symbol`）；对图卸载后端则通过 `DEVICE_FACTORIES.register_graph_planner` 注册 rangeify 前的 `GraphPlanner`。
 
@@ -54,7 +54,7 @@ Svod 通过可插拔后端架构将核心编译与执行和硬件驱动解耦。
 
 ## 基于能力的 `Storage` 与 `Allocator`
 
-每个分配器都返回基于能力的 `Box<dyn Storage>`（`device/src/allocator.rs`），暴露可选的硬件能力：
+每个分配器都返回基于能力的 `Box<dyn Storage>`（`crates/device/src/allocator.rs`），暴露可选的硬件能力：
 
 | 能力 | 方法 | 作用 |
 |---|---|---|
@@ -70,7 +70,7 @@ Svod 通过可插拔后端架构将核心编译与执行和硬件驱动解耦。
 
 ## 可组合的 `Device` 架构
 
-`Device`（`device/src/device.rs`）将一个 `Allocator` 与可选的内核级和/或图级执行能力组合在一起：
+`Device`（`crates/device/src/device.rs`）将一个 `Allocator` 与可选的内核级和/或图级执行能力组合在一起：
 
 ```rust
 pub struct Device {
@@ -99,7 +99,7 @@ pub struct Device {
 | `PlanContext` | 每计划状态，用于异步队列、完成令牌、时间戳、PMC/SQTT 性能分析以及原生链接重放 |
 | `GraphFactory` / `Graph` | 可选的静态内核链捕获/重放（CUDA Graphs、AMD AQL/PM4、Metal ICB） |
 
-### 图卸载（`device/src/graph_offload.rs`）
+### 图卸载（`crates/device/src/graph_offload.rs`）
 
 | Trait | 阶段 | 作用 |
 |---|---|---|
@@ -112,16 +112,16 @@ pub struct Device {
 
 后端无需修改核心 crate 即可接入共享编译器基础设施：
 
-- **`OptimizerSpec` 与 `OptimizerProfile`**（`device/src/device.rs`）：由 `Renderer::optimizer_spec()` 返回的纯数据目标规格（wave 大小、向量访问宽度、tensor core 形状、local/shared 限制、tile 策略、BEAM 并行编译标志）。
-- **`CDialectHooks`**（`codegen/src/c/dialect.rs`）：通过 `CRenderer::with_hooks` 特化 `CRenderer`（被 `svod-metal` 用于 MSL）。
-- **`LlvmTargetHooks`**（`codegen/src/llvm/common/target.rs`）：通过 `LlvmTextRenderer::with_hooks` 特化 `LlvmTextRenderer`（被 `svod-amd` 和 `svod-cuda` 使用）。
-- **`CodegenFactory` 与 `unsafe fn register_worker_init_symbol`**（`runtime/src/device_registry.rs`）：使派生的 BEAM 工作进程能够在 `main()` 之前通过 `dlsym` 注册后端，并在不打开硬件上下文的情况下编译候选内核。
+- **`OptimizerSpec` 与 `OptimizerProfile`**（`crates/device/src/device.rs`）：由 `Renderer::optimizer_spec()` 返回的纯数据目标规格（wave 大小、向量访问宽度、tensor core 形状、local/shared 限制、tile 策略、BEAM 并行编译标志）。
+- **`CDialectHooks`**（`crates/codegen/src/c/dialect.rs`）：通过 `CRenderer::with_hooks` 特化 `CRenderer`（被 `svod-metal` 用于 MSL）。
+- **`LlvmTargetHooks`**（`crates/codegen/src/llvm/common/target.rs`）：通过 `LlvmTextRenderer::with_hooks` 特化 `LlvmTextRenderer`（被 `svod-amd` 和 `svod-cuda` 使用）。
+- **`CodegenFactory` 与 `unsafe fn register_worker_init_symbol`**（`crates/runtime/src/device_registry.rs`）：使派生的 BEAM 工作进程能够在 `main()` 之前通过 `dlsym` 注册后端，并在不打开硬件上下文的情况下编译候选内核。
 
 ---
 
 ## 一致性与硬件测试
 
-`svod-conformance`（`conformance/`）提供了一套由能力驱动的测试框架（`libtest-mimic`），供所有树内与树外后端共享。后端实现 `ConformanceTarget`，返回 `BackendCapabilities`（支持的 `DTypeSet`、`FeatureFlags`、数值容差以及显式的 `unsupported_cases`），并暴露 `harness = false` 集成测试：
+`svod-conformance`（`crates/conformance/`）提供了一套由能力驱动的测试框架（`libtest-mimic`），供所有树内与树外后端共享。后端实现 `ConformanceTarget`，返回 `BackendCapabilities`（支持的 `DTypeSet`、`FeatureFlags`、数值容差以及显式的 `unsupported_cases`），并暴露 `harness = false` 集成测试：
 
 - `svod_conformance::run(target)` — 张量、归约、移动、融合、性能分析、副本复制以及后端契约用例（在硬件 crate 上通过 `--features hw-tests` 启用）。
 - `svod_conformance::run_onnx(target)` — 完整的 ONNX `light/` 和 `node/` 一致性测试（`--features onnx-conformance`，由 `svod-conformance/onnx` 和 `svod_onnx::conformance` 支撑）。

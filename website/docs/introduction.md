@@ -64,11 +64,11 @@ The motivation and design are covered in
 | Text classification | ModernBERT and XLM-RoBERTa, each for whole texts and for single tokens |
 | Sentence segmentation | SaT |
 | Vision | YOLO26, ResNet |
-| Anything else | [ONNX importer](https://github.com/npatsakula/svod/tree/main/onnx/) ([op coverage](https://github.com/npatsakula/svod/tree/main/onnx/PARITY.md)) |
+| Anything else | [ONNX importer](https://github.com/npatsakula/svod/tree/main/crates/onnx/) ([op coverage](https://github.com/npatsakula/svod/tree/main/crates/onnx/PARITY.md)) |
 
 Weights come straight from the Hugging Face Hub, and outputs are checked
-against the reference implementations. [`model/`](https://github.com/npatsakula/svod/tree/main/model/) lists variants,
-upstream links and runnable examples; [`arch`](https://github.com/npatsakula/svod/tree/main/arch/) holds the CTC and RNN-T decoders, the long-form audio pipeline, and the text pipeline. The text pipeline cuts long texts into windows, encodes the windows in batches and merges their results, so an embedding, a score or a labelling covers the text as a whole.
+against the reference implementations. [`crates/model/`](https://github.com/npatsakula/svod/tree/main/crates/model/) lists variants,
+upstream links and runnable examples; [`arch`](https://github.com/npatsakula/svod/tree/main/crates/arch/) holds the CTC and RNN-T decoders, the long-form audio pipeline, and the text pipeline. The text pipeline cuts long texts into windows, encodes the windows in batches and merges their results, so an embedding, a score or a labelling covers the text as a whole.
 
 ## Engine
 
@@ -190,20 +190,20 @@ Morok was Svod's earlier name.
 
 | Crate | Role |
 |---|---|
-| [`dtype`](https://github.com/npatsakula/svod/tree/main/dtype/) | Scalar, vector, pointer and image types (including bf16 and fp8), open `DeviceId`/`DeviceSpec` |
-| [`ir`](https://github.com/npatsakula/svod/tree/main/ir/) | UOp graph IR with hash-consing, symbolic integers, `OpaqueGraph` and origins |
-| [`macros`](https://github.com/npatsakula/svod/tree/main/macros/) | `patterns!` rewrite DSL and `jit_wrapper!` |
-| [`schedule`](https://github.com/npatsakula/svod/tree/main/schedule/) | RANGEIFY, pre-rangeify graph-planner hook, rewrite passes, heuristics and BEAM, Z3 verification |
-| [`codegen`](https://github.com/npatsakula/svod/tree/main/codegen/) | Generic LLVM IR and C renderers with open `LlvmTargetHooks` and `CDialectHooks` extension points |
-| [`device`](https://github.com/npatsakula/svod/tree/main/device/) | Buffers, capability-based `Storage`/`Allocator`, `DeviceClass` registry, composable `Device` and graph-offload traits |
-| [`runtime`](https://github.com/npatsakula/svod/tree/main/runtime/) | Open `DEVICE_FACTORIES` registry, object cache, `ExecutionPlan` (kernels, copies, `CompiledGraph`) and profiler |
+| [`dtype`](https://github.com/npatsakula/svod/tree/main/crates/dtype/) | Scalar, vector, pointer and image types (including bf16 and fp8), open `DeviceId`/`DeviceSpec` |
+| [`ir`](https://github.com/npatsakula/svod/tree/main/crates/ir/) | UOp graph IR with hash-consing, symbolic integers, `OpaqueGraph` and origins |
+| [`macros`](https://github.com/npatsakula/svod/tree/main/crates/macros/) | `patterns!` rewrite DSL and `jit_wrapper!` |
+| [`schedule`](https://github.com/npatsakula/svod/tree/main/crates/schedule/) | RANGEIFY, pre-rangeify graph-planner hook, rewrite passes, heuristics and BEAM, Z3 verification |
+| [`codegen`](https://github.com/npatsakula/svod/tree/main/crates/codegen/) | Generic LLVM IR and C renderers with open `LlvmTargetHooks` and `CDialectHooks` extension points |
+| [`device`](https://github.com/npatsakula/svod/tree/main/crates/device/) | Buffers, capability-based `Storage`/`Allocator`, `DeviceClass` registry, composable `Device` and graph-offload traits |
+| [`runtime`](https://github.com/npatsakula/svod/tree/main/crates/runtime/) | Open `DEVICE_FACTORIES` registry, object cache, `ExecutionPlan` (kernels, copies, `CompiledGraph`) and profiler |
 | [`backends/svod-{cpu,metal,cuda,amd,ane}`](https://github.com/npatsakula/svod/tree/main/backends/) | Pluggable backend crates: CPU, Metal, CUDA, AMD (KFD/AQL/PM4) and Apple Neural Engine (MIL/`e5rt`) |
-| [`tensor`](https://github.com/npatsakula/svod/tree/main/tensor/) | Lazy tensor API, `nn` modules and memory planner (`--no-default-features` is backend-free) |
-| [`tk`](https://github.com/npatsakula/svod/tree/main/tk/) | Tile language, kernel library, planner and tuner behind the op layer |
-| [`onnx`](https://github.com/npatsakula/svod/tree/main/onnx/) | ONNX importer and reusable conformance runner |
-| [`arch`](https://github.com/npatsakula/svod/tree/main/arch/) | Host-side decoders, VAD segmentation, audio and text pipelines |
-| [`model`](https://github.com/npatsakula/svod/tree/main/model/) | Pretrained models and Hugging Face Hub loaders |
-| [`conformance`](https://github.com/npatsakula/svod/tree/main/conformance/) | Capability-driven backend and ONNX conformance suite (`svod-conformance`) |
+| [`tensor`](https://github.com/npatsakula/svod/tree/main/crates/tensor/) | Lazy tensor API, `nn` modules and memory planner (`--no-default-features` is backend-free) |
+| [`tk`](https://github.com/npatsakula/svod/tree/main/crates/tk/) | Tile language, kernel library, planner and tuner behind the op layer |
+| [`onnx`](https://github.com/npatsakula/svod/tree/main/crates/onnx/) | ONNX importer and reusable conformance runner |
+| [`arch`](https://github.com/npatsakula/svod/tree/main/crates/arch/) | Host-side decoders, VAD segmentation, audio and text pipelines |
+| [`model`](https://github.com/npatsakula/svod/tree/main/crates/model/) | Pretrained models and Hugging Face Hub loaders |
+| [`conformance`](https://github.com/npatsakula/svod/tree/main/crates/conformance/) | Capability-driven backend and ONNX conformance suite (`svod-conformance`) |
 | [`examples`](https://github.com/npatsakula/svod/tree/main/examples/) | Runnable model and benchmark binaries (`svod-examples`) with feature-gated backends |
 
 ## Using the library

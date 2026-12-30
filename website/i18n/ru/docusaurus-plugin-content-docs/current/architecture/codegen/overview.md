@@ -13,14 +13,14 @@ sidebar_label: Обзор
 | Оптимизация ядра | `optimize_kernel_with_naming` / `beam_search_cached_remote` (`optimizer/`) | AST ядра → оптимизированный AST ядра (`apply_pre_optimization`, эвристики или BEAM, `apply_post_optimization_configured_with_capture`) |
 | Граница программы | `program_from_sink` + `do_linearize` (`svod-codegen`, `program_pipeline.rs`) | AST ядра → рёбра потока управления → линейный список инструкций → исходный код / бинарник |
 
-`tensor/src/realize.rs` связывает их в цепочку: `rangeify_with_map` → `try_get_kernel_graph` → для каждого ядра `optimize_kernel_with_naming` (или BEAM) → `program_from_sink` → `do_linearize` → `do_render` → компиляция.
+`crates/tensor/src/realize.rs` связывает их в цепочку: `rangeify_with_map` → `try_get_kernel_graph` → для каждого ядра `optimize_kernel_with_naming` (или BEAM) → `program_from_sink` → `do_linearize` → `do_render` → компиляция.
 
 Каждый проход — это `graph_rewrite` поверх матчера `patterns!` (см. [движок паттернов](../optimizations/pattern-system.md)); немногочисленные исключения (`memory_coalescing`, `merge_register_read_ends`, `linearize`) — обычные обходы графа. Матчеры работают до неподвижной точки, после чего начинается следующий проход.
 
 ## Словарь
 
 - **UOp** — один хеш-консируемый узел (`Arc<UOp>`): операция, dtype, источники. Одинаковые поддеревья — это один и тот же указатель, поэтому `Arc::ptr_eq` означает структурное равенство.
-- **RANGE** — переменная цикла `[0, end)`. Её `AxisType` определяет, как она исполняется: `Weak` (ещё не классифицирована), `Loop`, `Global`/`Thread` (сетка / ядро CPU), `Warp`, `Local` (рабочая группа), `GroupReduce`, `Reduce`, `Upcast`, `Unroll`, `Device` (привязывается при запуске). `AxisType::priority()` упорядочивает их от внешних к внутренним: Device −2, Weak/Loop −1, Global/Thread 0, Warp 1, Local/GroupReduce 2, Upcast 3, Reduce 4, Unroll 5 (`ir/src/types.rs`).
+- **RANGE** — переменная цикла `[0, end)`. Её `AxisType` определяет, как она исполняется: `Weak` (ещё не классифицирована), `Loop`, `Global`/`Thread` (сетка / ядро CPU), `Warp`, `Local` (рабочая группа), `GroupReduce`, `Reduce`, `Upcast`, `Unroll`, `Device` (привязывается при запуске). `AxisType::priority()` упорядочивает их от внешних к внутренним: Device −2, Weak/Loop −1, Global/Thread 0, Warp 1, Local/GroupReduce 2, Upcast 3, Reduce 4, Unroll 5 (`crates/ir/src/types.rs`).
 - **END(x, ranges)** закрывает диапазоны; **AFTER(buf, deps)** упорядочивает чтение буфера после `deps`; **STAGE(compute, ranges, opts)** означает «материализовать это в буфер» — до того, как разрез на ядра решит, делать ли это.
 - **STACK** собирает линии (lanes) в значение с формой; **INDEX(STACK(..), c)** выбирает одну из них. Отдельной векторной операции нет.
 - **WeakInt** — dtype индексов, пока `pm_lower_index_dtype` не зафиксирует его как `i32`/`i64`.

@@ -28,7 +28,7 @@ SIMT-бэкендов используют один общий дисковый 
 
 ## Открытый `DeviceId` / `DeviceSpec` и выбор устройства
 
-Идентификатор устройства (`dtype/src/device_id.rs`) — это открытый интернируемый
+Идентификатор устройства (`crates/dtype/src/device_id.rs`) — это открытый интернируемый
 `DeviceId` (с псевдонимом `DeviceSpec`), а не закрытое перечисление, поэтому
 внешние бэкенды вводят новые семейства устройств без редактирования `svod-dtype`:
 
@@ -70,7 +70,7 @@ SIMT-бэкендов используют один общий дисковый 
 предоставляет идемпотентную точку входа `register()` (вызываемую приложениями,
 тестами или `svod_examples::init()`):
 
-1. Регистрирует свой [`DeviceClass`](https://github.com/npatsakula/svod/blob/main/device/src/registry.rs)
+1. Регистрирует свой [`DeviceClass`](https://github.com/npatsakula/svod/blob/main/crates/device/src/registry.rs)
    через `svod_device::register_device_class` (каноническое имя, псевдонимы,
    `max_buffers`, фабрика аллокатора, `use_buffer_pool`, `has_kernel_backend` и
    хуки типов хранения/вычислений).
@@ -91,7 +91,7 @@ SIMT-бэкендов используют один общий дисковый 
 ## `Storage` и `Allocator` на основе возможностей
 
 Каждый аллокатор возвращает `Box<dyn Storage>` на основе возможностей
-(`device/src/allocator.rs`), предоставляющий опциональные аппаратные функции:
+(`crates/device/src/allocator.rs`), предоставляющий опциональные аппаратные функции:
 
 | Возможность | Метод | Роль |
 |---|---|---|
@@ -107,7 +107,7 @@ SIMT-бэкендов используют один общий дисковый 
 
 ## Компонуемая архитектура `Device`
 
-`Device` (`device/src/device.rs`) объединяет `Allocator` с опциональными
+`Device` (`crates/device/src/device.rs`) объединяет `Allocator` с опциональными
 возможностями выполнения на уровне ядер и/или графов:
 
 ```rust
@@ -137,7 +137,7 @@ pub struct Device {
 | `PlanContext` | Состояние плана для асинхронных очередей, токенов завершения, временных меток, профилирования PMC/SQTT и нативного связанного воспроизведения |
 | `GraphFactory` / `Graph` | Опциональный захват и воспроизведение статических цепочек ядер (CUDA Graphs, AMD AQL/PM4, Metal ICB) |
 
-### Выгрузка графов (`device/src/graph_offload.rs`)
+### Выгрузка графов (`crates/device/src/graph_offload.rs`)
 
 | Трейт | Этап | Роль |
 |---|---|---|
@@ -151,17 +151,17 @@ pub struct Device {
 Бэкенды подключаются к общей инфраструктуре компилятора без изменений в базовых
 крейтах:
 
-- **`OptimizerSpec` и `OptimizerProfile`** (`device/src/device.rs`): чистая
+- **`OptimizerSpec` и `OptimizerProfile`** (`crates/device/src/device.rs`): чистая
   спецификация данных таргета (размер волны, ширина векторного доступа, формы
   тензорных ядер, лимиты local/shared, политика тайлинга, флаг параллельной
   компиляции BEAM), возвращаемая из `Renderer::optimizer_spec()`.
-- **`CDialectHooks`** (`codegen/src/c/dialect.rs`): специализирует `CRenderer`
+- **`CDialectHooks`** (`crates/codegen/src/c/dialect.rs`): специализирует `CRenderer`
   через `CRenderer::with_hooks` (используется в `svod-metal` для MSL).
-- **`LlvmTargetHooks`** (`codegen/src/llvm/common/target.rs`): специализирует
+- **`LlvmTargetHooks`** (`crates/codegen/src/llvm/common/target.rs`): специализирует
   `LlvmTextRenderer` через `LlvmTextRenderer::with_hooks` (используется в
   `svod-amd` и `svod-cuda`).
 - **`CodegenFactory` и `unsafe fn register_worker_init_symbol`**
-  (`runtime/src/device_registry.rs`): позволяют порождённым воркерам BEAM
+  (`crates/runtime/src/device_registry.rs`): позволяют порождённым воркерам BEAM
   регистрировать бэкенд через `dlsym` до `main()` и компилировать кандидатов без
   открытия аппаратных контекстов.
 
@@ -169,7 +169,7 @@ pub struct Device {
 
 ## Тестирование соответствия и аппаратные тесты
 
-`svod-conformance` (`conformance/`) предоставляет общий тест-раннер, управляемый
+`svod-conformance` (`crates/conformance/`) предоставляет общий тест-раннер, управляемый
 возможностями бэкенда (`libtest-mimic`), для всех встроенных и внешних бэкендов.
 Бэкенд реализует `ConformanceTarget`, возвращающий `BackendCapabilities`
 (поддерживаемый `DTypeSet`, `FeatureFlags`, численные допуски и явный список

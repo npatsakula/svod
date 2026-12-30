@@ -4,7 +4,7 @@ sidebar_label: Rangeify & kernel cut
 
 # Rangeify, the Kernel Cut and Pre-Optimization
 
-Everything on this page runs before the optimizer sees a kernel. Source: `schedule/src/rangeify/` and `apply_pre_optimization` in `schedule/src/optimizer/mod.rs`.
+Everything on this page runs before the optimizer sees a kernel. Source: `crates/schedule/src/rangeify/` and `apply_pre_optimization` in `crates/schedule/src/optimizer/mod.rs`.
 
 ## Rangeify (`rangeify_with_map`)
 

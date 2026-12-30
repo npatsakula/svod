@@ -43,7 +43,7 @@ flowchart TD
 
 एक **UOp** (micro-operation) कम्प्यूटेशन ग्राफ़ का एक नोड है। लेकिन दूसरे IRs के नोड्स के उलट, एक UOp *किसी भी* abstraction लेवल पर ऑपरेशन रिप्रेज़ेंट कर सकता है — हाई-लेवल tensor reshapes से लेकर अलग-अलग CPU instructions तक।
 
-मुख्य बात यह है: "tensor operations", "loop structures" और "memory accesses" के लिए अलग-अलग IRs रखने की बजाय, हम इन सबको एक enum में रखते हैं (`ir/src/op.rs`):
+मुख्य बात यह है: "tensor operations", "loop structures" और "memory accesses" के लिए अलग-अलग IRs रखने की बजाय, हम इन सबको एक enum में रखते हैं (`crates/ir/src/op.rs`):
 
 ```rust
 pub enum Op {
@@ -133,10 +133,10 @@ origin बस उस नोड को बाँट देता जिसे cut
 [कर्नेल Origins](./kernel-origins.md#costs-and-trade-offs)।
 :::
 
-Intern table (`ir/src/uop/hash_consing.rs`) एक lock-free `papaya::HashMap` है जिसकी keys में पहले से गिना हुआ structural hash और एक `Weak<UOp>` होता है, इसलिए कोई unreferenced नोड leak होने की बजाय अपना आख़िरी `Arc` drop होते ही table से निकल जाता है:
+Intern table (`crates/ir/src/uop/hash_consing.rs`) एक lock-free `papaya::HashMap` है जिसकी keys में पहले से गिना हुआ structural hash और एक `Weak<UOp>` होता है, इसलिए कोई unreferenced नोड leak होने की बजाय अपना आख़िरी `Arc` drop होते ही table से निकल जाता है:
 
 ```rust
-// Simplified from ir/src/uop/hash_consing.rs
+// Simplified from crates/ir/src/uop/hash_consing.rs
 struct InternKey { hash: u64, node: Weak<UOp> }
 static UOPS: OnceLock<papaya::HashMap<InternKey, (), PrecomputedHash>>;
 

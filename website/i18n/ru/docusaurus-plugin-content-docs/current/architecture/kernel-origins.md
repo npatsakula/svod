@@ -53,7 +53,7 @@ let _capture = svod_ir::origin::capture_for_thread(true); // restored on drop
 | `Module` | `encoder.layers.3.ffn1` | код модели, по одному сегменту на модуль (`OriginScope::module`) |
 | `Label` | `vad`, `GigaAmCtcJit`, `initializer` | стадии пайплайна, каждая сборка `jit_wrapper!`, импортёр ONNX |
 | `Onnx` | `/encoder/Conv` или `#12:MatMul` | импортёр ONNX, по одному на узел: имя узла или `#index:op_type`, если имени нет |
-| `Call` | `@ linear model/src/gigaam/encoder.rs:43` | каждая публичная операция `Tensor`, через `origin_call!` на входе |
+| `Call` | `@ linear crates/model/src/gigaam/encoder.rs:43` | каждая публичная операция `Tensor`, через `origin_call!` на входе |
 
 Именованные кадры соединяются через `.`; кадр `Call` идёт после пробела. Это плоский слой
 «файл:строка» под путём модуля: операция открывает его, только если текущий кадр ещё не
@@ -84,7 +84,7 @@ fn forward(&self, x: &Tensor) -> Result<Tensor> {
 виде guard-объекта для тел циклов, которые нельзя сделать замыканиями. Каждый модуль
 открывает только свой сегмент; вложенность восстанавливает полный путь, так что путь в
 профиле совпадает с префиксом ключа state-dict для весов, которых он касался. GigaAM и
-Whisper размечены именно так, а `model/src/test/unit/origin.rs` проверяет, что оба набора
+Whisper размечены именно так, а `crates/model/src/test/unit/origin.rs` проверяет, что оба набора
 путей совпадают.
 
 Стадии пайплайна — корневой сегмент. GigaAM оборачивает сборку JIT в скоуп модуля, пайплайн
@@ -115,7 +115,7 @@ self.vad.probs(waveform)?;
 
 Ручное ядро (`tk`) атрибутируется скоупом, активным в момент его сборки, — то же правило, что и для
 ядра графа. Планировщик никогда не видит его тело, поэтому `UOp::custom_kernel` собирает и
-снимает происхождение при конструировании (`ir/src/uop/constructors/graph.rs`); два слоя,
+снимает происхождение при конструировании (`crates/ir/src/uop/constructors/graph.rs`); два слоя,
 запускающие одно и то же рукописное ядро, по-прежнему разделяют одну скомпилированную
 программу. Входы, которые оно копирует, наследуют происхождение своего производителя.
 
@@ -189,7 +189,7 @@ origin rollup (depth 3, inclusive; parents contain children, rows overlap):
     "name": "ctc_head", "wall_ms": 463.8, "gpu_ms": 444.2, "dispatches": 519, "meta": {},
     "kernels": [{
       "name": "r_128_3_32_4_2_2_2_4_4_192_2", "count": 1, "total_ms": 6.3, "mean_us": 6269.1,
-      "origin": "ctc_head.GigaAmCtcJit.layers.3 @ add model/src/gigaam/encoder.rs:596",
+      "origin": "ctc_head.GigaAmCtcJit.layers.3 @ add crates/model/src/gigaam/encoder.rs:596",
       "origin_id": 41, "origins": ["…"], "origin_ids": [41, 39]
     }],
     "origins_exclusive": [{ "path": "ctc_head.GigaAmCtcJit.layers.3", "count": 32, "total_ms": 27.8, "mean_us": 869.8, "percent": 6.3, "kernels": [] }],

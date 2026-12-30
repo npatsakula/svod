@@ -64,11 +64,11 @@ Svod поставляется с речевыми, текстовыми и ви�
 | Классификация текста | ModernBERT и XLM-RoBERTa: обе модели классифицируют и текст целиком, и отдельные токены |
 | Разбиение на предложения | SaT |
 | Зрение | YOLO26, ResNet |
-| Всё остальное | [Импортёр ONNX](https://github.com/npatsakula/svod/tree/main/onnx/) ([покрытие операторов](https://github.com/npatsakula/svod/tree/main/onnx/PARITY.md)) |
+| Всё остальное | [Импортёр ONNX](https://github.com/npatsakula/svod/tree/main/crates/onnx/) ([покрытие операторов](https://github.com/npatsakula/svod/tree/main/crates/onnx/PARITY.md)) |
 
 Веса берутся напрямую из Hugging Face Hub, а выходы сверяются с референсными
-реализациями. В [`model/`](https://github.com/npatsakula/svod/tree/main/model/) перечислены варианты, ссылки на
-исходные модели и запускаемые примеры; [`arch`](https://github.com/npatsakula/svod/tree/main/arch/) содержит CTC- и RNN-T-декодеры, пайплайн для длинного аудио и текстовый пайплайн. Текстовый пайплайн разбивает длинные тексты на окна, пропускает окна через энкодер батчами и объединяет результаты по окнам, так что эмбеддинг, оценка или разметка получаются для текста целиком.
+реализациями. В [`crates/model/`](https://github.com/npatsakula/svod/tree/main/crates/model/) перечислены варианты, ссылки на
+исходные модели и запускаемые примеры; [`arch`](https://github.com/npatsakula/svod/tree/main/crates/arch/) содержит CTC- и RNN-T-декодеры, пайплайн для длинного аудио и текстовый пайплайн. Текстовый пайплайн разбивает длинные тексты на окна, пропускает окна через энкодер батчами и объединяет результаты по окнам, так что эмбеддинг, оценка или разметка получаются для текста целиком.
 
 ## Движок
 
@@ -192,20 +192,20 @@ Morok — прежнее название Svod.
 
 | Крейт | Роль |
 |---|---|
-| [`dtype`](https://github.com/npatsakula/svod/tree/main/dtype/) | Скалярные, векторные, указательные и image-типы (включая bf16 и fp8), открытый `DeviceId`/`DeviceSpec` |
-| [`ir`](https://github.com/npatsakula/svod/tree/main/ir/) | Графовое IR UOp с хеш-консингом, символьными целыми, `OpaqueGraph` и происхождением |
-| [`macros`](https://github.com/npatsakula/svod/tree/main/macros/) | DSL перезаписей `patterns!` и `jit_wrapper!` |
-| [`schedule`](https://github.com/npatsakula/svod/tree/main/schedule/) | RANGEIFY, хук планировщика графов до rangeify, проходы перезаписи, эвристики и BEAM, верификация Z3 |
-| [`codegen`](https://github.com/npatsakula/svod/tree/main/codegen/) | Обобщённые рендереры LLVM IR и C с открытыми точками расширения `LlvmTargetHooks` и `CDialectHooks` |
-| [`device`](https://github.com/npatsakula/svod/tree/main/device/) | Буферы, `Storage`/`Allocator` на основе возможностей, реестр `DeviceClass`, компонуемый `Device` и трейты выгрузки графов |
-| [`runtime`](https://github.com/npatsakula/svod/tree/main/runtime/) | Открытый реестр `DEVICE_FACTORIES`, кэш объектов, `ExecutionPlan` (ядра, копирования, `CompiledGraph`) и профилировщик |
+| [`dtype`](https://github.com/npatsakula/svod/tree/main/crates/dtype/) | Скалярные, векторные, указательные и image-типы (включая bf16 и fp8), открытый `DeviceId`/`DeviceSpec` |
+| [`ir`](https://github.com/npatsakula/svod/tree/main/crates/ir/) | Графовое IR UOp с хеш-консингом, символьными целыми, `OpaqueGraph` и происхождением |
+| [`macros`](https://github.com/npatsakula/svod/tree/main/crates/macros/) | DSL перезаписей `patterns!` и `jit_wrapper!` |
+| [`schedule`](https://github.com/npatsakula/svod/tree/main/crates/schedule/) | RANGEIFY, хук планировщика графов до rangeify, проходы перезаписи, эвристики и BEAM, верификация Z3 |
+| [`codegen`](https://github.com/npatsakula/svod/tree/main/crates/codegen/) | Обобщённые рендереры LLVM IR и C с открытыми точками расширения `LlvmTargetHooks` и `CDialectHooks` |
+| [`device`](https://github.com/npatsakula/svod/tree/main/crates/device/) | Буферы, `Storage`/`Allocator` на основе возможностей, реестр `DeviceClass`, компонуемый `Device` и трейты выгрузки графов |
+| [`runtime`](https://github.com/npatsakula/svod/tree/main/crates/runtime/) | Открытый реестр `DEVICE_FACTORIES`, кэш объектов, `ExecutionPlan` (ядра, копирования, `CompiledGraph`) и профилировщик |
 | [`backends/svod-{cpu,metal,cuda,amd,ane}`](https://github.com/npatsakula/svod/tree/main/backends/) | Подключаемые крейты бэкендов: CPU, Metal, CUDA, AMD (KFD/AQL/PM4) и Apple Neural Engine (MIL/`e5rt`) |
-| [`tensor`](https://github.com/npatsakula/svod/tree/main/tensor/) | Ленивый тензорный API, модули `nn` и планировщик памяти (`--no-default-features` без бэкендов) |
-| [`tk`](https://github.com/npatsakula/svod/tree/main/tk/) | Тайловый язык, библиотека ядер, планировщик и тюнер за слоем операций |
-| [`onnx`](https://github.com/npatsakula/svod/tree/main/onnx/) | Импортёр ONNX и переиспользуемый раннер тестов соответствия |
-| [`arch`](https://github.com/npatsakula/svod/tree/main/arch/) | Хост-декодеры, VAD-сегментация, аудио- и текстовый пайплайны |
-| [`model`](https://github.com/npatsakula/svod/tree/main/model/) | Предобученные модели и загрузчики с Hugging Face Hub |
-| [`conformance`](https://github.com/npatsakula/svod/tree/main/conformance/) | Набор тестов соответствия бэкендов и ONNX на основе возможностей (`svod-conformance`) |
+| [`tensor`](https://github.com/npatsakula/svod/tree/main/crates/tensor/) | Ленивый тензорный API, модули `nn` и планировщик памяти (`--no-default-features` без бэкендов) |
+| [`tk`](https://github.com/npatsakula/svod/tree/main/crates/tk/) | Тайловый язык, библиотека ядер, планировщик и тюнер за слоем операций |
+| [`onnx`](https://github.com/npatsakula/svod/tree/main/crates/onnx/) | Импортёр ONNX и переиспользуемый раннер тестов соответствия |
+| [`arch`](https://github.com/npatsakula/svod/tree/main/crates/arch/) | Хост-декодеры, VAD-сегментация, аудио- и текстовый пайплайны |
+| [`model`](https://github.com/npatsakula/svod/tree/main/crates/model/) | Предобученные модели и загрузчики с Hugging Face Hub |
+| [`conformance`](https://github.com/npatsakula/svod/tree/main/crates/conformance/) | Набор тестов соответствия бэкендов и ONNX на основе возможностей (`svod-conformance`) |
 | [`examples`](https://github.com/npatsakula/svod/tree/main/examples/) | Запускаемые бинарники моделей и бенчмарков (`svod-examples`) с бэкендами под cargo-фичами |
 
 ## Использование библиотеки

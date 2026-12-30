@@ -1,2 +1,2 @@
-onnx/src/test/data/*.onnx filter=lfs diff=lfs merge=lfs -text
-model/src/test/data/yolo/*.png filter=lfs diff=lfs merge=lfs -text
+crates/onnx/src/test/data/*.onnx filter=lfs diff=lfs merge=lfs -text
+crates/model/src/test/data/yolo/*.png filter=lfs diff=lfs merge=lfs -text

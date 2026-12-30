@@ -118,7 +118,7 @@ buffer को ही bind करता है, और उसे छोटा क
 
 ## एक मॉडल में {#in-a-model}
 
-Nemotron-3-Diarization का self-attention, `model/src/nemotron_diar/model.rs` से: एक stacked QKV
+Nemotron-3-Diarization का self-attention, `crates/model/src/nemotron_diar/model.rs` से: एक stacked QKV
 projection, RoPE के साथ fused prologue, key lengths के तहत attention, और epilogue में residual के साथ
 output projection।
 

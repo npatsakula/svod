@@ -105,7 +105,7 @@ zero-fills copy lane पर asynchronous हैं: `cuStreamWaitEvent` से p
 के free होने पर प्रतीक्षा करती है। Free करना पहले
 storage के producers की प्रतीक्षा करता है; यदि यह प्रतीक्षा fail होती है (poisoned context)
 तो allocation को एक in-flight kernel के नीचे free करने के बजाय **quarantine** (leak) कर
-दिया जाता है। हर compute allocator की तरह यह `BufferPool` (`device/src/allocator.rs`) के
+दिया जाता है। हर compute allocator की तरह यह `BufferPool` (`crates/device/src/allocator.rs`) के
 नीचे बैठता है, जो एक recycle की गई allocation को उसके पिछले owner के producers पर fence
 करता है।
 

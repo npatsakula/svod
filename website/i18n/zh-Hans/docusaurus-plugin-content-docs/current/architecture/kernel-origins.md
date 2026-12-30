@@ -43,7 +43,7 @@ let _capture = svod_ir::origin::capture_for_thread(true); // restored on drop
 | `Module` | `encoder.layers.3.ffn1` | 模型代码，每个模块一段（`OriginScope::module`） |
 | `Label` | `vad`、`GigaAmCtcJit`、`initializer` | 流水线阶段、每次 `jit_wrapper!` 构建、ONNX 导入器 |
 | `Onnx` | `/encoder/Conv` 或 `#12:MatMul` | ONNX 导入器，每个节点一个：取节点名，没有名字时取 `#index:op_type` |
-| `Call` | `@ linear model/src/gigaam/encoder.rs:43` | 每个公开的 `Tensor` 操作，在入口处通过 `origin_call!` 打开 |
+| `Call` | `@ linear crates/model/src/gigaam/encoder.rs:43` | 每个公开的 `Tensor` 操作，在入口处通过 `origin_call!` 打开 |
 
 具名帧之间用 `.` 连接；`Call` 帧跟在一个空格之后。它是模块路径之下扁平的一层 file:line：只有当前帧还不是调用帧时，操作才会打开它（以最外层为准），因此建立在其他操作之上的操作（`linear` 之于 `matmul`）只记下用户那一行一次，绝不会记成 svod 自己的源码。它上面的模块层则由模型代码添加。
 
@@ -64,7 +64,7 @@ fn forward(&self, x: &Tensor) -> Result<Tensor> {
 }
 ```
 
-`scoped` 在闭包外围打开 `OriginScope::module(name)`；`scoped_index` 只在捕获开启时才格式化 `name.i` 段；`scope_index(name, i)` 与之相同，只是以 guard 的形式提供，用于无法写成闭包的循环体。每个模块只打开自己那一段，嵌套会重建出完整路径，于是 profile 打印的路径就等于它所触及权重的 state-dict 键前缀。GigaAM 和 Whisper 都是这样加标注的，`model/src/test/unit/origin.rs` 会断言这两组路径一致。
+`scoped` 在闭包外围打开 `OriginScope::module(name)`；`scoped_index` 只在捕获开启时才格式化 `name.i` 段；`scope_index(name, i)` 与之相同，只是以 guard 的形式提供，用于无法写成闭包的循环体。每个模块只打开自己那一段，嵌套会重建出完整路径，于是 profile 打印的路径就等于它所触及权重的 state-dict 键前缀。GigaAM 和 Whisper 都是这样加标注的，`crates/model/src/test/unit/origin.rs` 会断言这两组路径一致。
 
 流水线阶段是根段。GigaAM 把 JIT 构建包在一个模块作用域里，`arch` 流水线则使用标签——无论哪种方式，阶段名都会出现在其内部生成的每条路径开头：
 
@@ -83,7 +83,7 @@ self.vad.probs(waveform)?;
 
 ### 手写内核 {#hand-written-kernels}
 
-手写内核（`tk`）按其构建时活跃的作用域归属——与图内核规则相同。调度器从不看到它的内核体，因此 `UOp::custom_kernel` 在构造时就收集并剥除来源（`ir/src/uop/constructors/graph.rs`）；两个层启动同一个手写内核，仍共享同一个编译后的程序。它拷入的输入继承其生产者的来源。
+手写内核（`tk`）按其构建时活跃的作用域归属——与图内核规则相同。调度器从不看到它的内核体，因此 `UOp::custom_kernel` 在构造时就收集并剥除来源（`crates/ir/src/uop/constructors/graph.rs`）；两个层启动同一个手写内核，仍共享同一个编译后的程序。它拷入的输入继承其生产者的来源。
 
 ---
 
@@ -135,7 +135,7 @@ origin rollup (depth 3, inclusive; parents contain children, rows overlap):
     "name": "ctc_head", "wall_ms": 463.8, "gpu_ms": 444.2, "dispatches": 519, "meta": {},
     "kernels": [{
       "name": "r_128_3_32_4_2_2_2_4_4_192_2", "count": 1, "total_ms": 6.3, "mean_us": 6269.1,
-      "origin": "ctc_head.GigaAmCtcJit.layers.3 @ add model/src/gigaam/encoder.rs:596",
+      "origin": "ctc_head.GigaAmCtcJit.layers.3 @ add crates/model/src/gigaam/encoder.rs:596",
       "origin_id": 41, "origins": ["…"], "origin_ids": [41, 39]
     }],
     "origins_exclusive": [{ "path": "ctc_head.GigaAmCtcJit.layers.3", "count": 32, "total_ms": 27.8, "mean_us": 869.8, "percent": 6.3, "kernels": [] }],

@@ -60,11 +60,11 @@ The motivation and design are covered in
 | Text classification | ModernBERT and XLM-RoBERTa, each for whole texts and for single tokens |
 | Sentence segmentation | SaT |
 | Vision | YOLO26, ResNet |
-| Anything else | [ONNX importer](onnx/) ([op coverage](onnx/PARITY.md)) |
+| Anything else | [ONNX importer](crates/onnx/) ([op coverage](crates/onnx/PARITY.md)) |
 
 Weights come straight from the Hugging Face Hub, and outputs are checked
-against the reference implementations. [`model/`](model/) lists variants,
-upstream links and runnable examples; [`arch`](arch/) holds the CTC and RNN-T decoders, the long-form audio pipeline, and the text pipeline. The text pipeline cuts long texts into windows, encodes the windows in batches and merges their results, so an embedding, a score or a labelling covers the text as a whole.
+against the reference implementations. [`crates/model/`](crates/model/) lists variants,
+upstream links and runnable examples; [`crates/arch/`](crates/arch/) holds the CTC and RNN-T decoders, the long-form audio pipeline, and the text pipeline. The text pipeline cuts long texts into windows, encodes the windows in batches and merges their results, so an embedding, a score or a labelling covers the text as a whole.
 
 ## Engine
 
@@ -185,21 +185,21 @@ Morok was Svod's earlier name.
 
 | Crate | Role |
 |---|---|
-| [`dtype`](dtype/) | Scalar, vector, pointer and image types (including bf16 and fp8), open `DeviceId`/`DeviceSpec` |
-| [`ir`](ir/) | UOp graph IR with hash-consing, symbolic integers, `SemanticOp`, `UOpMatcher`, `OpaqueGraph` and origins |
-| [`ops`](ops/) | Sealed semantic `Op::Function` constructors (`LinearOp`, `ConvOp`, `SdpaOp`) with canonical fallback UOp bodies |
-| [`macros`](macros/) | `patterns!` rewrite DSL and `jit_wrapper!` |
-| [`schedule`](schedule/) | RANGEIFY, pre-rangeify graph-planner hook, rewrite passes, heuristics and BEAM, Z3 verification |
-| [`codegen`](codegen/) | Generic LLVM IR and C renderers with open `LlvmTargetHooks` and `CDialectHooks` extension points |
-| [`device`](device/) | Buffers, capability-based `Storage`/`Allocator`, `DeviceClass` registry, composable `Device` and graph-offload traits |
-| [`runtime`](runtime/) | Open `DEVICE_FACTORIES` registry, object cache, `ExecutionPlan` (kernels, copies, `CompiledGraph`) and profiler |
+| [`crates/dtype`](crates/dtype/) | Scalar, vector, pointer and image types (including bf16 and fp8), open `DeviceId`/`DeviceSpec` |
+| [`crates/ir`](crates/ir/) | UOp graph IR with hash-consing, symbolic integers, `SemanticOp`, `UOpMatcher`, `OpaqueGraph` and origins |
+| [`crates/ops`](crates/ops/) | Sealed semantic `Op::Function` constructors (`LinearOp`, `ConvOp`, `SdpaOp`) with canonical fallback UOp bodies |
+| [`crates/macros`](crates/macros/) | `patterns!` rewrite DSL and `jit_wrapper!` |
+| [`crates/schedule`](crates/schedule/) | RANGEIFY, pre-rangeify graph-planner hook, rewrite passes, heuristics and BEAM, Z3 verification |
+| [`crates/codegen`](crates/codegen/) | Generic LLVM IR and C renderers with open `LlvmTargetHooks` and `CDialectHooks` extension points |
+| [`crates/device`](crates/device/) | Buffers, capability-based `Storage`/`Allocator`, `DeviceClass` registry, composable `Device` and graph-offload traits |
+| [`crates/runtime`](crates/runtime/) | Open `DEVICE_FACTORIES` registry, object cache, `ExecutionPlan` (kernels, copies, `CompiledGraph`) and profiler |
 | [`backends/svod-{cpu,metal,cuda,amd,ane}`](backends/) | Pluggable backend crates: CPU, Metal, CUDA, AMD (KFD/AQL/PM4) and Apple Neural Engine (MIL/`e5rt`) |
-| [`tensor`](tensor/) | Lazy tensor API, `nn` modules and memory planner (`--no-default-features` is backend-free) |
-| [`tk`](tk/) | Tile language, kernel library, planner and tuner behind the op layer |
-| [`onnx`](onnx/) | ONNX importer and reusable conformance runner |
-| [`arch`](arch/) | Host-side decoders, VAD segmentation, audio and text pipelines |
-| [`model`](model/) | Pretrained models and Hugging Face Hub loaders |
-| [`conformance`](conformance/) | Capability-driven backend and ONNX conformance suite (`svod-conformance`) |
+| [`crates/tensor`](crates/tensor/) | Lazy tensor API, `nn` modules and memory planner (`--no-default-features` is backend-free) |
+| [`crates/tk`](crates/tk/) | Tile language, kernel library, planner and tuner behind the op layer |
+| [`crates/onnx`](crates/onnx/) | ONNX importer and reusable conformance runner |
+| [`crates/arch`](crates/arch/) | Host-side decoders, VAD segmentation, audio and text pipelines |
+| [`crates/model`](crates/model/) | Pretrained models and Hugging Face Hub loaders |
+| [`crates/conformance`](crates/conformance/) | Capability-driven backend and ONNX conformance suite (`svod-conformance`) |
 | [`examples`](examples/) | Runnable model and benchmark binaries (`svod-examples`) with feature-gated backends |
 
 ## Using the library

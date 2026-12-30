@@ -69,7 +69,7 @@ Reshape、permute 及类似操作会创建一个新的惰性 entry，其图为 `
 
 ### 全局注册表
 
-`tensor/src/tensor_registry.rs` 维护两个无锁的 `papaya` 映射：
+`crates/tensor/src/tensor_registry.rs` 维护两个无锁的 `papaya` 映射：
 
 | 映射 | 键 → 值 | 用途 |
 |-----|-------------|---------|
@@ -94,7 +94,7 @@ let y = a.try_add(&b)?;
 
 ## `realize()` 做了什么
 
-`Tensor::realize`（`tensor/src/realize.rs`）很短：
+`Tensor::realize`（`crates/tensor/src/realize.rs`）很短：
 
 ```rust
 pub fn realize(&self) -> Result<()> {
@@ -125,7 +125,7 @@ pub fn realize(&self) -> Result<()> {
 
 ### Rangeify：让循环显式化
 
-当你写 `tensor.reshape([2, 3]).expand([4, 2, 3]).sum(axis=0)` 时，这些变换操作是高层描述。要生成循环，迭代必须是显式的。**Rangeify**（`rangeify_with_map`，`schedule/src/rangeify/transforms.rs`）将变换操作转换为 `RANGE` 循环和 `INDEX` 算术：
+当你写 `tensor.reshape([2, 3]).expand([4, 2, 3]).sum(axis=0)` 时，这些变换操作是高层描述。要生成循环，迭代必须是显式的。**Rangeify**（`rangeify_with_map`，`crates/schedule/src/rangeify/transforms.rs`）将变换操作转换为 `RANGE` 循环和 `INDEX` 算术：
 
 | 步骤 | 代码 | 用途 |
 |------|------|---------|
@@ -141,7 +141,7 @@ pub fn realize(&self) -> Result<()> {
 
 每一步都是基于模式的重写（参见[模式引擎](./optimizations/pattern-system.md)）。[Rangeify 章节](./codegen/rangeify.md)中描述为第 1–7 阶段的逐内核 pass（早期变换操作、load 合并、拆分范围、初始符号化简、简化范围）会在图被切分为内核之后，于 `apply_pre_optimization()` 中运行。
 
-每个变换操作都降低为一种特定的索引变换（`apply_movement_op`，`schedule/src/rangeify/indexing.rs`）：
+每个变换操作都降低为一种特定的索引变换（`apply_movement_op`，`crates/schedule/src/rangeify/indexing.rs`）：
 
 | 操作 | 变换 |
 |-----------|----------------|
@@ -172,7 +172,7 @@ flowchart TD
 
 ### 内核切分
 
-`try_get_kernel_graph`（`schedule/src/rangeify/kernel.rs`）将 rangeify 后的图切分为内核：
+`try_get_kernel_graph`（`crates/schedule/src/rangeify/kernel.rs`）将 rangeify 后的图切分为内核：
 
 **第 1 步：STAGE → STORE**（`pm_add_buffers_patterns`，`bufferize_to_store`）。每个 `STAGE` 获得一个新的 `BUFFER` 节点（尚无设备内存），并变成其范围下的一个 store，外面包一层作用于该 buffer 的 `AFTER`：
 
@@ -193,7 +193,7 @@ After:  AFTER(BUFFER, [CALL(SINK[KERNEL](END(STORE(...), ranges)), args = [AFTER
 
 ### Pre-schedule 与实例化
 
-`create_pre_schedule`（`tensor/src/schedule.rs`）遍历内核图，按 `AFTER` 依赖对可调用体做 Kahn 排序，并为每个内核记录其 AST 及其触及的 buffer *身份*——但不记录 buffer 本身。这就是缓存所存储的内容。随后 `instantiate_schedule` 恢复真实的 `BUFFER`，为中间结果和输出分配 `Buffer` 句柄（除非设置了 `PrepareConfig::device_local_outputs`，输出保持主机可见），绑定符号值，并生成：
+`create_pre_schedule`（`crates/tensor/src/schedule.rs`）遍历内核图，按 `AFTER` 依赖对可调用体做 Kahn 排序，并为每个内核记录其 AST 及其触及的 buffer *身份*——但不记录 buffer 本身。这就是缓存所存储的内容。随后 `instantiate_schedule` 恢复真实的 `BUFFER`，为中间结果和输出分配 `Buffer` 句柄（除非设置了 `PrepareConfig::device_local_outputs`，输出保持主机可见），绑定符号值，并生成：
 
 ```rust
 pub struct ScheduleResult {
@@ -218,11 +218,11 @@ pub struct ScheduleItem {
 
 ## 准备执行计划
 
-`prepare_execution_plan`（`tensor/src/realize.rs`）将调度项转换为 `ExecutionPlan`。它在任何来源作用域之外运行，并首先根据 `PrepareConfig::threads` 设置共享线程池的大小。
+`prepare_execution_plan`（`crates/tensor/src/realize.rs`）将调度项转换为 `ExecutionPlan`。它在任何来源作用域之外运行，并首先根据 `PrepareConfig::threads` 设置共享线程池的大小。
 
 ### 内存规划器
 
-在分配任何东西之前，规划器（`tensor/src/memory_planner/`）决定哪些中间 buffer 可以共享存储。存活期以**执行层级**度量——即内核 DAG 的 Kahn 波次（`compute_topological_levels`，与运行时共用）——在层级 *L* 中最后一次使用的 buffer 可以复用在 *L* 之后的层级中首次使用的存储。规划器不注入任何排序边；安全性来自执行器本已强制的层级屏障。
+在分配任何东西之前，规划器（`crates/tensor/src/memory_planner/`）决定哪些中间 buffer 可以共享存储。存活期以**执行层级**度量——即内核 DAG 的 Kahn 波次（`compute_topological_levels`，与运行时共用）——在层级 *L* 中最后一次使用的 buffer 可以复用在 *L* 之后的层级中首次使用的存储。规划器不注入任何排序边；安全性来自执行器本已强制的层级屏障。
 
 | `SVOD_MEMORY_PLANNER` | 模式 | 效果 |
 |---|---|---|
@@ -243,7 +243,7 @@ ast ──► apply_pre_optimization ──► heuristics | BEAM ──► post-
 - `apply_pre_optimization()`：变换操作清理、`pm_load_collapse`、`pm_split_ranges + pm_flatten_range`、`sym + pm_fold_cast_const`、`pm_simplify_ranges`。
 - 优化器选择轴类型和分块方式：默认使用[启发式](./optimizations/kernel-search.md)，设置 `BEAM=N` 时使用 [BEAM 搜索](./optimizations/kernel-search.md)，对手写降低的内核则使用显式的 `opts_to_apply` 列表。
 - 后优化通过[代码生成概览](./codegen/overview.md)标记为 08–20 的各阶段降低内核：后优化符号化简、展开器（`Upcast`/`Unroll` 范围 → lane）、局部 buffer、`pm_add_gpudims`（`Global`/`Local` 范围 → `SPECIAL`）、`pm_add_loads`、去向量化器（含 `bool_storage_patterns`）、内存合并访问、索引 dtype 降低、dtype 分解（`pm_float_decomp`、`pm_long_decomp`）、后期重写（目标支持 `MulAcc` 时的 `pm_fma_decomposition`、快速除法……）、`pm_move_gates_from_index`，以及最终重写（`pm_split_ends`、隐式屏障）。`SVOD_DUMP_STAGE=<prefix>` 会在其中任一阶段之后打印内核。
-- `program_from_sink_with_renderer` 添加控制流，为剩余的 `PARAM` 槽编号并构建 `PROGRAM` 节点；`do_linearize` / `do_render` / `do_compile` 填充其 `LINEAR`、`SOURCE` 和 `BINARY` 字段（`codegen/src/program_pipeline.rs`）。
+- `program_from_sink_with_renderer` 添加控制流，为剩余的 `PARAM` 槽编号并构建 `PROGRAM` 节点；`do_linearize` / `do_render` / `do_compile` 填充其 `LINEAR`、`SOURCE` 和 `BINARY` 字段（`crates/codegen/src/program_pipeline.rs`）。
 
 三个进程内缓存和一个磁盘缓存让重复工作几乎零成本：
 
@@ -258,7 +258,7 @@ ast ──► apply_pre_optimization ──► heuristics | BEAM ──► post-
 
 ### ExecutionPlan
 
-结果（`runtime/src/execution_plan.rs`）：
+结果（`crates/runtime/src/execution_plan.rs`）：
 
 ```rust
 pub struct ExecutionPlan {
@@ -310,7 +310,7 @@ pub trait Renderer {
 
 运行时将每个渲染器包装进设备级的 `svod_device::device::Renderer`，后者添加目标的能力信息（`supported_ops`、`gpu_arch`、额外的和 ISA 匹配器），并返回一个 `ProgramSpec`：源码、入口点、变量名，以及计划用于绑定参数的 `globals` / `outs` / `ins` buffer 槽。
 
-LLVM 渲染器（`codegen/src/llvm/text/`）遍历 `LINEAR` 操作流，为每个内核生成一个函数。每个 buffer 都是一个直接的 `ptr noalias align 32 %dataN` 参数——没有参数数组——而符号变量（以及 CPU 多线程所用的 `core_id`）是带类型的标量参数：
+LLVM 渲染器（`crates/codegen/src/llvm/text/`）遍历 `LINEAR` 操作流，为每个内核生成一个函数。每个 buffer 都是一个直接的 `ptr noalias align 32 %dataN` 参数——没有参数数组——而符号变量（以及 CPU 多线程所用的 `core_id`）是带类型的标量参数：
 
 ```llvm
 define void @E_128(ptr noalias align 32 %data0, ptr noalias align 32 %data1, i32 %N) #0 {
@@ -337,7 +337,7 @@ exit:
 
 1. **编译**，使用 `-O2`——libLLVM 可用时通过 `libloading` 在进程内绑定（`SVOD_LLVM_INPROCESS=0` 可退出，`SVOD_LLVM_LIB` 指定库），否则通过 stdin/stdout 调用 `clang -x ir -c -O2 … -o -`。
 2. **复用**：源码与编译器身份匹配时，从磁盘缓存中取出目标文件。
-3. **加载**：用 ELF 加载器加载——各段映射到匿名 mmap，应用重定位，页面翻转为可执行（`runtime/src/jit_loader.rs`；参见 [JIT 编译器](../backends/jit-loader.md)）。
+3. **加载**：用 ELF 加载器加载——各段映射到匿名 mmap，应用重定位，页面翻转为可执行（`crates/runtime/src/jit_loader.rs`；参见 [JIT 编译器](../backends/jit-loader.md)）。
 
 ```rust
 let object = cache.get_or_compile(key, validate_relocatable_object, |ir| producer.compile(ir))?;

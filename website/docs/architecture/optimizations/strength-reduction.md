@@ -4,7 +4,7 @@ sidebar_label: Strength reduction
 
 # Strength Reduction and Late Decompositions
 
-The late rewrites replace operations with cheaper equivalents and operations the backend lacks with ones it has. They run after index lowering, in stages `19b`–`20` of the [post-optimization pipeline](../codegen/linearizer.md), because the earlier passes need the original structure: `Add(Mul(a, b), c)` must stay visible to term combining before it becomes `MulAcc`. Source: `early_decomposition_patterns`, `get_late_rewrite_patterns`, `pm_mod_to_idiv` in `schedule/src/optimizer/mod.rs`; the rules in `schedule/src/rangeify/patterns.rs` and `schedule/src/symbolic/fast_div.rs`; `ir/src/decompositions/`. Tinygrad: `codegen/decomp/op.py` (`get_late_rewrite_patterns`, `fast_idiv`).
+The late rewrites replace operations with cheaper equivalents and operations the backend lacks with ones it has. They run after index lowering, in stages `19b`–`20` of the [post-optimization pipeline](../codegen/linearizer.md), because the earlier passes need the original structure: `Add(Mul(a, b), c)` must stay visible to term combining before it becomes `MulAcc`. Source: `early_decomposition_patterns`, `get_late_rewrite_patterns`, `pm_mod_to_idiv` in `crates/schedule/src/optimizer/mod.rs`; the rules in `crates/schedule/src/rangeify/patterns.rs` and `crates/schedule/src/symbolic/fast_div.rs`; `crates/ir/src/decompositions/`. Tinygrad: `codegen/decomp/op.py` (`get_late_rewrite_patterns`, `fast_idiv`).
 
 ## Composition
 
@@ -37,7 +37,7 @@ The late rewrites replace operations with cheaper equivalents and operations the
 
 ## Floor to truncating division
 
-`divmod_decomposition_patterns` (`ir/src/decompositions/mod.rs`) lowers `FloorDiv`/`FloorMod` to the C-style `CDiv`/`CMod` every backend has, adding the sign correction `q - (r != 0 && (a < 0) != (b < 0))` / `r + (correction ? b : 0)` unless both operands provably sit on one side of zero (`same_truncating_bucket`). All power-of-two and magic-number rules below match `CDiv`/`CMod` (or `FloorMod`, for `pm_mod_to_and`, which also runs in `19b` so power-of-two modulos fold before the lowering).
+`divmod_decomposition_patterns` (`crates/ir/src/decompositions/mod.rs`) lowers `FloorDiv`/`FloorMod` to the C-style `CDiv`/`CMod` every backend has, adding the sign correction `q - (r != 0 && (a < 0) != (b < 0))` / `r + (correction ? b : 0)` unless both operands provably sit on one side of zero (`same_truncating_bucket`). All power-of-two and magic-number rules below match `CDiv`/`CMod` (or `FloorMod`, for `pm_mod_to_and`, which also runs in `19b` so power-of-two modulos fold before the lowering).
 
 ## Power-of-two rules
 
@@ -88,7 +88,7 @@ Integers only; the constant arithmetic uses `checked_*` and declines on overflow
 - `pm_max_decomposition`: `Max(a, b)` → `WHERE(a < b, b, a)`.
 - `pm_erf_decomposition`: Abramowitz–Stegun 7.1.26, `erf(x) = sign(x) * (1 - t * P(t) * exp(-x²))` with `t = 1 / (1 + 0.3275911 |x|)` and `P` the Horner polynomial `1.061405429, -1.453152027, 1.421413741, -0.284496736, 0.254829592`; maximum error about 1.5e-7. `Erf` stays a UOp until here because `@llvm.erf` is a libm call the in-process JIT does not link.
 - `pm_threefry_decomp`: Threefry2x32, five rounds in `u32` arithmetic.
-- `get_transcendental_patterns`: `Exp2`/`Log2`/`Sin` → `xexp2`/`xlog2`/`xsin` (`ir/src/decompositions/transcendentals.rs`) for f16/f32/f64, other floats routed through f32; `Sqrt` → `xpow(x, 0.5)`; each only when the renderer lacks the op, all of them when `TRANSCENDENTAL=2`.
+- `get_transcendental_patterns`: `Exp2`/`Log2`/`Sin` → `xexp2`/`xlog2`/`xsin` (`crates/ir/src/decompositions/transcendentals.rs`) for f16/f32/f64, other floats routed through f32; `Sqrt` → `xpow(x, 0.5)`; each only when the renderer lacks the op, all of them when `TRANSCENDENTAL=2`.
 - Device `decompositor()` (Metal: `amd_decomposition_patterns` — `Exp`, `Log`, `Cos`, `Tan`, binary `Pow` over native `exp2`/`log2`).
 
 ## Dtype emulation (`19c`)
