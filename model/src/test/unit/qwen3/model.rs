@@ -2,8 +2,9 @@ use svod_dtype::DType;
 use svod_tensor::Tensor;
 use test_case::test_case;
 
-use svod_tensor::nn::{Module, StateDict};
+use svod_tensor::nn::{Layer, Module, StateDict};
 
+use super::super::max_abs_delta;
 use crate::qwen3::{Qwen3Config, Qwen3Embedding, Qwen3Model};
 
 fn tiny_cfg() -> Qwen3Config {
@@ -253,8 +254,6 @@ fn fusable_cfg() -> Qwen3Config {
 /// `add_rms_norm` replaces the lazy add plus its norm.
 #[test]
 fn residual_stream_matches_the_eager_layer_chain() {
-    use svod_tensor::nn::Layer;
-
     let cfg = fusable_cfg();
     let (len, dtype) = (128usize, cfg.dtype.clone());
     let model = Qwen3Model::empty(cfg).unwrap();
@@ -487,13 +486,6 @@ proptest::proptest! {
 
 // ─── Embeds entry and KV-cached step ────────────────────────────────────────
 
-use svod_tensor::nn::Layer;
-
-fn max_abs(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len());
-    a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
-}
-
 /// The stack over embeddings the caller built is [`Qwen3Model::forward`] over
 /// the ids it built them from, to rounding.
 #[test]
@@ -502,12 +494,12 @@ fn forward_embeds_matches_forward() {
     let ids = Tensor::from_slice((0..12i32).collect::<Vec<_>>()).try_reshape([1isize, 12]).unwrap();
     let want = realized(&model.forward(&ids).unwrap());
     let hidden = model.embeddings.forward(&ids).unwrap();
-    let got = realized(&model.forward_embeds_with_kv(&hidden).unwrap().0);
-    assert!(max_abs(&got, &want) < 1e-5, "embeds entry drift");
+    let (got, ..) = model.forward_embeds_with_kv(&hidden).unwrap();
+    assert!(max_delta(&got, &want) < 1e-5, "embeds entry drift");
 }
 
 fn max_delta(t: &Tensor, want: &[f32]) -> f32 {
-    max_abs(&realized(t), want)
+    max_abs_delta(&realized(t), want)
 }
 
 /// `steps` chained steps over the growing caches of a prefill equal the full
@@ -520,17 +512,16 @@ fn forward_step_matches_full_forward(prefill: usize, steps: usize) {
     let d = model.config.hidden_size;
     let ids = Tensor::from_slice((0..12i32).collect::<Vec<_>>()).try_reshape([1isize, 12]).unwrap();
     let want = realized(&model.forward(&ids).unwrap());
-    let row = |t: usize| want[t * d..(t + 1) * d].to_vec();
+    let row = |t: usize| &want[t * d..(t + 1) * d];
     let embed = |range: std::ops::Range<usize>| {
         model.embeddings.forward(&ids.narrow(1, range.start, range.len()).unwrap()).unwrap()
     };
 
-    let (h, k0, v0) = model.forward_embeds_with_kv(&embed(0..prefill)).unwrap();
-    assert!(max_delta(&h.narrow(1, prefill - 1, 1).unwrap(), &row(prefill - 1)) < 1e-4, "prefill's last row");
-    let (mut k, mut v) = (k0, v0);
+    let (h, mut k, mut v) = model.forward_embeds_with_kv(&embed(0..prefill)).unwrap();
+    assert!(max_delta(&h.narrow(1, prefill - 1, 1).unwrap(), row(prefill - 1)) < 1e-4, "prefill's last row");
     for t in prefill..prefill + steps {
         let (h, nk, nv) = model.forward_step(&embed(t..t + 1), &k, &v, &Tensor::from_slice([t as i32])).unwrap();
-        assert!(max_delta(&h, &row(t)) < 2e-4, "step {t}");
+        assert!(max_delta(&h, row(t)) < 2e-4, "step {t}");
         k = Tensor::cat(&[&k, &nk], 1).unwrap();
         v = Tensor::cat(&[&v, &nv], 1).unwrap();
     }
@@ -545,48 +536,26 @@ fn batched_step_reads_each_rows_own_history() {
     let model = Qwen3Model::empty(tiny_cfg()).unwrap();
     let d = model.config.hidden_size;
     let starts = [3usize, 7];
-    let rows: Vec<Vec<i32>> = (0..2).map(|r| (0..12i32).map(|t| r * 20 + t).collect()).collect();
-    let want: Vec<Vec<f32>> = rows
-        .iter()
-        .map(|row| {
-            realized(&model.forward(&Tensor::from_slice(row.clone()).try_reshape([1isize, 12]).unwrap()).unwrap())
-        })
-        .collect();
-    let embed = |r: usize, t: usize| {
-        model.embeddings.forward(&Tensor::from_slice(&rows[r][t..t + 1]).try_reshape([1isize, 1]).unwrap()).unwrap()
-    };
-
-    let mut caches: Vec<(Tensor, Tensor)> = (0..2)
-        .map(|r| {
-            let embedded = model
-                .embeddings
-                .forward(&Tensor::from_slice(&rows[r][..starts[r]]).try_reshape([1isize, starts[r] as isize]).unwrap())
-                .unwrap();
-            let (h, k, v) = model.forward_embeds_with_kv(&embedded).unwrap();
-            assert!(
-                max_delta(&h.narrow(1, starts[r] - 1, 1).unwrap(), &want[r][(starts[r] - 1) * d..starts[r] * d]) < 1e-4
-            );
-            (k, v)
-        })
-        .collect();
+    let rows = [0, 20]
+        .map(|start: i32| Tensor::from_slice((start..start + 12).collect::<Vec<_>>()).try_reshape([1, 12]).unwrap());
+    let want = rows.each_ref().map(|row| realized(&model.forward(row).unwrap()));
+    let embed = |r: usize, start, len| model.embeddings.forward(&rows[r].narrow(1, start, len).unwrap()).unwrap();
+    let mut caches = [0, 1].map(|r| {
+        let (h, k, v) = model.forward_embeds_with_kv(&embed(r, 0, starts[r])).unwrap();
+        assert!(max_delta(&h, &want[r][..starts[r] * d]) < 1e-4);
+        (k, v)
+    });
     let mut pos = starts;
     for _ in 0..4 {
         let cap = pos.iter().max().unwrap() + 1;
         // `[B, cap, layers·Hkv, Dh]`: each row's cache, right-padded to `cap`.
-        let pack_k = || -> Tensor {
-            let padded: Vec<Tensor> = (0..2)
-                .map(|r| caches[r].0.clone().try_pad(&[(0, 0), (0, (cap - pos[r]) as isize), (0, 0), (0, 0)]).unwrap())
-                .collect();
-            Tensor::cat(&padded.iter().collect::<Vec<_>>(), 0).unwrap()
+        let pack = |a: &Tensor, b: &Tensor| {
+            let pad = |t: &Tensor, len: usize| t.try_pad(&[(0, 0), (0, (cap - len) as isize), (0, 0), (0, 0)]).unwrap();
+            Tensor::cat(&[&pad(a, pos[0]), &pad(b, pos[1])], 0).unwrap()
         };
-        let pack_v = || -> Tensor {
-            let padded: Vec<Tensor> = (0..2)
-                .map(|r| caches[r].1.clone().try_pad(&[(0, 0), (0, (cap - pos[r]) as isize), (0, 0), (0, 0)]).unwrap())
-                .collect();
-            Tensor::cat(&padded.iter().collect::<Vec<_>>(), 0).unwrap()
-        };
-        let (k, v) = (pack_k(), pack_v());
-        let embedded = Tensor::cat(&[&embed(0, pos[0]), &embed(1, pos[1])], 0).unwrap();
+        let k = pack(&caches[0].0, &caches[1].0);
+        let v = pack(&caches[0].1, &caches[1].1);
+        let embedded = Tensor::cat(&[&embed(0, pos[0], 1), &embed(1, pos[1], 1)], 0).unwrap();
         let lens = Tensor::from_slice(pos.iter().map(|&p| p as i32).collect::<Vec<_>>());
         let (h, nk, nv) = model.forward_step(&embedded, &k, &v, &lens).unwrap();
         for r in 0..2 {

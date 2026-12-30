@@ -8,7 +8,6 @@
 //! ```
 
 use std::collections::BTreeSet;
-use std::time::Instant;
 
 use proptest::prelude::*;
 use svod_dtype::DType;
@@ -179,11 +178,11 @@ fn depthwise_dilated_causal_convolution_reads_every_dilation_th_input() {
 #[test]
 fn pointwise_causal_convolution_mixes_channels_per_sample() {
     let mut conv = CausalConvNet::new(2, 2, 1, 1, 1, DType::Float32);
-    conv.conv.weight = t(&[1.0, 0.0, 0.0, 1.0], &[2, 2, 1]);
+    conv.conv.weight = t(&[1.0, 2.0, -1.0, 1.0], &[2, 2, 1]);
     conv.conv.bias = Some(t(&[1.0, -1.0], &[2]));
     let out = conv.forward(&t(&[1.0, 2.0, 3.0, 4.0], &[1, 2, 2])).expect("the convolution");
     assert_eq!(out.dims().expect("concrete"), vec![1, 2, 2]);
-    assert_eq!(samples(&out), vec![2.0, 3.0, 2.0, 3.0]);
+    assert_eq!(samples(&out), vec![8.0, 11.0, 1.0, 1.0]);
 }
 
 #[test]
@@ -307,6 +306,40 @@ fn codes_of_any_integer_dtype_decode_alike_in_every_batch_row() {
         assert_eq!(typed.dtype(), dtype);
         assert_eq!(samples(&decoder.forward(&typed).expect("the waveform")), wav, "{dtype:?} codes");
     }
+}
+
+#[test]
+fn decoder_replays_with_a_smaller_batch() {
+    use svod_tensor::Variable;
+    use svod_tensor::jit::{OutputShape, shrink_batch, to_vec_layout};
+
+    let decoder = SpeechDecoder::empty(&tiny_config(), DType::Float32).unwrap();
+    let codes = Tensor::from_slice((0..20i64).map(|i| i % 7).collect::<Vec<_>>()).try_reshape([2, 2, 5]).unwrap();
+    let reference = samples(&decoder.forward(&codes).unwrap());
+    let batch = Variable::new("batch", 1, 2).bind(2).unwrap();
+    let wav = decoder.forward(&shrink_batch(&codes, &batch).unwrap()).unwrap();
+    let shape = OutputShape::capture(&wav, &[&batch]).unwrap();
+    let mut plan = wav.prepare().unwrap();
+    for b in [2, 1] {
+        plan.execute_with_vars(&[("batch", b)]).unwrap();
+        let layout = shape.layout(&[b]).unwrap();
+        let got = to_vec_layout::<f32>(plan.output_buffer_at(0).unwrap(), &layout).unwrap();
+        assert!(relative_error(&got, &reference[..b as usize * 5 * TINY_UPSAMPLE]) < 1e-5);
+    }
+}
+
+#[test_case(|c| c.num_semantic_quantizers = 0; "no semantic codebook")]
+#[test_case(|c| c.num_semantic_quantizers = c.num_quantizers; "no residual codebook")]
+#[test_case(|c| c.codebook_size = 0; "no codebook rows")]
+#[test_case(|c| c.codebook_dim = 1; "zero width codebook rows")]
+#[test_case(|c| c.latent_dim = 0; "no depthwise convolution groups")]
+#[test_case(|c| c.upsampling_ratios[0] = 0; "zero ConvNeXt stride")]
+#[test_case(|c| c.upsample_rates[1] = 0; "zero decoder stride")]
+#[test_case(|c| c.decoder_dim = 2; "no channels after halving")]
+fn decoder_rejects_empty_codebooks_and_upsampling_stages(invalidate: fn(&mut DecoderConfig)) {
+    let mut config = tiny_config();
+    invalidate(&mut config);
+    assert!(matches!(SpeechDecoder::empty(&config, DType::Float32), Err(crate::qwen3_tts::Error::Config { .. })));
 }
 
 #[test]
@@ -437,19 +470,20 @@ fn assert_parity_rejects_nan() {
     assert_parity("wav", &[0.0, f32::NAN], &[0.0, 0.0]);
 }
 
-/// The goldens' codes `[1, 16, 700]`, the frames the goldens were decoded from.
+/// The fixture stores unbatched codes, [16, T].
 fn golden_codes(goldens: &StateDict) -> Tensor {
-    tensor(goldens, "codes").try_reshape([1, 16, 700]).expect("the codes")
+    tensor(goldens, "codes").try_unsqueeze(0).expect("batch of one")
 }
 
 #[test]
 #[ignore = "needs the HF cache and the goldens"]
 fn short_forward_matches_the_reference() {
     let (decoder, goldens) = reference_decoder();
-    let frames = 137;
+    let reference = realized::<f32>(&goldens, "wav_short");
+    let frames = reference.len() / UPSAMPLE;
     let wav = decoder.forward(&golden_codes(&goldens).narrow(2, 0, frames).expect("the frames")).expect("the waveform");
     assert_eq!(wav.dims().expect("concrete"), vec![1, 1, frames * UPSAMPLE]);
-    assert_parity("wav_short", &samples(&wav), &realized::<f32>(&goldens, "wav_short"));
+    assert_parity("wav_short", &samples(&wav), &reference);
 }
 
 #[test]
@@ -457,16 +491,9 @@ fn short_forward_matches_the_reference() {
 fn full_forward_matches_the_reference() {
     let (decoder, goldens) = reference_decoder();
     let codes = golden_codes(&goldens);
-    // The first run compiles the kernels of these shapes; the second is the decode's own time.
-    let start = Instant::now();
     let wav = decoder.forward(&codes).expect("the waveform");
-    assert_eq!(samples(&wav).len(), 700 * UPSAMPLE);
-    println!("forward: first 700-frame decode in {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
-    let start = Instant::now();
-    let wav = decoder.forward(&codes).expect("the waveform");
-    assert_eq!(wav.dims().expect("concrete"), vec![1, 1, 700 * UPSAMPLE]);
+    assert_eq!(wav.dims().unwrap(), [1, 1, codes.dim_const(2).unwrap() * UPSAMPLE]);
     let got = samples(&wav);
-    println!("forward: warm 700-frame decode in {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
     assert_parity("wav_long_full", &got, &realized::<f32>(&goldens, "wav_long_full"));
 }
 
@@ -474,11 +501,10 @@ fn full_forward_matches_the_reference() {
 #[ignore = "needs the HF cache and the goldens"]
 fn chunked_decode_matches_the_reference() {
     let (decoder, goldens) = reference_decoder();
-    let start = Instant::now();
-    let wav = decoder.chunked_decode(&golden_codes(&goldens)).expect("the waveform");
-    assert_eq!(wav.dims().expect("concrete"), vec![1, 1, 700 * UPSAMPLE]);
+    let codes = golden_codes(&goldens);
+    let wav = decoder.chunked_decode(&codes).expect("the waveform");
+    assert_eq!(wav.dims().unwrap(), [1, 1, codes.dim_const(2).unwrap() * UPSAMPLE]);
     let got = samples(&wav);
-    println!("chunked_decode: warm-cache 700-frame decode in {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
     assert_parity("wav_long_chunked", &got, &realized::<f32>(&goldens, "wav_long_chunked"));
 }
 
@@ -499,7 +525,7 @@ fn bf16_chunked_decode_stays_within_reference_rounding() {
     let f32_ref = realized::<f32>(&goldens, "wav_long_chunked");
     let bf16_ref = realized::<f32>(&goldens, "wav_long_chunked_bf16");
     // The same reference covers the full utterance and a prefix in each smaller bucket.
-    for n in [700, 23, 45, 80] {
+    for n in [frames.len(), 23, 45, 80] {
         let got = prepared.decode(&frames[..n]).expect("the waveform");
         assert_eq!(got.len(), n * UPSAMPLE);
         let (f32_ref, bf16_ref) = (&f32_ref[..got.len()], &bf16_ref[..got.len()]);
@@ -516,7 +542,7 @@ fn bf16_chunked_decode_stays_within_reference_rounding() {
 #[test]
 #[ignore = "needs the HF cache"]
 fn every_checkpoint_key_but_the_input_projections_is_consumed() {
-    let (decoder, _) = reference_decoder();
+    let decoder = SpeechDecoder::from_hub("main", DType::Float32).expect("the published decoder");
     let repo = crate::hub::HubRepo::open(HUB_REPO, "main").expect("the hub");
     let checkpoint = state::load_safetensors(&repo.get("speech_tokenizer/model.safetensors").expect("the checkpoint"))
         .expect("the weights");

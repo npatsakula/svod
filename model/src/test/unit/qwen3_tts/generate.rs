@@ -7,7 +7,7 @@ use svod_dtype::DType;
 use svod_tensor::Tensor;
 
 use crate::qwen3_tts::config::{HUB_REPO, TtsConfig};
-use crate::qwen3_tts::generate::{Generator, Utterance, process, sampling_weights};
+use crate::qwen3_tts::generate::{Generator, Utterance, argmax, process, sampling_weights};
 use crate::qwen3_tts::{GenerationConfig, Qwen3Tts, Request, Talker};
 
 use super::{golden, max_abs, prompt_embeds, realized, tensor};
@@ -40,7 +40,30 @@ fn top_k_keeps_every_tied_code_even_at_one() {
         assert_eq!(weights.len(), 65);
         assert_eq!(total, 65.0);
     }
-    assert!(sampling_weights(&mut weights, &[f32::NEG_INFINITY], 1.0, 0, 1.0).is_err());
+}
+
+#[test]
+fn masked_logits_are_skipped_but_invalid_distributions_fail() {
+    let mut weights = Vec::new();
+    for logits in [&[f32::NEG_INFINITY][..], &[0.0, f32::NAN], &[f32::INFINITY, 0.0], &[]] {
+        assert!(argmax(logits).is_err());
+        assert!(sampling_weights(&mut weights, logits, 1.0, 1, 1.0).is_err());
+    }
+    assert_eq!(argmax(&[f32::NEG_INFINITY, 1.0, 1.0]).unwrap(), 1);
+}
+
+#[test]
+fn penalties_apply_once_per_code_and_only_eos_can_escape_suppression() {
+    let g = GenerationConfig { repetition_penalty: 2.0, min_new_tokens: 3, ..Default::default() };
+    let mut seen = [false; 1027];
+    for history in [&[0, 1][..], &[0, 1, 0]] {
+        let mut logits = [8.0; 1027];
+        logits[1] = -1.0;
+        process(&mut logits, history, &g, 1027, 4, &mut seen);
+        assert_eq!(logits[..4], [4.0, -2.0, 8.0, f32::NEG_INFINITY]);
+        assert_eq!(logits[4], if history.len() < 3 { f32::NEG_INFINITY } else { 8.0 });
+        assert!(logits[5..].iter().all(|&x| x == f32::NEG_INFINITY));
+    }
 }
 
 #[test]
@@ -137,6 +160,25 @@ fn prefill_eos_is_never_an_audio_frame() {
     assert_eq!(result.ended_by_eos, [true]);
     assert!(result.frames[0].is_empty());
     assert_eq!(result.steps, 0);
+}
+
+#[test]
+fn finished_rows_stop_drawing_while_the_batch_keeps_stepping() {
+    let talker = tiny_talker();
+    let eos = talker.config.codec_eos_token_id as u32;
+    let g = GenerationConfig { min_new_tokens: 0, max_new_tokens: 4, ..Default::default() };
+    let mut generator = Generator::new(&talker, g, 3, 1024).unwrap();
+    let mut draws = [0; 3];
+    let result = generator
+        .generate_with(&[utterance(2), utterance(1), utterance(3)], |r, history, _| {
+            draws[r] += 1;
+            Ok(if history.is_some_and(|h| h.len() == r) { eos } else { r as u32 })
+        })
+        .unwrap();
+    assert_eq!(result.steps, 2);
+    assert_eq!(result.ended_by_eos, [true; 3]);
+    assert_eq!(result.frames, [vec![], vec![[1; 16]], vec![[2; 16]; 2]]);
+    assert_eq!(draws, [1, 17, 33]);
 }
 
 /// Force the same distinct codes for an utterance in any row, recording
@@ -241,16 +283,6 @@ fn snapshot_dir() -> std::path::PathBuf {
     repo.get("config.json").expect("config.json").parent().expect("snapshot dir").to_path_buf()
 }
 
-fn argmax(logits: &[f32]) -> usize {
-    let mut best = 0;
-    for (i, &l) in logits.iter().enumerate().skip(1) {
-        if l > logits[best] {
-            best = i;
-        }
-    }
-    best
-}
-
 fn rows(sd: &crate::state::StateDict, key: &str, width: usize) -> Vec<Vec<f32>> {
     let flat: Vec<f32> = realized(sd, key);
     assert_eq!(flat.len() % width, 0);
@@ -262,7 +294,7 @@ fn rows(sd: &crate::state::StateDict, key: &str, width: usize) -> Vec<Vec<f32>> 
 /// logits the next — EOS after the last where the chain ended on one —, and
 /// the sub-talker's argmax is its sample (`step_argmax`, `codes`).
 #[test]
-#[ignore = "needs the Qwen3-TTS goldens: SVOD_QWEN3_TTS=$PWD/data/qwen3_tts cargo test -p svod-model --lib qwen3_tts::generate -- --ignored"]
+#[ignore = "needs the Qwen3-TTS goldens"]
 fn processors_reproduce_reference_codes() {
     let sd = golden("talker.safetensors");
     let repo = crate::hub::HubRepo::open(HUB_REPO, "main").expect("HF Hub API");
@@ -282,13 +314,13 @@ fn processors_reproduce_reference_codes() {
 
     let mut first = prefill[prefill.len() - vocab..].to_vec();
     process(&mut first, &[], &generation, vocab, eos, &mut vec![false; vocab]);
-    assert_eq!(argmax(&first), code0(0) as usize, "the first frame's codebook 0");
+    assert_eq!(argmax(&first).unwrap(), code0(0), "the first frame's codebook 0");
     assert_eq!(steps.len(), frames);
     for s in 0..frames {
         let mut logits = steps[s].clone();
         let history: Vec<u32> = (0..=s).map(code0).collect();
         process(&mut logits, &history, &generation, vocab, eos, &mut vec![false; vocab]);
-        assert_eq!(argmax(&logits), want_argmax[s] as usize, "step {s}'s argmax");
+        assert_eq!(argmax(&logits).unwrap() as i64, want_argmax[s], "step {s}'s argmax");
         if s + 1 < frames {
             assert_eq!(want_argmax[s] as usize, code0(s + 1) as usize);
         } else if reference_ended_by_eos(&sd, eos) {
@@ -302,14 +334,14 @@ fn processors_reproduce_reference_codes() {
         for j in 0..15 {
             let start = (f * 15 + j) * sub_vocab;
             let logits = &sub[start..start + sub_vocab];
-            assert_eq!(argmax(logits) as i64, codes[f * 16 + j + 1], "frame {f} codebook {}", j + 1);
+            assert_eq!(argmax(logits).unwrap() as i64, codes[f * 16 + j + 1], "frame {f} codebook {}", j + 1);
         }
     }
 }
 
 /// The generator, greedy, reproduces the reference's frames and its waveform.
 #[test]
-#[ignore = "needs the Qwen3-TTS goldens and weights: SVOD_QWEN3_TTS=$PWD/data/qwen3_tts cargo test -p svod-model --release --lib qwen3_tts::generate -- --ignored --nocapture"]
+#[ignore = "needs the Qwen3-TTS goldens and weights"]
 fn greedy_generation_matches_reference() {
     let model = Qwen3Tts::from_dir(&snapshot_dir(), DType::Float32).expect("model");
     let sd = golden("talker.safetensors");
@@ -348,7 +380,7 @@ fn greedy_generation_matches_reference() {
 /// end on EOS well within the budget — the reference ends these two texts at
 /// 40 and 14 frames —, whatever their seeds.
 #[test]
-#[ignore = "needs the Qwen3-TTS weights: SVOD_QWEN3_TTS=$PWD/data/qwen3_tts cargo test -p svod-model --release --lib qwen3_tts::generate -- --ignored --nocapture"]
+#[ignore = "needs the Qwen3-TTS weights"]
 fn sampled_generation_runs() {
     let model = Qwen3Tts::from_dir(&snapshot_dir(), DType::Float32).expect("model");
     let mut generation = model.generation;
@@ -379,7 +411,7 @@ fn sampled_generation_runs() {
 /// reference's, at f32 exactness —, and the prompt-assembly graph against the
 /// eager prompt: the symbolic lead and body lengths concatenate as they should.
 #[test]
-#[ignore = "needs the Qwen3-TTS goldens and weights: SVOD_QWEN3_TTS=$PWD/data/qwen3_tts cargo test -p svod-model --release --lib qwen3_tts::generate -- --ignored --nocapture"]
+#[ignore = "needs the Qwen3-TTS goldens and weights"]
 fn prefill_graph_matches_eager() {
     use svod_tensor::jit::InputSpec;
 
@@ -412,10 +444,7 @@ fn prefill_graph_matches_eager() {
     let mut generator = Generator::new(&model.talker, greedy_generation(&sd), 1, 64).expect("generator");
     let jit = generator.debug_prefill(&utterance).expect("prefill");
     let (eager, _, _, _) = model.talker.prefill(&prompt).unwrap();
-    let eager: Vec<f32> = {
-        eager.realize().unwrap();
-        eager.as_vec::<f32>().unwrap()
-    };
+    let eager = vec_of(&eager);
     let vocab = model.config.talker_config.vocab_size;
     let reference: Vec<f32> = realized(&sd, "logits");
     let reference = &reference[reference.len() - vocab..];
@@ -424,14 +453,10 @@ fn prefill_graph_matches_eager() {
     assert!(vs_eager < 1e-4 && vs_reference < 1e-4, "the prefill graph differs");
 }
 
-/// On a tk device in bf16, the prefill's logits stay within the reference's
-/// own bf16 drift of its f32 logits, and the greedy chain opens on the
-/// reference's bf16 chain: its first frame is the prefill's decision. Past
-/// that a greedy chain can diverge at the first near-tie, so the arithmetic along the
-/// reference's path is what `bf16_teacher_forced_path_stays_within_rounding_of_reference`
-/// holds. Skipped without a tk device (`SVOD_DEVICE=CUDA|AMD`).
+/// Check both prompt variants and the first frame, before near-ties can
+/// send greedy chains down different paths. Later logits are teacher-forced.
 #[test]
-#[ignore = "needs a tk device and the Qwen3-TTS goldens: SVOD_DEVICE=CUDA SVOD_QWEN3_TTS=$PWD/data/qwen3_tts cargo test -p svod-model --release --lib qwen3_tts::generate -- --ignored --nocapture"]
+#[ignore = "needs a tk device and the Qwen3-TTS goldens"]
 fn bf16_prefill_and_greedy_prefix_match_reference() {
     let device = svod_dtype::default_device::default_device();
     if !svod_tk::ops::supported(&device) {
@@ -444,11 +469,7 @@ fn bf16_prefill_and_greedy_prefix_match_reference() {
     let bf16 = golden("talker_bf16.safetensors");
     let utterance = model.utterance(&Request::new(TEXT_A, "Serena")).expect("utterance");
     let (logits, ..) = model.talker.prefill(&prompt_embeds(&model.talker, &utterance)).unwrap();
-    let logits = {
-        let t = logits.cast(DType::Float32);
-        t.realize().unwrap();
-        t.as_vec::<f32>().unwrap()
-    };
+    let logits = vec_of(&logits);
     let vocab = model.config.talker_config.vocab_size;
     let check = |key: &str, logits: &[f32]| {
         let f32_reference: Vec<f32> = realized(&sd, key);
@@ -461,7 +482,7 @@ fn bf16_prefill_and_greedy_prefix_match_reference() {
     };
     check("logits", &logits);
 
-    let generation = greedy_generation(&bf16);
+    let generation = GenerationConfig { max_new_tokens: 2, ..greedy_generation(&bf16) };
     let capacity = generation.required_capacity(std::slice::from_ref(&utterance)).unwrap();
     let mut generator = Generator::new(&model.talker, generation, 1, capacity).expect("generator");
     let named =
@@ -469,16 +490,8 @@ fn bf16_prefill_and_greedy_prefix_match_reference() {
     check("b_logits", &generator.debug_prefill(&named).unwrap());
     check("logits", &generator.debug_prefill(&utterance).unwrap());
     let generated = generator.generate(&[utterance], 0).expect("generate");
-    let got: Vec<i64> = generated.frames[0].iter().flat_map(|f| f.iter().copied()).collect();
-    let frames_agreeing = |want: &[i64]| got.iter().zip(want).take_while(|(a, b)| a == b).count() / 16;
-    let (f32_chain, bf16_chain) =
-        (frames_agreeing(&realized(&sd, "codes")), frames_agreeing(&realized::<i64>(&bf16, "codes")));
-    println!(
-        "bf16 greedy chain: {} frames, ended by EOS {}; agrees with the reference's f32 chain over {f32_chain} frames and with its bf16 chain over {bf16_chain}",
-        generated.frames[0].len(),
-        generated.ended_by_eos[0]
-    );
-    assert!(bf16_chain >= 1, "the first frame is the prefill's decision, held to rounding above");
+    let reference: Vec<i64> = realized(&bf16, "codes");
+    assert_eq!(generated.frames[0].as_flattened(), &reference[..16]);
 }
 
 /// In bf16 on a tk device, teacher-forced along the reference's own bf16 path
@@ -487,7 +500,7 @@ fn bf16_prefill_and_greedy_prefix_match_reference() {
 /// code predictor's 15 per frame. A greedy chain leaves any other one at the
 /// first near-tie, so the chain itself is compared only over its first frames.
 #[test]
-#[ignore = "needs a tk device and the Qwen3-TTS goldens: SVOD_DEVICE=CUDA SVOD_QWEN3_TTS=$PWD/data/qwen3_tts cargo test -p svod-model --release --lib qwen3_tts::generate -- --ignored --nocapture"]
+#[ignore = "needs a tk device and the Qwen3-TTS goldens"]
 fn bf16_teacher_forced_path_stays_within_rounding_of_reference() {
     let device = svod_dtype::default_device::default_device();
     if !svod_tk::ops::supported(&device) {
@@ -503,11 +516,7 @@ fn bf16_teacher_forced_path_stays_within_rounding_of_reference() {
     let utterance = model.utterance(&Request::new(TEXT_A, "Serena")).expect("utterance");
     let embeds = prompt_embeds(&model.talker, &utterance);
     let l = embeds.dim_const(1).unwrap();
-    let f32_of = |t: Tensor| -> Vec<f32> {
-        let t = t.cast(DType::Float32);
-        t.realize().unwrap();
-        t.as_vec::<f32>().unwrap()
-    };
+    let f32_of = |t: Tensor| vec_of(&t.cast(DType::Float32));
     let err = |a: &[f32], b: &[f32]| (max_abs(a, b), super::relative_rms(a, b));
 
     // The prefill's last-token logits.
@@ -541,7 +550,7 @@ fn bf16_teacher_forced_path_stays_within_rounding_of_reference() {
                 &Tensor::from_slice([(l + s) as i32]),
             )
             .unwrap();
-        let e = err(&f32_of(logits.clone()), &vec_of(&want_step.narrow(0, s, 1).unwrap()));
+        let e = err(&f32_of(logits), &vec_of(&want_step.narrow(0, s, 1).unwrap()));
         (step_max, step_rms) = (step_max.max(e.0), step_rms.max(e.1));
         hidden_rms =
             hidden_rms.max(super::relative_rms(&f32_of(hidden), &vec_of(&want_hidden.narrow(0, s, 1).unwrap())));
@@ -616,20 +625,17 @@ fn vec_of(t: &Tensor) -> Vec<f32> {
 /// golden chain's 109 frames (one chunk, right-padded to the graph's shape)
 /// and the decoder fixture's 700 frames (three chunks, seams included).
 #[test]
-#[ignore = "needs the Qwen3-TTS goldens and weights: SVOD_QWEN3_TTS=$PWD/data/qwen3_tts cargo test -p svod-model --release --lib qwen3_tts::generate -- --ignored --nocapture"]
+#[ignore = "needs the Qwen3-TTS goldens and weights"]
 fn decoder_graph_matches_eager_and_reference() {
     let model = Qwen3Tts::from_dir(&snapshot_dir(), DType::Float32).expect("model");
     let mut decoder = model.decoder().expect("decoder");
     // The decoder fixture's codes are codebook-major `[16, T]`, the talker
     // chain's frame-major `[T, 16]`.
-    let frames_of = |codes: &[i64]| -> Vec<[i64; 16]> {
-        (0..codes.len() / 16).map(|t| std::array::from_fn(|k| codes[t * 16 + k])).collect()
-    };
-
-    let frames = frames_of(&realized::<i64>(&golden("talker.safetensors"), "codes"));
+    let talker = golden("talker.safetensors");
+    let frames = realized::<i64>(&talker, "codes").as_chunks::<16>().0.to_vec();
     let got = decoder.decode(&frames).expect("decode");
     let eager = model.decode(&[frames]).expect("eager").remove(0);
-    let reference: Vec<f32> = realized(&golden("talker.safetensors"), "wav");
+    let reference: Vec<f32> = realized(&talker, "wav");
     println!(
         "{} frames, one padded chunk: rel RMS {:.2e} from eager, {:.2e} from the reference",
         got.len() / 1920,

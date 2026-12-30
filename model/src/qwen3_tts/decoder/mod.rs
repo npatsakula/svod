@@ -97,18 +97,23 @@ pub fn chunks(frames: usize) -> impl Iterator<Item = Chunk> {
 
 impl SpeechDecoder {
     /// The decoder of `config` at PyTorch's initial weights, in `dtype`.
-    /// Fails when `num_quantizers` is not above `num_semantic_quantizers`.
+    /// Both codebook groups and every upsampling stage must be nonempty.
     pub fn empty(config: &DecoderConfig, dtype: DType) -> Result<Self> {
         ensure!(
-            config.num_quantizers > config.num_semantic_quantizers,
-            ConfigSnafu {
-                message: format!(
-                    "num_quantizers ({}) must exceed num_semantic_quantizers ({})",
-                    config.num_quantizers, config.num_semantic_quantizers
-                )
-            }
+            (1..config.num_quantizers).contains(&config.num_semantic_quantizers)
+                && config.codebook_size > 0
+                && config.codebook_dim >= 2,
+            ConfigSnafu { message: "decoder needs nonempty semantic and residual codebooks".to_string() }
         );
         let latent = config.latent_dim;
+        let rates = &config.upsample_rates;
+        ensure!(
+            latent > 0
+                && rates.iter().chain(&config.upsampling_ratios).all(|&r| r > 0)
+                && rates.len() < usize::BITS as usize
+                && config.decoder_dim >> rates.len() > 0,
+            ConfigSnafu { message: "decoder needs positive strides and channels at every stage".to_string() }
+        );
         let upsample = config
             .upsampling_ratios
             .iter()
@@ -119,8 +124,7 @@ impl SpeechDecoder {
                 )
             })
             .collect();
-        let rates = &config.upsample_rates;
-        let output_dim = config.decoder_dim / (1 << rates.len());
+        let output_dim = config.decoder_dim >> rates.len();
         let mut decoder =
             vec![DecoderStep::Conv(CausalConvNet::new(latent, config.decoder_dim, 7, 1, 1, dtype.clone()))];
         decoder.extend(

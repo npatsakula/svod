@@ -63,9 +63,14 @@ impl TextTokenizer {
             .fail();
         }
 
-        let added: FxHashMap<String, u32> =
-            config.added_tokens_decoder.into_iter().map(|(id, token)| (token.content, id)).collect();
-        let vocab_size = vocab.values().chain(added.values()).copied().max().map_or(0, |id| id as usize + 1);
+        let mut added = FxHashMap::default();
+        for (id, token) in config.added_tokens_decoder {
+            // CoreBPE resumes at the end of each match; an empty match never advances.
+            if token.content.is_empty() || !seen.insert(id) || added.insert(token.content, id).is_some() {
+                return TokenizerSnafu { msg: format!("empty or duplicate added token at id {id}") }.fail();
+            }
+        }
+        let vocab_size = seen.into_iter().max().map_or(0, |id| id as usize + 1);
         let bpe = CoreBPE::new(ranks, added, PRETOKENIZE_REGEX)
             .map_err(|e| TokenizerSnafu { msg: format!("CoreBPE::new: {e:#}") }.build())?;
 

@@ -644,20 +644,14 @@ impl Tensor {
         }
 
         let mut offset = SInt::Const(0);
-        let mut padded = Vec::with_capacity(tensors.len());
-        for (t, (size, end)) in tensors.iter().zip(spans.into_iter().rev()) {
-            padded.push(if offset == SInt::Const(0) && end == SInt::Const(0) {
-                (*t).clone()
-            } else {
-                let mut padding = vec![(SInt::Const(0), SInt::Const(0)); ndim];
-                padding[dim] = (offset.clone(), end);
-                t.uop().try_pad(&padding).map(Self::new).context(UOpSnafu)?
-            });
-            offset = offset + size;
-        }
-
-        // Sum all padded tensors
-        padded[1..].iter().try_fold(padded[0].clone(), |acc, t| acc.try_add(t))
+        let mut padding = vec![(SInt::Const(0), SInt::Const(0)); ndim];
+        let mut padded = tensors.iter().zip(spans.into_iter().rev()).map(|(t, (size, end))| -> Result<_> {
+            padding[dim] = (offset.clone(), end);
+            offset = &offset + size;
+            Ok(Self::new(t.uop().try_pad(&padding).context(UOpSnafu)?))
+        });
+        let first = padded.next().expect("cat requires at least one tensor")?;
+        padded.try_fold(first, |acc, t| acc.try_add(&t?))
     }
 
     /// Stack tensors along a new dimension.

@@ -1,6 +1,6 @@
 //! Decoding frames through reusable, fixed-capacity chunk graphs.
 //!
-//! [`Qwen3Tts::decode`] runs the decoder eagerly, which compiles kernels for
+//! [`super::Qwen3Tts::decode`] runs the decoder eagerly, compiling kernels for
 //! every chunk length it meets; a caller decoding more than once keeps a
 //! [`Decoder`], which prepares at most one graph per bucket.
 

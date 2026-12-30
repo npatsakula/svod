@@ -228,6 +228,14 @@ fn vocabularies_the_prompts_cannot_be_built_from_are_rejected() {
     assert!(error.contains("\"<|im_start|>\" is not one token"), "{error}");
 }
 
+#[test_case::test_case(269, ""; "empty match")]
+#[test_case::test_case(269, "<|im_start|>"; "duplicate spelling")]
+#[test_case::test_case(42, "<tts_pad>"; "id overlaps ordinary vocabulary")]
+fn rejects_ambiguous_added_tokens(id: u32, text: &str) {
+    let config = ADDED_TOKENS_CONFIG.replace("269", &id.to_string()).replace("<tts_pad>", text);
+    assert!(matches!(from_vocab(&hermetic_vocab(), &config), Err(Error::Tokenizer { .. })));
+}
+
 proptest! {
     /// Byte-level BPE is lossless on any text, whatever the pre-tokenizer
     /// makes of it, and canonically equivalent spellings encode alike.

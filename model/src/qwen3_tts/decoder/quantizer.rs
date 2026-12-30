@@ -2,7 +2,6 @@
 //! and projected to the width `pre_conv` reads.
 
 use svod_dtype::DType;
-use svod_ir::SInt;
 use svod_tensor::Tensor;
 use svod_tensor::nn::{Module, StateDict, get_tensor, prefixed};
 use svod_tk::ops;
@@ -49,14 +48,12 @@ impl ResidualVectorQuantizer {
 
     /// `codes` `[B, n_q, T]` → the summed rows through the projection, `[B, T, output_dim]`.
     fn decode(&self, codes: &Tensor) -> Result<Tensor> {
-        let (batch, n_q, frames) = (codes.dim(0)?, codes.dim_const(1)?, codes.dim(2)?);
         // A traced graph cannot reject a bad runtime ID. Keep even those
         // gathers inside their own codebook before adding the table offsets.
         let codes = codes.cast(DType::Int64).clamp().min(0i64).max(self.codebook_size as i64 - 1).call()?;
-        let offsets = (0..n_q).map(|k| (k * self.codebook_size) as i64).collect::<Vec<_>>();
-        let rows = codes.try_add(&Tensor::from_slice(offsets).try_reshape([1, n_q, 1])?)?.try_reshape([-1isize])?;
-        let embeddings =
-            self.tables.index_select(0, &rows)?.try_reshape([batch, SInt::Const(n_q), frames, self.dim.into()])?;
+        let offsets = (0..self.n_q).map(|k| (k * self.codebook_size) as i64).collect::<Vec<_>>();
+        let rows = codes.try_add(&Tensor::from_slice(offsets).try_reshape([1, self.n_q, 1])?)?;
+        let embeddings = self.tables.embedding(&rows)?;
         Ok(ops::linear(&sum_codebooks(&embeddings)?, &self.output_proj, ops::Linear::default())?)
     }
 }
@@ -132,13 +129,9 @@ impl Quantizer {
 
     /// `codes` `[B, K, T]` → `[B, codebook_dim, T]`.
     pub(super) fn decode(&self, codes: &Tensor) -> Result<Tensor> {
-        let (semantic, quantizers) = (self.rvq_first.n_q, codes.dim_const(1)?);
-        let quantized = self.rvq_first.decode(&codes.narrow(1, 0, semantic)?)?;
-        let quantized = if quantizers > semantic {
-            quantized.try_add(&self.rvq_rest.decode(&codes.narrow(1, semantic, quantizers - semantic)?)?)?
-        } else {
-            quantized
-        };
-        Ok(quantized.try_transpose(1, 2)?)
+        let semantic = self.rvq_first.n_q;
+        let first = self.rvq_first.decode(&codes.narrow(1, 0, semantic)?)?;
+        let rest = self.rvq_rest.decode(&codes.narrow(1, semantic, self.rvq_rest.n_q)?)?;
+        Ok(first.try_add(&rest)?.try_transpose(1, 2)?)
     }
 }

@@ -45,7 +45,6 @@ ndarray-npy = "0.10"
 tempfile = "3.27.0"
 test-case = "3.3.1"
 proptest = "1.11.0"
-unicode-normalization = "0.1.25"
 criterion = "0.8"
 
 [[bench]]

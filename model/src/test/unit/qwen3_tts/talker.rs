@@ -97,7 +97,7 @@ fn prompts(sd: &crate::state::StateDict) -> [(&'static str, Utterance); 2] {
 }
 
 #[test]
-#[ignore = "needs the Qwen3-TTS goldens and weights: SVOD_QWEN3_TTS=$PWD/data/qwen3_tts cargo test -p svod-model --release --lib qwen3_tts::talker -- --ignored --nocapture"]
+#[ignore = "needs the Qwen3-TTS goldens and weights"]
 fn prompt_embeds_match_reference() {
     let talker = talker();
     let sd = golden("talker.safetensors");
@@ -111,7 +111,7 @@ fn prompt_embeds_match_reference() {
 }
 
 #[test]
-#[ignore = "needs the Qwen3-TTS goldens and weights: SVOD_QWEN3_TTS=$PWD/data/qwen3_tts cargo test -p svod-model --release --lib qwen3_tts::talker -- --ignored --nocapture"]
+#[ignore = "needs the Qwen3-TTS goldens and weights"]
 fn prefill_matches_reference() {
     let talker = talker();
     let c = &talker.config;
@@ -136,7 +136,7 @@ fn prefill_matches_reference() {
 /// The code predictor over every frame of the golden chain, teacher-forced
 /// on the reference's codes: its prefill logits and cache, then its 14 steps.
 #[test]
-#[ignore = "needs the Qwen3-TTS goldens and weights: SVOD_QWEN3_TTS=$PWD/data/qwen3_tts cargo test -p svod-model --release --lib qwen3_tts::talker -- --ignored --nocapture"]
+#[ignore = "needs the Qwen3-TTS goldens and weights"]
 fn code_predictor_matches_reference() {
     let talker = talker();
     let sd = golden("talker.safetensors");
@@ -168,7 +168,7 @@ fn code_predictor_matches_reference() {
 /// reference's codes: every step's logits and hidden state, and the cache
 /// after the last.
 #[test]
-#[ignore = "needs the Qwen3-TTS goldens and weights: SVOD_QWEN3_TTS=$PWD/data/qwen3_tts cargo test -p svod-model --release --lib qwen3_tts::talker -- --ignored --nocapture"]
+#[ignore = "needs the Qwen3-TTS goldens and weights"]
 fn talker_steps_match_reference() {
     let talker = talker();
     let c = &talker.config;
@@ -298,6 +298,15 @@ fn malformed_predictor_config_is_rejected() {
     let mut config = tiny_config();
     config.talker_config.code_predictor_config.num_code_groups = 0;
     assert!(Talker::empty(&config, DType::Float32).is_err());
+}
+
+#[test_case::test_case(|c| c.tts_pad_token_id = c.talker_config.text_vocab_size; "text control")]
+#[test_case::test_case(|c| c.talker_config.codec_think_id = c.talker_config.vocab_size; "codec control")]
+#[test_case::test_case(|c| c.talker_config.code_predictor_config.num_key_value_heads = 0; "predictor KV heads")]
+fn invalid_config_fails_at_construction(invalidate: fn(&mut TtsConfig)) {
+    let mut config = tiny_config();
+    invalidate(&mut config);
+    assert!(matches!(Talker::empty(&config, DType::Float32), Err(crate::qwen3_tts::Error::Config { .. })));
 }
 
 #[test]

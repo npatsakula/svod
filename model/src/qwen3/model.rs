@@ -132,20 +132,8 @@ pub struct Packing<'a> {
 impl Qwen3Model {
     /// Fails on a `head_dim` below 2 or odd, and when the rope tables cannot be realized on the default device.
     pub fn empty(config: Qwen3Config) -> Result<Self> {
-        let vocab_size = config.vocab_size;
-        Self::with_embeddings(config, vocab_size)
-    }
-
-    /// The stack without a token table: a model fed embeddings of its own
-    /// (`forward_embeds`, `forward_step`) reads `embed_tokens` never, so the
-    /// table is one row. [`Self::load_stack_state_dict`] loads such a model.
-    pub(crate) fn empty_stack(config: Qwen3Config) -> Result<Self> {
-        Self::with_embeddings(config, 1)
-    }
-
-    fn with_embeddings(config: Qwen3Config, vocab_size: usize) -> Result<Self> {
         let dtype = config.dtype.clone();
-        let embeddings = crate::init::embedding(vocab_size, config.hidden_size, dtype.clone());
+        let embeddings = crate::init::embedding(config.vocab_size, config.hidden_size, dtype.clone());
         let layers = (0..config.num_hidden_layers).map(|_| Qwen3DecoderLayer::empty(&config)).collect();
         let norm = RmsNorm::with_dims(config.hidden_size, config.rms_norm_eps, dtype);
         let rope = rope_cache(&config, rope_positions(&config))?;
@@ -155,7 +143,7 @@ impl Qwen3Model {
     }
 
     /// [`Module::write_state`] for the layers and the final norm alone: the
-    /// state a [`Self::empty_stack`] model owns.
+    /// state a model with caller-supplied embeddings owns.
     pub(crate) fn write_stack_state(&self, prefix: &str, out: &mut StateDict) {
         self.layers.write_state(&prefixed(prefix, "layers"), out);
         self.norm.write_state(&prefixed(prefix, "norm"), out);
@@ -254,7 +242,7 @@ impl Qwen3Model {
     /// that caches what the stack saw keeps its rows whole.
     pub(crate) fn forward_embeds_with_kv(&self, hidden: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
         let rope = self.rope_for_seq(hidden.dim(1)?)?;
-        self.stack_with_kv(hidden, &rope)
+        self.stack_with_kv(hidden, |layer, h, _| layer.forward_packed_with_kv(h, &rope, None))
     }
 
     /// One token's `hidden (B, 1, D)` after the `key_lens (B)` cached
@@ -269,23 +257,21 @@ impl Qwen3Model {
         key_lens: &Tensor,
     ) -> Result<(Tensor, Tensor, Tensor)> {
         let rope = self.rope_at(&key_lens.try_reshape([key_lens.dim(0)?, SInt::Const(1)])?)?;
-        let kv_heads = self.config.num_key_value_heads;
-        let mut h = hidden.clone();
-        let (mut ks, mut vs) = (Vec::new(), Vec::new());
-        for (layer, head_start) in self.layers.iter().zip((0..).step_by(kv_heads)) {
-            let (next, k, v) = layer.forward_step(&h, &rope, k_cache, v_cache, key_lens, head_start)?;
-            h = next;
-            ks.push(k);
-            vs.push(v);
-        }
-        Ok((rms_norm(&self.norm, &h)?, pack_kv(&ks)?, pack_kv(&vs)?))
+        self.stack_with_kv(hidden, |layer, h, i| {
+            layer.forward_step(h, &rope, k_cache, v_cache, key_lens, i * self.config.num_key_value_heads)
+        })
     }
 
-    fn stack_with_kv(&self, hidden: &Tensor, rope: &(Tensor, Tensor)) -> Result<(Tensor, Tensor, Tensor)> {
+    fn stack_with_kv(
+        &self,
+        hidden: &Tensor,
+        forward: impl Fn(&Qwen3DecoderLayer, &Tensor, usize) -> Result<(Tensor, Tensor, Tensor)>,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
         let mut h = hidden.clone();
-        let (mut ks, mut vs) = (Vec::new(), Vec::new());
-        for layer in &self.layers {
-            let (next, k, v) = layer.forward_packed_with_kv(&h, rope, None)?;
+        let mut ks = Vec::with_capacity(self.layers.len());
+        let mut vs = Vec::with_capacity(self.layers.len());
+        for (i, layer) in self.layers.iter().enumerate() {
+            let (next, k, v) = forward(layer, &h, i)?;
             h = next;
             ks.push(k);
             vs.push(v);
@@ -318,19 +304,7 @@ impl Qwen3Model {
         seg_start: Option<&Tensor>,
         at: Option<&Tensor>,
     ) -> Result<Tensor> {
-        let h = self.embeddings.forward(ids)?;
-        self.stack_embeds(h, rope, seg_start, at)
-    }
-
-    /// [`Self::stack`] over `hidden`: tokens embedded by the caller.
-    fn stack_embeds(
-        &self,
-        hidden: Tensor,
-        rope: &(Tensor, Tensor),
-        seg_start: Option<&Tensor>,
-        at: Option<&Tensor>,
-    ) -> Result<Tensor> {
-        let mut h = hidden;
+        let mut h = self.embeddings.forward(ids)?;
         let (last, rest) = match (at, self.layers.split_last()) {
             (Some(at), Some((last, rest))) => (Some((last, at)), rest),
             _ => (None, &self.layers[..]),

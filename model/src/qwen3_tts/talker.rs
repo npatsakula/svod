@@ -9,10 +9,8 @@
 //! token each, every step scored by its own head.
 //!
 //! Both stacks are fed projections rather than tokens of their own, so their
-//! `embed_tokens` tables are the one-row placeholders of
-//! `Qwen3Model::empty_stack`; the checkpoint's tables live here.
+//! `embed_tokens` tables have one placeholder row; the checkpoint's tables live here.
 
-use snafu::ensure;
 use svod_dtype::DType;
 use svod_ir::SInt;
 use svod_tensor::Tensor;
@@ -22,7 +20,7 @@ use svod_tk::ops::{self, Act};
 use crate::qwen3::{Qwen3Model, last_token};
 
 use super::config::{CodePredictorConfig, TalkerConfig, TtsConfig};
-use super::error::{ConfigSnafu, Result};
+use super::error::Result;
 
 /// Loads under the checkpoint's `talker.` prefix.
 #[derive(Clone)]
@@ -55,12 +53,9 @@ pub struct Talker {
 
 impl Talker {
     pub fn empty(config: &TtsConfig, dtype: DType) -> Result<Self> {
+        config.validate()?;
         let talker = config.talker_config.clone();
-        ensure!(
-            talker.num_code_groups >= 2 && talker.num_code_groups == talker.code_predictor_config.num_code_groups,
-            ConfigSnafu { message: "talker and predictor must agree on at least two codebooks".to_string() }
-        );
-        let stack = Qwen3Model::empty_stack(talker.stack_config(dtype.clone()))?;
+        let stack = Qwen3Model::empty(talker.stack_config(dtype.clone()))?;
         let text_embedding = Embedding::with_dims(talker.text_vocab_size, talker.text_hidden_size, dtype.clone());
         let text_projection = [
             Linear::with_dims(talker.text_hidden_size, talker.text_hidden_size, true, dtype.clone()),
@@ -221,7 +216,7 @@ impl CodePredictor {
     fn empty(config: &CodePredictorConfig, talker_hidden: usize, dtype: DType) -> Result<Self> {
         let groups = config.num_code_groups - 1;
         Ok(Self {
-            stack: Qwen3Model::empty_stack(config.stack_config(dtype.clone()))?,
+            stack: Qwen3Model::empty(config.stack_config(dtype.clone()))?,
             codec_embeddings: Embedding::with_dims(groups * config.vocab_size, talker_hidden, dtype.clone()),
             lm_heads: crate::init::fan_in_uniform(
                 &[groups, config.vocab_size, config.hidden_size],

@@ -59,7 +59,7 @@ impl TtsConfig {
         Ok(config)
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         if self.tts_model_type != MODEL_TYPE {
             return ConfigSnafu { message: format!("tts_model_type `{}` is not `{MODEL_TYPE}`", self.tts_model_type) }
                 .fail();
@@ -69,6 +69,12 @@ impl TtsConfig {
                 message: format!("tokenizer_type `{}` is not `{TOKENIZER_TYPE}`", self.tokenizer_type),
             }
             .fail();
+        }
+        let text_vocab = self.talker_config.text_vocab_size;
+        for id in [self.tts_bos_token_id, self.tts_eos_token_id, self.tts_pad_token_id] {
+            if id >= text_vocab {
+                return Err(config_err(format!("text control id {id} outside 0..{text_vocab}")));
+            }
         }
         self.talker_config.validate()
     }
@@ -121,7 +127,33 @@ pub struct TalkerConfig {
 
 impl TalkerConfig {
     fn validate(&self) -> Result<()> {
-        for (name, key) in self.spk_is_dialect.iter() {
+        let cp = &self.code_predictor_config;
+        if self.num_code_groups < 2 || self.num_code_groups != cp.num_code_groups {
+            return Err(config_err("talker and predictor must agree on at least two codebooks".into()));
+        }
+        for (name, heads, kv) in [
+            ("talker", self.num_attention_heads, self.num_key_value_heads),
+            ("predictor", cp.num_attention_heads, cp.num_key_value_heads),
+        ] {
+            if heads == 0 || kv == 0 || !heads.is_multiple_of(kv) {
+                return Err(config_err(format!("invalid {name} attention heads: {heads} query, {kv} key/value")));
+            }
+        }
+        let controls = [
+            self.codec_bos_id,
+            self.codec_eos_token_id,
+            self.codec_pad_id,
+            self.codec_think_id,
+            self.codec_nothink_id,
+            self.codec_think_bos_id,
+            self.codec_think_eos_id,
+        ];
+        for &id in controls.iter().chain(self.spk_id.values()).chain(self.codec_language_id.values()) {
+            if id >= self.vocab_size {
+                return Err(config_err(format!("codec control id {id} outside 0..{}", self.vocab_size)));
+            }
+        }
+        for (name, key) in &self.spk_is_dialect {
             if let Some(dialect) = key
                 && !self.codec_language_id.contains_key(dialect)
             {

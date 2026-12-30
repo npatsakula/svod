@@ -7,8 +7,7 @@
 //! A row's frame is its step's input: codebook 0 is what the previous talker
 //! forward sampled, the other 15 what the code predictor sampled after it. A
 //! sampled EOS is never a frame — the forward that scored it is the row's
-//! last; the rows that ended keep stepping on their last frame, out of the
-//! results, as the reference's do on pad.
+//! last. Finished rows still run through the batched graphs but draw no more codes.
 
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -188,6 +187,8 @@ impl Generator {
             c.num_code_groups == 16
                 && cp.num_code_groups == 16
                 && c.vocab_size > 1024
+                && cp.vocab_size > 0
+                && talker.codec_head.weight.dim_const(0)? == c.vocab_size
                 && c.codec_eos_token_id < c.vocab_size,
             ConfigSnafu {
                 message: "generation requires 16 codebooks and a valid talker vocabulary and EOS".to_string()
@@ -265,7 +266,7 @@ impl Generator {
                 process(logits, history, &generation, vocab, eos, &mut seen);
             }
             let (sample, temperature, top_k, top_p) = generation.sampling(history.is_none());
-            if sample { samplers[row].draw(logits, temperature, top_k, top_p) } else { Ok(argmax(logits)) }
+            if sample { samplers[row].draw(logits, temperature, top_k, top_p) } else { argmax(logits) }
         })
     }
 
@@ -305,9 +306,10 @@ impl Generator {
             rows[r].accept(draw(r, Some(&[]), &mut logits)?, self.eos);
         }
         let mut steps = 0;
-        self.write_next(&rows, &lens)?;
         while rows.iter().any(|row| !row.done) && steps + 1 < self.generation.max_new_tokens {
-            let frames = self.code_predictor(&rows, |r, logits| draw(r, None, logits))?;
+            self.write_next(&rows, &lens)?;
+            let frames =
+                self.code_predictor(&rows, |r, logits| if rows[r].done { Ok(0) } else { draw(r, None, logits) })?;
             for (row, frame) in rows.iter_mut().zip(&frames) {
                 if !row.done {
                     row.frames.push(*frame);
@@ -324,7 +326,6 @@ impl Generator {
                 lens[r] += 1;
             }
             steps += 1;
-            self.write_next(&rows, &lens)?;
         }
         Ok(Generated {
             ended_by_eos: rows.iter().map(|row| row.done).collect(),
@@ -402,9 +403,7 @@ impl Generator {
             frame[1] = drawn as i64;
             next.push(drawn as i32);
         }
-        // The frame's caches open every row's: the prefill's two positions
-        // land at the start of each row's, one row at a time — the step cache
-        // interleaves the rows by position, the prefill's output by row.
+        // Copy each row's two prefill positions into its wider step cache.
         for r in 0..batch {
             self.code_step.k_cache_mut().copy_region_from(
                 r * CODE_PREDICTOR_CAPACITY * per,
@@ -549,7 +548,12 @@ pub(crate) fn sampling_weights(
     top_p: f32,
 ) -> Result<f32> {
     weights.clear();
-    weights.extend(logits.iter().enumerate().filter(|&(_, &l)| l != f32::NEG_INFINITY).map(|(i, &l)| (i as u32, l)));
+    for (i, &l) in logits.iter().enumerate() {
+        if l != f32::NEG_INFINITY {
+            ensure!(l.is_finite(), DecodeSnafu { message: "non-finite sampling logit".to_string() });
+            weights.push((i as u32, l));
+        }
+    }
     let by_score = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
     if (1..weights.len()).contains(&top_k) {
         let cutoff = weights.select_nth_unstable_by(top_k - 1, by_score).1.1;
@@ -578,12 +582,14 @@ pub(crate) fn sampling_weights(
 }
 
 /// The first index of the greatest finite logit.
-fn argmax(logits: &[f32]) -> u32 {
-    let mut best = 0usize;
+pub(crate) fn argmax(logits: &[f32]) -> Result<u32> {
+    let mut best = (0, f32::NEG_INFINITY);
     for (i, &l) in logits.iter().enumerate() {
-        if l > logits[best] {
-            best = i;
+        ensure!(!l.is_nan(), DecodeSnafu { message: "NaN in greedy logits".to_string() });
+        if l > best.1 {
+            best = (i as u32, l);
         }
     }
-    best as u32
+    ensure!(best.1.is_finite(), DecodeSnafu { message: "no finite maximum logit".to_string() });
+    Ok(best.0)
 }

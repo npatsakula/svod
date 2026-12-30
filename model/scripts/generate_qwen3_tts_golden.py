@@ -1,8 +1,8 @@
 """Generate the Qwen3-TTS golden fixtures for the parity tests.
 
 Runs the reference (`qwen_tts` 0.1.1, HuggingFace `transformers`) and writes
-under the Qwen3-TTS data dir (`SVOD_QWEN3_TTS` env var or `../data/qwen3_tts`
-relative to the workspace root).
+under the Qwen3-TTS data dir (`SVOD_QWEN3_TTS` env var or `data/qwen3_tts`
+relative to the workspace root). `--sections tokenizer` needs no model weights or GPU.
 
 tokenizer.json
   texts / ids          ordinary encodings (no special tokens) of a mixed Chinese /
@@ -51,7 +51,7 @@ talker.safetensors      (talker, f32 on the CPU, greedy: `do_sample=False` and
   wav                  [S*1920] f32         the speech tokenizer's `decode()` of `codes`
 
 talker_bf16.safetensors prompt A and its greedy chain on CUDA in bf16 (upcast to
-                        f32): the keys above, minus prompt B. Needs a CUDA device.
+                        f32): the keys above, minus wav. Needs a CUDA device.
 
 Usage (an environment with `qwen_tts`, `torch` and `transformers`, e.g. the
 `chinese-tts` project's venv):
@@ -112,11 +112,15 @@ CURATED = [
 ]
 
 
-def load_model(repo: str, device_map: str, dtype: torch.dtype) -> Qwen3TTSModel:
+def load_processor(repo: str) -> Qwen3TTSProcessor:
     # Keep the canonical Qwen2 split for Hub and directory loads alike. The wrapper
     # forces fix_mistral_regex=True, which Transformers 4.57.3 applies only locally.
     processor = Qwen3TTSProcessor.from_pretrained(repo, fix_mistral_regex=False)
     assert processor.tokenizer("iPhone")["input_ids"] == [44740], "expected the Qwen2 pre-tokenizer"
+    return processor
+
+
+def load_model(repo: str, processor, device_map: str, dtype: torch.dtype) -> Qwen3TTSModel:
     model = Qwen3TTSForConditionalGeneration.from_pretrained(repo, device_map=device_map, dtype=dtype)
     return Qwen3TTSModel(model, processor, generate_defaults=model.generate_config)
 
@@ -186,13 +190,15 @@ class Capture:
             self.data.setdefault("frames", []).append(self.frame)
 
     def talker_post(self, module, args, kwargs, output):
-        k, v = self.stack(output.past_key_values)
         if self.frame is None:
+            k, v = self.stack(output.past_key_values)
             self.data.update(logits=output.logits[0].float().cpu().numpy(),
                              past_hidden=output.past_hidden[0].float().cpu().numpy(), cache_k=k, cache_v=v)
         else:
+            # Only the last cache is exported. Copying every growing prefix is quadratic.
+            self.data["final_cache"] = output.past_key_values
             self.frame.update(step_logits=output.logits[0, -1].float().cpu().numpy(),
-                              step_past_hidden=output.past_hidden[0].float().cpu().numpy(), cache=(k, v))
+                              step_past_hidden=output.past_hidden[0].float().cpu().numpy())
 
     def sub_pre(self, module, args, kwargs):
         if self.prefill(kwargs):
@@ -233,7 +239,11 @@ def flatten(data: dict, prefix: str = "") -> dict:
             out[prefix + key] = np.stack([f[key] for f in frames])
         out[prefix + "sub_cache_k"] = np.stack([f["sub_cache"][0] for f in frames])
         out[prefix + "sub_cache_v"] = np.stack([f["sub_cache"][1] for f in frames])
-        out[prefix + "cache_k_final"], out[prefix + "cache_v_final"] = frames[-1]["cache"]
+        # The caller may have trimmed terminal steps from the captured frames.
+        length = len(data["input_embeds"]) + len(frames)
+        k, v = Capture.stack(data["final_cache"])
+        out[prefix + "cache_k_final"] = k[..., :length, :]
+        out[prefix + "cache_v_final"] = v[..., :length, :]
     return out
 
 
@@ -256,8 +266,7 @@ def check_greedy(data: dict, codes: np.ndarray, vocab: int, eos: int) -> np.ndar
 # ─── sections ──────────────────────────────────────────────────────────────
 
 
-def section_tokenizer(model, out_dir: Path, seed: int):
-    tok = model.processor.tokenizer
+def section_tokenizer(tok, out_dir: Path, seed: int):
     rng = random.Random(seed)
     texts = CURATED + ["".join(rng.choice(CORPUS_POOL) for _ in range(rng.randint(1, 80))) for _ in range(5000)]
     prompt_texts = CURATED + ["".join(rng.choice(CORPUS_POOL) for _ in range(rng.randint(0, 40))) for _ in range(300)]
@@ -363,17 +372,17 @@ def main():
     sections = set(filter(None, args.sections.split(",")))
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
-    speech_dir = os.path.dirname(cached_file(args.repo, "speech_tokenizer/config.json"))
-    has_cuda = torch.cuda.is_available()
-    print(f"[env] torch {torch.__version__} cuda={has_cuda} sections={sorted(sections)} speech_dir={speech_dir}")
+    processor = load_processor(args.repo)
+    if "tokenizer" in sections:
+        section_tokenizer(processor.tokenizer, out_dir, args.seed)
+    if not sections & {"decoder", "gpu", "talker"}:
+        return
 
-    fast = sections & {"tokenizer", "decoder", "gpu"}
-    if fast:
-        if not has_cuda:
-            raise SystemExit("the tokenizer/decoder/gpu sections need a CUDA device (the bf16 reference)")
-        gpu_model = load_model(args.repo, device_map="cuda:0", dtype=torch.bfloat16)
-        if "tokenizer" in sections:
-            section_tokenizer(gpu_model, out_dir, args.seed)
+    speech_dir = os.path.dirname(cached_file(args.repo, "speech_tokenizer/config.json"))
+    if sections & {"decoder", "gpu"}:
+        if not torch.cuda.is_available():
+            raise SystemExit("the decoder/gpu sections need a CUDA device (the bf16 reference)")
+        gpu_model = load_model(args.repo, processor, device_map="cuda:0", dtype=torch.bfloat16)
         if "decoder" in sections:
             section_decoder(gpu_model, out_dir, speech_dir, args.long_frames, args.short_frames, args.seed)
         if "gpu" in sections:
@@ -381,7 +390,7 @@ def main():
         del gpu_model
         torch.cuda.empty_cache()
     if "talker" in sections:
-        cpu_model = load_model(args.repo, device_map="cpu", dtype=torch.float32)
+        cpu_model = load_model(args.repo, processor, device_map="cpu", dtype=torch.float32)
         section_talker(cpu_model, out_dir, speech_dir, args.steps, name="")
     print("[done]")
 

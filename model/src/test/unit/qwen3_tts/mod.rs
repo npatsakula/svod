@@ -4,7 +4,8 @@
 //! reference's Python environment, so the tests are `#[ignore]`d:
 //!
 //! ```text
-//! SVOD_QWEN3_TTS=$PWD/data/qwen3_tts cargo test -p svod-model --lib qwen3_tts:: -- --ignored
+//! SVOD_DEVICE=CPU cargo test -p svod-model --release --lib qwen3_tts:: -- --ignored --test-threads=1
+//! SVOD_DEVICE=CUDA cargo test -p svod-model --release --lib -- --ignored --test-threads=1 qwen3_tts::generate::bf16 qwen3_tts::decoder::bf16
 //! ```
 
 mod decoder;
