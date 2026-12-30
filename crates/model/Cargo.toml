@@ -6,6 +6,7 @@ version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Ready-to-run model implementations (ASR, embeddings, vision) for the Svod ML compiler"
+exclude = ["src/test/data/**"]
 
 [dependencies]
 base64 = "0.23"

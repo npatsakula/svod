@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 description = "ONNX model importer for the Svod ML compiler"
 readme = "README.md"
+exclude = ["src/test/data/**"]
 
 [dependencies]
 svod-tensor.workspace = true

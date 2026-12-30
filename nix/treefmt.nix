@@ -4,6 +4,7 @@
   programs = {
     mdformat = {
       enable = true;
+      excludes = [ "website/**" ];
       settings.number = true;
     };
     nixfmt.enable = true;

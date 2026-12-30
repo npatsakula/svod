@@ -1,16 +1,16 @@
 {
   inputs = {
-    nixpkgs.url = "github:nixos/nixpkgs";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     utils.url = "github:numtide/flake-utils";
-    rust-overlay.url = "github:oxalica/rust-overlay";
-    crane = {
-      url = "github:ipetkov/crane";
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
     };
-    # advisory-db = {
-    #   url = "github:rustsec/advisory-db";
-    #   flake = false;
-    # };
-    treefmtSrc.url = "github:numtide/treefmt-nix";
+    crane.url = "github:ipetkov/crane";
+    treefmtSrc = {
+      url = "github:numtide/treefmt-nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -20,7 +20,6 @@
       utils,
       crane,
       rust-overlay,
-      # advisory-db,
       treefmtSrc,
     }:
     utils.lib.eachDefaultSystem (
@@ -74,19 +73,16 @@
 
         nativeBuildInputs = with pkgs; [
           pkgconf
-          openssl.dev
           protobuf
           libffi
-          libxml2
           z3
-          zlib
           llvm.clang
           # llvm-objdump and llvm-dwarfdump, which the SQTT tests read code objects with.
           (pkgs.lib.getBin llvm.llvm)
         ];
 
-        commonArgs = {
-          inherit src nativeBuildInputs;
+        envArgs = {
+          inherit nativeBuildInputs;
           LIBCLANG_PATH = "${llvm.libclang.lib}/lib/";
           ONNX_TEST_DATA = "${onnxTestData}/onnx/backend/test/data";
           # cc-wrapper appends NIX_HARDENING_ENABLE flags to *every* clang call,
@@ -100,7 +96,10 @@
             "fortify"
             "zerocallusedregs"
           ];
+        };
 
+        commonArgs = envArgs // {
+          inherit src;
         };
 
         cargoArtifacts = crane'.buildDepsOnly (commonArgs // { });
@@ -131,6 +130,14 @@
             }
           );
 
+          clippy-no-default-features = crane'.cargoClippy (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              cargoClippyExtraArgs = "-p svod-tensor -p svod-arch --no-default-features --all-targets -- --deny warnings";
+            }
+          );
+
           test = crane'.cargoNextest (
             commonArgs
             // {
@@ -149,39 +156,41 @@
             }
           );
 
-          # audit = crane'.cargoAudit {
-          # inherit src advisory-db;
-          # };
-
           rustfmt = crane'.cargoFmt { inherit src; };
-          # treefmt = treefmt.config.build.check self;
         };
 
         devShells = rec {
           stable = mkShell (
-            commonArgs
+            envArgs
             // {
-              packages =
-                (with pkgs; [
-                  rust_stable
-                  cargo-outdated
-                  git
-                ])
-                ++ nativeBuildInputs;
+              packages = with pkgs; [
+                (rust_stable.override {
+                  extensions = [
+                    "rust-src"
+                    "rust-analyzer"
+                  ];
+                })
+                cargo-audit
+                cargo-nextest
+                cargo-outdated
+                git
+              ];
             }
           );
 
           nightly = mkShell (
-            commonArgs
+            envArgs
             // {
-              packages =
-                (with pkgs; [
-                  rust_stable
-                  cargo-outdated
-                  git
-                ])
-                ++ nativeBuildInputs
-                ++ [ pkgs.cargo-udeps ];
+              packages = with pkgs; [
+                (rust_nightly.override {
+                  extensions = [ "rust-src" ];
+                })
+                cargo-audit
+                cargo-nextest
+                cargo-outdated
+                cargo-udeps
+                git
+              ];
             }
           );
 

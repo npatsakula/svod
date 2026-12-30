@@ -254,7 +254,7 @@ Without Nix you need the following:
 | Rust | 1.88+ | yes | Edition 2024 |
 | LLVM | ≥ 16 | yes | CPU code generation; `libLLVM` is loaded at runtime |
 | Clang | — | yes | GPU kernel compilation, C backend, fallback when `libLLVM` is missing |
-| protobuf, pkgconf, zlib, libffi, libxml2 | — | yes | ONNX protos and the LLVM toolchain |
+| protobuf, pkgconf, libffi | — | yes | ONNX protos and CPU FFI dispatch |
 | Z3 | ≥ 4.15 | no | Rewrite verification (`--features z3`) |
 | NVIDIA driver | CUDA ≥ 12.0 (R525) | no | CUDA backend |
 | amdgpu kernel driver (KFD) | — | no | AMD backend |
