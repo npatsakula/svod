@@ -4,7 +4,7 @@
 //! resulting object via [`crate::jit_loader::JitKernel`] (no temp files, no
 //! dlopen).
 //!
-//! With the `dlopen-fallback` feature: compiles via `clang -shared -O2` and
+//! With the `dlopen-fallback` feature: compiles via `clang -shared -O3` and
 //! loads the resulting shared library via `dlopen`.
 
 use object::read::{Object, ObjectSymbol};
@@ -20,7 +20,7 @@ fn dlopen_common_flags() -> Vec<String> {
         "riscv64" => "-march=rv64g",
         _ => "-mcpu=native",
     };
-    let mut flags = vec!["-O2", march, "-fPIC", "-fno-math-errno", "-fno-ident"]
+    let mut flags = vec!["-O3", march, "-fPIC", "-fno-math-errno", "-fno-ident"]
         .into_iter()
         .map(str::to_string)
         .collect::<Vec<_>>();

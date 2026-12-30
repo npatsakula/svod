@@ -281,3 +281,25 @@ fn clang_target_identity_probe_is_deterministic_without_cache() {
     let second = toolchain.target_identity(None, &probe_flags).expect("second target probe");
     assert_eq!(first, second, "uncached target_identity must not depend on random temporary object paths");
 }
+
+#[test]
+fn cpu_device_owns_probed_profile_and_rejects_missing_numa_node() {
+    let registry = svod_device::registry::DeviceRegistry::new();
+    let device = crate::create_cpu_device_for_node(&registry, 0, CpuBackend::Llvm).expect("CPU:0");
+    assert_eq!(device.device, DeviceSpec::cpu());
+    assert_eq!(device.device.canonical(), "CPU:0");
+    assert_eq!(device.host_affinity(), DeviceSpec::cpu());
+
+    let profile = device.cpu_profile().expect("CPU device must own a CpuNodeProfile");
+    assert_eq!(profile.numa_node, 0);
+    let kernel = device.require_kernel().expect("CPU has kernel backend");
+    let opt_spec = kernel.renderer.optimizer_spec().expect("CPU renderer reports optimizer spec");
+    assert_eq!(opt_spec.profile.access_bytes, profile.isa.simd_bytes.max(16));
+    assert_eq!(opt_spec.global_max, Some(vec![profile.effective_threads()]));
+    assert_eq!(opt_spec.target.as_deref(), Some(profile.cache_fingerprint().as_str()));
+
+    let err = crate::create_cpu_device_for_node(&registry, 999, CpuBackend::Llvm)
+        .err()
+        .expect("non-existent NUMA node must fail");
+    assert!(matches!(err, svod_device::Error::DeviceUnavailable { .. }), "{err:?}");
+}

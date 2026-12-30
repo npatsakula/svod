@@ -8,12 +8,15 @@ use crate::{DeviceId, DeviceSpec};
 
 #[test]
 fn canonical_strings_and_accessors() {
-    assert_eq!(DeviceSpec::cpu().canonical(), "CPU");
+    assert_eq!(DeviceSpec::cpu().canonical(), "CPU:0");
     assert_eq!(DeviceSpec::cpu().base_type(), "CPU");
-    assert_eq!(DeviceSpec::cpu().instance(), None);
-    assert_eq!(DeviceSpec::cpu().device_id(), None);
+    assert_eq!(DeviceSpec::cpu().instance(), Some("0"));
+    assert_eq!(DeviceSpec::cpu().device_id(), Some(0));
     assert!(DeviceSpec::cpu().is_cpu());
     assert!(!DeviceSpec::cpu().is_disk());
+    assert_eq!(DeviceSpec::cpu_node(0), DeviceSpec::cpu());
+    assert_eq!(DeviceSpec::cpu_node(2).canonical(), "CPU:2");
+    assert_eq!(DeviceSpec::cpu_node(2).device_id(), Some(2));
 
     assert_eq!(DeviceSpec::cuda(0).canonical(), "CUDA:0");
     assert_eq!(DeviceSpec::cuda(0).base_type(), "CUDA");
@@ -68,11 +71,17 @@ fn interning_deduplicates_pointer_identity() {
     let c2 = DeviceId::from_canonical("custom_npu:7").unwrap();
     assert_eq!(c1, c2);
     assert!(std::ptr::eq(c1.0, c2.0));
+
+    let cpu_singleton = DeviceId::singleton("CPU");
+    assert_eq!(cpu_singleton, DeviceId::cpu());
+    assert!(std::ptr::eq(cpu_singleton.0, DeviceId::cpu().0));
+    assert_eq!(DeviceId::singleton("cpu"), DeviceId::cpu());
 }
 
 /// Cross-process hash stability invariant: `DeviceId::hash` must depend ONLY on
 /// canonical `(kind, instance)`, never on intern slot or heap pointer address.
-#[test_case(DeviceSpec::cpu(), "CPU", None ; "cpu")]
+#[test_case(DeviceSpec::cpu(), "CPU", Some("0") ; "cpu0")]
+#[test_case(DeviceSpec::cpu_node(2), "CPU", Some("2") ; "cpu2")]
 #[test_case(DeviceSpec::cuda(0), "CUDA", Some("0") ; "cuda0")]
 #[test_case(DeviceSpec::metal(2), "METAL", Some("2") ; "metal2")]
 #[test_case(DeviceSpec::webgpu(), "WEBGPU", None ; "webgpu")]
@@ -93,7 +102,8 @@ fn hash_matches_canonical_kind_and_instance(spec: DeviceId, kind: &str, instance
 #[test]
 fn from_canonical_round_trips_known_and_unknown_devices() {
     for raw in [
-        "CPU",
+        "CPU:0",
+        "CPU:2",
         "CUDA:0",
         "CUDA:4",
         "AMD:0",
@@ -113,6 +123,8 @@ fn from_canonical_round_trips_known_and_unknown_devices() {
     }
 
     // Case normalization on kind while preserving instance case
+    assert_eq!(DeviceId::from_canonical("CPU"), Some(DeviceSpec::cpu()));
+    assert_eq!(DeviceId::from_canonical("cpu"), Some(DeviceSpec::cpu()));
     assert_eq!(DeviceId::from_canonical("metal:0"), Some(DeviceSpec::metal(0)));
     assert_eq!(DeviceId::from_canonical("webgpu"), Some(DeviceSpec::webgpu()));
     assert_eq!(DeviceId::from_canonical("disk:Mixed/Path"), Some(DeviceSpec::disk("Mixed/Path")));

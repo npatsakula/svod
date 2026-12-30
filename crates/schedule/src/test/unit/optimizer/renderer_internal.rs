@@ -417,7 +417,7 @@ impl svod_device::device::Renderer for FakeCudaRenderer {
 fn optimizer_profile_drives_renderer_behavior_and_cache_fingerprint() {
     let base = Renderer::cpu();
     assert_eq!(base.wave_size(), 32);
-    assert_eq!(base.access_bytes(), 8);
+    assert_eq!(base.access_bytes(), 16);
     assert_eq!(base.tc_tile_policy(), TcTilePolicy::FixedStep);
     assert_eq!(base.local_max_axes(), None);
     assert!(!base.idles_its_clock());
@@ -425,7 +425,7 @@ fn optimizer_profile_drives_renderer_behavior_and_cache_fingerprint() {
 
     let custom_profile = OptimizerProfile {
         wave_size: 64,
-        access_bytes: 16,
+        access_bytes: 32,
         tc_tile_policy: TcTilePolicy::LaneBudget { accum_max: 80 },
         local_max_axes: Some([512, 256, 32]),
         emulate_fp8_alu: true,
@@ -437,7 +437,7 @@ fn optimizer_profile_drives_renderer_behavior_and_cache_fingerprint() {
     };
     let customized = base.clone().with_optimizer_profile(custom_profile);
     assert_eq!(customized.wave_size(), 64);
-    assert_eq!(customized.access_bytes(), 16);
+    assert_eq!(customized.access_bytes(), 32);
     assert_eq!(customized.tc_tile_policy(), TcTilePolicy::LaneBudget { accum_max: 80 });
     assert_eq!(customized.local_max_axes(), Some([512, 256, 32]));
     assert!(customized.idles_its_clock());

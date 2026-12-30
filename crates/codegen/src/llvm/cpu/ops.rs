@@ -56,8 +56,14 @@ pub fn render_uop(uop: &Arc<UOp>, ctx: &mut RenderContext, kernel: &mut Vec<Stri
         {
             let base_dtype = arg.dtype.clone();
             let alloc_size = uop.buffer_size().unwrap_or(1);
+            let elem_bytes = base_dtype.bytes().max(1);
             let base = ldt(&base_dtype);
-            let align = if arg.addrspace == Some(svod_ir::AddrSpace::Local) { ", align 16" } else { "" };
+            let align =
+                if arg.addrspace == Some(svod_ir::AddrSpace::Local) || alloc_size.saturating_mul(elem_bytes) >= 64 {
+                    ", align 64"
+                } else {
+                    ""
+                };
             kernel.push(format!("  {dst} = alloca [{alloc_size} x {base}]{align}"));
             Some(())
         }
@@ -148,6 +154,16 @@ pub fn render_uop(uop: &Arc<UOp>, ctx: &mut RenderContext, kernel: &mut Vec<Stri
             let dtype = ldt(&load_dtype);
             let idx_type = ptr_type(index);
             let volatile = if is_volatile_access(index) { "volatile " } else { "" };
+            let vcount = load_dtype.vcount();
+            let align_suffix =
+                if vcount > 1 { format!(", align {}", load_dtype.base().bytes()) } else { String::new() };
+            // Load fixed-width `bfloat` vectors as `<N x i16>` and bitcast:
+            // upstream LLVM fails SelectionDAG on fixed-width `v*bf16` memory
+            // ops across both x86_64 AVX2 (`v16bf16 VPERM2X128`) and AArch64
+            // streaming SVE (`v8bf16`), while `<N x i16>` bitcasts are zero-cost
+            // on every CPU target.
+            let bf16_vec = vcount > 1 && load_dtype.base() == svod_dtype::ScalarDType::BFloat16;
+            let raw_ty = if bf16_vec { format!("<{vcount} x i16>") } else { dtype.clone() };
 
             let gate_info = match (alt, gate) {
                 (None, None) => None,
@@ -177,12 +193,22 @@ pub fn render_uop(uop: &Arc<UOp>, ctx: &mut RenderContext, kernel: &mut Vec<Stri
                 kernel.push(format!("{entry_label}:"));
                 kernel.push(format!("  br i1 {gate}, label %{load_label}, label %{exit_label}"));
                 kernel.push(format!("{load_label}:"));
-                kernel.push(format!("  {load_val} = load {volatile}{dtype}, {idx_type} {idx}"));
+                if bf16_vec {
+                    let raw_val = format!("{dst}_raw");
+                    kernel.push(format!("  {raw_val} = load {volatile}{raw_ty}, {idx_type} {idx}{align_suffix}"));
+                    kernel.push(format!("  {load_val} = bitcast {raw_ty} {raw_val} to {dtype}"));
+                } else {
+                    kernel.push(format!("  {load_val} = load {volatile}{dtype}, {idx_type} {idx}{align_suffix}"));
+                }
                 kernel.push(format!("  br label %{exit_label}"));
                 kernel.push(format!("{exit_label}:"));
                 kernel.push(format!("  {dst} = phi {dtype} [{load_val}, %{load_label}], [{alt_val}, %{entry_label}]"));
+            } else if bf16_vec {
+                let raw_val = format!("{dst}_raw");
+                kernel.push(format!("  {raw_val} = load {volatile}{raw_ty}, {idx_type} {idx}{align_suffix}"));
+                kernel.push(format!("  {dst} = bitcast {raw_ty} {raw_val} to {dtype}"));
             } else {
-                kernel.push(format!("  {dst} = load {volatile}{dtype}, {idx_type} {idx}"));
+                kernel.push(format!("  {dst} = load {volatile}{dtype}, {idx_type} {idx}{align_suffix}"));
             }
             Some(())
         }
@@ -197,11 +223,21 @@ pub fn render_uop(uop: &Arc<UOp>, ctx: &mut RenderContext, kernel: &mut Vec<Stri
             }
             let idx = ctx.get(index);
             let val = ctx.get(value);
-            let val_type = ldt(&access_dtype(index, value));
+            let store_dtype = access_dtype(index, value);
+            let val_type = ldt(&store_dtype);
             let idx_type = ptr_type(index);
             let volatile = if is_volatile_access(index) { "volatile " } else { "" };
-
-            kernel.push(format!("  store {volatile}{val_type} {val}, {idx_type} {idx}"));
+            let vcount = store_dtype.vcount();
+            let align_suffix =
+                if vcount > 1 { format!(", align {}", store_dtype.base().bytes()) } else { String::new() };
+            if vcount > 1 && store_dtype.base() == svod_dtype::ScalarDType::BFloat16 {
+                let raw_ty = format!("<{vcount} x i16>");
+                let raw_val = format!("{dst}_raw");
+                kernel.push(format!("  {raw_val} = bitcast {val_type} {val} to {raw_ty}"));
+                kernel.push(format!("  store {volatile}{raw_ty} {raw_val}, {idx_type} {idx}{align_suffix}"));
+            } else {
+                kernel.push(format!("  store {volatile}{val_type} {val}, {idx_type} {idx}{align_suffix}"));
+            }
             Some(())
         }
 
@@ -261,11 +297,13 @@ pub fn render_uop(uop: &Arc<UOp>, ctx: &mut RenderContext, kernel: &mut Vec<Stri
                     if src.dtype().is_float() {
                         kernel.push(format!("  {dst} = fneg {stype} {s}"));
                     } else {
-                        kernel.push(format!("  {dst} = sub {stype} 0, {s}"));
+                        let zero = if src_dtype.vcount() > 1 { "zeroinitializer" } else { "0" };
+                        kernel.push(format!("  {dst} = sub {stype} {zero}, {s}"));
                     }
                 }
                 UnaryOp::Not => {
-                    let all_ones = if src.dtype().is_bool() { "1".to_string() } else { "-1".to_string() };
+                    let scalar_ones = if src.dtype().is_bool() { "1" } else { "-1" };
+                    let all_ones = splat_or_literal(scalar_ones, &src_dtype, kernel, &dst);
                     kernel.push(format!("  {dst} = xor {stype} {s}, {all_ones}"));
                 }
                 UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Trunc | UnaryOp::Round if !src.dtype().is_float() => {
@@ -312,6 +350,11 @@ pub fn render_uop(uop: &Arc<UOp>, ctx: &mut RenderContext, kernel: &mut Vec<Stri
                     kernel.push(format!("  {dst} = fdiv nsz arcp contract afn {stype} {sin_dst}, {cos_dst}"));
                 }
                 UnaryOp::Sign => {
+                    let cond_ty = if src_dtype.vcount() > 1 {
+                        format!("<{} x i1>", src_dtype.vcount())
+                    } else {
+                        "i1".to_string()
+                    };
                     if src.dtype().is_float() {
                         let gt_zero = format!("{dst}.gt");
                         let lt_zero = format!("{dst}.lt");
@@ -320,8 +363,8 @@ pub fn render_uop(uop: &Arc<UOp>, ctx: &mut RenderContext, kernel: &mut Vec<Stri
                         let zero = splat_or_literal("0.0", &src_dtype, kernel, &dst);
                         kernel.push(format!("  {gt_zero} = fcmp nsz arcp contract afn ogt {stype} {s}, {zero}"));
                         kernel.push(format!("  {lt_zero} = fcmp nsz arcp contract afn olt {stype} {s}, {zero}"));
-                        kernel.push(format!("  {gt_ext} = uitofp i1 {gt_zero} to {stype}"));
-                        kernel.push(format!("  {lt_ext} = uitofp i1 {lt_zero} to {stype}"));
+                        kernel.push(format!("  {gt_ext} = uitofp {cond_ty} {gt_zero} to {stype}"));
+                        kernel.push(format!("  {lt_ext} = uitofp {cond_ty} {lt_zero} to {stype}"));
                         kernel.push(format!("  {dst} = fsub nsz arcp contract afn {stype} {gt_ext}, {lt_ext}"));
                     } else if src.dtype().is_signed() {
                         let gt_zero = format!("{dst}.gt");
@@ -331,15 +374,15 @@ pub fn render_uop(uop: &Arc<UOp>, ctx: &mut RenderContext, kernel: &mut Vec<Stri
                         let zero = splat_or_literal("0", &src_dtype, kernel, &dst);
                         kernel.push(format!("  {gt_zero} = icmp sgt {stype} {s}, {zero}"));
                         kernel.push(format!("  {lt_zero} = icmp slt {stype} {s}, {zero}"));
-                        kernel.push(format!("  {gt_ext} = zext i1 {gt_zero} to {stype}"));
-                        kernel.push(format!("  {lt_ext} = zext i1 {lt_zero} to {stype}"));
+                        kernel.push(format!("  {gt_ext} = zext {cond_ty} {gt_zero} to {stype}"));
+                        kernel.push(format!("  {lt_ext} = zext {cond_ty} {lt_zero} to {stype}"));
                         kernel.push(format!("  {dst} = sub {stype} {gt_ext}, {lt_ext}"));
                     } else {
                         // Unsigned: sign(x) = (x != 0) ? 1 : 0.
                         let ne_zero = format!("{dst}.ne");
                         let zero = splat_or_literal("0", &src_dtype, kernel, &dst);
                         kernel.push(format!("  {ne_zero} = icmp ne {stype} {s}, {zero}"));
-                        kernel.push(format!("  {dst} = zext i1 {ne_zero} to {stype}"));
+                        kernel.push(format!("  {dst} = zext {cond_ty} {ne_zero} to {stype}"));
                     }
                 }
                 UnaryOp::Erf => {
@@ -527,14 +570,16 @@ pub fn render_uop(uop: &Arc<UOp>, ctx: &mut RenderContext, kernel: &mut Vec<Stri
             Some(())
         }
 
-        // CUSTOM emits raw LLVM IR. Any `declare ...` line and any module
-        // global (`@name = ...`) is hoisted to the module prefix (deduplicated)
-        // so custom bodies may reference intrinsics not in the renderer's
-        // built-in declaration set and constants of their own; remaining lines form
-        // the body. A `Void` custom is a bare statement block; a typed custom is
-        // a single instruction whose rendered text is the assignment RHS
-        // (e.g. `fmul float {0}, 2.0` → `%vN = fmul float %op, 2.0`) — the LLVM
-        // type lives in the RHS, so unlike C there is no separate declaration.
+        // CUSTOM emits raw LLVM IR. Special directive lines are hoisted and
+        // deduplicated so target-specific emitters remain self-contained without
+        // modifying core codegen:
+        // - `declare ...` and `@name = ...`: hoisted to the module prefix.
+        // - `; fn_attr: <attr>`: appended to the kernel's `attributes #0`.
+        // - `; target_feature: +a,+b`: merged into `"target-features"` on `#0`.
+        // Remaining lines form the body. A `Void` custom is a bare statement
+        // block; a typed custom is a single instruction whose rendered text is
+        // the assignment RHS (e.g. `fmul float {0}, 2.0` → `%vN = fmul float %op, 2.0`)
+        // — the LLVM type lives in the RHS, so unlike C there is no separate declaration.
         Op::Custom(ops::Custom { deps, code }) => {
             let args: Vec<String> = deps.iter().map(|dep| ctx.get(dep).to_string()).collect();
             let rendered = match crate::common::format_custom_template_strict(code, &args) {
@@ -551,7 +596,11 @@ pub fn render_uop(uop: &Arc<UOp>, ctx: &mut RenderContext, kernel: &mut Vec<Stri
                 if trimmed.is_empty() {
                     continue;
                 }
-                if trimmed.starts_with("declare ") || trimmed.starts_with('@') {
+                if let Some(attr) = trimmed.strip_prefix("; fn_attr:") {
+                    ctx.push_fn_attr(attr.trim());
+                } else if let Some(feats) = trimmed.strip_prefix("; target_feature:") {
+                    ctx.push_target_features(feats);
+                } else if trimmed.starts_with("declare ") || trimmed.starts_with('@') {
                     let decl = trimmed.to_string();
                     if !ctx.module_prefix().iter().any(|l| l == &decl) {
                         ctx.push_module_prefix(decl);
@@ -805,6 +854,7 @@ fn mangle_type(llvm_type: &str) -> String {
         "float" => "f32".to_string(),
         "double" => "f64".to_string(),
         "half" => "f16".to_string(),
+        "bfloat" => "bf16".to_string(),
         "i8" => "i8".to_string(),
         "i16" => "i16".to_string(),
         "i32" => "i32".to_string(),
@@ -837,8 +887,10 @@ fn render_binary_max(dst: &str, lhs: &Arc<UOp>, l: &str, r: &str, ltype: &str, k
         let is_signed = lhs.dtype().is_signed();
         let cmp = if is_signed { "sgt" } else { "ugt" };
         let cmp_dst = format!("{dst}.cmp");
+        let vcount = shaped_dtype(lhs).vcount();
+        let cond_ty = if vcount > 1 { format!("<{vcount} x i1>") } else { "i1".to_string() };
         kernel.push(format!("  {cmp_dst} = icmp {cmp} {ltype} {l}, {r}"));
-        kernel.push(format!("  {dst} = select i1 {cmp_dst}, {ltype} {l}, {ltype} {r}"));
+        kernel.push(format!("  {dst} = select {cond_ty} {cmp_dst}, {ltype} {l}, {ltype} {r}"));
     }
 }
 

@@ -172,7 +172,8 @@ impl Renderer for LlvmTextRenderer {
                 ));
             } else if arg.addrspace.is_some() {
                 let readonly = if arg.readonly { " readonly" } else { "" };
-                inner_params.push(format!("ptr noalias{readonly} align 32 {source_name}"));
+                let align = self.hooks.param_align();
+                inner_params.push(format!("ptr noalias{readonly} align {align} {source_name}"));
             } else {
                 inner_params.push(format!("{} {source_name}", ldt(&param.dtype())));
             }
@@ -217,7 +218,36 @@ impl Renderer for LlvmTextRenderer {
         kernel.push("  ret void".to_string());
 
         let abi = self.hooks.calling_convention();
-        let attrs = self.hooks.function_attributes(&nodes);
+        let mut attrs = self.hooks.function_attributes(&nodes);
+        for attr in ctx.fn_attrs() {
+            if !attrs.contains(attr.as_str()) {
+                if !attrs.is_empty() {
+                    attrs.push(' ');
+                }
+                attrs.push_str(attr);
+            }
+        }
+        if !ctx.target_features().is_empty() {
+            let joined = ctx.target_features().join(",");
+            if let Some(pos) = attrs.find("\"target-features\"=\"") {
+                let start = pos + "\"target-features\"=\"".len();
+                if let Some(end_rel) = attrs[start..].find('"') {
+                    let existing = attrs[start..start + end_rel].to_string();
+                    let mut merged: Vec<&str> = existing.split(',').filter(|s| !s.is_empty()).collect();
+                    for feat in ctx.target_features() {
+                        if !merged.contains(&feat.as_str()) {
+                            merged.push(feat.as_str());
+                        }
+                    }
+                    attrs.replace_range(start..start + end_rel, &merged.join(","));
+                }
+            } else {
+                if !attrs.is_empty() {
+                    attrs.push(' ');
+                }
+                attrs.push_str(&format!("\"target-features\"=\"{joined}\""));
+            }
+        }
 
         // Module-level prefix:
         //   1. generic + target intrinsic declarations
@@ -413,6 +443,7 @@ fn mangle_type(llvm_type: &str) -> String {
         "float" => "f32".to_string(),
         "double" => "f64".to_string(),
         "half" => "f16".to_string(),
+        "bfloat" => "bf16".to_string(),
         "i8" => "i8".to_string(),
         "i16" => "i16".to_string(),
         "i32" => "i32".to_string(),
@@ -463,14 +494,35 @@ fn generate_intrinsic_declarations(kernel: &[String], hooks: &dyn LlvmTargetHook
     let kernel_str = kernel.join("\n");
 
     for intrinsic in &[
-        "sqrt", "exp", "exp2", "log", "log2", "sin", "cos", "pow", "fabs", "floor", "ceil", "trunc", "round", "maxnum",
-        "minnum", "fmuladd", "erf",
+        "sqrt", "exp", "exp2", "log", "log2", "sin", "cos", "pow", "fabs", "floor", "ceil", "trunc", "round", "rint",
+        "maxnum", "minnum", "fmuladd", "erf",
     ] {
-        for llvm_type in
-            &["float", "double", "half", "<2 x float>", "<4 x float>", "<8 x float>", "<2 x double>", "<4 x double>"]
-        {
+        for llvm_type in &[
+            "float",
+            "double",
+            "half",
+            "bfloat",
+            "<2 x float>",
+            "<4 x float>",
+            "<8 x float>",
+            "<16 x float>",
+            "<32 x float>",
+            "<2 x double>",
+            "<4 x double>",
+            "<8 x double>",
+            "<2 x half>",
+            "<4 x half>",
+            "<8 x half>",
+            "<16 x half>",
+            "<32 x half>",
+            "<2 x bfloat>",
+            "<4 x bfloat>",
+            "<8 x bfloat>",
+            "<16 x bfloat>",
+            "<32 x bfloat>",
+        ] {
             let mangled = mangle_type(llvm_type);
-            let pattern = format!("@llvm.{intrinsic}.{mangled}");
+            let pattern = format!("@llvm.{intrinsic}.{mangled}(");
             if kernel_str.contains(&pattern) {
                 let decl = match *intrinsic {
                     "fmuladd" => format!(
@@ -486,10 +538,15 @@ fn generate_intrinsic_declarations(kernel: &[String], hooks: &dyn LlvmTargetHook
         }
     }
 
-    for bits in &["i8", "i16", "i32", "i64"] {
-        let pattern = format!("@llvm.abs.{bits}");
+    for llvm_type in &[
+        "i8", "i16", "i32", "i64", "<2 x i8>", "<4 x i8>", "<8 x i8>", "<16 x i8>", "<32 x i8>", "<64 x i8>",
+        "<2 x i16>", "<4 x i16>", "<8 x i16>", "<16 x i16>", "<32 x i16>", "<2 x i32>", "<4 x i32>", "<8 x i32>",
+        "<16 x i32>", "<2 x i64>", "<4 x i64>", "<8 x i64>",
+    ] {
+        let mangled = mangle_type(llvm_type);
+        let pattern = format!("@llvm.abs.{mangled}(");
         if kernel_str.contains(&pattern) {
-            decls.push(format!("declare {bits} @llvm.abs.{bits}({bits}, i1)"));
+            decls.push(format!("declare {llvm_type} @llvm.abs.{mangled}({llvm_type}, i1)"));
         }
     }
 

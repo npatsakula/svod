@@ -7,7 +7,7 @@ use snafu::OptionExt;
 pub use svod_dtype::DeviceSpec;
 use svod_dtype::{DType, ScalarDType};
 
-use crate::allocator::{Allocator, BufferPool, CpuAllocator, DiskAllocator};
+use crate::allocator::{Allocator, BufferPool, DiskAllocator, NumaCpuAllocator};
 use crate::error::{DeviceUnavailableSnafu, InvalidDeviceSnafu, Result};
 
 /// Factory creating a base [`Allocator`] for a [`DeviceSpec`].
@@ -233,13 +233,6 @@ impl DeviceRegistry {
     }
 }
 
-fn parse_cpu_instance(suffix: Option<&str>) -> Result<DeviceSpec> {
-    match suffix {
-        None | Some("0") => Ok(DeviceSpec::cpu()),
-        Some(other) => InvalidDeviceSnafu { device: format!("CPU:{other}") }.fail(),
-    }
-}
-
 fn parse_webgpu_instance(suffix: Option<&str>) -> Result<DeviceSpec> {
     match suffix {
         None => Ok(DeviceSpec::webgpu()),
@@ -273,8 +266,27 @@ fn register_builtin_classes(reg: &DeviceRegistry) {
         name: "CPU",
         aliases: &[],
         max_buffers: None,
-        parse_instance: Some(parse_cpu_instance),
-        create_allocator: Arc::new(|_| Ok(Arc::new(CpuAllocator))),
+        parse_instance: None,
+        create_allocator: Arc::new(|spec| {
+            let node = match spec.device_id() {
+                Some(id) => id,
+                None if spec == &DeviceSpec::cpu() => 0,
+                None => return InvalidDeviceSnafu { device: spec.canonicalize() }.fail(),
+            };
+            let node_u32 = u32::try_from(node).map_err(|_| crate::Error::DeviceUnavailable {
+                reason: format!("CPU:{node} exceeds maximum supported NUMA node index"),
+            })?;
+            if node_u32 > 0 {
+                let online = crate::cpu_profile::CpuNodeProfile::online_numa_nodes();
+                if !online.contains(&node_u32) {
+                    return DeviceUnavailableSnafu {
+                        reason: format!("CPU:{node} is not present on this host (online NUMA nodes: {online:?})"),
+                    }
+                    .fail();
+                }
+            }
+            Ok(Arc::new(NumaCpuAllocator::for_node(node)))
+        }),
         use_buffer_pool: true,
         has_kernel_backend: true,
         supported_storage_dtypes: Some(Arc::new(|_| common_storage_dtypes())),

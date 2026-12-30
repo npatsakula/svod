@@ -160,10 +160,7 @@ fn parse_simple(s: &str) -> Option<DeviceSpec> {
         }
     };
     match upper.as_str() {
-        "CPU" => match id {
-            None | Some("0") => Some(DeviceSpec::cpu()),
-            _ => None,
-        },
+        "CPU" => Some(DeviceSpec::cpu_node(device_id()?)),
         "AMD" | "HIP" => Some(DeviceSpec::amd(device_id()?)),
         "METAL" => Some(DeviceSpec::metal(device_id()?)),
         "CUDA" | "GPU" => Some(DeviceSpec::cuda(device_id()?)),

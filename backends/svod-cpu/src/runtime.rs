@@ -15,7 +15,8 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 use std::sync::LazyLock;
 use svod_device::Result;
-use svod_device::device::{Compiler, Device, Program, ProgramSpec, Renderer, RuntimeFactory};
+use svod_device::cpu_profile::CpuNodeProfile;
+use svod_device::device::{Compiler, Device, OptimizerProfile, Program, ProgramSpec, Renderer, RuntimeFactory};
 use svod_device::registry::DeviceRegistry;
 use svod_dtype::DeviceSpec;
 use svod_ir::UOp;
@@ -71,10 +72,73 @@ impl CpuBackend {
 }
 
 // =============================================================================
-// Shared parallel execution
+// Per-node scoped thread pool & parallel execution
 // =============================================================================
 
-/// Execute a kernel function pointer in parallel across multiple threads.
+/// Build a scoped `rayon::ThreadPool` owned by a single `CPU:k` device.
+///
+/// Worker threads are pinned to `profile.p_cores` (Linux `sched_setaffinity` +
+/// `set_mempolicy(MPOL_PREFERRED, node_k)` on multi-NUMA hosts; macOS
+/// `QOS_CLASS_USER_INTERACTIVE` so Apple Silicon keeps workers on P-cores).
+fn build_node_thread_pool(profile: &CpuNodeProfile) -> Result<Arc<rayon::ThreadPool>> {
+    let num_threads = profile.effective_threads().max(1);
+    let node_id = profile.numa_node;
+    let total_nodes = profile.total_numa_nodes;
+    let p_cores = profile.p_cores.clone();
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(num_threads)
+        .thread_name(move |idx| format!("svod-cpu{node_id}-{idx}"))
+        .start_handler(move |idx| {
+            pin_worker_thread(node_id, total_nodes, &p_cores, idx);
+        })
+        .build()
+        .map_err(|e| svod_device::Error::Runtime {
+            message: format!("failed to build thread pool for CPU:{node_id}: {e}"),
+        })?;
+    Ok(Arc::new(pool))
+}
+
+#[cfg(target_os = "linux")]
+fn pin_worker_thread(numa_node: u32, total_nodes: u32, p_cores: &[u32], worker_idx: usize) {
+    if !p_cores.is_empty() {
+        let cpu_id = p_cores[worker_idx % p_cores.len()] as usize;
+        if cpu_id < (libc::CPU_SETSIZE as usize) {
+            unsafe {
+                let mut set: libc::cpu_set_t = std::mem::zeroed();
+                libc::CPU_ZERO(&mut set);
+                libc::CPU_SET(cpu_id, &mut set);
+                let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+            }
+        }
+    }
+    if total_nodes > 1 {
+        const MPOL_PREFERRED: libc::c_int = 1;
+        let bits_per_word = usize::BITS as usize;
+        let word_idx = (numa_node as usize) / bits_per_word;
+        let bit_idx = (numa_node as usize) % bits_per_word;
+        let mut mask = vec![0usize; word_idx + 1];
+        mask[word_idx] = 1usize << bit_idx;
+        let maxnode = ((numa_node as usize) + 2) as libc::c_ulong;
+        unsafe {
+            let _ = libc::syscall(libc::SYS_set_mempolicy, MPOL_PREFERRED, mask.as_ptr(), maxnode);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn pin_worker_thread(_numa_node: u32, _total_nodes: u32, _p_cores: &[u32], _worker_idx: usize) {
+    // Request P-core scheduling on Apple Silicon hybrid CPUs so E-core stragglers
+    // do not stall parallel dispatches.
+    unsafe {
+        let _ = libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn pin_worker_thread(_numa_node: u32, _total_nodes: u32, _p_cores: &[u32], _worker_idx: usize) {}
+
+/// Execute a kernel function pointer in parallel across `pool`.
 ///
 /// # Safety
 ///
@@ -86,6 +150,7 @@ impl CpuBackend {
 /// 1. Input buffers: Read-only access (no data race)
 /// 2. Output buffers: Disjoint write regions per thread
 unsafe fn execute_parallel(
+    pool: &rayon::ThreadPool,
     cif: &KernelCif,
     fn_ptr: *const (),
     buffers: &[u64],
@@ -100,9 +165,13 @@ unsafe fn execute_parallel(
     })?;
     let fn_ptr_usize = fn_ptr as usize;
 
-    // Nested parallelism policy: if we're already inside rayon work, avoid
-    // spawning another parallel loop for core_id kernels.
-    if rayon::current_thread_index().is_some() {
+    // Nested parallelism policy: if we're already inside any rayon worker
+    // thread (this pool, the global pool, or a caller's custom pool), run
+    // inline instead of calling `pool.install(...)`. Crossing pools from a
+    // rayon worker invokes `Registry::in_worker_cross`, which steals unrelated
+    // tasks from the caller's pool on the same stack and can self-deadlock any
+    // non-reentrant lock held by the caller.
+    if pool.current_thread_index().is_some() || rayon::current_thread_index().is_some() {
         for core_id in 0..core_count {
             unsafe {
                 cif.dispatch(fn_ptr_usize as *const (), buffers, vals, Some((core_id_idx, core_id)))?;
@@ -111,11 +180,13 @@ unsafe fn execute_parallel(
         return Ok(());
     }
 
-    (0..core_count).into_par_iter().try_for_each(|core_id| -> Result<()> {
-        unsafe {
-            cif.dispatch(fn_ptr_usize as *const (), buffers, vals, Some((core_id_idx, core_id)))?;
-        }
-        Ok(())
+    pool.install(|| {
+        (0..core_count).into_par_iter().try_for_each(|core_id| -> Result<()> {
+            unsafe {
+                cif.dispatch(fn_ptr_usize as *const (), buffers, vals, Some((core_id_idx, core_id)))?;
+            }
+            Ok(())
+        })
     })?;
 
     Ok(())
@@ -127,6 +198,7 @@ unsafe fn execute_parallel(
 
 /// Execute a kernel: parallel if global_size > 1, otherwise single-threaded.
 unsafe fn execute_kernel(
+    pool: &rayon::ThreadPool,
     cif: &KernelCif,
     fn_ptr: *const (),
     buffers: &[u64],
@@ -136,7 +208,7 @@ unsafe fn execute_kernel(
 ) -> Result<()> {
     let core_count = global_size.map(|[tc, _, _]| tc).filter(|&tc| tc > 1);
     if let Some(count) = core_count {
-        unsafe { execute_parallel(cif, fn_ptr, buffers, vals, var_names, count) }
+        unsafe { execute_parallel(pool, cif, fn_ptr, buffers, vals, var_names, count) }
     } else {
         unsafe { cif.dispatch(fn_ptr, buffers, vals, None)? };
         Ok(())
@@ -150,6 +222,7 @@ unsafe fn execute_kernel(
 /// Clang program wrapper implementing the Program trait.
 struct ClangProgram {
     kernel: ClangKernel,
+    pool: Arc<rayon::ThreadPool>,
 }
 
 impl Program for ClangProgram {
@@ -162,7 +235,15 @@ impl Program for ClangProgram {
         _wait: bool,
     ) -> Result<()> {
         unsafe {
-            execute_kernel(self.kernel.cif(), self.kernel.fn_ptr(), buffers, vals, self.kernel.var_names(), global_size)
+            execute_kernel(
+                &self.pool,
+                self.kernel.cif(),
+                self.kernel.fn_ptr(),
+                buffers,
+                vals,
+                self.kernel.var_names(),
+                global_size,
+            )
         }
     }
 
@@ -174,6 +255,7 @@ impl Program for ClangProgram {
 /// Clang renderer wrapper implementing the Renderer trait.
 struct ClangRendererWrapper {
     device: DeviceSpec,
+    profile: Arc<CpuNodeProfile>,
 }
 
 fn renderer_supported_ops() -> svod_ir::RendererOps {
@@ -206,7 +288,7 @@ impl Renderer for ClangRendererWrapper {
     }
 
     fn optimizer_spec(&self) -> Option<svod_device::OptimizerSpec> {
-        svod_codegen::Renderer::optimizer_spec(&svod_codegen::c::CRenderer::new())
+        Some(svod_schedule::OptimizerRenderer::cpu_for_profile(&self.profile).to_spec(false))
     }
 }
 
@@ -251,7 +333,10 @@ impl Compiler for ClangCompiler {
 }
 
 /// Runtime factory for creating Clang programs.
-fn create_clang_program(spec: &svod_device::device::CompiledSpec) -> Result<Box<dyn Program>> {
+fn create_clang_program(
+    pool: &Arc<rayon::ThreadPool>,
+    spec: &svod_device::device::CompiledSpec,
+) -> Result<Box<dyn Program>> {
     svod_device::device::validate_abi_descriptors(&spec.abi, spec.buf_count, &spec.var_names)?;
     if spec.bytes.is_empty() {
         return Err(svod_device::Error::Runtime { message: "Clang backend requires compiled object bytes".into() });
@@ -259,7 +344,7 @@ fn create_clang_program(spec: &svod_device::device::CompiledSpec) -> Result<Box<
     let kernel = ClangKernel::load_object_with_abi(&spec.bytes, &spec.name, spec.var_names.clone(), &spec.abi)
         .map_err(|e| svod_device::Error::Runtime { message: format!("Clang object load failed: {e}") })?;
 
-    Ok(Box::new(ClangProgram { kernel }))
+    Ok(Box::new(ClangProgram { kernel, pool: Arc::clone(pool) }))
 }
 
 // =============================================================================
@@ -269,6 +354,7 @@ fn create_clang_program(spec: &svod_device::device::CompiledSpec) -> Result<Box<
 /// LLVM program wrapper implementing the Program trait.
 struct LlvmProgram {
     kernel: LlvmKernel,
+    pool: Arc<rayon::ThreadPool>,
 }
 
 impl Program for LlvmProgram {
@@ -281,7 +367,15 @@ impl Program for LlvmProgram {
         _wait: bool,
     ) -> Result<()> {
         unsafe {
-            execute_kernel(self.kernel.cif(), self.kernel.fn_ptr(), buffers, vals, self.kernel.var_names(), global_size)
+            execute_kernel(
+                &self.pool,
+                self.kernel.cif(),
+                self.kernel.fn_ptr(),
+                buffers,
+                vals,
+                self.kernel.var_names(),
+                global_size,
+            )
         }
     }
 
@@ -332,6 +426,7 @@ impl Compiler for LlvmCompiler {
 /// LLVM renderer wrapper implementing the Renderer trait.
 struct LlvmRendererWrapper {
     device: DeviceSpec,
+    profile: Arc<CpuNodeProfile>,
 }
 
 impl Renderer for LlvmRendererWrapper {
@@ -355,12 +450,15 @@ impl Renderer for LlvmRendererWrapper {
     }
 
     fn optimizer_spec(&self) -> Option<svod_device::OptimizerSpec> {
-        svod_codegen::Renderer::optimizer_spec(&svod_codegen::llvm::LlvmTextRenderer::new())
+        Some(svod_schedule::OptimizerRenderer::cpu_for_profile(&self.profile).to_spec(false))
     }
 }
 
 /// Runtime factory for creating LLVM programs.
-fn create_llvm_program(spec: &svod_device::device::CompiledSpec) -> Result<Box<dyn Program>> {
+fn create_llvm_program(
+    pool: &Arc<rayon::ThreadPool>,
+    spec: &svod_device::device::CompiledSpec,
+) -> Result<Box<dyn Program>> {
     svod_device::device::validate_abi_descriptors(&spec.abi, spec.buf_count, &spec.var_names)?;
     if spec.bytes.is_empty() {
         return Err(svod_device::Error::Runtime { message: "LLVM backend requires compiled object bytes".into() });
@@ -369,65 +467,95 @@ fn create_llvm_program(spec: &svod_device::device::CompiledSpec) -> Result<Box<d
         crate::LlvmKernel::load_object_with_abi(&spec.bytes, &spec.name, &spec.name, spec.var_names.clone(), &spec.abi)
             .map_err(|e| svod_device::Error::Runtime { message: format!("LLVM JIT compilation failed: {}", e) })?;
 
-    Ok(Box::new(LlvmProgram { kernel }))
+    Ok(Box::new(LlvmProgram { kernel, pool: Arc::clone(pool) }))
 }
 
 // =============================================================================
 // Public API
 // =============================================================================
 
-/// Create a CPU device with the default backend.
-///
-/// The backend is selected by [`CpuBackend::from_env`]: `SVOD_CPU_BACKEND`
-/// when set to an accepted spelling, otherwise LLVM.
+/// Create the default `CPU:0` device with the backend selected by [`CpuBackend::from_env`].
 pub fn create_cpu_device(registry: &DeviceRegistry) -> Result<Device> {
-    create_cpu_device_with_backend(registry, CpuBackend::from_env())
+    create_cpu_device_for_node(registry, 0, CpuBackend::from_env())
 }
 
-/// Create a CPU device with a specific backend.
+/// Create `CPU:0` with a specific backend.
 pub fn create_cpu_device_with_backend(registry: &DeviceRegistry, backend: CpuBackend) -> Result<Device> {
-    let device_spec = DeviceSpec::cpu();
-    let allocator = registry.get(&device_spec)?;
-    let (renderer, compiler) = create_cpu_codegen(backend)?;
-    let runtime: RuntimeFactory = match backend {
-        CpuBackend::Clang => Arc::new(create_clang_program),
-        CpuBackend::Llvm => Arc::new(create_llvm_program),
-    };
-    Ok(Device::new(device_spec, allocator, renderer, compiler, runtime))
+    create_cpu_device_for_node(registry, 0, backend)
 }
 
-/// CPU devices memoized per backend, for the process-global allocator registry.
-///
-/// Building a CPU device probes the clang toolchain (`ClangToolchain::discover`
-/// plus `target_identity`), which costs ~20 ms. Callers that resolve a device
-/// per schedule item must not pay that per item.
-static CPU_DEVICES: LazyLock<RwLock<HashMap<CpuBackend, Arc<Device>>>> = LazyLock::new(Default::default);
+/// Create a `CPU:{node_id}` device owning its own probed [`CpuNodeProfile`],
+/// scoped P-core/NUMA-pinned thread pool, and NUMA-bound allocator.
+pub fn create_cpu_device_for_node(registry: &DeviceRegistry, node_id: usize, backend: CpuBackend) -> Result<Device> {
+    let device_spec = DeviceSpec::cpu_node(node_id);
+    let profile = Arc::new(CpuNodeProfile::probe(node_id)?);
+    let allocator = registry.get(&device_spec)?;
+    let (renderer, compiler) = create_cpu_codegen_with_profile(device_spec, Arc::clone(&profile), backend)?;
+    let pool = build_node_thread_pool(&profile)?;
+    let runtime: RuntimeFactory = match backend {
+        CpuBackend::Clang => Arc::new(move |spec| create_clang_program(&pool, spec)),
+        CpuBackend::Llvm => Arc::new(move |spec| create_llvm_program(&pool, spec)),
+    };
+    let opt_profile = OptimizerProfile::from_cpu_profile(&profile);
+    Ok(Device::new(device_spec, allocator, renderer, compiler, runtime)
+        .with_cpu_profile(profile)
+        .with_optimizer_profile(opt_profile))
+}
 
-/// Get or create the shared CPU device for `backend`.
-///
-/// Repeated calls with the process-global allocator registry return the same
-/// `Arc`; distinct backends get distinct devices. Any other registry bypasses
-/// the cache, since a cached device holds the allocators it was built with.
+type CpuDeviceCache = RwLock<HashMap<(usize, CpuBackend), Arc<Device>>>;
+
+/// CPU devices memoized per `(numa_node, backend)` for the process-global allocator registry.
+static CPU_DEVICES: LazyLock<CpuDeviceCache> = LazyLock::new(Default::default);
+
+/// Get or create the shared `CPU:0` device for `backend`.
 pub fn cpu_device_with_backend(registry: &DeviceRegistry, backend: CpuBackend) -> Result<Arc<Device>> {
+    cpu_device_for_node_with_backend(registry, 0, backend)
+}
+
+/// Get or create the shared `CPU:{node_id}` device for `backend`.
+pub fn cpu_device_for_node_with_backend(
+    registry: &DeviceRegistry,
+    node_id: usize,
+    backend: CpuBackend,
+) -> Result<Arc<Device>> {
     if !std::ptr::eq(registry, svod_device::registry::registry()) {
-        return Ok(Arc::new(create_cpu_device_with_backend(registry, backend)?));
+        return Ok(Arc::new(create_cpu_device_for_node(registry, node_id, backend)?));
     }
-    if let Some(device) = CPU_DEVICES.read().get(&backend) {
+    let key = (node_id, backend);
+    if let Some(device) = CPU_DEVICES.read().get(&key) {
         return Ok(Arc::clone(device));
     }
     let mut devices = CPU_DEVICES.write();
-    if let Some(device) = devices.get(&backend) {
+    if let Some(device) = devices.get(&key) {
         return Ok(Arc::clone(device));
     }
-    let device = Arc::new(create_cpu_device_with_backend(registry, backend)?);
-    devices.insert(backend, Arc::clone(&device));
+    let device = Arc::new(create_cpu_device_for_node(registry, node_id, backend)?);
+    devices.insert(key, Arc::clone(&device));
     Ok(device)
 }
 
-/// Construct CPU renderer/compiler components without creating an allocator or
+/// Construct CPU:0 renderer/compiler components without creating an allocator or
 /// executable runtime. Clean BEAM workers use this device-disabled path.
 pub fn create_cpu_codegen(backend: CpuBackend) -> Result<(Arc<dyn Renderer>, Arc<dyn Compiler>)> {
-    let device_spec = DeviceSpec::cpu();
+    create_cpu_codegen_for_node(0, backend)
+}
+
+/// Construct `CPU:{node_id}` renderer/compiler components without opening an
+/// allocator or thread pool.
+pub fn create_cpu_codegen_for_node(
+    node_id: usize,
+    backend: CpuBackend,
+) -> Result<(Arc<dyn Renderer>, Arc<dyn Compiler>)> {
+    let device_spec = DeviceSpec::cpu_node(node_id);
+    let profile = Arc::new(CpuNodeProfile::probe(node_id)?);
+    create_cpu_codegen_with_profile(device_spec, profile, backend)
+}
+
+fn create_cpu_codegen_with_profile(
+    device_spec: DeviceSpec,
+    profile: Arc<CpuNodeProfile>,
+    backend: CpuBackend,
+) -> Result<(Arc<dyn Renderer>, Arc<dyn Compiler>)> {
     match backend {
         CpuBackend::Clang => {
             let cache = ObjectCache::from_env().map_err(runtime_as_device)?.map(Arc::new);
@@ -459,17 +587,17 @@ pub fn create_cpu_codegen(backend: CpuBackend) -> Result<(Arc<dyn Renderer>, Arc
             };
             let cache_key = identity.cache_key();
             Ok((
-                Arc::new(ClangRendererWrapper { device: device_spec }),
+                Arc::new(ClangRendererWrapper { device: device_spec, profile }),
                 Arc::new(ClangCompiler { cache, toolchain, flags, identity, cache_key }),
             ))
         }
         CpuBackend::Llvm => {
             let cache = ObjectCache::from_env().map_err(runtime_as_device)?.map(Arc::new);
             let (producer, identity) =
-                crate::llvm::llvm_object_producer(cache.as_deref()).map_err(runtime_as_device)?;
+                crate::llvm::llvm_object_producer_for_profile(cache.as_deref(), &profile).map_err(runtime_as_device)?;
             let cache_key = identity.cache_key();
             Ok((
-                Arc::new(LlvmRendererWrapper { device: device_spec }),
+                Arc::new(LlvmRendererWrapper { device: device_spec, profile }),
                 Arc::new(LlvmCompiler { cache, producer, identity, cache_key }),
             ))
         }

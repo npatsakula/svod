@@ -14,15 +14,17 @@ use svod_dtype::DType;
 use crate::error::*;
 use crate::sync::CompletionToken;
 
-/// 64-byte aligned buffer for SIMD operations (covers SSE/AVX/AVX-512).
+/// 64-byte aligned buffer for SIMD operations (covers SSE/AVX/AVX-512),
+/// optionally backed by NUMA-bound anonymous pages on multi-socket Linux hosts.
 ///
-/// The C codegen emits vector types with alignment attributes (e.g. `aligned(32)` for
-/// `double4`). Clang then generates aligned load/store instructions (`vmovaps`) that
-/// segfault on unaligned pointers. This buffer guarantees all allocations are
-/// 64-byte aligned to satisfy any current SIMD width.
+/// The C/LLVM codegen emits vector types with up to 64-byte alignment. Heap
+/// allocations use 64-byte alignment; NUMA-bound allocations use page-aligned
+/// `mmap` (>= 4096 bytes) bound to the target NUMA node via `mbind`.
 pub struct AlignedBuffer {
     ptr: NonNull<u8>,
     len: usize,
+    #[cfg(target_os = "linux")]
+    mapped_len: usize,
 }
 
 const BUFFER_ALIGN: usize = 64;
@@ -30,12 +32,55 @@ const BUFFER_ALIGN: usize = 64;
 impl AlignedBuffer {
     pub fn new_zeroed(size: usize) -> Self {
         if size == 0 {
-            return Self { ptr: NonNull::dangling(), len: 0 };
+            return Self {
+                ptr: NonNull::dangling(),
+                len: 0,
+                #[cfg(target_os = "linux")]
+                mapped_len: 0,
+            };
         }
         let layout = Layout::from_size_align(size, BUFFER_ALIGN).expect("invalid buffer layout");
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
         let ptr = NonNull::new(ptr).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
-        Self { ptr, len: size }
+        Self {
+            ptr,
+            len: size,
+            #[cfg(target_os = "linux")]
+            mapped_len: 0,
+        }
+    }
+
+    /// Allocate a zeroed 64-byte-aligned buffer bound to `numa_node` on Linux
+    /// (falling back to heap allocation if `mmap` fails or on non-Linux hosts).
+    #[cfg(target_os = "linux")]
+    pub fn new_zeroed_on_numa(size: usize, numa_node: u32) -> Self {
+        if size == 0 {
+            return Self::new_zeroed(0);
+        }
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+        let mapped_len = size.checked_add(page_size - 1).map_or(size, |v| (v / page_size) * page_size).max(page_size);
+        // SAFETY: anonymous private zero-initialized mapping.
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                mapped_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED || raw.is_null() {
+            return Self::new_zeroed(size);
+        }
+        bind_memory_to_numa_node(raw, mapped_len, numa_node);
+        Self { ptr: NonNull::new(raw.cast::<u8>()).expect("mmap returned non-null"), len: size, mapped_len }
+    }
+
+    /// Allocate a zeroed 64-byte-aligned buffer (non-Linux hosts have no NUMA `mbind`).
+    #[cfg(not(target_os = "linux"))]
+    pub fn new_zeroed_on_numa(size: usize, _numa_node: u32) -> Self {
+        Self::new_zeroed(size)
     }
 
     pub fn len(&self) -> usize {
@@ -44,6 +89,24 @@ impl AlignedBuffer {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn bind_memory_to_numa_node(addr: *mut libc::c_void, len: usize, numa_node: u32) {
+    const MPOL_PREFERRED: libc::c_int = 1;
+    const MPOL_BIND: libc::c_int = 2;
+    let bits_per_word = usize::BITS as usize;
+    let word_idx = (numa_node as usize) / bits_per_word;
+    let bit_idx = (numa_node as usize) % bits_per_word;
+    let mut mask = vec![0usize; word_idx + 1];
+    mask[word_idx] = 1usize << bit_idx;
+    let maxnode = ((numa_node as usize) + 2) as libc::c_ulong;
+    // SAFETY: `addr..addr+len` is a valid anonymous mapping we own, and `mask`
+    // holds at least `maxnode - 1` bits.
+    let rc = unsafe { libc::syscall(libc::SYS_mbind, addr, len, MPOL_BIND, mask.as_ptr(), maxnode, 0usize) };
+    if rc != 0 {
+        let _ = unsafe { libc::syscall(libc::SYS_mbind, addr, len, MPOL_PREFERRED, mask.as_ptr(), maxnode, 0usize) };
     }
 }
 
@@ -63,6 +126,12 @@ impl DerefMut for AlignedBuffer {
 impl Drop for AlignedBuffer {
     fn drop(&mut self) {
         if self.len > 0 {
+            #[cfg(target_os = "linux")]
+            if self.mapped_len > 0 {
+                // SAFETY: `self.ptr` was returned by `libc::mmap` with length `self.mapped_len`.
+                unsafe { libc::munmap(self.ptr.as_ptr().cast::<libc::c_void>(), self.mapped_len) };
+                return;
+            }
             let layout = Layout::from_size_align(self.len, BUFFER_ALIGN).unwrap();
             unsafe { std::alloc::dealloc(self.ptr.as_ptr(), layout) };
         }
@@ -242,6 +311,11 @@ impl std::fmt::Debug for CpuStorage {
 impl CpuStorage {
     pub fn new_zeroed(size: usize, cpu_accessible: bool) -> Self {
         Self { data: UnsafeCell::new(AlignedBuffer::new_zeroed(size)), cpu_accessible }
+    }
+
+    /// Allocate zeroed storage bound to `numa_node` on multi-NUMA Linux hosts.
+    pub fn new_zeroed_on_numa(size: usize, cpu_accessible: bool, numa_node: u32) -> Self {
+        Self { data: UnsafeCell::new(AlignedBuffer::new_zeroed_on_numa(size, numa_node)), cpu_accessible }
     }
 
     /// Raw pointer to the start of the underlying aligned buffer.
@@ -594,6 +668,79 @@ impl Allocator for CpuAllocator {
 
     fn device_spec(&self) -> svod_dtype::DeviceSpec {
         svod_dtype::DeviceSpec::cpu()
+    }
+}
+
+/// Minimum allocation size (64 KiB) for per-allocation Linux `mmap` + `mbind`
+/// NUMA placement. Smaller allocations stay on the 64-byte-aligned heap fast
+/// path to avoid VMA exhaustion and page-fault overhead.
+const NUMA_MMAP_MIN_BYTES: usize = 64 * 1024;
+
+/// Per-NUMA-node host CPU allocator (`CPU:k`).
+///
+/// On multi-NUMA Linux systems (`bind_numa == true`), allocates page-aligned
+/// memory via `mmap` + `mbind` for allocations `>= 64 KiB` so large tensors on
+/// `CPU:k` reside in node `k`'s local DRAM. Smaller allocations, single-node
+/// Linux, and macOS retain the 64-byte heap [`AlignedBuffer`] fast path.
+#[derive(Debug, Clone)]
+pub struct NumaCpuAllocator {
+    numa_node: usize,
+    bind_numa: bool,
+}
+
+impl NumaCpuAllocator {
+    /// Construct an allocator for NUMA node `numa_node`. Enables `mbind`
+    /// automatically when the host reports multiple online NUMA nodes.
+    pub fn for_node(numa_node: usize) -> Self {
+        let bind_numa = cfg!(target_os = "linux") && crate::cpu_profile::CpuNodeProfile::online_numa_nodes().len() > 1;
+        Self { numa_node, bind_numa }
+    }
+
+    /// Construct with explicit NUMA binding toggle (useful in tests).
+    pub fn with_numa_binding(numa_node: usize, bind_numa: bool) -> Self {
+        Self { numa_node, bind_numa }
+    }
+
+    pub fn numa_node(&self) -> usize {
+        self.numa_node
+    }
+}
+
+impl Allocator for NumaCpuAllocator {
+    fn _alloc(&self, req: &AllocSpec<'_>, _zero: bool) -> Result<Box<dyn Storage>> {
+        if self.bind_numa && req.size >= NUMA_MMAP_MIN_BYTES {
+            let node = u32::try_from(self.numa_node).unwrap_or(0);
+            Ok(Box::new(CpuStorage::new_zeroed_on_numa(req.size, req.spec.cpu_access, node)))
+        } else {
+            Ok(Box::new(CpuStorage::new_zeroed(req.size, req.spec.cpu_access)))
+        }
+    }
+
+    fn _copyin(&self, dest: &dyn Storage, dest_off: usize, src: &[u8]) -> Result<()> {
+        CpuAllocator._copyin(dest, dest_off, src)
+    }
+
+    fn _copyout(&self, dest: &mut [u8], src: &dyn Storage, src_off: usize) -> Result<()> {
+        CpuAllocator._copyout(dest, src, src_off)
+    }
+
+    fn _transfer(
+        &self,
+        dest: &dyn Storage,
+        dest_off: usize,
+        src: &dyn Storage,
+        src_off: usize,
+        sz: usize,
+    ) -> Result<()> {
+        CpuAllocator._transfer(dest, dest_off, src, src_off, sz)
+    }
+
+    fn name(&self) -> &str {
+        "CPU"
+    }
+
+    fn device_spec(&self) -> svod_dtype::DeviceSpec {
+        svod_dtype::DeviceSpec::cpu_node(self.numa_node)
     }
 }
 

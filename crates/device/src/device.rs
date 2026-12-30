@@ -1463,7 +1463,7 @@ impl OptimizerProfile {
     pub const fn cpu() -> Self {
         Self {
             wave_size: 32,
-            access_bytes: 8,
+            access_bytes: 16,
             tc_tile_policy: TcTilePolicy::FixedStep,
             local_max_axes: None,
             emulate_fp8_alu: false,
@@ -1473,6 +1473,13 @@ impl OptimizerProfile {
             decomposition_profile: "backend-decomposition-v1",
             extra_profile: "llvm-cpu-extra-v1",
         }
+    }
+
+    /// Derive a CPU optimizer profile from a probed [`crate::cpu_profile::CpuNodeProfile`].
+    pub fn from_cpu_profile(profile: &crate::cpu_profile::CpuNodeProfile) -> Self {
+        let mut p = Self::cpu();
+        p.access_bytes = profile.isa.simd_bytes.max(16);
+        p
     }
 
     pub const fn cuda() -> Self {
@@ -1700,6 +1707,12 @@ pub struct Device {
     /// Device specification.
     pub device: DeviceSpec,
 
+    /// Host CPU NUMA domain sharing this device's PCIe root complex (or itself for `CPU:k`).
+    host_affinity: DeviceSpec,
+
+    /// Optional probed CPU hardware profile (populated on `CPU:k` devices; zero global state).
+    cpu_profile: Option<Arc<crate::cpu_profile::CpuNodeProfile>>,
+
     /// Memory allocator for this device.
     pub allocator: Arc<dyn Allocator>,
 
@@ -1723,13 +1736,54 @@ impl Device {
         runtime: RuntimeFactory,
     ) -> Self {
         let kernel = KernelBackend::new(device, renderer, compiler, runtime);
-        Self { device, allocator, kernel: Some(kernel), graph_planner: None, graph_compiler: None }
+        let host_affinity = if device.is_cpu() { device } else { DeviceSpec::cpu() };
+        Self {
+            device,
+            host_affinity,
+            cpu_profile: None,
+            allocator,
+            kernel: Some(kernel),
+            graph_planner: None,
+            graph_compiler: None,
+        }
     }
 
     /// Create a device without a generic SIMT kernel backend (for graph-only
     /// accelerators such as Apple ANE, RKNN, Qualcomm QNN HTP, or AMD XDNA2).
     pub fn without_kernel(device: DeviceSpec, allocator: Arc<dyn Allocator>) -> Self {
-        Self { device, allocator, kernel: None, graph_planner: None, graph_compiler: None }
+        let host_affinity = if device.is_cpu() { device } else { DeviceSpec::cpu() };
+        Self {
+            device,
+            host_affinity,
+            cpu_profile: None,
+            allocator,
+            kernel: None,
+            graph_planner: None,
+            graph_compiler: None,
+        }
+    }
+
+    /// Set the host CPU NUMA device sharing this device's PCIe root complex.
+    pub fn with_host_affinity(mut self, host_cpu: DeviceSpec) -> Self {
+        self.host_affinity = host_cpu;
+        self
+    }
+
+    /// Attach the probed hardware profile owned by this `CPU:k` device.
+    pub fn with_cpu_profile(mut self, profile: Arc<crate::cpu_profile::CpuNodeProfile>) -> Self {
+        self.cpu_profile = Some(profile);
+        self
+    }
+
+    /// Host CPU device sharing this device's PCIe root complex / NUMA node.
+    /// Defaults to `CPU:0` for accelerators (and `self.device` for `CPU:k`).
+    pub fn host_affinity(&self) -> DeviceSpec {
+        self.host_affinity
+    }
+
+    /// Return the per-device CPU hardware profile, if this is a `CPU:k` device.
+    pub fn cpu_profile(&self) -> Option<&Arc<crate::cpu_profile::CpuNodeProfile>> {
+        self.cpu_profile.as_ref()
     }
 
     /// Attach or replace the kernel backend.

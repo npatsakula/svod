@@ -115,6 +115,24 @@ impl DeviceFactoryRegistry {
         self.graph_planners.write().remove(&device_type.to_ascii_uppercase());
     }
 
+    /// Query the host CPU NUMA device sharing `spec`'s PCIe root complex without
+    /// opening an uninitialized hardware context.
+    ///
+    /// Returns `spec` itself for `CPU:k`, the constructed device's
+    /// [`Device::host_affinity`] when already open, or `CPU:0` otherwise.
+    pub fn host_affinity(&self, spec: &DeviceSpec) -> DeviceSpec {
+        if spec.is_cpu() {
+            return *spec;
+        }
+        if let Some(slot) = self.devices.read().get(spec).cloned() {
+            let cell = slot.lock();
+            if let Some(device) = cell.as_ref() {
+                return device.host_affinity();
+            }
+        }
+        DeviceSpec::cpu()
+    }
+
     /// Look up a pre-rangeify graph planner for `spec` without opening or
     /// constructing an uninitialized device.
     pub fn graph_planner(&self, spec: &DeviceSpec) -> Option<Arc<dyn svod_device::GraphPlanner>> {

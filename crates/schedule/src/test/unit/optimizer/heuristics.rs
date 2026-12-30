@@ -524,16 +524,17 @@ fn apply_image_upcasts_unrolls_a_divisible_reduce_axis() {
 
 // DEFAULT / MASKED / UNROLLED UPCASTS
 
-#[test_case(16, None, true; "divisible weak axis upcasts")]
-#[test_case(6, None, false; "size not divisible by four")]
-#[test_case(1, None, false; "size one axis is not upcastable")]
-#[test_case(16, Some((4, AxisType::Unroll)), false; "unrolled kernel skips the fallback")]
-#[test_case(16, Some((4, AxisType::Upcast)), false; "already upcast kernel skips the fallback")]
-#[test_case(16, Some((8, AxisType::Reduce)), true; "reduce axis does not block the fallback")]
-fn default_upcast_follows_tinygrad_gate(size: i64, extra: Option<(i64, AxisType)>, expected: bool) {
+#[test_case(Renderer::cpu(), 16, None, true; "cpu divisible weak axis upcasts")]
+#[test_case(Renderer::cpu(), 6, None, false; "cpu size not divisible by four")]
+#[test_case(Renderer::cpu(), 1, None, false; "cpu size one axis is not upcastable")]
+#[test_case(Renderer::cpu(), 16, Some((4, AxisType::Unroll)), false; "cpu unrolled kernel skips the fallback")]
+#[test_case(Renderer::cuda(), 16, Some((4, AxisType::Unroll)), false; "gpu unrolled kernel skips the fallback")]
+#[test_case(Renderer::cpu(), 16, Some((4, AxisType::Upcast)), false; "already upcast kernel skips the fallback")]
+#[test_case(Renderer::cpu(), 16, Some((8, AxisType::Reduce)), true; "reduce axis does not block the fallback")]
+fn default_upcast_follows_tinygrad_gate(renderer: Renderer, size: i64, extra: Option<(i64, AxisType)>, expected: bool) {
     let pre_existing = usize::from(matches!(extra, Some((_, AxisType::Upcast))));
     let (applied, scheduler) =
-        run(default_upcast(size, extra), Renderer::cpu(), &HeuristicsConfig::default(), |s, _| apply_default_upcast(s));
+        run(default_upcast(size, extra), renderer, &HeuristicsConfig::default(), |s, _| apply_default_upcast(s));
     assert_eq!(applied, expected);
     assert_eq!(scheduler.axes_of(&[AxisType::Upcast]).len(), pre_existing + usize::from(expected));
 }
@@ -606,7 +607,7 @@ fn apply_unroll_declines_once_the_upcast_size_is_spent() {
 // STRIDE / LAYOUT RANKING
 
 /// The stride ranking picks, per round, the stride-0 axis with the fewest and shortest strides.
-#[test_case(3, 12, true, &[(2, 3)]; "innermost axis by stride sum, amount three first")]
+#[test_case(3, 12, true, &[(2, 4)]; "innermost axis by stride sum, cpu prefers SIMD width 4 over 3")]
 #[test_case(4, 8, true, &[(3, 4), (2, 4)]; "second round after the shape stays large")]
 #[test_case(3, 12, false, &[]; "no stride-0 buffer means no candidate")]
 fn heuristic_upcasts_rank_by_strides(axes: usize, size: i64, stride0: bool, expected: &[(usize, usize)]) {
@@ -709,7 +710,7 @@ fn grouped_reduction_threshold_is_config_gated(rows: i64, cols: i64, reduce: i64
 #[test_case(Renderer::cuda(), DType::Float16, &[Opt::upcast(1, 4), Opt::local(1, 16), Opt::local(0, 8)]; "four halves vectorize")]
 #[test_case(Renderer::cuda(), DType::Float32, &[Opt::upcast(1, 4), Opt::local(1, 16), Opt::local(0, 8)]; "four floats vectorize")]
 #[test_case(Renderer::cuda(), DType::Float64, &[Opt::upcast(1, 3), Opt::local(1, 16), Opt::local(0, 8)]; "four doubles keep the ascending width order")]
-#[test_case(Renderer::cpu(), DType::Float16, &[Opt::upcast(1, 3)]; "a CPU kernel keeps the ascending order")]
+#[test_case(Renderer::cpu(), DType::Float16, &[Opt::upcast(1, 8)]; "a CPU kernel vectorizes f16 to full 16B SIMD width")]
 fn elementwise_kernels_vectorize_and_lane_along_the_contiguous_axis(
     renderer: Renderer,
     dtype: DType,
@@ -761,20 +762,23 @@ fn local_dims_pad_and_split_the_lane_axis(
     }
 }
 
-/// CPU threading pads a loop axis no thread count divides (otherwise it runs serially).
-#[test_case(10007, 512, &[Opt::padto(0, 32), Opt::thread(0, 32)]; "prime rows pad to 32 threads")]
-#[test_case(51865, 512, &[Opt::thread(0, 5)]; "a dividing count is still preferred")]
-#[test_case(96, 65536, &[Opt::thread(0, 32)]; "divisible rows are unchanged")]
-#[test_case(10007, 4, &[]; "too little work stays single threaded")]
-fn threading_pads_undividable_loop_axes(rows: i64, cols: i64, expected: &[Opt]) {
+/// CPU threading tries exact divisor then cheap `PADTO + THREAD` at each
+/// descending thread count so non-power-of-2 core counts utilize all P-cores.
+#[test_case(32, 10007, 512, &[Opt::padto(0, 32), Opt::thread(0, 32)]; "prime rows pad to 32 threads")]
+#[test_case(32, 51865, 512, &[Opt::padto(0, 32), Opt::thread(0, 32)]; "vocabulary rows cheaply pad to 32 threads instead of idling 27 cores")]
+#[test_case(32, 25, 65536, &[Opt::thread(0, 5)]; "small rows fall back to exact divisor when padding is too expensive")]
+#[test_case(32, 96, 65536, &[Opt::thread(0, 32)]; "divisible rows are unchanged")]
+#[test_case(10, 1024, 512, &[Opt::padto(0, 10), Opt::thread(0, 10)]; "10-core 1024 pads to 10 threads instead of dropping to 8")]
+#[test_case(32, 10007, 1, &[]; "too little work stays single threaded")]
+fn threading_pads_undividable_loop_axes(max_threads: usize, rows: i64, cols: i64, expected: &[Opt]) {
     let mut renderer = Renderer::cpu();
-    // Renderer::cpu() caps threads at the host core count; these expectations need 32.
-    renderer.global_max = Some(vec![32]);
+    // Renderer::cpu() caps threads at the host core count; these expectations need `max_threads`.
+    renderer.global_max = Some(vec![max_threads]);
     let (applied, scheduler) = run(
         row_reduce(AxisType::Weak, rows, cols, DType::Float32, None),
         renderer,
         &HeuristicsConfig::default(),
-        |s, _| apply_threading(s, 32),
+        |s, _| apply_threading(s, max_threads),
     );
     assert_eq!(applied, !expected.is_empty());
     assert_eq!(scheduler.applied_opts, expected);

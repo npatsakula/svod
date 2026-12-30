@@ -21,7 +21,7 @@ fn getaddr_is_a_scalar_device_address() {
     assert_eq!(address.dtype(), DType::UInt64);
     assert_eq!(address.shape().unwrap().unwrap().as_slice(), &[]);
     assert_eq!(address.addrspace(), None);
-    assert!(address.tree().contains("GETADDR(CPU)"));
+    assert!(address.tree().contains("GETADDR(CPU:0)"));
     match address.op() {
         Op::GetAddr(ops::GetAddr { src, device }) => {
             assert!(std::sync::Arc::ptr_eq(src, &buffer));
@@ -35,7 +35,7 @@ fn getaddr_is_a_scalar_device_address() {
     let node = graph.nodes.last().unwrap();
     assert_eq!(node.op, "GETADDR");
     assert_eq!(node.src.len(), 1);
-    assert_eq!(node.arg, crate::CanonicalArg::Device { name: "CPU".to_string() });
+    assert_eq!(node.arg, crate::CanonicalArg::Device { name: "CPU:0".to_string() });
 
     assert_ne!(address.id, buffer.getaddr(Some(DeviceSpec::cuda(0))).id, "device is part of identity");
     assert!(std::sync::Arc::ptr_eq(&address.with_sources(vec![buffer]), &address));

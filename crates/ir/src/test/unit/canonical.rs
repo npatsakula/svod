@@ -574,7 +574,7 @@ fn canonical_copy_stores_device_as_metadata_not_source() {
     let node = graph.nodes.last().unwrap();
 
     assert_eq!(node.op, "COPY");
-    assert_eq!(node.arg, CanonicalArg::Device { name: "CPU".to_string() });
+    assert_eq!(node.arg, CanonicalArg::Device { name: "CPU:0".to_string() });
     assert_eq!(node.src.len(), 1);
     assert!(graph.nodes.iter().all(|node| node.op != "DEVICE"));
 }

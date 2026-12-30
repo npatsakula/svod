@@ -260,6 +260,33 @@ impl Renderer {
         }
     }
 
+    /// Create a CPU renderer configuration parameterized by a probed per-device
+    /// [`svod_device::CpuNodeProfile`].
+    pub fn cpu_for_profile(profile: &svod_device::CpuNodeProfile) -> Self {
+        Self {
+            device: RendererDevice::Cpu,
+            profile: OptimizerProfile::from_cpu_profile(profile),
+            target: Some(profile.cache_fingerprint()),
+            has_local: false,
+            has_shared: false,
+            has_threads: true,
+            shared_max: 0,
+            global_max: Some(vec![profile.effective_threads()]),
+            global_prod_max: None,
+            local_max: None,
+            upcast_max: profile.upcast_max(),
+            buffer_max: None,
+            tensor_cores: vec![],
+            supports_float4: true,
+            extra_matcher: None,
+            decomposition_matcher: None,
+            renderer_ops: None,
+            supported_dtypes: Self::common_dtypes(),
+            decomposition_profile: "none",
+            extra_profile: "none",
+        }
+    }
+
     /// Tinygrad's abstract base renderer instantiated with a CPU target.
     ///
     /// This models reference compiler stages that intentionally use the base

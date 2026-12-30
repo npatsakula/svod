@@ -29,7 +29,8 @@ pub use clang::ClangKernel;
 pub use jit_loader::JitKernel;
 pub use llvm::LlvmKernel;
 pub use runtime::{
-    CpuBackend, cpu_device_with_backend, create_cpu_codegen, create_cpu_device, create_cpu_device_with_backend,
+    CpuBackend, cpu_device_for_node_with_backend, cpu_device_with_backend, create_cpu_codegen,
+    create_cpu_codegen_for_node, create_cpu_device, create_cpu_device_for_node, create_cpu_device_with_backend,
 };
 
 /// Canonical uppercase device family name for the host CPU backend.
@@ -43,16 +44,21 @@ static REGISTERED: Once = Once::new();
 pub fn register() {
     REGISTERED.call_once(|| {
         if !svod_runtime::DEVICE_FACTORIES.has_factory(DEVICE_NAME) {
-            svod_runtime::DEVICE_FACTORIES
-                .register_factory(DEVICE_NAME, Arc::new(|_spec, alloc_reg| create_cpu_device(alloc_reg)));
+            svod_runtime::DEVICE_FACTORIES.register_factory(
+                DEVICE_NAME,
+                Arc::new(|spec, alloc_reg| {
+                    create_cpu_device_for_node(alloc_reg, spec.device_id().unwrap_or(0), CpuBackend::from_env())
+                }),
+            );
         }
 
         svod_runtime::DEVICE_FACTORIES.register_codegen_factory(
             DEVICE_NAME,
-            Arc::new(|_spec, _target_arch, compiler_key| {
+            Arc::new(|spec, _target_arch, compiler_key| {
+                let node_id = spec.device_id().unwrap_or(0);
                 let mut last_err: Option<Error> = None;
                 for backend in [CpuBackend::Clang, CpuBackend::Llvm] {
-                    match create_cpu_codegen(backend) {
+                    match create_cpu_codegen_for_node(node_id, backend) {
                         Ok(candidate) if candidate.1.cache_key() == compiler_key => return Ok(candidate),
                         Ok(_) => {}
                         Err(err) => last_err = Some(err),

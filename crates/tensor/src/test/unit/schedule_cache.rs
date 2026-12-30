@@ -116,7 +116,7 @@ fn test_schedule_device_identities_skips_disk_buffers() {
     let mixed_norm = crate::realize::normalize_for_schedule_cache(&mixed_sink).expect("normalize mixed");
     assert_eq!(
         crate::schedule_cache::schedule_device_identities(&mixed_norm.normalized),
-        vec!["CPU#max_buf=none".to_string()]
+        vec!["CPU:0#max_buf=none".to_string()]
     );
 
     let disk_only_sink = UOp::sink(vec![disk]);
@@ -143,7 +143,7 @@ fn test_schedule_device_identities_deterministic_across_uop_id_order_and_bufferl
 
     let ids_a = crate::schedule_cache::schedule_device_identities(&norm_a.normalized);
     let ids_b = crate::schedule_cache::schedule_device_identities(&norm_b.normalized);
-    assert_eq!(ids_a, vec!["CPU#max_buf=none".to_string(), "Metal:0#max_buf=31".to_string()]);
+    assert_eq!(ids_a, vec!["CPU:0#max_buf=none".to_string(), "Metal:0#max_buf=31".to_string()]);
     assert_eq!(ids_a, ids_b, "multi-device schedule cache identity must not depend on uop.id order");
 
     // Bufferless graph targeting Metal via Op::Copy must key on Metal, not default_device().

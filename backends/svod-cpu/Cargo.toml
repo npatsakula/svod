@@ -16,6 +16,7 @@ onnx-conformance = ["svod-conformance/onnx"]
 svod-dtype.workspace = true
 svod-ir.workspace = true
 svod-device.workspace = true
+svod-schedule.workspace = true
 svod-codegen.workspace = true
 svod-runtime.workspace = true
 

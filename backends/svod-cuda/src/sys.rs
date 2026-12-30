@@ -193,6 +193,9 @@ pub mod attribute {
     pub const MANAGED_MEMORY: i32 = 83;
     pub const CONCURRENT_MANAGED_ACCESS: i32 = 89;
     pub const MAX_REGISTERS_PER_BLOCK: i32 = 12;
+    pub const PCI_BUS_ID: i32 = 33;
+    pub const PCI_DEVICE_ID: i32 = 34;
+    pub const PCI_DOMAIN_ID: i32 = 50;
     pub const CLOCK_RATE: i32 = 13;
     pub const MEMORY_CLOCK_RATE: i32 = 36;
     pub const GLOBAL_MEMORY_BUS_WIDTH: i32 = 37;

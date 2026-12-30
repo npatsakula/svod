@@ -3620,6 +3620,7 @@ dependencies = [
  "svod-dtype",
  "svod-ir",
  "svod-runtime",
+ "svod-schedule",
  "svod-tensor",
  "tempfile",
  "test-case",
@@ -3656,6 +3657,7 @@ dependencies = [
 name = "svod-device"
 version = "0.6.0"
 dependencies = [
+ "libc",
  "libloading 0.9.1",
  "memmap2",
  "ndarray",

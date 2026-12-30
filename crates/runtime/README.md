@@ -22,7 +22,7 @@ svod_cpu::register();
 
 // One `Device` per spec, created on first request and cached.
 let cpu = DEVICE_FACTORIES.device(&DeviceSpec::cpu(), svod_device::registry::registry())?;
-assert_eq!(cpu.device.canonicalize(), "CPU");
+assert_eq!(cpu.device.canonicalize(), "CPU:0");
 ```
 
 ## Registered backends

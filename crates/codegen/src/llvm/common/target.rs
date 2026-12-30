@@ -98,6 +98,11 @@ pub trait LlvmTargetHooks: Send + Sync {
     /// Optional post-processing pass over rendered body lines before `ret void`.
     fn postprocess_kernel(&self, _kernel: &mut [String]) {}
 
+    /// Pointer alignment attribute (in bytes) emitted on buffer parameters.
+    fn param_align(&self) -> usize {
+        32
+    }
+
     /// Calling convention + return type prefix for `define <cc> @<name>(...)`.
     fn calling_convention(&self) -> &'static str {
         "void"
@@ -169,9 +174,57 @@ impl LlvmTargetHooks for LlvmTarget {
         addr_space_num(*self, addrspace)
     }
 
+    fn param_align(&self) -> usize {
+        64
+    }
+
+    fn function_attributes(&self, _nodes: &[Arc<UOp>]) -> String {
+        // Drop `"no-builtins"` on CPU so LLVM can lower bulk copy/zero loops
+        // to libc `memcpy` / `memset` (GPU targets keep `"no-builtins"`, and
+        // any custom emitter that requires `"no-builtins"`, ISA function
+        // attributes, or `"target-features"` hoists them via `; fn_attr:` /
+        // `; target_feature:` directives in `Op::Custom`).
+        "nounwind \"no-trapping-math\"=\"true\"".to_string()
+    }
+
     fn render_uop(&self, node: &Arc<UOp>, ctx: &mut RenderContext, kernel: &mut Vec<String>) -> Option<()> {
         match self {
             Self::Cpu => cpu::render_uop(node, ctx, kernel),
         }
     }
+
+    fn postprocess_kernel(&self, kernel: &mut [String]) {
+        // Restore `reassoc` strictly on `float` (f32) and `double` (f64) `fadd`
+        // and `@llvm.fmuladd` so CPU f32/f64 row reductions (`c_sq`, `sum`,
+        // `mean`, `matvec`) vectorize cleanly under LLVM LoopVectorize without
+        // reintroducing `half`/`bfloat` precision drift or touching `fmul`.
+        for line in kernel.iter_mut() {
+            if let Some(pos) = line.find("= fadd nsz arcp contract afn ") {
+                let ty_rest = &line[pos + "= fadd nsz arcp contract afn ".len()..];
+                if is_f32_or_f64_llvm_type(ty_rest) {
+                    *line = line.replacen("= fadd nsz arcp contract afn ", "= fadd reassoc nsz arcp contract afn ", 1);
+                }
+            } else if line.contains("@llvm.fmuladd.")
+                && !line.contains("reassoc")
+                && let Some(pos) = line.find("= call ")
+            {
+                let ty_rest = &line[pos + "= call ".len()..];
+                if is_f32_or_f64_llvm_type(ty_rest) {
+                    *line = line.replacen("= call ", "= call reassoc ", 1);
+                }
+            }
+        }
+    }
+}
+
+fn is_f32_or_f64_llvm_type(rest: &str) -> bool {
+    if rest.starts_with("float ") || rest.starts_with("double ") {
+        return true;
+    }
+    if let Some(after_lt) = rest.strip_prefix('<')
+        && let Some((inner, _)) = after_lt.split_once('>')
+    {
+        return inner.ends_with(" x float") || inner.ends_with(" x double");
+    }
+    false
 }

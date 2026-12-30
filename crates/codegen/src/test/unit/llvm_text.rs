@@ -32,7 +32,7 @@ fn llvm_signature_uses_canonical_mixed_param_slot_order() {
     assert_eq!(rendered.var_names, vec!["low", "high"]);
     assert!(
         rendered.code.contains(
-            "define void @mixed_abi(ptr noalias align 32 %data0, i32 %data1, ptr noalias align 32 %data2, i32 %data3)"
+            "define void @mixed_abi(ptr noalias align 64 %data0, i32 %data1, ptr noalias align 64 %data2, i32 %data3)"
         ),
         "{}",
         rendered.code
@@ -68,7 +68,7 @@ fn the_text_claims_exactly_the_aliasing_it_knows() {
         let params = define.split('(').nth(1).and_then(|p| p.split(')').next()).expect("parameters");
         let mut buffers = 0;
         for param in params.split(", ") {
-            if param.starts_with("ptr noalias align 32 %data") {
+            if param.starts_with("ptr noalias align 64 %data") {
                 buffers += 1;
             } else {
                 assert_eq!(param, "i32 %data3", "{name}'s runtime scalar alone is bare: {define}");
@@ -98,7 +98,7 @@ fn test_simple_add() {
 
     let result = render_linearized(UOp::sink(vec![out_idx.store(add)]), "test_add");
 
-    for needle in ["define void @test_add(", "noalias align 32", "fadd", "load", "store"] {
+    for needle in ["define void @test_add(", "noalias align 64", "fadd", "load", "store"] {
         assert!(result.code.contains(needle), "missing {needle}:\n{}", result.code);
     }
     // The kernel is the entry point itself: no `_inner` wrapper, no packed args.
@@ -604,4 +604,142 @@ fn a_custom_statement_elsewhere_writes_nothing() {
     let valued = UOp::custom(smallvec::smallvec![at(param(0))], "load i32, ptr {0}".to_string(), DType::Int32);
     let info = svod_ir::ProgramInfo::from_sink(&UOp::sink(vec![valued]), svod_dtype::DeviceSpec::cpu());
     assert!(info.outs.is_empty(), "a value is no statement: {:?}", info.outs);
+}
+
+#[test]
+fn custom_hoists_declares_fn_attrs_and_target_features() {
+    let param = UOp::param(0, 4, DType::Int32, None);
+    let at = UOp::index().buffer(param).indices(vec![UOp::const_(DType::Int32, ConstValue::Int(0))]).call().unwrap();
+    let c1 = UOp::custom(
+        smallvec::smallvec![at.clone()],
+        concat!(
+            "declare void @svod.ext.op(ptr)\n",
+            "; fn_attr: \"no-builtins\"\n",
+            "; fn_attr: vscale_range(4,4)\n",
+            "; target_feature: +ext-a,+ext-b\n",
+            "call void @svod.ext.op(ptr {0})",
+        )
+        .to_string(),
+        DType::Void,
+    );
+    let c2 = UOp::custom(
+        smallvec::smallvec![at],
+        concat!(
+            "declare void @svod.ext.op(ptr)\n",
+            "; fn_attr: \"no-builtins\"\n",
+            "; target_feature: +ext-b,+ext-c\n",
+            "call void @svod.ext.op(ptr {0})",
+        )
+        .to_string(),
+        DType::Void,
+    );
+    let rendered = render_linearized(UOp::sink(vec![c1, c2]), "custom_hoist");
+    assert_eq!(rendered.code.matches("declare void @svod.ext.op(ptr)").count(), 1, "{}", rendered.code);
+    assert!(rendered.code.contains("\"no-builtins\""), "{}", rendered.code);
+    assert!(rendered.code.contains("vscale_range(4,4)"), "{}", rendered.code);
+    assert!(rendered.code.contains("\"target-features\"=\"+ext-a,+ext-b,+ext-c\""), "{}", rendered.code);
+    assert!(!rendered.code.contains("; fn_attr:"), "{}", rendered.code);
+    assert!(!rendered.code.contains("; target_feature:"), "{}", rendered.code);
+}
+
+#[test]
+fn vector_integer_max_abs_neg_not_sign_emit_valid_vector_ir() {
+    use svod_ir::UnaryOp;
+
+    let a_buf = UOp::param(1, 8, DType::Int32, None);
+    let b_buf = UOp::param(2, 8, DType::Int32, None);
+    let a = UOp::load().index(shrink4(a_buf, DType::Int32)).call();
+    let b = UOp::load().index(shrink4(b_buf, DType::Int32)).call();
+
+    let max_v = UOp::new(Op::Binary(BinaryOp::Max, a.clone(), b), DType::Int32);
+    let abs_v = UOp::new(Op::Unary(UnaryOp::Abs, a.clone()), DType::Int32);
+    let neg_v = UOp::new(Op::Unary(UnaryOp::Neg, a.clone()), DType::Int32);
+    let not_v = UOp::new(Op::Unary(UnaryOp::Not, a.clone()), DType::Int32);
+    let sign_v = UOp::new(Op::Unary(UnaryOp::Sign, a), DType::Int32);
+
+    let combined = UOp::new(
+        Op::Binary(
+            BinaryOp::Add,
+            UOp::new(Op::Binary(BinaryOp::Add, max_v, abs_v), DType::Int32),
+            UOp::new(
+                Op::Binary(BinaryOp::Add, neg_v, UOp::new(Op::Binary(BinaryOp::Add, not_v, sign_v), DType::Int32)),
+                DType::Int32,
+            ),
+        ),
+        DType::Int32,
+    );
+    let out = shrink4(UOp::param(0, 8, DType::Int32, None), DType::Int32);
+    let rendered = render_linearized(UOp::sink(vec![out.store(combined)]), "vec_int_ops");
+
+    assert!(rendered.code.contains("select <4 x i1>"), "vector int Max must select on <4 x i1>:\n{}", rendered.code);
+    assert!(
+        rendered.code.contains("declare <4 x i32> @llvm.abs.v4i32(<4 x i32>, i1)"),
+        "vector int Abs must declare @llvm.abs.v4i32:\n{}",
+        rendered.code
+    );
+    assert!(
+        rendered.code.contains("sub <4 x i32> zeroinitializer,"),
+        "vector int Neg must subtract from zeroinitializer:\n{}",
+        rendered.code
+    );
+    assert!(
+        !rendered.code.contains("xor <4 x i32> %") || rendered.code.contains(".splat"),
+        "vector int Not must xor with a splatted vector:\n{}",
+        rendered.code
+    );
+    assert!(rendered.code.contains("zext <4 x i1>"), "vector int Sign must zext <4 x i1>:\n{}", rendered.code);
+    assert_llvm_ir_assembles(&rendered.code);
+}
+
+#[test]
+fn bf16_vector_mem_uses_i16_bitcast_on_cpu() {
+    let src = UOp::param(1, 8, DType::BFloat16, None);
+    let dst = UOp::param(0, 8, DType::BFloat16, None);
+    let load = UOp::load().index(shrink4(src, DType::BFloat16)).call();
+    let store = shrink4(dst, DType::BFloat16).store(load);
+    let ir = render_linearized(UOp::sink(vec![store]), "bf16_mem").code;
+
+    assert!(ir.contains("load <4 x i16>"), "bf16 vector load must use <4 x i16>:\n{ir}");
+    assert!(ir.contains("bitcast <4 x i16>"), "bf16 vector load must bitcast <4 x i16>:\n{ir}");
+    assert!(ir.contains("store <4 x i16>"), "bf16 vector store must use <4 x i16>:\n{ir}");
+    assert_llvm_ir_assembles(&ir);
+}
+
+#[test]
+fn cpu_postprocess_restores_reassoc_only_for_f32_and_f64_add_and_fmuladd() {
+    use svod_ir::TernaryOp;
+
+    let render_for = |dtype: DType| {
+        let idx = UOp::const_(DType::Int32, ConstValue::Int(0));
+        let load = |slot| {
+            let p = UOp::param(slot, 1, dtype.clone(), None);
+            UOp::load().index(UOp::index().buffer(p).indices(vec![idx.clone()]).call().unwrap()).call()
+        };
+        let a = load(1);
+        let b = load(2);
+        let c = load(3);
+        let add = UOp::new(Op::Binary(BinaryOp::Add, a.clone(), b.clone()), dtype.clone());
+        let mul = UOp::new(Op::Binary(BinaryOp::Mul, a.clone(), b.clone()), dtype.clone());
+        let fma = UOp::new(Op::Ternary(TernaryOp::MulAcc, add, mul, c), dtype.clone());
+        let out = UOp::index().buffer(UOp::param(0, 1, dtype, None)).indices(vec![idx]).call().unwrap();
+        render_linearized(UOp::sink(vec![out.store(fma)]), "k").code
+    };
+
+    let f32_ir = render_for(DType::Float32);
+    assert!(f32_ir.contains("fadd reassoc nsz arcp contract afn float"), "{f32_ir}");
+    assert!(f32_ir.contains("call reassoc float @llvm.fmuladd.f32("), "{f32_ir}");
+    assert!(f32_ir.contains("fmul nsz arcp contract afn float"), "fmul must stay non-reassoc:\n{f32_ir}");
+    assert!(!f32_ir.contains("fmul reassoc"), "fmul must never get reassoc:\n{f32_ir}");
+    assert_llvm_ir_assembles(&f32_ir);
+
+    let f64_ir = render_for(DType::Float64);
+    assert!(f64_ir.contains("fadd reassoc nsz arcp contract afn double"), "{f64_ir}");
+    assert!(f64_ir.contains("call reassoc double @llvm.fmuladd.f64("), "{f64_ir}");
+    assert!(!f64_ir.contains("fmul reassoc"), "{f64_ir}");
+
+    let f16_ir = render_for(DType::Float16);
+    assert!(!f16_ir.contains("reassoc"), "half must NEVER get reassoc:\n{f16_ir}");
+
+    let bf16_ir = render_for(DType::BFloat16);
+    assert!(!bf16_ir.contains("reassoc"), "bfloat must NEVER get reassoc:\n{bf16_ir}");
 }

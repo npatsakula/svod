@@ -333,17 +333,20 @@ fn a_sixteen_lane_fp8_fold_survives_post_optimization_as_scalar_casts(
     assert_eq!(fp8_casts, 16, "one widening cast per folded lane: {}", post.tree());
 }
 
-/// Only the allowlisted element types are grouped; everything else stays scalar.
-#[test_case(ScalarDType::Float16, 1 ; "float16 folds")]
-#[test_case(ScalarDType::BFloat16, 1 ; "bfloat16 folds")]
-#[test_case(ScalarDType::Int32, 1 ; "int32 folds")]
-#[test_case(ScalarDType::UInt32, 1 ; "uint32 folds")]
-#[test_case(ScalarDType::FP8E4M3, 1 ; "fp8 e4m3 folds")]
-#[test_case(ScalarDType::FP8E5M2, 1 ; "fp8 e5m2 folds")]
-#[test_case(ScalarDType::Int8, 4 ; "int8 is not foldable")]
-#[test_case(ScalarDType::Float64, 4 ; "float64 is not foldable")]
-fn only_allowlisted_element_types_coalesce(scalar: ScalarDType, groups: usize) {
-    let result = memory_coalescing(contiguous_loads(UOp::param(0, 16, DType::Scalar(scalar), None)), &Renderer::cpu());
+/// CPU coalesces all scalar element types up to `access_bytes` (16B default:
+/// 16×i8, 8×f16, 4×f32, 2×f64); GPU renderers keep the GPU allowlist.
+#[test_case(Renderer::cpu(), ScalarDType::Float16, 1 ; "cpu float16 folds")]
+#[test_case(Renderer::cpu(), ScalarDType::BFloat16, 1 ; "cpu bfloat16 folds")]
+#[test_case(Renderer::cpu(), ScalarDType::Int32, 1 ; "cpu int32 folds")]
+#[test_case(Renderer::cpu(), ScalarDType::UInt32, 1 ; "cpu uint32 folds")]
+#[test_case(Renderer::cpu(), ScalarDType::FP8E4M3, 1 ; "cpu fp8 e4m3 folds")]
+#[test_case(Renderer::cpu(), ScalarDType::FP8E5M2, 1 ; "cpu fp8 e5m2 folds")]
+#[test_case(Renderer::cpu(), ScalarDType::Int8, 1 ; "cpu int8 folds")]
+#[test_case(Renderer::cpu(), ScalarDType::Float64, 2 ; "cpu float64 folds to 16B pairs")]
+#[test_case(Renderer::metal(), ScalarDType::Int8, 4 ; "gpu int8 stays scalar")]
+#[test_case(Renderer::cuda(), ScalarDType::Float64, 4 ; "gpu float64 stays scalar")]
+fn only_allowlisted_element_types_coalesce(renderer: Renderer, scalar: ScalarDType, groups: usize) {
+    let result = memory_coalescing(contiguous_loads(UOp::param(0, 16, DType::Scalar(scalar), None)), &renderer);
     assert_eq!(loads(&result).len(), groups, "{}", result.tree());
 }
 

@@ -284,8 +284,10 @@ fn apply_swap(scheduler: &mut Scheduler, axis: usize, other_axis: usize) -> Resu
         _ => return ExpectedRangeOperationSnafu.fail(),
     };
 
-    if axis_type1 != AxisType::Global || axis_type2 != AxisType::Global {
-        return ValidationFailedSnafu { op: "SWAP", reason: "swap only for globals" }.fail();
+    let valid_pair =
+        matches!((axis_type1, axis_type2), (AxisType::Global, AxisType::Global) | (AxisType::Weak, AxisType::Weak));
+    if !valid_pair {
+        return ValidationFailedSnafu { op: "SWAP", reason: "swap only for matching GLOBAL or WEAK axes" }.fail();
     }
 
     let new_rng = UOp::range_axis(end1, axis_id2, axis_type1);
