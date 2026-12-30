@@ -15,10 +15,10 @@ svod-dtype.workspace = true
 svod-device.workspace = true
 svod-macros.workspace = true
 smallvec = { workspace = true, features = ["union"] }
-sled = "0.34"
+sha2.workspace = true
 bon.workspace = true
 serde.workspace = true
-bincode.workspace = true
+postcard.workspace = true
 
 z3 = { version = "0.21", optional = true }
 snafu.workspace = true
@@ -27,7 +27,7 @@ tracing-subscriber = { workspace = true, features = [
   "env-filter",
   "json",
 ], optional = true }
-indexmap = "2.14.2"
+indexmap = "2.15"
 rustc-hash.workspace = true
 
 [features]

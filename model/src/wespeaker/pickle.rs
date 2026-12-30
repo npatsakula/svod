@@ -77,8 +77,12 @@ fn load_pytorch_bin_with_state_dict_key(
     let mut zp = ZipArchive::new(raw_file.try_clone().context(IoSnafu)?).context(ZipSnafu)?;
 
     // 1. Find the `*/data.pkl` member.
-    let data_pkl_name =
-        zp.file_names().find(|s| s.ends_with("/data.pkl")).map(str::to_owned).context(NoDataPklSnafu)?;
+    let data_pkl_name = zp
+        .file_names()
+        .flatten()
+        .find(|s| s.ends_with("/data.pkl"))
+        .map(std::borrow::Cow::into_owned)
+        .context(NoDataPklSnafu)?;
     let pfx = data_pkl_name.rsplit_once('/').map(|(p, _)| p.to_owned()).unwrap_or_default();
 
     // 2. Read its bytes.

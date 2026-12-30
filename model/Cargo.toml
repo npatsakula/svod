@@ -24,17 +24,17 @@ prost.workspace = true
 nom = "7.1"
 repugnant-pickle = "0.0.1"
 safetensors = "0.8"
-zip = { version = "8", default-features = false }
+zip = { version = "9", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 snafu.workspace = true
 tracing.workspace = true
 bytemuck.workspace = true
-flate2 = "1.1.10"
+flate2 = "1.2"
 rand = "0.10"
 rustc-hash.workspace = true
-tiktoken-rs.workspace = true
-fearless_simd = "1"
+tiktoken-rs = "0.12"
+fearless_simd = "1.4"
 
 [dev-dependencies]
 svod-amd.workspace = true

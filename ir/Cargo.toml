@@ -25,7 +25,7 @@ strum = { workspace = true, features = ["derive"] }
 xxhash-rust = { version = "0.8.15", features = ["xxh64"] }
 bon.workspace = true
 rustc-hash.workspace = true
-bincode.workspace = true
+postcard.workspace = true
 
 [dev-dependencies]
 half.workspace = true

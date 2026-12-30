@@ -260,7 +260,7 @@ impl VadHead {
                 hv.store_slice(&mut hss[j..j + lanes_n]);
                 p += lanes(w, j) * hv.max(zero);
             }
-            probs.push(sigmoid(self.final_b + p.as_slice().iter().sum::<f32>()));
+            probs.push(sigmoid(self.final_b + p.reduce_sum()));
         }
         probs
     }

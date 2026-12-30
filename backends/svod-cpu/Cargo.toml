@@ -20,7 +20,7 @@ svod-codegen.workspace = true
 svod-runtime.workspace = true
 
 libc.workspace = true
-libffi = "5.1.0"
+libffi = "5.3"
 libloading.workspace = true
 memmap2.workspace = true
 object = { workspace = true, features = ["elf", "macho", "read"] }

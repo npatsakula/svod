@@ -40,20 +40,18 @@ fn compiled(artifact: u64, compute_ops: Option<u64>) -> CompiledCandidate<u64> {
     }
 }
 
-/// The cache tests would pass vacuously if the BEAM sled cache never opened.
+/// The cache tests would pass vacuously if the BEAM disk cache never opened.
 #[track_caller]
 fn cache_ready() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../target")
         .join(format!("beam-cache-{}", std::process::id()));
     std::fs::create_dir_all(&root).expect("create the test cache root");
-    // SAFETY: `dirs::cache_dir()` is not writable in every test environment, and
-    // under a process-per-test runner each process needs its OWN root — sled locks
-    // the database exclusively, so sharing one would leave every process after the
-    // first without a cache. `SVOD_BEAM_CACHE_DIR` is the portable override;
-    // `XDG_CACHE_HOME` would only work on Linux.
+    // SAFETY: the default cache directory is not writable in every test
+    // environment, and giving each test process its own root isolates parallel
+    // cache assertions. `SVOD_BEAM_CACHE_DIR` is the portable override.
     unsafe { std::env::set_var("SVOD_BEAM_CACHE_DIR", &root) };
-    assert!(CACHE_DB.is_some(), "the BEAM sled cache must open under {}", root.display());
+    assert!(CACHE_DIR.is_some(), "the BEAM disk cache must open under {}", root.display());
 }
 
 /// A cache test's run guard: the key a run under this scheduler, config and compiler identity uses, holding an invalidate that finally drops the entry.
