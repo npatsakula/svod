@@ -5,7 +5,10 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
-    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -24,7 +27,7 @@ jobs:
 
       - uses: DeterminateSystems/determinate-nix-action@v3.25.0
 
-      - uses: DeterminateSystems/flakehub-cache-action@main
+      - uses: DeterminateSystems/flakehub-cache-action@v3.25.0
 
       - name: Run flake checks
         run: nix flake check --print-build-logs
@@ -38,11 +41,23 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: DeterminateSystems/flake-checker-action@main
+      - uses: DeterminateSystems/flake-checker-action@v14
+
+  audit:
+    name: Security Audit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: rustsec/audit-check@v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
 
   publish:
     name: Publish crates
-    needs: [nix-checks, flake-health]
+    needs: [nix-checks, flake-health, audit]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: crates-io
@@ -54,7 +69,16 @@ jobs:
 
       - uses: DeterminateSystems/determinate-nix-action@v3.25.0
 
-      - uses: DeterminateSystems/flakehub-cache-action@main
+      - uses: DeterminateSystems/flakehub-cache-action@v3.25.0
+
+      - name: Verify tag matches workspace version
+        run: |
+          TAG_VERSION="${GITHUB_REF#refs/tags/v}"
+          WORKSPACE_VERSION=$(awk '/^\[workspace\.package\]/{f=1} f && /^version = /{gsub(/"/, "", $3); print $3; exit}' Cargo.toml)
+          if [ "$TAG_VERSION" != "$WORKSPACE_VERSION" ]; then
+            echo "::error::Tag v$TAG_VERSION does not match [workspace.package] version $WORKSPACE_VERSION"
+            exit 1
+          fi
 
       - name: Publish crates in dependency order
         env:

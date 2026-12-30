@@ -1,4 +1,4 @@
-name: Deploy docs
+name: Docs
 
 on:
   push:
@@ -7,21 +7,31 @@ on:
       - 'website/**'
       - 'README.md'
       - '.github/workflows/docs.yml'
+  pull_request:
+    paths:
+      - 'website/**'
+      - 'README.md'
+      - '.github/workflows/docs.yml'
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: write
 
 jobs:
-  deploy:
+  build-and-deploy:
+    name: Build and deploy docs
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v7.2.0
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'npm'
           cache-dependency-path: website/package-lock.json
 
@@ -29,12 +39,17 @@ jobs:
         working-directory: website
         run: npm ci
 
+      - name: Typecheck website
+        working-directory: website
+        run: npm run typecheck
+
       - name: Build website
         working-directory: website
         run: npm run build
 
       - name: Deploy to GitHub Pages
-        uses: peaceiris/actions-gh-pages@v4
+        if: github.event_name != 'pull_request'
+        uses: peaceiris/actions-gh-pages@v4.1.0
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           publish_dir: ./website/build

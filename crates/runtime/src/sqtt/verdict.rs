@@ -382,7 +382,7 @@ fn demand(a: &Analysis) -> Option<Demand> {
     let waves: f64 = a.occupancy.ses.iter().map(|s| s.residency.mean()).sum();
     let cycles_per_trip = l.partition.cycles()[0] as f64 / l.trips.total as f64;
     let sclk_mhz = a.sclk_mhz?;
-    (bytes_per_trip > 0 && waves > 0.0).then(|| Demand {
+    (bytes_per_trip > 0 && waves > 0.0).then_some(Demand {
         bytes_per_trip,
         waves,
         cycles_per_trip,

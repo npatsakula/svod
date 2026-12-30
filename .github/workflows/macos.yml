@@ -1,0 +1,57 @@
+name: macOS Backends
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'backends/svod-metal/**'
+      - 'backends/svod-ane/**'
+      - 'backends/svod-cpu/**'
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/macos.yml'
+  pull_request:
+    paths:
+      - 'backends/svod-metal/**'
+      - 'backends/svod-ane/**'
+      - 'backends/svod-cpu/**'
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/macos.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos-checks:
+    name: macOS Backends (aarch64-darwin)
+    runs-on: macos-latest
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2.9.3
+
+      - name: Clippy macOS backends
+        run: |
+          cargo clippy -p svod-metal -p svod-ane --all-targets --features hw-tests -- --deny warnings
+          cargo clippy -p svod-cpu --all-targets --features dlopen-fallback -- --deny warnings
+
+      - name: Unit tests (Metal, ANE, CPU)
+        run: |
+          cargo test -p svod-metal --lib
+          cargo test -p svod-ane --lib
+          cargo test -p svod-cpu --lib

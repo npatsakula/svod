@@ -1,11 +1,21 @@
 {
-  // This file is not used in compilation. It is here just for a nice editor experience.
-  "extends": "@docusaurus/tsconfig",
+  // Standalone tsconfig compatible with TypeScript 7 (`@docusaurus/tsconfig`
+  // 3.10 still sets the removed `baseUrl` option).
   "compilerOptions": {
-    "baseUrl": ".",
-    // The base @docusaurus/tsconfig sets baseUrl (for its `@site/*` paths);
-    // TS 6.0 deprecates it but it's still required, so silence the warning.
-    "ignoreDeprecations": "6.0"
+    "allowJs": true,
+    "esModuleInterop": true,
+    "jsx": "react-jsx",
+    "lib": ["esnext", "dom", "dom.iterable"],
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "noEmit": true,
+    "resolveJsonModule": true,
+    "skipLibCheck": true,
+    "target": "esnext",
+    "types": ["node", "@docusaurus/module-type-aliases", "@docusaurus/theme-classic"],
+    "paths": {
+      "@site/*": ["./*"]
+    }
   },
   "exclude": [".docusaurus", "build"]
 }
