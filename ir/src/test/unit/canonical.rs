@@ -41,8 +41,8 @@ fn canonical_json_is_stable_generic_json_free_of_runtime_ids() {
 
 /// The binary encoding carries the JSON oracle's content: equal graphs encode
 /// identically across interning generations, a semantic change (another
-/// constant) changes the bytes, and the layout is fixed-width little-endian
-/// bincode so digests over it are machine-independent.
+/// constant) changes the bytes, and the layout is canonical postcard so
+/// digests over it are machine-independent.
 #[test]
 fn canonical_binary_encoding_is_stable_and_content_sensitive() {
     let encode = |value: i64| {
@@ -56,8 +56,8 @@ fn canonical_binary_encoding_is_stable_and_content_sensitive() {
     let first = encode(7);
     assert_eq!(first, encode(7));
     assert_ne!(first, encode(8));
-    // schema_version as u32, then the u64 length-prefixed stage.
-    assert_eq!(first[..16], [8, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, b't', b'e', b'n', b's']);
+    // Varint schema_version (8), then varint-length-prefixed stage ("tensor").
+    assert_eq!(first[..8], [8, 6, b't', b'e', b'n', b's', b'o', b'r']);
 }
 
 #[test]

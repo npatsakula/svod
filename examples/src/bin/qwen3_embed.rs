@@ -15,20 +15,19 @@
 //! that cannot start itself — the library loaded into another runtime —
 //! compiles its candidates in process, without a worker's hard timeout.
 //!
-//! The tokenizer is the caller's concern, so it lives here: Qwen2's byte-level
-//! BPE on `tiktoken-rs` from the published `tokenizer.json`.
+//! The tokenizer is loaded via `svod_arch::pipelines::text::HfTokenizer` from
+//! the published `tokenizer.json`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
-use serde::Deserialize;
 use serde_json::Value;
-use tiktoken_rs::CoreBPE;
-use unicode_normalization::UnicodeNormalization;
+
+use svod_arch::pipelines::text::{HfTokenizer, Tokenizer as TextTokenizer};
 
 use svod_device::registry::DeviceSpecExt;
 use svod_dtype::default_device::{default_device, set_default_device};
@@ -145,20 +144,20 @@ fn main() -> Result<(), Error> {
     say!("loading {} ...", args.repo);
     let started = Instant::now();
     let dir = Path::new(&args.repo);
-    let (model, tokenizer) = if dir.is_dir() {
+    let (model, mut tokenizer) = if dir.is_dir() {
         config.merge_structural_from(&Qwen3Config::from_json(&dir.join("config.json"))?);
-        (Qwen3Embedding::from_safetensors_dir(dir, config)?, Tokenizer::from_json(&dir.join("tokenizer.json"))?)
+        (Qwen3Embedding::from_safetensors_dir(dir, config)?, HfTokenizer::from_path(dir.join("tokenizer.json"))?)
     } else {
         let model = Qwen3Embedding::from_hub_with_revision(&args.repo, "main", &mut config)?;
         let (owner, name) = hf_hub::split_id(&args.repo);
         let path = hf_hub::HFClientSync::new()?.model(owner, name).download_file().filename("tokenizer.json").send()?;
-        (model, Tokenizer::from_json(&path)?)
+        (model, HfTokenizer::from_path(&path)?)
     };
     say!("loaded in {:.1} s", started.elapsed().as_secs_f64());
 
     let max_len = Qwen3Embedder::round_max_len(args.max_len);
     say!("tokenizing {} (max_len {max_len}) ...", args.texts.display());
-    let corpus = tokenize(&tokenizer, &args.texts, max_len)?;
+    let corpus = tokenize(&mut tokenizer, &args.texts, max_len)?;
 
     let mut outcomes = Vec::new();
     for &batch in &args.batches {
@@ -217,10 +216,29 @@ fn describe(device: &DeviceSpec) -> Result<String, Error> {
     Ok(spec)
 }
 
-fn tokenize(tokenizer: &Tokenizer, path: &Path, max_len: usize) -> Result<Corpus, Error> {
+fn tokenize(tokenizer: &mut HfTokenizer, path: &Path, max_len: usize) -> Result<Corpus, Error> {
     let started = Instant::now();
     let TextSet { texts, ids } = load_texts(path)?;
-    let (rows, truncated): (Vec<Vec<u32>>, Vec<bool>) = texts.iter().map(|t| tokenizer.encode(t, max_len)).unzip();
+    let mut rows = Vec::with_capacity(texts.len());
+    let mut truncated_count = 0usize;
+    for text in &texts {
+        let enc = tokenizer.encode(text)?;
+        let mut token_ids = enc.input_ids;
+        if token_ids.len() > max_len {
+            truncated_count += 1;
+            let trailing_special = enc.special_tokens_mask.last() == Some(&1);
+            if trailing_special {
+                let eos = token_ids.pop();
+                token_ids.truncate(max_len.saturating_sub(1));
+                if let Some(eos) = eos {
+                    token_ids.push(eos);
+                }
+            } else {
+                token_ids.truncate(max_len);
+            }
+        }
+        rows.push(token_ids);
+    }
     if let Some(golden) = ids {
         let mismatches = rows.iter().zip(&golden).filter(|(got, want)| got != want).count();
         say!("tokenizer vs reference ids: {mismatches} of {} texts differ", texts.len());
@@ -230,11 +248,10 @@ fn tokenize(tokenizer: &Tokenizer, path: &Path, max_len: usize) -> Result<Corpus
     let tokens = lens.iter().sum();
     let (Some(&min), Some(&max)) = (lens.first(), lens.last()) else { return Err("no texts to embed".into()) };
     say!(
-        "{} texts, {tokens} tokens in {:.1} s: per text min {min}, median {}, max {max}; {} truncated",
+        "{} texts, {tokens} tokens in {:.1} s: per text min {min}, median {}, max {max}; {truncated_count} truncated",
         texts.len(),
         started.elapsed().as_secs_f64(),
         lens[lens.len() / 2],
-        truncated.iter().filter(|&&t| t).count()
     );
     Ok(Corpus { rows, tokens })
 }
@@ -389,112 +406,4 @@ fn score(embeddings: &[Vec<f32>], reference: &Path) -> Result<(), Error> {
         say!("vs {key}: cosine min {min:.5} mean {mean:.5}");
     }
     Ok(())
-}
-
-// ─── The reference tokenizer ────────────────────────────────────────────────
-//
-// `Qwen2Tokenizer` via HF `tokenizers`: NFC, the pre-tokenizer regex,
-// byte-level BPE, and one special token appended by the post-processor.
-// Merge priority is the token id — the published merge list is in id order,
-// which is what `CoreBPE`'s rank-driven merge needs.
-
-struct Tokenizer {
-    bpe: CoreBPE,
-    /// The special token the post-processor appends to every sequence.
-    eos: u32,
-}
-
-#[derive(Deserialize)]
-struct TokenizerJson {
-    model: BpeModel,
-    added_tokens: Vec<AddedToken>,
-    pre_tokenizer: Value,
-    post_processor: Value,
-}
-
-#[derive(Deserialize)]
-struct BpeModel {
-    vocab: HashMap<String, u32>,
-}
-
-#[derive(Deserialize)]
-struct AddedToken {
-    id: u32,
-    content: String,
-}
-
-/// Depth-first search for `key` in a JSON tree.
-fn find<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
-    match value {
-        Value::Object(map) => map.get(key).or_else(|| map.values().find_map(|child| find(child, key))),
-        Value::Array(items) => items.iter().find_map(|child| find(child, key)),
-        _ => None,
-    }
-}
-
-/// GPT-2's byte → printable-unicode table, the alphabet `vocab` is written in.
-fn byte_to_unicode() -> [char; 256] {
-    let mut table = ['\0'; 256];
-    let mut next = 256u32;
-    for (byte, slot) in table.iter_mut().enumerate() {
-        let printable = matches!(byte as u8, b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF);
-        *slot = if printable {
-            char::from_u32(byte as u32).expect("Latin-1 code point")
-        } else {
-            next += 1;
-            char::from_u32(next - 1).expect("BMP code point")
-        };
-    }
-    table
-}
-
-impl Tokenizer {
-    fn from_json(path: &Path) -> Result<Self, Error> {
-        let json: TokenizerJson = serde_json::from_str(&std::fs::read_to_string(path)?)?;
-        let unicode_to_byte: HashMap<char, u8> =
-            byte_to_unicode().iter().enumerate().map(|(byte, &c)| (c, byte as u8)).collect();
-        let encoder: rustc_hash::FxHashMap<Vec<u8>, u32> = json
-            .model
-            .vocab
-            .iter()
-            .map(|(token, &id)| {
-                let bytes = token
-                    .chars()
-                    .map(|c| {
-                        unicode_to_byte.get(&c).copied().ok_or_else(|| format!("non byte-level vocab entry {token:?}"))
-                    })
-                    .collect::<Result<Vec<u8>, _>>()?;
-                Ok((bytes, id))
-            })
-            .collect::<Result<_, Error>>()?;
-        let specials: rustc_hash::FxHashMap<String, u32> =
-            json.added_tokens.into_iter().map(|t| (t.content, t.id)).collect();
-
-        let pattern =
-            find(&json.pre_tokenizer, "Regex").and_then(Value::as_str).ok_or("pre_tokenizer has no Split regex")?;
-        // The template must end in exactly one special token: `[A, <eos>]`.
-        let appended = find(&json.post_processor, "single")
-            .and_then(Value::as_array)
-            .and_then(|single| single.last())
-            .and_then(|last| find(last, "SpecialToken"))
-            .and_then(|token| token.get("id"))
-            .and_then(Value::as_str)
-            .ok_or("post_processor template does not end in a special token")?;
-        let eos = *specials.get(appended).ok_or_else(|| format!("unknown special token {appended:?}"))?;
-        let bpe = CoreBPE::new(encoder, specials, pattern)?;
-        Ok(Self { bpe, eos })
-    }
-
-    /// Token ids as the reference tokenizer produces them: NFC, special-token
-    /// strings recognized in the text, byte-level BPE, truncation to
-    /// `max_len - 1`, then the end-of-text token. The flag says whether the
-    /// truncation cut anything.
-    fn encode(&self, text: &str, max_len: usize) -> (Vec<u32>, bool) {
-        let normalized: String = text.nfc().collect();
-        let mut ids = self.bpe.encode_with_special_tokens(&normalized);
-        let truncated = ids.len() >= max_len;
-        ids.truncate(max_len.saturating_sub(1));
-        ids.push(self.eos);
-        (ids, truncated)
-    }
 }

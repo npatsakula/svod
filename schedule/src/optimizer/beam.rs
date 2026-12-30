@@ -14,9 +14,10 @@
 //!
 //! # Caching
 //!
-//! Results are cached to disk using sled. The cache key includes the AST,
-//! optimizer behavior, exact renderer capabilities, and compiler identity.
-//! Caching can be disabled via the IGNORE_BEAM_CACHE environment variable.
+//! Results are cached to disk as content-addressed files published via atomic
+//! rename. The cache key includes the AST, optimizer behavior, exact renderer
+//! capabilities, and compiler identity. Caching can be disabled via the
+//! IGNORE_BEAM_CACHE environment variable.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -952,16 +953,20 @@ pub fn get_applied_opts(scheduler: &Scheduler) -> &[Opt] {
 // CACHING
 // ============================================================================
 
-/// Global sled database for beam search cache.
+/// Magic header identifying postcard-encoded BEAM cache files.
+const CACHE_MAGIC: &[u8; 8] = b"SVODBM01";
+
+static CACHE_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Root directory for the content-addressed BEAM search cache.
 ///
-/// Lazy-initialized on first access. Returns None if cache directory
-/// cannot be created or database cannot be opened.
+/// Lazy-initialized on first access. Returns `None` if no cache directory can
+/// be resolved or created. Entries are published via temp-file + atomic rename,
+/// so concurrent processes can share a cache directory without locking.
 ///
 /// `SVOD_BEAM_CACHE_DIR` overrides the location, mirroring
-/// `SVOD_OBJECT_CACHE_DIR`. sled takes an **exclusive lock** on the database, so
-/// two processes sharing one location cannot both open it — under a
-/// process-per-test runner that means every process after the first sees `None`.
-static CACHE_DB: LazyLock<Option<sled::Db>> = LazyLock::new(|| {
+/// `SVOD_OBJECT_CACHE_DIR`.
+static CACHE_DIR: LazyLock<Option<std::path::PathBuf>> = LazyLock::new(|| {
     let cache_dir = if let Some(path) = std::env::var_os("SVOD_BEAM_CACHE_DIR") {
         std::path::PathBuf::from(path)
     } else if let Some(path) = std::env::var_os("XDG_CACHE_HOME") {
@@ -969,16 +974,15 @@ static CACHE_DB: LazyLock<Option<sled::Db>> = LazyLock::new(|| {
     } else {
         let path = std::env::var_os("HOME")?;
         std::path::PathBuf::from(path).join(".cache/svod")
-    };
-    std::fs::create_dir_all(&cache_dir).ok()?;
-    match sled::open(cache_dir.join("beam_cache")) {
-        Ok(db) => Some(db),
+    }
+    .join("beam_cache");
+    match std::fs::create_dir_all(&cache_dir) {
+        Ok(()) => Some(cache_dir),
         Err(error) => {
             tracing::warn!(
                 %error,
                 dir = %cache_dir.display(),
-                "BEAM cache unavailable: every kernel is searched afresh and nothing is saved \
-                 (another svod process holding the database lock is the usual cause)"
+                "BEAM cache unavailable: every kernel is searched afresh and nothing is saved"
             );
             None
         }
@@ -1068,7 +1072,7 @@ impl CacheKey {
         let seed = hasher.finish();
 
         Self {
-            schema: 16,
+            schema: 17,
             ast_hash,
             beam_width: config.beam_width,
             device: scheduler.ren.device,
@@ -1112,14 +1116,30 @@ impl CacheKey {
     }
 }
 
-/// Serialize applied opts to bytes for caching using bincode.
+/// Serialize applied opts to bytes for caching using postcard.
 fn serialize_opts(opts: &[Opt]) -> Vec<u8> {
-    bincode::serde::encode_to_vec(opts, bincode::config::standard()).expect("Opt serialization should not fail")
+    let payload = postcard::to_stdvec(opts).expect("Opt serialization should not fail");
+    let mut out = Vec::with_capacity(CACHE_MAGIC.len() + payload.len());
+    out.extend_from_slice(CACHE_MAGIC);
+    out.extend_from_slice(&payload);
+    out
 }
 
-/// Deserialize opts from cached bytes using bincode.
+/// Deserialize opts from cached bytes using postcard.
 fn deserialize_opts(bytes: &[u8]) -> Option<Vec<Opt>> {
-    bincode::serde::decode_from_slice(bytes, bincode::config::standard()).ok().map(|(opts, _)| opts)
+    let payload = bytes.strip_prefix(CACHE_MAGIC)?;
+    postcard::from_bytes(payload).ok()
+}
+
+fn cache_entry_path(root: &std::path::Path, key: &CacheKey) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    let digest: [u8; 32] = Sha256::digest(key.to_bytes()).into();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    root.join(&hex[..2]).join(format!("{hex}.bin"))
 }
 
 fn cached_opt_suffix<'a>(scheduler: &Scheduler, cached: &'a [Opt]) -> Option<&'a [Opt]> {
@@ -1136,20 +1156,40 @@ fn replay_cached(scheduler: &Scheduler, cached_opts: &[Opt]) -> Result<Scheduler
 
 /// Get cached beam search result.
 fn cache_get(key: &CacheKey) -> Option<Vec<Opt>> {
-    let db = CACHE_DB.as_ref()?;
-    let bytes = db.get(key.to_bytes()).ok()??;
+    let root = CACHE_DIR.as_ref()?;
+    let path = cache_entry_path(root, key);
+    let bytes = std::fs::read(&path).ok()?;
     let opts = deserialize_opts(&bytes);
+    if opts.is_none() {
+        let _ = std::fs::remove_file(&path);
+    }
     tracing::debug!(ast_hash = format_args!("{:016x}", key.ast_hash), hit = opts.is_some(), "Beam cache lookup");
     opts
 }
 
-/// Store beam search result in cache.
+/// Store beam search result in cache via atomic temp-file rename.
 fn cache_put(key: &CacheKey, opts: &[Opt]) {
-    if let Some(db) = CACHE_DB.as_ref()
-        && db.insert(key.to_bytes(), serialize_opts(opts)).is_ok()
-    {
-        // Flush to disk to ensure persistence across runs
-        let _ = db.flush();
+    let Some(root) = CACHE_DIR.as_ref() else {
+        return;
+    };
+    let path = cache_entry_path(root, key);
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let seq = CACHE_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = parent.join(format!(".tmp-{}-{seq}", std::process::id()));
+    let encoded = serialize_opts(opts);
+    let write_ok = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, &encoded))
+        .is_ok();
+    if !write_ok || std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -1159,9 +1199,8 @@ fn cacheable(result: &BeamResult) -> bool {
 
 /// Remove a stale cache entry.
 fn cache_invalidate(key: &CacheKey) {
-    if let Some(db) = CACHE_DB.as_ref() {
-        let _ = db.remove(key.to_bytes());
-        let _ = db.flush();
+    if let Some(root) = CACHE_DIR.as_ref() {
+        let _ = std::fs::remove_file(cache_entry_path(root, key));
     }
 }
 
@@ -1367,8 +1406,19 @@ where
 ///
 /// Useful for testing or when invalidating cached results.
 pub fn clear_cache() {
-    if let Some(db) = CACHE_DB.as_ref() {
-        let _ = db.clear();
+    let Some(root) = CACHE_DIR.as_ref() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let _ = std::fs::remove_dir_all(&path);
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
 

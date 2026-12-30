@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ndarray::Array2;
-use parking_lot::{ReentrantMutex, ReentrantMutexGuard, const_reentrant_mutex};
+use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 use smallvec::smallvec;
 use svod_codegen::Renderer;
 use svod_cpu::CpuBackend;
@@ -46,7 +46,7 @@ use svod_schedule::{BeamConfig, OptStrategy, OptimizerConfig};
 use svod_tensor::{PrepareConfig, Tensor};
 use test_case::test_case;
 
-static SERIAL: ReentrantMutex<()> = const_reentrant_mutex(());
+static SERIAL: ReentrantMutex<()> = ReentrantMutex::new(());
 
 const SM86: CudaArch = CudaArch { major: 8, minor: 6 };
 const SM90: CudaArch = CudaArch { major: 9, minor: 0 };

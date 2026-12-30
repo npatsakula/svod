@@ -13,7 +13,9 @@ serde = { workspace = true, optional = true }
 snafu.workspace = true
 svod-ir.workspace = true
 svod-runtime.workspace = true
-tokenizers = { version = "0.23", default-features = false, features = ["onig"], optional = true }
+# Stay on 0.23 until tokenizers 1.x restores offsets, special_tokens_mask, and
+# sequence_ids required by token classification and pair chunking.
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"], optional = true }
 
 [dev-dependencies]
 proptest.workspace = true
@@ -25,5 +27,5 @@ default = ["serde", "hf-tokenizers"]
 serde = ["dep:serde"]
 # The HuggingFace `tokenizers` adapter (`HfTokenizer` / `Encoding::from_hf`).
 # The `Tokenizer` trait + `Encoding` struct stay always-available, so a downstream
-# user wiring their own tokenizer can opt out and skip the `onig` build.
+# user wiring their own tokenizer can opt out of `tokenizers`.
 hf-tokenizers = ["dep:tokenizers"]

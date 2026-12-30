@@ -311,12 +311,11 @@ impl CanonicalGraph {
         serde_json::to_string_pretty(self)
     }
 
-    /// Stream the same fields as [`Self::to_pretty_json`] into `writer` as
-    /// fixed-width little-endian bincode (the 1.x wire format, so identity
-    /// digests stay stable). Identity digests hash this directly instead of
-    /// materializing text.
-    pub fn encode_into(&self, mut writer: impl std::io::Write) -> Result<(), bincode::error::EncodeError> {
-        bincode::serde::encode_into_std_write(self, &mut writer, bincode::config::legacy()).map(drop)
+    /// Stream the same fields as [`Self::to_pretty_json`] into `writer` using
+    /// postcard's canonical varint wire format. Identity digests hash this
+    /// directly instead of materializing text.
+    pub fn encode_into(&self, mut writer: impl std::io::Write) -> Result<(), postcard::Error> {
+        postcard::to_io(self, &mut writer).map(drop)
     }
 }
 

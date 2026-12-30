@@ -29,7 +29,7 @@ fn max_inner<S: Simd>(simd: S, arr: &[f32]) -> f32 {
     for chunk in &mut pass {
         acc = acc.max(S::f32s::from_slice(simd, chunk));
     }
-    acc.as_slice().iter().chain(pass.remainder()).fold(f32::NEG_INFINITY, |a, &b| a.max(b))
+    pass.remainder().iter().fold(acc.reduce_max(), |a, &b| a.max(b))
 }
 
 /// `exp((x - max) * scale)` into `out`, returning the sum. `-inf` entries are
@@ -57,7 +57,7 @@ fn scaled_exp_inner<S: Simd>(simd: S, arr: &[f32], scale: f32, out: &mut [f32]) 
         *slot = ((value - max_val) * scale).max(-87.0).exp();
         tail += *slot;
     }
-    sum.as_slice().iter().sum::<f32>() + tail
+    sum.reduce_sum() + tail
 }
 
 #[inline(always)]
@@ -82,7 +82,7 @@ fn logsumexp_inner<S: Simd>(simd: S, arr: &[f32]) -> f32 {
         s1 += exp_nonpos::<S>((b - mv).max(floor));
     }
     let tail: f32 = pass.remainder().iter().map(|&l| (l - max_val).exp()).sum();
-    ((s0 + s1).as_slice().iter().sum::<f32>() + tail).ln() + max_val
+    ((s0 + s1).reduce_sum() + tail).ln() + max_val
 }
 
 #[inline(always)]

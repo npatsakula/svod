@@ -97,13 +97,10 @@ fn optimizer_wire_roundtrips_reduce_symbolic_wmma_multi_and_calls() {
     let expected_hash = root.content_hash;
     let expected_tag = root.tag().clone();
     let expected_canonical = crate::CanonicalGraph::from_root("wire", &root).unwrap().to_pretty_json().unwrap();
-    let encoded =
-        bincode::serde::encode_to_vec(OptimizerWireGraph::from_root(&root).unwrap(), bincode::config::standard())
-            .unwrap();
+    let encoded = postcard::to_stdvec(&OptimizerWireGraph::from_root(&root).unwrap()).unwrap();
     drop(root);
 
-    let (wire, _): (OptimizerWireGraph, usize) =
-        bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
+    let wire: OptimizerWireGraph = postcard::from_bytes(&encoded).unwrap();
     let decoded = wire.decode_root().unwrap();
     assert_eq!(decoded.content_hash, expected_hash);
     assert_eq!(decoded.tag(), &expected_tag);
@@ -164,9 +161,8 @@ fn optimizer_wire_roundtrips_unknown_device_ids_with_stable_hashes() {
     assert_eq!(wire.schema_version, crate::uop::wire::OPTIMIZER_WIRE_SCHEMA_VERSION);
     assert_eq!(crate::uop::wire::OPTIMIZER_WIRE_SCHEMA_VERSION, 6);
 
-    let encoded = bincode::serde::encode_to_vec(&wire, bincode::config::standard()).unwrap();
-    let (decoded_wire, _): (OptimizerWireGraph, usize) =
-        bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
+    let encoded = postcard::to_stdvec(&wire).unwrap();
+    let decoded_wire: OptimizerWireGraph = postcard::from_bytes(&encoded).unwrap();
     let rebuilt = decoded_wire.decode_root().unwrap();
     assert_eq!(rebuilt.content_hash, expected_hash);
     assert_eq!(rebuilt.device_spec(), Some(rknn));

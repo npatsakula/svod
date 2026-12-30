@@ -6,7 +6,7 @@ explicit `RANGE` loops and `STAGE` / `INDEX` nodes, the kernel cut
 (`try_get_kernel_graph`) splits the graph into one `CALL` per kernel, and the
 optimizer picks each kernel's `Opt`s (`UPCAST`, `UNROLL`, `LOCAL`, `THREAD`,
 `GROUP`/`GROUPTOP`, `TC`, `PADTO`, `SWAP`, `NOLOCALS`) with hand-coded
-heuristics or BEAM search (`BEAM=N`, results cached in a sled database). Later
+heuristics or BEAM search (`BEAM=N`, results cached on disk). Later
 passes expand, devectorize, assign GPU dimensions and linearize the kernel for
 `svod-codegen`. The symbolic simplifier covers constant folding, identities,
 term combining, division and modulo reasoning over value ranges, and dead-branch
