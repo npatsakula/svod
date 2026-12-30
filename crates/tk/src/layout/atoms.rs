@@ -185,3 +185,20 @@ pub fn wmma_gfx12() -> Layout {
 pub fn simdgroup_8x8() -> Layout {
     Layout::from_bases([(Row, 8), (Col, 8)], &[(Reg, &[[0, 1]]), (Lane, &[[0, 2], [1, 0], [2, 0], [0, 4], [4, 0]])])
 }
+
+/// Single-lane (`wave = 1`) row-major register tile of `rows × cols` elements:
+/// `reg = r · cols + c` with zero lane bits. Used by CPU SIMD/matrix atoms.
+pub fn row_major_regs(rows: u32, cols: u32) -> Layout {
+    debug_assert!(rows.is_power_of_two() && cols.is_power_of_two());
+    let bases: Vec<[u32; 2]> = (0..cols.trailing_zeros())
+        .map(|i| [0, 1 << i])
+        .chain((0..rows.trailing_zeros()).map(|i| [1 << i, 0]))
+        .collect();
+    Layout::from_bases([(Row, rows), (Col, cols)], &[(Reg, &bases)])
+}
+
+/// Single-lane (`wave = 1`) column-major register tile of `rows × cols` elements:
+/// `reg = c · rows + r` with zero lane bits (its transpose is `row_major_regs(cols, rows)`).
+pub fn col_major_regs(rows: u32, cols: u32) -> Layout {
+    row_major_regs(cols, rows).transpose()
+}

@@ -290,6 +290,7 @@ fn the_listing_static_decomposition_maps_its_programs() {
         splits: 1,
         list: queue.map_or(Way::Registers, |q| Way::Queued(Pow2::of(q))),
         lanes,
+        core: crate::atoms::Core::Warp,
     };
     let count = |k: usize, cfg: NearestCfg| {
         let spec = assumed(

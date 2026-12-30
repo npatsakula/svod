@@ -410,7 +410,7 @@ fn ping_pong_expansion_preserves_the_result(bk: usize, slices: usize) {
     let mut prog = super::gemm_nt_crews(m, n, k, [64, 64, bk]);
     let want = run(&prog, operands(m, n, k), &[("b", 1)]).unwrap();
     // As the lowering: a product's shared operands become explicit reads first.
-    crate::lower::materialize_operands(&mut prog, Core::Warp);
+    crate::lower::materialize_operands(&mut prog, &crate::atoms::sm86(), Core::Warp);
     let prog = expand(prog, Fill::Staged, Core::Warp, SyncCaps::default());
     let got = run(&prog, operands(m, n, k), &[("b", 1)]).unwrap();
     assert_eq!(got[2], want[2]);
@@ -431,7 +431,7 @@ fn ping_pong_expansion_preserves_the_result(bk: usize, slices: usize) {
 #[test]
 fn ping_pong_cuts_a_trip_into_clusters() {
     let mut prog = super::gemm_nt_crews(64, 64, 256, [64, 64, 64]);
-    crate::lower::materialize_operands(&mut prog, Core::Warp);
+    crate::lower::materialize_operands(&mut prog, &crate::atoms::sm86(), Core::Warp);
     let prog = expand(prog, Fill::Staged, Core::Warp, SyncCaps::default());
     let kind = |s: &Stmt<Expanded>| match s {
         Stmt::Copy { dst, src, mode: CopyMode::Staged, .. } => match (&prog.value(*src).place, prog.value(*dst).tier())

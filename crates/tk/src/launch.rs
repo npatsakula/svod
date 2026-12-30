@@ -14,6 +14,7 @@ use svod_dtype::{AmdArch, DeviceSpec, GpuArch};
 use svod_ir::{CallInfo, UOp};
 use svod_tensor::Tensor;
 
+use crate::atoms::TargetArch;
 use crate::ir::{ParamKind, Program};
 use crate::lower::{self, Lowered, Lowering};
 
@@ -46,7 +47,7 @@ pub enum Error {
     #[snafu(display("{name} writes {a}, which shares storage with {b}"))]
     Aliased { name: String, a: String, b: String },
     #[snafu(display("{name} is lowered for {lowered:?}, which an {device} device does not run"))]
-    Arch { name: String, lowered: GpuArch, device: AmdArch },
+    Arch { name: String, lowered: Box<TargetArch>, device: AmdArch },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -192,8 +193,8 @@ fn launch_all(
 /// device to render.
 pub(crate) fn body(lowered: &Lowered, lowering: &Lowering) -> lower::Result<Arc<UOp>> {
     let program = match lowering.device.target.arch {
-        GpuArch::Amd(arch) => lowered.source(arch)?,
-        GpuArch::Cuda(_) | GpuArch::Metal(_) => lowered.program.clone(),
+        TargetArch::Gpu(GpuArch::Amd(arch)) => lowered.source(arch)?,
+        TargetArch::Gpu(GpuArch::Cuda(_) | GpuArch::Metal(_)) | TargetArch::Cpu(_) => lowered.program.clone(),
     };
     Ok(program.without_origins())
 }
@@ -213,7 +214,10 @@ fn runs_on(name: &str, lowering: &Lowering, device: &DeviceSpec) -> Result<()> {
         .or_insert_with(|| svod_amd::resolve_amd_arch_from_topology(device_id).ok());
     let Some(arch) = arch else { return Ok(()) };
     let lowered = lowering.device.target.arch;
-    snafu::ensure!(lowered == GpuArch::Amd(arch), ArchSnafu { name, lowered, device: arch });
+    snafu::ensure!(
+        lowered == TargetArch::Gpu(GpuArch::Amd(arch)),
+        ArchSnafu { name, lowered: Box::new(lowered), device: arch }
+    );
     Ok(())
 }
 

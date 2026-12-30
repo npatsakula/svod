@@ -83,7 +83,7 @@ impl GemmCfg {
         let halves = halves as u32;
         let acc = issue.c.regs() * halves;
         let operands = self.operand_registers(&issue, halves);
-        let fill = if target.fill == Fill::CpAsync {
+        let fill = if target.fill != Fill::Staged {
             0
         } else {
             let fill =
@@ -102,9 +102,14 @@ impl GemmCfg {
     /// past the block's share of the file the kernel cannot compile without
     /// spilling.
     pub(crate) fn live_registers(&self, target: &Target, halves: usize) -> Option<(u32, u32)> {
-        let issue = self.issue(target, 16)?;
+        let atom = target.geometry_on(self.core)?;
+        let k = atom.k as usize;
+        let issue = self.issue(target, k)?;
         let halves = halves as u32;
-        Some((issue.c.regs() * halves, self.operand_registers(&issue, halves)))
+        let operands = target
+            .single_lane_operand_regs(self.core, &issue, halves)
+            .unwrap_or_else(|| self.operand_registers(&issue, halves));
+        Some((issue.c.regs() * halves, operands))
     }
 
     /// The 32-bit registers a lane holds of the operand fragments; on the
@@ -127,6 +132,7 @@ pub(crate) const fn gemm_cfg(tile: [usize; 3], stages: usize, warps: [u32; 2], u
         order: TileOrder::DEFAULT,
         tail: None,
         store: Store::Direct,
+        packed: false,
     }
 }
 
@@ -197,8 +203,28 @@ type Cores = [(Core, &'static [[u32; 2]], &'static [usize])];
 /// the ring depths its prefetch runs, rolled and unrolled; on a target with
 /// warpgroup instructions, the tiles of whole warpgroups on them as well.
 pub fn gemm_lattice(target: &Target) -> Vec<GemmCfg> {
+    if let Some(tiles) = target.single_lane_gemm_tiles() {
+        let mut out: Vec<GemmCfg> =
+            tiles.into_iter().map(|(core, tile)| GemmCfg { core, ..gemm_cfg(tile, 1, [1, 1], false) }).collect();
+        for core in [Core::Warp, Core::Wide] {
+            let Some(atom) = target.geometry_on(core) else { continue };
+            if !target.has_panel_pack(core) {
+                continue;
+            }
+            let (am, an, ak) = (atom.m as usize, atom.n as usize, atom.k as usize);
+            for rm in 1..=2 {
+                for rn in 1..=2 {
+                    let (bm, bn) = (rm * am, rn * an);
+                    if target.issue(core, WarpGrid { rows: 1, cols: 1 }, bm, bn, ak).is_some() {
+                        out.push(GemmCfg { core, packed: true, ..gemm_cfg([bm, bn, ak], 1, [1, 1], false) });
+                    }
+                }
+            }
+        }
+        return out;
+    }
     let cores: &Cores = match (target.fill, target.group_mma.is_empty()) {
-        (Fill::Staged, _) => &[(Core::Warp, &GRIDS, &[2, 1])],
+        (Fill::Staged | Fill::Direct, _) => &[(Core::Warp, &GRIDS, &[2, 1])],
         (Fill::CpAsync, true) => &[(Core::Warp, &GRIDS, &[3, 2, 1])],
         // A warpgroup ring keeps a chain in flight in a slot of its own.
         (Fill::CpAsync, false) => &[(Core::Warp, &GRIDS, &[3, 2, 1]), (Core::Group, &GROUP_GRIDS, &[6, 5, 4, 3])],
@@ -387,17 +413,28 @@ impl GemmProblem {
         target: &Target,
         &(halves, rope): &(usize, Option<Rope>),
     ) -> Result<u32, TargetRejected> {
+        if cfg.packed
+            && (!target.has_panel_pack(cfg.core)
+                || rope.is_some()
+                || cfg.tail.is_some()
+                || cfg.store != Store::Direct
+                || cfg.warps != [1, 1])
+        {
+            return Err(TargetRejected::Lowers);
+        }
         if rope.is_some_and(|rope| !cfg.carries(&rope)) || target.geometry_on(cfg.core).is_none() || !cfg.fits(target) {
             return Err(TargetRejected::Lowers);
         }
-        let smem = cfg.smem_bytes(halves == 2, ELEM);
+        let elem_bytes = target.gemm_smem_elem_bytes();
+        let smem = if cfg.packed { 0 } else { cfg.smem_bytes(halves == 2, elem_bytes) };
         if smem > target.smem_bytes {
             return Err(TargetRejected::Smem { need: smem, have: target.smem_bytes });
         }
         let regs = cfg.registers(target, halves).ok_or(TargetRejected::Layout)?;
         let (acc, live) = cfg.live_registers(target, halves).ok_or(TargetRejected::Layout)?;
         let budget = target.lane_budget(cfg.warps[0] * cfg.warps[1]);
-        if !target.occupancy.holds(acc, live) || acc + live > budget {
+        let over_budget = if target.separate_acc_budget() { live > budget } else { acc + live > budget };
+        if !target.occupancy.holds(acc, live) || over_budget {
             return Err(TargetRejected::Registers { need: acc + live, have: budget });
         }
         Ok(regs)
@@ -412,19 +449,33 @@ impl GemmProblem {
     /// ([`Self::plan_price`]), its claim the floor's and the occupancy's.
     pub(crate) fn claim(&self, planner: &Planner, cfg: &GemmCfg, regs: u32) -> Result<Claim, Rejected> {
         let whole = Part { tiles: self.tiles(cfg), split: 1 };
-        let Some(tail) = cfg.tail else { return self.claim_part(planner, cfg, regs, whole) };
+        let Some(tail) = cfg.tail else { return self.claim_part(planner, cfg, regs, whole, self.k) };
         let trips = self.k / cfg.tile[2];
         let runs = self.batches == 1 && self.halves == 1 && self.rope.is_none() && TailSpec::merges(cfg);
         if !runs || !trips.is_multiple_of(tail.split()) {
             return Err(ShapeRejected::Tail.into());
         }
-        let claim = self.claim_part(planner, cfg, regs, whole)?;
+        let claim = self.claim_part(planner, cfg, regs, whole, self.k)?;
         let plan = self.plan_of(planner, cfg, &claim).ok_or(ShapeRejected::Tail)?;
         let (need, most) = (plan.split * plan.tail.count() * cfg.tile[0] * cfg.tile[1] * F32, partials(planner));
         match need <= most {
             true => Ok(claim),
             false => Err(ShapeRejected::Partials { need, most }.into()),
         }
+    }
+
+    /// Convolution's GEMM claim, checking `Shallow` against one tap's `cin`
+    /// rather than `kh * kw * cin` so `cin < 2 * atom.k` (e.g. `cin = 32` on
+    /// SME2 `f16`/`bf16`) is not wrongly disqualified when `bk == cin`.
+    pub(super) fn claim_conv(
+        &self,
+        planner: &Planner,
+        cfg: &GemmCfg,
+        regs: u32,
+        cin: usize,
+    ) -> Result<Claim, Rejected> {
+        let whole = Part { tiles: self.tiles(cfg), split: 1 };
+        self.claim_part(planner, cfg, regs, whole, cin)
     }
 
     /// The claim of one launch of `cfg` over `part`: `part.tiles` tiles of
@@ -434,38 +485,69 @@ impl GemmProblem {
     /// it. A warpgroup product reads no fragments and
     /// holds one accumulator chain per instruction column block; its step
     /// is the group's.
-    fn claim_part(&self, planner: &Planner, cfg: &GemmCfg, regs: u32, part: Part) -> Result<Claim, Rejected> {
+    fn claim_part(
+        &self,
+        planner: &Planner,
+        cfg: &GemmCfg,
+        regs: u32,
+        part: Part,
+        depth_limit: usize,
+    ) -> Result<Claim, Rejected> {
         let target = &planner.device.target;
         let ([bm, bn, bk], [wr, wc]) = (cfg.tile, cfg.warps.map(|w| w as usize));
         let atom = target.geometry_on(cfg.core).ok_or(Rejected::Target(TargetRejected::Lowers))?;
+        if cfg.packed && (self.batches > 1 || part.split > 1 || self.rope.is_some()) {
+            return Err(ShapeRejected::Live.into());
+        }
         // A step is at least two matrix-core depths, unless the reduction dim
-        // allows nothing deeper.
+        // (or one tap's `cin` for a convolution) allows nothing deeper, or the
+        // contraction consumes pre-packed full-K panels directly.
         let depth = 2 * atom.k as usize;
-        if bk < depth && self.k.is_multiple_of(depth) {
+        if !cfg.packed && bk < depth && depth_limit.is_multiple_of(depth) {
             return Err(ShapeRejected::Shallow.into());
         }
         if !self.k.is_multiple_of(bk) {
             return Err(ShapeRejected::Divides.into());
         }
-        let smem = cfg.smem_bytes(self.halves == 2, ELEM);
+        let elem = target.gemm_smem_elem_bytes();
+        let smem = if cfg.packed { 0 } else { cfg.smem_bytes(self.halves == 2, elem) };
         let (halves, waves) = (self.halves, wr * wc);
+        let blocks = self.batches * part.tiles * part.split;
+        let (trips, stages) = if cfg.packed { (1, 1) } else { (self.k / bk / part.split, cfg.stages()) };
         // A warpgroup product reads no fragments and holds one accumulator
         // chain per instruction column block; its step is the group's.
+        // Pre-packed panels stream directly from packed global buffers without
+        // per-block Smem staging, in-loop ZA transpose, or per-trip acc bounce;
+        // unpacked panel-pack cores pay those L1d copies every K-trip.
         let (atoms, fragments) = match cfg.core {
-            Core::Warp | Core::Wide => (
-                (bm / wr / atom.m as usize) * (bn * halves / wc / atom.n as usize),
-                waves * (bm / wr + bn * halves / wc) * bk * ELEM,
-            ),
+            Core::Warp | Core::Wide => {
+                let atoms = (bm / wr / atom.m as usize) * (bn * halves / wc / atom.n as usize);
+                let fragments = if cfg.packed {
+                    0
+                } else {
+                    let base = waves * (bm / wr + bn * halves / wc) * bk * elem;
+                    if target.has_panel_pack(cfg.core) {
+                        let acc_bounce = if trips > 1 { 2 * bm * bn * halves * F32 } else { 0 };
+                        4 * base + acc_bounce
+                    } else {
+                        base
+                    }
+                };
+                (atoms, fragments)
+            }
             Core::Group => {
                 let group = target.group_mma.first().ok_or(Rejected::Target(TargetRejected::Lowers))?;
                 let n = group.n_for((bn / wc) as u32).ok_or(Rejected::Target(TargetRejected::Lowers))? as usize;
                 (bn * halves / wc / n, 0)
             }
         };
-        let steps = (bm * bn * halves * bk / STEP) as f64;
-        let blocks = self.batches * part.tiles * part.split;
-        let (trips, stages) = (self.k / bk / part.split, cfg.stages());
-        let fill = self.stream(planner, cfg, part);
+        let step_k = if cfg.packed { self.k } else { bk };
+        let steps = (bm * bn * halves * step_k) as f64 / STEP as f64;
+        let fill = if cfg.packed {
+            self.stream(planner, &GemmCfg { tile: [bm, bn, self.k], ..*cfg }, part)
+        } else {
+            self.stream(planner, cfg, part)
+        };
         // The epilogue's operations over the tile's output elements, one a
         // lane's element each, paid over the trips that fold into one
         // output: their whole is m·n·[`epilogue_ops`] of lane operations
@@ -499,14 +581,23 @@ impl GemmProblem {
                 ..Stream::default()
             };
         }
-        let merge = match split {
-            false => Spread::default(),
-            true => Spread {
+        let merge = if split {
+            Spread {
                 rows: (part.tiles * bm) as f64,
                 ops: Ops::of(Kind::Epilogue, (part.split * bn) as f64),
                 bytes: ((part.split * F32 + self.out) * bn + bn * self.bias / TAIL_MERGE[0]) as f64,
                 waits: 0.0,
-            },
+            }
+        } else if cfg.packed {
+            // Pre-packing reads and writes `(m + halves * n) * k` elements once.
+            Spread {
+                rows: (self.m + self.halves * self.n) as f64,
+                ops: Ops::default(),
+                bytes: (2 * self.k * ELEM) as f64,
+                waits: 0.0,
+            }
+        } else {
+            Spread::default()
         };
         Ok(Claim {
             blocks,
@@ -586,7 +677,7 @@ impl GemmProblem {
         if !(self.k / cfg.tile[2]).is_multiple_of(plan.split) {
             return None;
         }
-        let claim = |tiles, split| self.claim_part(planner, cfg, regs, Part { tiles, split }).ok();
+        let claim = |tiles, split| self.claim_part(planner, cfg, regs, Part { tiles, split }, self.k).ok();
         // A data-parallel run's price and the share of it its epilogue's operations make.
         let priced = |c: Claim| {
             let price = planner.price(&c);
@@ -684,8 +775,12 @@ impl GemmProblem {
             planner.price_of(self, &Feasible { cfg, regs: f.regs }).map(|(cost, regs)| (cost, regs, cfg))
         };
         let unsplit = price(f.cfg)?;
-        let tails = self.tails(&f.cfg).map(|tail| GemmCfg { tail: Some(tail), ..f.cfg });
-        let split = tails.filter_map(price).min_by(|a, b| a.0.total_cmp(&b.0));
+        let split = if !planner.device.target.supports_split_k() {
+            None
+        } else {
+            let tails = self.tails(&f.cfg).map(|tail| GemmCfg { tail: Some(tail), ..f.cfg });
+            tails.filter_map(price).min_by(|a, b| a.0.total_cmp(&b.0))
+        };
         Some((unsplit, split.filter(|s| s.0 <= unsplit.0 * SETTLED)))
     }
 }
@@ -714,11 +809,12 @@ impl Family for GemmProblem {
         GemmProblem::claim(self, planner, cfg, regs)
     }
 
-    /// A tail split's launches ([`GemmProblem::plan_price`]), else the claim's run.
+    /// A tail split's launches ([`GemmProblem::plan_price`]), else the claim's
+    /// run (adding one extra [`LAUNCH`] when `packed` precedes `gemm_packed`).
     fn price(&self, planner: &Planner, cfg: &GemmCfg, claim: &Claim) -> f64 {
         match self.plan_of(planner, cfg, claim) {
             Some(plan) => self.priced_plan(planner, cfg, claim.regs, &plan).unwrap_or(f64::INFINITY),
-            None => planner.price(claim),
+            None => planner.price(claim) + if cfg.packed { LAUNCH } else { 0.0 },
         }
     }
 }

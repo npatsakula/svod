@@ -28,6 +28,7 @@ mod address;
 mod amdgpu;
 mod compute;
 mod copy;
+pub(crate) mod cpu;
 mod nvptx;
 mod trace;
 
@@ -58,7 +59,11 @@ pub fn emit(
     let mut e = Emit::new(prog, low, params);
     e.prologue()?;
     e.trace_open()?;
-    e.block(&prog.body)?;
+    if low.device.target.is_single_lane() {
+        e.cpu_grid_body()?;
+    } else {
+        e.block(&prog.body)?;
+    }
     e.trace_close();
     e.list.within(&prog.name)?;
     let list = e.list.listed();
@@ -187,6 +192,19 @@ struct Emit<'a> {
     /// A shared allocation's buffer read under another type, per pair.
     typed: HashMap<(usize, ScalarDType), Arc<UOp>>,
     scratch: HashMap<ScalarDType, (Arc<UOp>, usize)>,
+    /// Dedicated 64-byte-aligned L1d packing buffers for CPU 2D matrix atoms.
+    matrix_scratch: HashMap<(u8, usize), Arc<UOp>>,
+    /// Values that are known to be identically zero (`TileOp::Fill(0.0)`) and
+    /// skipped from materialization when consumed solely by an ARM SME MMA.
+    zero_tiles: HashSet<ValId>,
+    /// All loop-carried `phi` values in `prog` (never aliased by identity casts).
+    phis: HashSet<ValId>,
+    /// Global program-wide use count for every `ValId` across all blocks,
+    /// loops, branches, and `Scalar::Any` predicates.
+    uses: HashMap<ValId, usize>,
+    /// Whether `prog` executes any `TileOp::Mma` (controls whether CPU vector
+    /// lowering uses the matrix core's streaming width or native SIMD width).
+    has_mma: bool,
     /// The lane moves of every shift, flip and deal, by their layouts.
     moves: Moves,
     /// The value every register slot last held, and the nesting depth it was
@@ -268,35 +286,142 @@ impl Coord {
 impl<'a> Emit<'a> {
     fn new(prog: &'a Program<Laid>, low: &'a Lowering, params: Vec<Arc<UOp>>) -> Self {
         let index = prog.index.dtype();
-        let threads = prog.warps * low.device.target.wave;
-        let tid = UOp::special_dtype(c32(threads as i64), "lidx0".to_string(), DType::Int32);
-        let wave = c32(low.device.target.wave as i64);
-        let lane = tid.try_cmod(&wave).expect("lane");
-        let warp = tid.try_cdiv(&wave).expect("warp");
+        let (tid, lane, warp) = if low.device.target.is_single_lane() {
+            (c32(0), c32(0), c32(0))
+        } else {
+            let threads = prog.warps * low.device.target.wave;
+            let tid = UOp::special_dtype(c32(threads as i64), "lidx0".to_string(), DType::Int32);
+            let wave = c32(low.device.target.wave as i64);
+            let lane = tid.try_cmod(&wave).expect("lane");
+            let warp = tid.try_cdiv(&wave).expect("warp");
+            (tid, lane, warp)
+        };
         // `init` starts in place; `next` is moved into `phi` at the end of
         // every iteration (a body may read `phi` after computing `next`). A
         // value that starts several loops starts none in place: each copies
         // it in ([`Self::loop_`]).
-        let carried = |stmt: &Stmt<Laid>| match stmt {
-            Stmt::Loop(l) => l.carried.clone(),
-            _ => vec![],
-        };
-        let mut starts: HashMap<ValId, usize> = HashMap::new();
-        for (_, stmt) in prog.walk() {
-            for c in carried(stmt) {
-                *starts.entry(c.init).or_default() += 1;
+        // A loop's `init` may share `phi`'s register buffer in place only when
+        // that `init` has no other uses anywhere in the program (otherwise
+        // mutating `phi` inside the loop would clobber a value still read in
+        // the loop body, after the loop, or by another loop).
+        let mut uses: HashMap<ValId, usize> = HashMap::new();
+        let mut phis = HashSet::new();
+        for s in &prog.scalars {
+            if let Scalar::Any(v) = *s {
+                *uses.entry(v).or_default() += 1;
             }
         }
-        let mut alias = HashMap::new();
         for (_, stmt) in prog.walk() {
-            for c in carried(stmt).into_iter().filter(|c| starts[&c.init] == 1) {
-                alias.insert(c.init, c.phi);
+            match stmt {
+                Stmt::Let { op, .. } => {
+                    for v in op.srcs() {
+                        *uses.entry(v).or_default() += 1;
+                    }
+                }
+                Stmt::Copy { src, .. } => {
+                    *uses.entry(*src).or_default() += 1;
+                }
+                Stmt::Loop(l) => {
+                    for c in &l.carried {
+                        phis.insert(c.phi);
+                        *uses.entry(c.init).or_default() += 1;
+                        *uses.entry(c.next).or_default() += 1;
+                    }
+                }
+                Stmt::If { results, .. } => {
+                    for &(_, t, e) in results {
+                        *uses.entry(t).or_default() += 1;
+                        if let Some(e) = e {
+                            *uses.entry(e).or_default() += 1;
+                        }
+                    }
+                }
+                Stmt::Warps { .. } | Stmt::Sync(_) => {}
+                Stmt::Pipeline(never) => match *never {},
+            }
+        }
+        // Collect each value's defining loop scope and whether it is the target
+        // of an aliasing identity op (`Relayout` or same-dtype `Cast`), so a
+        // loop's `init` aliases `phi` ONLY when defined in the exact same
+        // enclosing loop scope (no intervening `Stmt::Loop`) and never targeted
+        // by an aliasing op.
+        #[allow(clippy::type_complexity)]
+        fn collect_defs(
+            block: &Block<Laid>,
+            cur_loop: Option<usize>,
+            next_loop: &mut usize,
+            prog: &Program<Laid>,
+            def_loop: &mut HashMap<ValId, Option<usize>>,
+            aliasing_dsts: &mut HashSet<ValId>,
+            loops: &mut Vec<(Option<usize>, Vec<Carried>)>,
+        ) {
+            for stmt in &block.0 {
+                match stmt {
+                    Stmt::Let { dst, op } => {
+                        def_loop.insert(*dst, cur_loop);
+                        match op {
+                            TileOp::Relayout { .. } => {
+                                aliasing_dsts.insert(*dst);
+                            }
+                            TileOp::Cast { src, to, .. } if prog.value(*src).dtype == *to => {
+                                aliasing_dsts.insert(*dst);
+                            }
+                            _ => {}
+                        }
+                    }
+                    Stmt::Copy { dst, src, .. } => {
+                        def_loop.insert(*dst, cur_loop);
+                        if prog.value(*dst).tier() == Tier::Reg && prog.value(*src).tier() == Tier::Reg {
+                            aliasing_dsts.insert(*dst);
+                        }
+                    }
+                    Stmt::If { then, otherwise, results, .. } => {
+                        for &(dst, ..) in results {
+                            def_loop.insert(dst, cur_loop);
+                        }
+                        collect_defs(then, cur_loop, next_loop, prog, def_loop, aliasing_dsts, loops);
+                        collect_defs(otherwise, cur_loop, next_loop, prog, def_loop, aliasing_dsts, loops);
+                    }
+                    Stmt::Warps { body } => {
+                        collect_defs(body, cur_loop, next_loop, prog, def_loop, aliasing_dsts, loops);
+                    }
+                    Stmt::Loop(l) => {
+                        let loop_id = *next_loop;
+                        *next_loop += 1;
+                        loops.push((cur_loop, l.carried.clone()));
+                        for c in &l.carried {
+                            def_loop.insert(c.phi, Some(loop_id));
+                        }
+                        collect_defs(&l.body, Some(loop_id), next_loop, prog, def_loop, aliasing_dsts, loops);
+                    }
+                    Stmt::Sync(_) => {}
+                    Stmt::Pipeline(never) => match *never {},
+                }
+            }
+        }
+        let mut def_loop = HashMap::new();
+        let mut aliasing_dsts = HashSet::new();
+        let mut loops = Vec::new();
+        let mut next_loop = 0usize;
+        collect_defs(&prog.body, None, &mut next_loop, prog, &mut def_loop, &mut aliasing_dsts, &mut loops);
+
+        let mut alias = HashMap::new();
+        for (loop_scope, carried) in loops {
+            for c in carried {
+                if uses.get(&c.init) == Some(&1)
+                    && !phis.contains(&c.init)
+                    && def_loop.get(&c.init) == Some(&loop_scope)
+                    && !aliasing_dsts.contains(&c.init)
+                {
+                    alias.insert(c.init, c.phi);
+                }
             }
         }
         let mut row_dep = vec![None; prog.scalars.len()];
         for id in 0..prog.scalars.len() {
             reads_row(prog, ScalarId(id as u32), &mut row_dep);
         }
+        let has_mma = prog.walk().any(|(_, s)| matches!(s, Stmt::Let { op: TileOp::Mma { .. }, .. }));
         // Decided once over the laid program: a product's fence follows what
         // the generic proxy wrote of its operands before it.
         let fenced = crate::lower::sync::proxy_fences(prog);
@@ -323,6 +448,11 @@ impl<'a> Emit<'a> {
             maps: vec![],
             typed: HashMap::new(),
             scratch: HashMap::new(),
+            matrix_scratch: HashMap::new(),
+            zero_tiles: HashSet::new(),
+            phis,
+            uses,
+            has_mma,
             moves: Moves::new(prog.warp_grid.count(), low.device.target.wave),
             slots: HashMap::new(),
             last: tid.clone(),
@@ -425,9 +555,11 @@ impl<'a> Emit<'a> {
             let p = self.hoist(p);
             self.vars.insert(v.name.clone(), p);
         }
-        self.hoist(self.tid.clone());
-        self.hoist(self.lane.clone());
-        self.hoist(self.warp.clone());
+        if !self.low.device.target.is_single_lane() {
+            self.hoist(self.tid.clone());
+            self.hoist(self.lane.clone());
+            self.hoist(self.warp.clone());
+        }
         for (i, alloc) in self.prog.smem.iter().enumerate() {
             let buf = UOp::committed_buffer(i, alloc.elems, DType::Scalar(alloc.dtype), AddrSpace::Local);
             let buf = self.hoist(buf);
@@ -435,6 +567,12 @@ impl<'a> Emit<'a> {
         }
         self.local_slot = self.prog.smem.len();
         Ok(())
+    }
+
+    /// Hoist `u` to level 0 unless it is a bare constant (constants are left
+    /// unlisted so `listed_program` places them before their first user).
+    fn hoist_value(&mut self, u: Arc<UOp>) -> Arc<UOp> {
+        if matches!(u.op(), Op::Const(..) | Op::VConst(..)) { u } else { self.hoist(u) }
     }
 
     fn scalar(&mut self, id: ScalarId) -> (usize, Arc<UOp>) {
@@ -468,7 +606,8 @@ impl<'a> Emit<'a> {
             Scalar::Var(name) => (0, self.widened(self.vars[name].clone())),
             Scalar::Special(Special::Block(axis)) => {
                 let block = self.block_index(*axis as usize);
-                (0, self.widened(block))
+                let level = self.level_of(&block);
+                (level, self.widened(block))
             }
             Scalar::Special(Special::Warp) => (0, self.widened(self.warp.clone())),
             Scalar::Induction => return self.inductions[&id].clone(),
@@ -713,24 +852,73 @@ impl<'a> Emit<'a> {
         }
     }
 
+    /// Native f32 vector lanes for this program on CPU: uses the matrix core's
+    /// streaming lane width only when the program contains an MMA, else the
+    /// CPU's non-streaming architectural SIMD lane width.
+    pub(super) fn cpu_vec_lanes(&self) -> Option<u32> {
+        let target = &self.low.device.target;
+        if self.has_mma {
+            target.cpu_vec_lanes_on(self.low.core)
+        } else {
+            target.cpu_info().map(crate::atoms::CpuTargetInfo::vec_lanes)
+        }
+    }
+
+    /// Preferred contiguous memory access width in bytes for this target and program.
+    pub(super) fn access_bytes(&self) -> u32 {
+        let target = &self.low.device.target;
+        if self.has_mma {
+            target.cpu_access_bytes_on(self.low.core).unwrap_or(16)
+        } else {
+            target.cpu_info().map_or(16, |c| u32::from(c.simd_bytes).clamp(4, 64))
+        }
+    }
+
+    /// Vector width for moving a carried register tile: fragment width on GPU,
+    /// capped at native SIMD vector lanes on CPU so accumulators stay in SIMD
+    /// registers without oversized `<64 x f32>` loads/stores.
+    fn carried_vec_width(&self, v: ValId) -> u32 {
+        let w = self.layout(v).frag_regs().max(1);
+        match self.cpu_vec_lanes() {
+            Some(cap) => w.min(cap.max(1)),
+            None => w,
+        }
+    }
+
+    /// Move carried register tile `src -> dst` in vector chunks of width `w`.
+    fn move_carried(&mut self, dst: ValId, src: ValId) {
+        if self.try_cpu_move_carried(dst, src) {
+            return;
+        }
+        let regs = self.layout(dst).regs();
+        let w = self.carried_vec_width(dst);
+        for j in (0..regs).step_by(w as usize) {
+            let x = self.reg_load_vec(src, j, w);
+            self.reg_store_vec(dst, j, w, x);
+        }
+    }
+
     fn block(&mut self, block: &Block<Laid>) -> Result<()> {
         self.pending.push(vec![]);
         let waited = block.waits_products();
         let outer = std::mem::replace(&mut self.async_products, waited);
-        for stmt in &block.0 {
-            self.stmt(stmt)?;
+        let stmts = &block.0;
+        let mut i = 0;
+        while i < stmts.len() {
+            if let Some(step) = self.try_cpu_block_peephole(stmts, i)? {
+                i += step;
+                continue;
+            }
+            self.stmt(&stmts[i])?;
             self.list.within(&self.prog.name)?;
+            i += 1;
         }
         self.trace_flush();
         self.async_products = outer;
         // A carried tile moves a fragment at a time, as the products read
         // it, so the backend carries vectors and never unpacks them.
         for c in self.pending.pop().expect("the block just opened") {
-            let (regs, w) = (self.layout(c.phi).regs(), self.layout(c.phi).frag_regs().max(1));
-            for j in (0..regs).step_by(w as usize) {
-                let x = self.reg_load_vec(c.next, j, w);
-                self.reg_store_vec(c.phi, j, w, x);
-            }
+            self.move_carried(c.phi, c.next);
         }
         Ok(())
     }
@@ -842,11 +1030,7 @@ impl<'a> Emit<'a> {
         let copied: Vec<Carried> =
             l.carried.iter().filter(|c| self.root(c.init) != self.root(c.phi)).copied().collect();
         for c in copied {
-            let (regs, w) = (self.layout(c.phi).regs(), self.layout(c.phi).frag_regs().max(1));
-            for j in (0..regs).step_by(w as usize) {
-                let x = self.reg_load_vec(c.init, j, w);
-                self.reg_store_vec(c.phi, j, w, x);
-            }
+            self.move_carried(c.phi, c.init);
         }
         let (start, mut extent) = (self.sc(l.start), self.sc(l.extent));
         // An extent below zero runs no trip, as the interpreter runs none: a
@@ -887,6 +1071,15 @@ impl<'a> Emit<'a> {
         let range = self.push(range);
         self.list.open();
         // The induction variable belongs to the level it opens.
+        self.levels.insert(range.id, self.level());
+        range
+    }
+
+    fn open_unrollable_range(&mut self, end: Arc<UOp>) -> Arc<UOp> {
+        let range = UOp::range_axis_dtype(end, AxisId::Renumbered(self.range_id), AxisType::Loop, DType::Int32);
+        self.range_id += 1;
+        let range = self.push(range);
+        self.list.open();
         self.levels.insert(range.id, self.level());
         range
     }
@@ -969,6 +1162,9 @@ impl<'a> Emit<'a> {
 
     fn sync(&mut self, sync: Sync) -> Result<()> {
         let target = &self.low.device.target;
+        if target.is_single_lane() {
+            return Ok(());
+        }
         let u = match sync {
             // A tk barrier orders shared memory only (`Sync::Barrier`).
             Sync::Barrier { scope: Scope::Block } => {

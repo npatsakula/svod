@@ -12,6 +12,7 @@ pub(crate) mod heads;
 pub(crate) mod linear;
 pub(crate) mod nearest;
 pub(crate) mod norm;
+pub(crate) mod pack;
 pub(crate) mod scatter;
 pub mod shape;
 
@@ -431,7 +432,7 @@ fn output(dims: &[usize], var: &Option<SInt>, dtype: DType) -> svod_tensor::erro
 /// A kernel output allocated at capacity and carrying `shape` (including any
 /// non-leading symbolic dimensions via a capacity-prefix shrink matching
 /// `flatten_bufferize`).
-fn output_shaped(shape: &[SInt], dtype: DType) -> svod_tensor::error::Result<Tensor> {
+pub(crate) fn output_shaped(shape: &[SInt], dtype: DType) -> svod_tensor::error::Result<Tensor> {
     if shape.iter().skip(1).any(|d| !d.is_const()) {
         let cap: Vec<SInt> = shape
             .iter()
@@ -534,11 +535,25 @@ fn kernel_buffer(shape: &[SInt], dtype: DType) -> svod_tensor::error::Result<Ten
 }
 
 /// `f::<T>(spec)` for the 16-bit element type `dtype`; with `int8`, an
-/// 8-bit integer one too.
+/// 8-bit integer one too; with `f32`, a 32-bit float one too; with
+/// `f32_int8`, both 32-bit float and 8-bit integer.
 macro_rules! typed {
+    ($dtype:expr, $f:ident, $spec:expr, f32_int8) => {
+        match $dtype.scalar() {
+            Some(svod_dtype::ScalarDType::Int8) => $f::<crate::build::I8>($spec),
+            Some(svod_dtype::ScalarDType::Float32) => $f::<crate::build::F32>($spec),
+            _ => typed!($dtype, $f, $spec),
+        }
+    };
     ($dtype:expr, $f:ident, $spec:expr, int8) => {
         match $dtype.scalar() {
             Some(svod_dtype::ScalarDType::Int8) => $f::<crate::build::I8>($spec),
+            _ => typed!($dtype, $f, $spec),
+        }
+    };
+    ($dtype:expr, $f:ident, $spec:expr, f32) => {
+        match $dtype.scalar() {
+            Some(svod_dtype::ScalarDType::Float32) => $f::<crate::build::F32>($spec),
             _ => typed!($dtype, $f, $spec),
         }
     };

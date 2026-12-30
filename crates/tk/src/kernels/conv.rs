@@ -137,7 +137,7 @@ impl<'t> Admitted<'t, ConvSpec> {
 
     /// The programs to launch in order with their lowerings: the convolution,
     /// or its partials and their merge.
-    pub fn programs<T: Half>(&self, device: &Device) -> Vec<(Program, Lowering)> {
+    pub fn programs<T: MmaIn<Acc = F32>>(&self, device: &Device) -> Vec<(Program, Lowering)> {
         let mut out = vec![(conv::<T>(self), self.cfg().lowering(device))];
         if self.split > 1 {
             let merge = self.merge();
@@ -152,7 +152,7 @@ impl<'t> Admitted<'t, ConvSpec> {
 /// `y [batch, ho, wo, cout]`; split, only `x`, `w` and the f32 partials
 /// `[split, batch·ho·wo, cout]`. `cin` must be a multiple of `bk`, so a K
 /// step never straddles two taps.
-pub fn conv<T: Half>(spec: &Admitted<ConvSpec>) -> Program {
+pub fn conv<T: MmaIn<Acc = F32>>(spec: &Admitted<ConvSpec>) -> Program {
     let (g, cfg) = (spec.geom, spec.cfg());
     let gemm = spec.gemm();
     let bk = cfg.tile[2];

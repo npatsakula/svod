@@ -1880,7 +1880,11 @@ fn a_long_dispatch_stamps_its_duration() {
         ..NearestCfg::streamed(128, 128, 32, 2)
     };
     let spec = plain(256, 1 << 20, 768, Metric::NegDot, 64, ScalarDType::Float16, cfg);
-    let prog = crate::ops::nearest::programs(&planner, DType::Float16, &spec).remove(0).0;
+    let crate::tune::CandidateStep::Tk(prog, _) =
+        crate::ops::nearest::programs(&planner, DType::Float16, &spec).remove(0)
+    else {
+        unreachable!("nearest candidate step is tk");
+    };
     let pool = crate::tune::ScratchPool::default();
     let (mut plan, vars) = crate::tune::scratch_plan(prog, &Lowering::new(&planner.device), &pool).expect("a plan");
     let vars: Vec<(&str, i64)> = vars.iter().map(|(n, v)| (n.as_str(), *v)).collect();

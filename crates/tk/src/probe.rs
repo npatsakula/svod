@@ -8,10 +8,12 @@
 //! SM: their differences are what one wave waits per unit.
 
 use snafu::{OptionExt, Snafu};
+use svod_dtype::ScalarDType;
 use svod_dtype::default_device::default_device;
-use svod_dtype::{GpuArch, ScalarDType};
 
-use crate::atoms::{Core, Costs, Device, Fill, Target};
+#[cfg(test)]
+use crate::atoms::CpuTargetInfo;
+use crate::atoms::{Core, Costs, Device, Fill, Target, TargetArch};
 use crate::build::*;
 use crate::ir::*;
 use crate::layout::{Dim, Layout};
@@ -22,7 +24,7 @@ use crate::tune::{self, Built, Candidate, ScratchPool, TuneKey, TuneStore};
 #[derive(Debug, Snafu)]
 pub enum Error {
     #[snafu(display("{arch:?} reports no SM count, so a probe cannot scale its time to one SM"))]
-    NoSms { arch: GpuArch },
+    NoSms { arch: TargetArch },
     #[snafu(display("{probe} could not be timed on the device in {TRIES} tries; the last: {last}"))]
     Unmeasured { probe: &'static str, last: String },
 }
@@ -187,6 +189,77 @@ pub fn costs(target: &Target) -> Result<Measured> {
     priced(target, |probe| self::measured(target, compiler, probe))
 }
 
+/// Analytical cost profile for offline synthetic CPU unit tests whose target
+/// ISA cannot run on the host hardware.
+#[cfg(test)]
+pub(crate) fn cpu_costs(info: CpuTargetInfo) -> Measured {
+    let has_matrix = info.has_matrix();
+    let has_i8_matrix = info.has_i8_matrix();
+    let lanes = info.vec_lanes().max(1) as f64;
+    // Relative per-core timing scale (ns): one 16×16×16 step is 4096 FMAs.
+    // Per-core SIMD scales across all P-cores; cluster-shared 2D matrix engines
+    // (where `p_cores > clusters`, e.g. Apple Silicon) amortize their matrix
+    // throughput across the cores sharing each unit.
+    let share = if info.matrix.is_cluster_shared() {
+        f64::from(info.p_cores.max(1)) / f64::from(info.clusters.max(1))
+    } else {
+        1.0
+    };
+    let simd_step = 4096.0 / (4.0 * lanes * 3.5);
+    let matrix_step_lone = 4096.0 / (256.0 * 3.5);
+    let matrix_step = matrix_step_lone * share;
+    let step = if has_matrix { matrix_step } else { simd_step };
+    let step_lone = if has_matrix { matrix_step_lone } else { simd_step };
+    let step_wide = if has_matrix { simd_step } else { 0.0 };
+    let step_i8 = if has_i8_matrix { matrix_step / 4.0 } else { simd_step };
+    let step_lone_i8 = if has_i8_matrix { matrix_step_lone / 4.0 } else { simd_step };
+    let smem_byte = 0.005;
+    let l2_byte = 0.025;
+    let global_byte = 0.15;
+    let mut ladder = [(0usize, 0.0f64); crate::atoms::LADDER];
+    let mut rung = 0usize;
+    for (bytes, rate) in
+        [(info.l1d_bytes as usize, smem_byte), (info.l2_bytes as usize, l2_byte), (info.l3_bytes as usize, 0.06)]
+    {
+        if bytes > 0 && rung < ladder.len() && (rung == 0 || bytes > ladder[rung - 1].0) {
+            ladder[rung] = (bytes, rate);
+            rung += 1;
+        }
+    }
+    // Small per-trip tile load/store overhead on 2D matrix atoms prefers deeper
+    // L1d K-blocks (e.g. bk=64/128) while keeping SIMD at zero trip overhead.
+    let trip = if has_matrix { 8.0 } else { 0.0 };
+    // One softmax score bundle (~20 vector ops: max, sub, degree-5 exp2
+    // polynomial, sum, rescale, and narrow cast) on one core's SIMD pipe.
+    let score = 20.0 / (lanes * 3.5);
+    let costs = Costs {
+        smem_byte,
+        global_byte,
+        scatter: 0.5,
+        step,
+        step_group: 0.0,
+        step_wide,
+        step_i8,
+        step_lone,
+        step_lone_i8,
+        step_lone_group: 0.0,
+        score,
+        trip,
+        trip_rolled: trip,
+        trip_one: trip,
+        trip_lone: trip,
+        trip_one_lone: trip,
+        lane_move: 0.0,
+        smem_trip: 0.02,
+        latency: 0.0,
+        latency_one: 0.0,
+        l2_byte,
+        l2_bytes: info.l2_bytes as f64,
+        ladder,
+    };
+    Measured { costs, unmeasured: vec![] }
+}
+
 /// Every field of `target`'s costs, each probe's value by `measure`.
 fn priced(target: &Target, mut measure: impl FnMut(Probe) -> Result<f64>) -> Result<Measured> {
     let mut measured = assemble(target, probes(target)?, &mut measure);
@@ -238,7 +311,7 @@ pub fn stored(dir: &std::path::Path, target: &Target) -> Option<Measured> {
             [only] => Some(only.2),
             _ => {
                 let programs = format!("{:016x}", store.fingerprint(&probe.candidates));
-                found.iter().find(|l| l.1 == programs).map(|l| l.2)
+                found.iter().rev().find(|l| l.1 == programs).map(|l| l.2)
             }
         };
         let last = format!("{} lines of it in {}, none of this build's programs", found.len(), file.display());
@@ -481,10 +554,31 @@ pub(crate) fn region_tiles(footprint: usize) -> usize {
 /// Measurement: the tile a cache probe's blocks read: 16 KB of i32.
 const CACHE_TILE: Shape = Shape::new(32, 128);
 
+/// Measurement: CPU cache ladder footprints starting above per-core L1d
+/// (512 KiB) up to 128 MiB so L2, L3, and Apple Silicon's SLC knees are all
+/// resolved within [`crate::atoms::LADDER`] rungs.
+const CPU_FOOTPRINTS: [(&str, usize); 9] = [
+    ("probe:cached_512k", 512 << 10),
+    ("probe:cached_1m", 1 << 20),
+    ("probe:cached_2m", 2 << 20),
+    ("probe:cached_4m", 4 << 20),
+    ("probe:cached_8m", 8 << 20),
+    ("probe:cached_16m", 16 << 20),
+    ("probe:cached_32m", 32 << 20),
+    ("probe:cached_64m", 64 << 20),
+    ("probe:cached_128m", 128 << 20),
+];
+
 /// The cache probes of `target` with their footprints, smallest first.
 pub(crate) fn cache_probes(target: &Target) -> Result<Vec<(usize, Probe)>> {
     let p = Probes::new(target)?;
-    Ok(FOOTPRINTS.iter().map(|&(op, footprint)| (footprint, p.cached(op, footprint))).collect())
+    let stream = p.stream_bytes();
+    let table: &[(&str, usize)] = if p.single_lane() && stream <= (256 << 20) { &CPU_FOOTPRINTS } else { &FOOTPRINTS };
+    Ok(table
+        .iter()
+        .filter(|&&(_, footprint)| footprint <= stream / 2)
+        .map(|&(op, footprint)| (footprint, p.cached(op, footprint)))
+        .collect())
 }
 
 /// Every probe of `target`, in [`Costs::fields`] order.
@@ -555,6 +649,9 @@ pub fn trip_at(
 /// The blocks a full SM of `target` runs at once in the trip probes: every
 /// SIMD's wave slots, in blocks of [`WARPS`] ([`Costs::wait_hiding`]).
 pub(crate) fn trip_blocks(target: &Target) -> usize {
+    if target.is_single_lane() {
+        return 1;
+    }
     let o = target.occupancy;
     (o.simds * o.waves / WARPS) as usize
 }
@@ -569,9 +666,10 @@ struct Probes<'a> {
     /// Blocks of a relayout-class probe, and what a throughput probe's
     /// difference is scaled by.
     sms: u32,
-    /// Blocks of [`WARPS`] that fill every SIMD's wave slots four times over.
+    /// Blocks of [`Self::block_warps`] that fill every SIMD's wave slots four
+    /// times over on GPUs, or one block per core (`sms`) on single-lane CPUs.
     blocks: usize,
-    /// A relayout-class probe's warps: one per SIMD.
+    /// A relayout-class probe's warps: one per SIMD (`1` on single-lane CPUs).
     warps: u32,
 }
 
@@ -579,8 +677,81 @@ impl<'a> Probes<'a> {
     fn new(target: &'a Target) -> Result<Self> {
         let sms = target.sms.context(NoSmsSnafu { arch: target.arch })?;
         let o = target.occupancy;
-        let blocks = (4 * sms * o.simds * o.waves / WARPS) as usize;
+        let blocks =
+            if target.is_single_lane() { sms as usize } else { (4 * sms * o.simds * o.waves / WARPS) as usize };
         Ok(Self { target, sms, blocks, warps: o.simds })
+    }
+
+    fn single_lane(&self) -> bool {
+        self.target.is_single_lane()
+    }
+
+    fn block_warps(&self) -> u32 {
+        if self.single_lane() { 1 } else { WARPS }
+    }
+
+    /// An empty probe for a primitive the target does not have: leaves its
+    /// [`Costs`] field at zero without marking it unmeasured.
+    fn empty(&self, op: &'static str, dtype: ScalarDType) -> Probe {
+        Probe { op, dtype, candidates: vec![], units: 0.0, scale: 1.0, signal: Signal::Dominant }
+    }
+
+    /// Bytes streamed by [`Self::global_byte`]: [`STREAM`] (512 MiB) on GPUs;
+    /// on CPUs, at least 4× the reported LLC (and at least 256 MiB when L2/L3
+    /// is >= 8 MiB, e.g. Apple Silicon whose 24–48 MiB SLC is omitted from
+    /// sysctl `l3_bytes`, else 128 MiB), capped at [`STREAM`].
+    fn stream_bytes(&self) -> usize {
+        if let Some(info) = self.target.cpu_info() {
+            let llc = (info.l3_bytes as usize).max(info.l2_bytes as usize);
+            let floor = if llc >= (8 << 20) { 256 << 20 } else { 128 << 20 };
+            llc.saturating_mul(4).max(floor).next_power_of_two().min(STREAM)
+        } else {
+            STREAM
+        }
+    }
+
+    /// Preferred input dtype for a CPU step probe on `core`: a 16-bit hardware
+    /// matrix atom (`BF16`, then `F16`) when `core` has a 2D matrix unit, else
+    /// native `F32` (for portable SIMD or F32-only matrix units).
+    fn cpu_step_dtype(&self, core: Core) -> ScalarDType {
+        for dt in [ScalarDType::BFloat16, ScalarDType::Float16, ScalarDType::Float32] {
+            if self.target.mma_on(core, dt, ScalarDType::Float32).is_some_and(|a| a.reads_smem()) {
+                return dt;
+            }
+        }
+        ScalarDType::Float32
+    }
+
+    /// Tile `[bm, bn, bk]` and loop extent `iters` for a single-lane CPU step
+    /// probe on `(core, dtype)`, sized to fill 2×2 atoms in L1d and keep
+    /// `iters * bm * bn * bk` an exact multiple of 4096 (one step).
+    fn cpu_step_shape(&self, core: Core, dtype: ScalarDType) -> Option<([usize; 3], usize)> {
+        let atom = self.target.geometry_on_dtype(core, dtype)?;
+        let (am, an, ak) = (atom.m as usize, atom.n as usize, atom.k as usize);
+        let bm = 2 * am;
+        let bn = 2 * an;
+        let bk = 128usize.max(ak).next_multiple_of(ak);
+        let iters = if atom.reads_smem() { if dtype == ScalarDType::Int8 { 1024 } else { 512 } } else { 2048 };
+        Some(([bm, bn, bk], iters))
+    }
+
+    fn cpu_steps(
+        &self,
+        op: &'static str,
+        dtype: ScalarDType,
+        (tile, iters): ([usize; 3], usize),
+        blocks: usize,
+        lowering: Lowering,
+        per_sm: bool,
+    ) -> Probe {
+        let grid = WarpGrid { rows: 1, cols: 1 };
+        match dtype {
+            ScalarDType::BFloat16 => self.steps_iters::<BF16>(op, (tile, iters), blocks, grid, lowering, per_sm),
+            ScalarDType::Float16 => self.steps_iters::<F16>(op, (tile, iters), blocks, grid, lowering, per_sm),
+            ScalarDType::Float32 => self.steps_iters::<F32>(op, (tile, iters), blocks, grid, lowering, per_sm),
+            ScalarDType::Int8 => self.steps_iters::<I8>(op, (tile, iters), blocks, grid, lowering, per_sm),
+            other => unreachable!("unsupported CPU step probe dtype {other:?}"),
+        }
     }
 
     fn lowering(&self) -> Lowering {
@@ -608,7 +779,7 @@ impl<'a> Probes<'a> {
         lowering: Lowering,
         build: impl Fn(bool) -> Program,
     ) -> Probe {
-        let candidates = [false, true].map(|on| vec![(build(on), lowering.clone())]).into();
+        let candidates = [false, true].map(|on| vec![tune::CandidateStep::Tk(build(on), lowering.clone())]).into();
         let scale = if per_sm { self.sms as f64 } else { 1.0 };
         Probe { op, dtype, candidates, units, scale, signal: Signal::Dominant }
     }
@@ -621,6 +792,38 @@ impl<'a> Probes<'a> {
     /// run), so no load is invariant for the compiler to hoist out of an
     /// unrolled loop, and no barrier enters it.
     fn smem_byte(&self) -> Probe {
+        if self.single_lane() {
+            // Single-lane CPU L1d read bandwidth: a 2-slot 4 KiB local ring
+            // (8 KiB total, L1d-resident on every CPU) streamed via a runtime
+            // slot index. The baseline skips the loop so OoO load/ALU overlap
+            // cannot mask the L1d reads (matching `global_byte` / `cached`).
+            let (op, tile, iters) = ("probe:smem_byte", Shape::new(16, 64), 4096);
+            let units = (self.blocks * iters * tile.elems() * 4) as f64;
+            return self.make(op, ScalarDType::Float32, units, true, self.lowering(), |on| {
+                probe_kernel(op, self.blocks, 1, |k| {
+                    let x = input::<F32>(k, tile);
+                    let zero = k.zeros::<F32>(tile);
+                    let sum = if on {
+                        let ring = k.smem::<F32>("ring", 2 * tile.elems());
+                        for slot in 0..2 {
+                            let s = k.smem_slot::<F32>(ring, slot, tile);
+                            k.store(s, x);
+                        }
+                        let order = k.input::<I32>("order", iters);
+                        let [sum] = k.loop_(iters, [zero], |k, i, [sum]| {
+                            let slot = k.load_scalar(order, i) % 2;
+                            let s = k.smem_slot::<F32>(ring, slot, tile);
+                            let y = k.load(s);
+                            [k.binary(*sum, y, BinaryOp::Add).into()]
+                        });
+                        *sum
+                    } else {
+                        zero
+                    };
+                    output(k, self.blocks, sum);
+                })
+            });
+        }
         let (op, tile, iters) = ("probe:smem_byte", Shape::new(32, 128), 1024);
         let units = (self.blocks * iters * tile.elems() * 4) as f64;
         self.make(op, ScalarDType::Float32, units, true, self.lowering(), |on| {
@@ -654,14 +857,16 @@ impl<'a> Probes<'a> {
         })
     }
 
-    /// [`STREAM`] bytes of i32 tiles, block-interleaved so the resident
+    /// [`Self::stream_bytes`] of i32 tiles, block-interleaved so the resident
     /// blocks read neighbouring tiles, each byte once.
     fn global_byte(&self) -> Probe {
         let (op, tile) = ("probe:global_byte", Shape::new(32, 128));
         let (blocks, iters) = self.stream_grid(tile.elems() * 4);
-        self.make(op, ScalarDType::Int32, STREAM as f64, true, self.lowering(), |on| {
-            probe_kernel(op, blocks, WARPS, |k| {
-                let src = k.input::<I32>("src", STREAM / 4);
+        let elems = blocks * iters * tile.elems();
+        let warps = self.block_warps();
+        self.make(op, ScalarDType::Int32, (elems * 4) as f64, true, self.lowering(), |on| {
+            probe_kernel(op, blocks, warps, |k| {
+                let src = k.input::<I32>("src", elems);
                 let block = k.block(0);
                 let zero = k.fill::<I32>(tile, Const::Int(0));
                 let sum = if on {
@@ -676,23 +881,28 @@ impl<'a> Probes<'a> {
         })
     }
 
-    /// Four times [`STREAM`] bytes of [`CACHE_TILE`]s read by a single wave of
-    /// blocks, every block resident from first to last, so the tiles they
-    /// read an iteration together run on in one sweep, wrapped into a region
-    /// of a prime number of tiles within `footprint` ([`region_tiles`]): a
-    /// tile comes round again after a region of traffic, so a byte comes
-    /// from wherever a region that size stays, and no two blocks read one
-    /// tile together. Faster than DRAM, so it reads more than
-    /// [`Self::global_byte`] to stand as clear of its baseline.
+    /// Four times [`STREAM`] bytes (or twice [`Self::stream_bytes`] on CPUs) of
+    /// [`CACHE_TILE`]s read by a single wave of blocks, every block resident
+    /// from first to last, so the tiles they read an iteration together run on
+    /// in one sweep, wrapped into a region of a prime number of tiles within
+    /// `footprint` ([`region_tiles`]): a tile comes round again after a region
+    /// of traffic, so a byte comes from wherever a region that size stays, and
+    /// no two blocks read one tile together. Faster than DRAM, so it reads more
+    /// than [`Self::global_byte`] to stand as clear of its baseline.
     fn cached(&self, op: &'static str, footprint: usize) -> Probe {
         let tile = CACHE_TILE;
         let o = self.target.occupancy;
-        let blocks = (self.sms * o.simds * o.waves / WARPS) as usize;
-        let iters = 4 * STREAM / (tile.elems() * 4) / blocks;
+        let warps = self.block_warps();
+        let (blocks, traffic) = if self.single_lane() {
+            (self.sms as usize, self.stream_bytes().min(128 << 20).max(2 * footprint))
+        } else {
+            ((self.sms * o.simds * o.waves / WARPS) as usize, 4 * STREAM)
+        };
+        let iters = (traffic / (tile.elems() * 4) / blocks).max(1);
         let region = region_tiles(footprint);
         let units = (blocks * iters * tile.elems() * 4) as f64;
         self.make(op, ScalarDType::Int32, units, true, self.lowering(), |on| {
-            probe_kernel(op, blocks, WARPS, |k| {
+            probe_kernel(op, blocks, warps, |k| {
                 let src = k.input::<I32>("src", region * tile.elems());
                 let block = k.block(0);
                 let zero = k.fill::<I32>(tile, Const::Int(0));
@@ -709,12 +919,32 @@ impl<'a> Probes<'a> {
         })
     }
 
-    /// A wave's bf16 row of 512 loaded each iteration and summed: the
-    /// probe's view puts its columns 128 bytes apart, so a lane's every
-    /// element is a 2-byte load of its own line, where the baseline's lanes
-    /// read 16-byte runs. The rows cycle through a region every wave shares,
-    /// so the lines come from cache either way.
+    /// A wave's row of 512 loaded each iteration and summed: the probe's view
+    /// puts its columns 128 bytes apart, so every element is a load of its own
+    /// cache line, where the baseline reads contiguous vector runs. The rows
+    /// cycle through a region every wave shares, so the lines come from cache
+    /// either way.
     fn scatter(&self) -> Probe {
+        if self.single_lane() {
+            // Native 32-bit integer gather (128 bytes between columns, 512 KiB
+            // region in L2) avoids software BF16 arithmetic on CPUs without
+            // native BF16 ALU.
+            let (op, cols, iters, region, span) = ("probe:scatter", 512, 2048, 8, 32 * 512);
+            let tile = Shape::new(1, cols);
+            let units = (iters * cols) as f64;
+            return self.make(op, ScalarDType::Int32, units, false, self.chain(Costs::default()), |on| {
+                probe_kernel(op, self.sms as usize, 1, |k| {
+                    let src = k.input::<I32>("src", region * span);
+                    let block = k.block(0);
+                    let zero = k.fill::<I32>(tile, Const::Int(0));
+                    let stride = if on { [1, span / cols] } else { [tile.cols, 1] };
+                    let sum = sum_loads(k, iters, zero, |k, i| {
+                        k.view(src, (i + block) % region * span, stride, tile, [None, None])
+                    });
+                    output(k, self.sms as usize, sum);
+                })
+            });
+        }
         let (op, cols, iters, region, span) = ("probe:scatter", 512, 2048, 8, 64 * 512);
         let tile = Shape::new(self.warps as usize, cols);
         let units = (iters * cols) as f64;
@@ -732,24 +962,48 @@ impl<'a> Probes<'a> {
         })
     }
 
-    /// Blocks (a power of two filling the device) and iterations that read
-    /// [`STREAM`] bytes in `tile_bytes` tiles.
+    /// Blocks (a power of two filling a GPU, or one per core on a CPU) and
+    /// iterations that read [`Self::stream_bytes`] in `tile_bytes` tiles.
     fn stream_grid(&self, tile_bytes: usize) -> (usize, usize) {
-        let tiles = STREAM / tile_bytes;
-        let blocks = self.blocks.next_power_of_two().min(tiles);
-        (blocks, tiles / blocks)
+        let tiles = self.stream_bytes() / tile_bytes;
+        if self.single_lane() {
+            let blocks = (self.sms as usize).min(tiles).max(1);
+            (blocks, (tiles / blocks).max(1))
+        } else {
+            let blocks = self.blocks.next_power_of_two().min(tiles);
+            (blocks, tiles / blocks)
+        }
     }
 
     /// 16×16×16 matrix-core steps on register operands into four
-    /// independent accumulators per warp.
+    /// independent accumulators per warp (or 2×2 atoms per CPU core).
     fn step(&self) -> Probe {
+        if self.single_lane() {
+            let dtype = self.cpu_step_dtype(Core::Warp);
+            let Some(shape) = self.cpu_step_shape(Core::Warp, dtype) else {
+                return self.empty("probe:step", dtype);
+            };
+            return self.cpu_steps("probe:step", dtype, shape, self.blocks, self.lowering(), true);
+        }
         let grid = WarpGrid { rows: 2, cols: 2 };
         self.steps::<BF16>("probe:step", [64, 64, 16], self.blocks, grid, self.lowering(), true)
     }
 
-    /// [`Self::step`] through the wide core, four atoms of it a warp, its
-    /// elements counted alike; no candidates where the target has no such core.
+    /// [`Self::step`] through the wide core, four atoms of it a warp (or the
+    /// portable SIMD fallback core on CPUs with a hardware matrix unit); no
+    /// candidates where the target has no such core.
     fn step_wide(&self) -> Probe {
+        if self.single_lane() {
+            if self.target.geometry_on(Core::Wide).is_none() {
+                return self.empty("probe:step_wide", ScalarDType::Float32);
+            }
+            let dtype = self.cpu_step_dtype(Core::Wide);
+            let Some(shape) = self.cpu_step_shape(Core::Wide, dtype) else {
+                return self.empty("probe:step_wide", dtype);
+            };
+            let lowering = Lowering { core: Core::Wide, ..self.lowering() };
+            return self.cpu_steps("probe:step_wide", dtype, shape, self.blocks, lowering, true);
+        }
         let grid = WarpGrid { rows: 2, cols: 2 };
         let lowering = Lowering { core: Core::Wide, ..self.lowering() };
         let Some(atom) = self.target.geometry_on(Core::Wide) else {
@@ -763,8 +1017,15 @@ impl<'a> Probes<'a> {
     }
 
     /// [`Self::step`] over 8-bit integers into i32, two NVIDIA or CDNA atoms
-    /// deep; no candidates where the target has no such core.
+    /// deep (or the CPU's native Int8 atom); no candidates where the target has
+    /// no such core.
     fn step_i8(&self) -> Probe {
+        if self.single_lane() {
+            let Some(shape) = self.cpu_step_shape(Core::Warp, ScalarDType::Int8) else {
+                return self.empty("probe:step_i8", ScalarDType::Int8);
+            };
+            return self.cpu_steps("probe:step_i8", ScalarDType::Int8, shape, self.blocks, self.lowering(), true);
+        }
         let grid = WarpGrid { rows: 2, cols: 2 };
         let mut probe = self.steps::<I8>("probe:step_i8", [64, 64, 64], self.blocks, grid, self.lowering(), true);
         if self.target.geometry_of(ScalarDType::Int8).is_none() {
@@ -777,11 +1038,10 @@ impl<'a> Probes<'a> {
     /// unrolled one only where the fill goes through registers
     /// ([`Costs::trip`]); no candidates elsewhere.
     fn rolled_trips(&self) -> Probe {
-        let mut probe = self.trips("probe:trip_rolled", false, 2);
         if self.target.fill != Fill::Staged {
-            probe.candidates.clear();
+            return self.empty("probe:trip_rolled", ScalarDType::Int32);
         }
-        probe
+        self.trips("probe:trip_rolled", false, 2)
     }
 
     /// The step issued as a warpgroup product ([`crate::atoms::GroupMmaAtom`]):
@@ -835,8 +1095,20 @@ impl<'a> Probes<'a> {
     /// SIMD ([`Self::chain`]), each wave over the 32×32 accumulators a wave
     /// of [`Self::step`] holds: the chain's latency per step, where `step`
     /// is the core's throughput; their ratio is the waves a SIMD hides it
-    /// with. A unit is one wave's step.
+    /// with. On single-lane CPUs, runs 1 block (a single core alone) so
+    /// comparing `step` against `step_lone` empirically captures cluster
+    /// sharing of hardware matrix units. A unit is one wave's (or core's) step.
     fn step_lone(&self) -> Probe {
+        if self.single_lane() {
+            let dtype = self.cpu_step_dtype(Core::Warp);
+            let Some((tile, iters)) = self.cpu_step_shape(Core::Warp, dtype) else {
+                return self.empty("probe:step_lone", dtype);
+            };
+            // On a single uncontended core, run 2× iterations for matrix units
+            // so the 1-core wall time stays well clear of dispatch overhead.
+            let iters = if self.target.has_cpu_matrix() { iters * 2 } else { iters };
+            return self.cpu_steps("probe:step_lone", dtype, (tile, iters), 1, self.chain(Costs::default()), false);
+        }
         let warps = self.warps;
         let tile = [32 * warps as usize, 32, 16];
         self.steps::<BF16>(
@@ -851,9 +1123,23 @@ impl<'a> Probes<'a> {
 
     /// [`Self::step_lone`] over 8-bit integers: the 8-bit chain's own
     /// latency, whose ratio to [`Self::step_i8`] is the waves a SIMD hides
-    /// an 8-bit product's chain with; no candidates where the target has no
-    /// such core.
+    /// an 8-bit product's chain with (or single-core Int8 throughput on CPUs);
+    /// no candidates where the target has no such core.
     fn step_lone_i8(&self) -> Probe {
+        if self.single_lane() {
+            let Some((tile, iters)) = self.cpu_step_shape(Core::Warp, ScalarDType::Int8) else {
+                return self.empty("probe:step_lone_i8", ScalarDType::Int8);
+            };
+            let iters = if self.target.has_cpu_matrix() { iters * 2 } else { iters };
+            return self.cpu_steps(
+                "probe:step_lone_i8",
+                ScalarDType::Int8,
+                (tile, iters),
+                1,
+                self.chain(Costs::default()),
+                false,
+            );
+        }
         let warps = self.warps;
         let mut probe = self.steps::<I8>(
             "probe:step_lone_i8",
@@ -875,13 +1161,24 @@ impl<'a> Probes<'a> {
     fn steps<T: MmaIn>(
         &self,
         op: &'static str,
-        [bm, bn, bk]: [usize; 3],
+        tile: [usize; 3],
         blocks: usize,
         grid: WarpGrid,
         lowering: Lowering,
         per_sm: bool,
     ) -> Probe {
-        let iters = 1024;
+        self.steps_iters::<T>(op, (tile, 1024), blocks, grid, lowering, per_sm)
+    }
+
+    fn steps_iters<T: MmaIn>(
+        &self,
+        op: &'static str,
+        ([bm, bn, bk], iters): ([usize; 3], usize),
+        blocks: usize,
+        grid: WarpGrid,
+        lowering: Lowering,
+        per_sm: bool,
+    ) -> Probe {
         let steps = iters * bm * bn * bk / 4096;
         let units = if per_sm { blocks * steps } else { steps / grid.count() as usize } as f64;
         self.make(op, T::DTYPE, units, per_sm, lowering, |on| {
@@ -902,10 +1199,12 @@ impl<'a> Probes<'a> {
     /// A score tile's softmax vector work: scale, row max, subtract, `exp2`,
     /// row sum, the sum accumulated across iterations.
     fn score(&self) -> Probe {
-        let (op, tile, iters) = ("probe:score", Shape::new(64, 128), 256);
+        let (tile, iters, warps) =
+            if self.single_lane() { (Shape::new(16, 64), 512, 1) } else { (Shape::new(64, 128), 256, WARPS) };
+        let op = "probe:score";
         let units = (self.blocks * iters * tile.elems()) as f64;
         self.make(op, ScalarDType::Float32, units, true, self.lowering(), |on| {
-            probe_kernel(op, self.blocks, WARPS, |k| {
+            probe_kernel(op, self.blocks, warps, |k| {
                 let x = input::<F32>(k, tile);
                 let zero = k.zeros::<F32>(Shape::new(tile.rows, 1));
                 let [x, l] = if on {
@@ -976,8 +1275,12 @@ impl<'a> Probes<'a> {
         Probe { signal: Signal::Present, ..self.trips_of(op, unroll, stages, self.sms as usize) }
     }
 
-    /// [`Self::trips`] over `blocks` blocks.
+    /// [`Self::trips`] over `blocks` blocks; empty on single-lane (`Fill::Direct`)
+    /// targets that have no multi-warp ring barriers or async-copy queues.
     fn trips_of(&self, op: &'static str, unroll: bool, stages: usize, blocks: usize) -> Probe {
+        if self.single_lane() || self.target.fill == Fill::Direct {
+            return self.empty(op, ScalarDType::Int32);
+        }
         let (tile, region) = (trip_tile(self.target), 16);
         let stages = self.target.fill.stages(stages);
         let units = (blocks * TRIPS) as f64;
@@ -1056,6 +1359,9 @@ impl<'a> Probes<'a> {
     /// half-wave exchange issues ([`Costs::lane_move`]). Lowered with a free
     /// lane move and a dear round trip, so the inference exchanges.
     fn lane_move(&self) -> Probe {
+        if self.single_lane() {
+            return self.empty("probe:lane_move", ScalarDType::BFloat16);
+        }
         let plain = self.held();
         let helds = [half_swapped(&plain, 4), half_swapped(&plain, 0)];
         self.rehold("probe:lane_move", &plain, &helds, Costs { smem_trip: 1.0, ..Default::default() })
@@ -1064,6 +1370,9 @@ impl<'a> Probes<'a> {
     /// The re-holding across the rows of 16 lowered with a dear lane move:
     /// the round trip through shared memory, fenced both ways.
     fn smem_trip(&self) -> Probe {
+        if self.single_lane() {
+            return self.empty("probe:smem_trip", ScalarDType::BFloat16);
+        }
         let plain = self.held();
         let helds = [half_swapped(&plain, 4)];
         self.rehold("probe:smem_trip", &plain, &helds, Costs { lane_move: 1.0, ..Default::default() })
@@ -1119,11 +1428,10 @@ impl<'a> Probes<'a> {
     /// no candidates where they are register-staged, whose one slot loads a
     /// trip ahead as two do ([`Costs::latency_one`]).
     fn latency_one(&self) -> Probe {
-        let mut probe = self.latency("probe:latency_one", 1);
         if self.target.fill != Fill::CpAsync {
-            probe.candidates.clear();
+            return self.empty("probe:latency_one", ScalarDType::Int32);
         }
-        probe
+        self.latency("probe:latency_one", 1)
     }
 
     /// One wave per SM streaming a 16-byte chunk per lane through a ring
@@ -1134,6 +1442,9 @@ impl<'a> Probes<'a> {
     /// is the ring's depth in trips. A lone wave's 16 bytes a lane are not
     /// bandwidth-bound: the difference is the wait alone.
     fn latency(&self, op: &'static str, stages: usize) -> Probe {
+        if self.single_lane() || self.target.fill == Fill::Direct {
+            return self.empty(op, ScalarDType::Int32);
+        }
         // A 16-byte chunk of i32 per lane.
         let tile = Shape::new(self.target.wave as usize, 4);
         let waves = self.sms as usize;

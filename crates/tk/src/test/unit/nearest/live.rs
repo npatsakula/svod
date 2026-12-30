@@ -386,8 +386,9 @@ fn live_rows_span_the_panels_of_a_score_matrix() {
     });
 }
 
-/// The graph keeps live rows and lists on any device (f32 takes it): one
-/// plan rebound to each shape keeps the graph's lists at that shape.
+/// Live rows and lists on any device: one plan rebound to each shape keeps the
+/// reference lists at that shape (graph on GPUs where f32 has no kernel, kernel
+/// on targets with f32 matrix cores).
 #[test_case(1, &[(40, 1), (1, 1), (23, 1)]; "a least alone")]
 #[test_case(8, &[(40, 8), (1, 1), (23, 5)]; "a list")]
 #[test_case(12, &[(40, 12), (9, 12)]; "past the candidates")]
@@ -395,7 +396,13 @@ fn live_graph_keeps_the_graph_lists(kmax: usize, bindings: &[(usize, usize)]) {
     let m = if kmax == 12 { 5 } else { 50 };
     let case = Case::draw(40, m, 24, draw(Metric::SquaredL2, BOTH, Some(3), true, true), 3);
     let keep = picks(|_, _, spec| spec);
-    assert_eq!(assert_live_op(&case, DType::Float32, kmax, bindings, &keep), None, "f32 takes the graph");
+    let has_f32_kernel = crate::ops::planner(&svod_dtype::default_device::default_device())
+        .is_some_and(|p| p.device.target.supports_mma_dtype(ScalarDType::Float32));
+    assert_eq!(
+        assert_live_op(&case, DType::Float32, kmax, bindings, &keep).is_some(),
+        has_f32_kernel,
+        "f32 runs a kernel iff the target supports f32 MMA"
+    );
 }
 
 /// A least alone over live rows: `[N]` outputs, as [`tk::nearest`]'s.
@@ -440,7 +447,7 @@ fn prequantized_rows_of_another_shape_are_an_error() {
     }
     let q = tk::Quantized::new(&x).unwrap();
     let rerank = tk::Rerank { x8: Some(&q), c8: Some(&q), ..tk::Rerank::default() };
-    assert!(tk::k_nearest_reranked(&x, &x, 1usize, Nearest::default(), rerank).is_ok());
+    tk::k_nearest_reranked(&x, &x, 1usize, Nearest::default(), rerank).unwrap();
 }
 
 /// Rows that may bind to none (a variable down to 0): the kernel and the

@@ -384,7 +384,7 @@ impl<T> Step<'_, '_, T> {
 /// what keeps that sum finite for any value magnitude.
 const RESCALE_ABOVE: f64 = 8.0;
 
-fn step<'k, T: Half, PK: Readable, PV: Readable>(
+fn step<'k, T: MmaIn<Acc = F32>, PK: Readable, PV: Readable>(
     k: &mut Kernel<'k>,
     st: &Step<'_, 'k, T>,
     k_t: Tile<'k, PK, T>,
@@ -463,13 +463,13 @@ fn step<'k, T: Half, PK: Readable, PV: Readable>(
 /// skipped through the first block and the trip count, the rest shared
 /// evenly by the splits; only blocks a mask edge crosses pay for the mask,
 /// except under a key mask or a bias, which every block reads.
-pub fn attention<T: Half>(spec: &Admitted<AttnSpec>) -> Program {
+pub fn attention<T: MmaIn<Acc = F32>>(spec: &Admitted<AttnSpec>) -> Program {
     Kernel::record(if spec.packed { "flash_attention_packed" } else { "flash_attention" }, |k| {
         attention_body::<T>(k, spec)
     })
 }
 
-fn attention_body<'k, T: Half>(k: &mut Kernel<'k>, spec: &Admitted<AttnSpec>) {
+fn attention_body<'k, T: MmaIn<Acc = F32>>(k: &mut Kernel<'k>, spec: &Admitted<AttnSpec>) {
     let AttnSpec { ref batch, t, tk, ref live_t, ref live_tk, heads, kv_heads, d, mask, cache, packed, scale } = **spec;
     let AttnMask { causal, window, chunk, key_lens, key_mask, seg_start, bias } = mask;
     let cfg = spec.cfg();

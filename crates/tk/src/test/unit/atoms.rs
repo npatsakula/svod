@@ -109,7 +109,7 @@ fn matches_the_isa(
     let atom = target.mma(dtype_in, dtype_out).unwrap_or_else(|| panic!("{arch:?} {dtype_in:?} core"));
     assert_eq!(target.geometry_of(dtype_in), Some(atom));
     assert_eq!((atom.m, atom.n, atom.k), mnk);
-    assert_eq!(atom.meta.dims, (atom.n as usize, atom.m as usize, atom.k as usize));
+    assert_eq!(atom.wmma_meta().expect("gpu atom").dims, (atom.n as usize, atom.m as usize, atom.k as usize));
     for (i, (layout, (rows, cols), want)) in
         [(&atom.a, (atom.m, atom.k), regs.0), (&atom.b, (atom.k, atom.n), regs.1), (&atom.c, (atom.m, atom.n), regs.2)]
             .into_iter()
@@ -138,7 +138,7 @@ fn matches_the_isa(
 #[test]
 fn a_wide_atom_doubles_the_narrow_products() {
     for (_, target) in crate::sweep::targets() {
-        let cdna = matches!(target.arch, GpuArch::Amd(a) if a.is_cdna());
+        let cdna = matches!(target.arch, crate::atoms::TargetArch::Gpu(GpuArch::Amd(a)) if a.is_cdna());
         assert_eq!(!target.wide_mma.is_empty(), cdna, "{:?}", target.arch);
         let Some(wide) = target.geometry_on(Core::Wide) else { continue };
         let narrow = target.geometry().expect("a matrix core");

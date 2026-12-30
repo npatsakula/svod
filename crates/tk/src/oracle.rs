@@ -23,7 +23,7 @@ use std::hash::{Hash, Hasher};
 use svod_dtype::{AmdArch, CudaArch, GpuArch, ScalarDType};
 use tracing::warn;
 
-use crate::atoms::{Fill, Target};
+use crate::atoms::{Fill, Target, TargetArch};
 use crate::tune::{TuneKey, TuneStore};
 
 /// One instruction the target tables gate that gates cost terms or admission:
@@ -59,9 +59,9 @@ fn op(name: &str) -> &'static str {
 /// tables they are checked against.
 fn capabilities(target: &Target) -> Vec<Capability> {
     match target.arch {
-        GpuArch::Cuda(c) => cuda(target, c),
-        GpuArch::Amd(a) => amd(target, a),
-        GpuArch::Metal(_) => vec![],
+        TargetArch::Gpu(GpuArch::Cuda(c)) => cuda(target, c),
+        TargetArch::Gpu(GpuArch::Amd(a)) => amd(target, a),
+        TargetArch::Gpu(GpuArch::Metal(_)) | TargetArch::Cpu(_) => vec![],
     }
 }
 
@@ -148,19 +148,19 @@ fn amd(target: &Target, a: AmdArch) -> Vec<Capability> {
 /// verdict and is never stored.
 fn assemble(target: &Target, module: &str) -> Option<bool> {
     match target.arch {
-        GpuArch::Cuda(c) => {
+        TargetArch::Gpu(GpuArch::Cuda(c)) => {
             if !svod_cuda::has_ptxas() {
                 return None;
             }
             Some(svod_cuda::assemble_ptx(module, c).is_ok())
         }
-        GpuArch::Amd(a) => {
+        TargetArch::Gpu(GpuArch::Amd(a)) => {
             if !svod_amd::has_amdgpu_target() {
                 return None;
             }
             Some(svod_amd::assemble_gcn(module, a).is_ok())
         }
-        GpuArch::Metal(_) => None,
+        TargetArch::Gpu(GpuArch::Metal(_)) | TargetArch::Cpu(_) => None,
     }
 }
 

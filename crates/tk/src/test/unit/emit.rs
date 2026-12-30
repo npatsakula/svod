@@ -521,7 +521,7 @@ fn a_products_operand_is_the_load_that_filled_it(target: Target) {
             stacked += matches!(operand.op(), Op::Stack(..)) as usize;
         }
     }
-    let expect = matches!(target.arch, svod_dtype::GpuArch::Amd(_));
+    let expect = matches!(target.arch, crate::atoms::TargetArch::Gpu(svod_dtype::GpuArch::Amd(_)));
     assert_eq!(folded > 0, expect, "shuffles {folded}, stacks {stacked} on {:?}", target.arch);
     if !expect {
         assert!(stacked > 0, "the scalar loads still stack");
@@ -754,7 +754,7 @@ fn slot_barriers_emit_on_hopper_alone(target: Target, barriers: bool) {
     for needle in needles {
         assert_eq!(ir.contains(needle), barriers, "{needle}:\n{ir}");
     }
-    let svod_dtype::GpuArch::Cuda(arch) = target.arch else { return };
+    let crate::atoms::TargetArch::Gpu(svod_dtype::GpuArch::Cuda(arch)) = target.arch else { return };
     if !barriers {
         return;
     }

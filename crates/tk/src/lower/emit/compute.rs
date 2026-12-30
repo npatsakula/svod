@@ -5,7 +5,7 @@ use svod_cuda::nvptx::ops::{div_approx, ex2_approx, shfl_bfly, vote_any};
 use svod_dtype::GpuArch;
 use svod_ir::ConstValue;
 
-use crate::atoms::LaneMove;
+use crate::atoms::{AtomEmit, LaneMove, TargetArch};
 use crate::layout::Dim::{Col, Row};
 use snafu::OptionExt;
 
@@ -13,6 +13,9 @@ use super::*;
 
 impl Emit<'_> {
     pub(super) fn let_(&mut self, dst: ValId, op: &TileOp<Laid>) -> Result<()> {
+        if self.try_emit_cpu_let(dst, op)? {
+            return Ok(());
+        }
         let dtype = DType::Scalar(self.value(dst).dtype);
         let regs = self.layout(dst).regs();
         match *op {
@@ -80,6 +83,14 @@ impl Emit<'_> {
                 }
             }
             TileOp::Cast { src, to, round } => {
+                if self.value(src).dtype == to {
+                    let (r_src, r_dst) = (self.root(src), self.root(dst));
+                    if !self.phis.contains(&r_src) && !self.phis.contains(&r_dst) {
+                        let buf = self.reg_buf(src);
+                        self.regs.insert(r_dst, buf);
+                        return Ok(());
+                    }
+                }
                 for j in 0..regs {
                     let x = self.reg_load(src, j);
                     let y = match round {
@@ -186,23 +197,28 @@ impl Emit<'_> {
             .expect("inference laid this product");
         let [rm, rn] = issue.c.reps;
         let rk = (k / atom.k as usize) as u32;
-        let (ra, rb, rc) = (issue.a.frag_regs(), issue.b.frag_regs(), issue.c.frag_regs());
-        let swapped = issue.swapped;
-        // Fragment block index of each operand for a (m, n, k) step.
-        let block_a = |i: u32, kk: u32| if a_t { kk * rm + i } else { i * rk + kk };
-        let block_b = |j: u32, kk: u32| if b_t { j * rk + kk } else { kk * rn + j };
-        for i in 0..rm {
-            for j in 0..rn {
-                let cblock = i * rn + j;
-                let mut c = self.reg_load_vec(acc, cblock * rc, rc);
-                for kk in 0..rk {
-                    let xa = self.stacked(a, block_a(i, kk) * ra, ra);
-                    let xb = self.stacked(b, block_b(j, kk) * rb, rb);
-                    let (x, y) = if swapped { (xb, xa) } else { (xa, xb) };
-                    c = UOp::wmma(x, y, c, atom.meta.clone());
+        match &atom.emit {
+            AtomEmit::Wmma(meta) => {
+                let (ra, rb, rc) = (issue.a.frag_regs(), issue.b.frag_regs(), issue.c.frag_regs());
+                let swapped = issue.swapped;
+                // Fragment block index of each operand for a (m, n, k) step.
+                let block_a = |i: u32, kk: u32| if a_t { kk * rm + i } else { i * rk + kk };
+                let block_b = |j: u32, kk: u32| if b_t { j * rk + kk } else { kk * rn + j };
+                for i in 0..rm {
+                    for j in 0..rn {
+                        let cblock = i * rn + j;
+                        let mut c = self.reg_load_vec(acc, cblock * rc, rc);
+                        for kk in 0..rk {
+                            let xa = self.stacked(a, block_a(i, kk) * ra, ra);
+                            let xb = self.stacked(b, block_b(j, kk) * rb, rb);
+                            let (x, y) = if swapped { (xb, xa) } else { (xa, xb) };
+                            c = UOp::wmma(x, y, c, (**meta).clone());
+                        }
+                        self.reg_store_vec(dst, cblock * rc, rc, c);
+                    }
                 }
-                self.reg_store_vec(dst, cblock * rc, rc, c);
             }
+            _ => self.emit_cpu_mma(dst, acc, a, b, a_t, b_t, &atom, &issue, rk)?,
         }
         Ok(())
     }
@@ -218,6 +234,9 @@ impl Emit<'_> {
         let fold_masks = ls.fold_masks(axis);
         let across = ls.warps.out_size(if axis == Axis::Row { Col } else { Row });
         snafu::ensure!(across == 1, UnsupportedSnafu { what: "a reduction across warps" });
+        if self.try_emit_cpu_reduce(dst, src, axis, f, &ls, &ld) {
+            return Ok(());
+        }
         let key = |l: &TileLayout, lane: u32, j: u32| {
             let (r, c) = l.coord(0, lane, j);
             if axis == Axis::Row { r } else { c }
@@ -297,20 +316,27 @@ impl Emit<'_> {
     /// `llvm.exp2` in to keep results below 2^-126 denormal: those flush to
     /// zero, which no kernel tells apart.
     pub(super) fn exp2(&mut self, x: &Arc<UOp>) -> Arc<UOp> {
+        self.exp2_wide(x, 1)
+    }
+
+    pub(super) fn exp2_wide(&mut self, x: &Arc<UOp>, w: usize) -> Arc<UOp> {
         let target = &self.low.device.target;
         match target.arch {
-            GpuArch::Amd(_) if target.hardware_exp2 && x.dtype() == DType::Float32 => super::amdgpu::exp2_f32(x),
-            GpuArch::Cuda(_) if target.hardware_exp2 && x.dtype() == DType::Float32 => ex2_approx(x),
+            TargetArch::Gpu(GpuArch::Amd(_)) if target.hardware_exp2 && x.dtype() == DType::Float32 => {
+                super::amdgpu::exp2_f32(x)
+            }
+            TargetArch::Gpu(GpuArch::Cuda(_)) if target.hardware_exp2 && x.dtype() == DType::Float32 => ex2_approx(x),
+            TargetArch::Cpu(_) if x.dtype().base() == ScalarDType::Float32 => self.cpu_exp2_wide(x, w),
             _ => x.try_exp2().expect("exp2"),
         }
     }
 
     /// Every f32 `x / y` a kernel writes: the hardware's approximate quotient
     /// where the target's policy is [`crate::atoms::Target::approx_div`].
-    fn quotient(&self, x: &Arc<UOp>, y: &Arc<UOp>) -> Arc<UOp> {
+    pub(super) fn quotient(&self, x: &Arc<UOp>, y: &Arc<UOp>) -> Arc<UOp> {
         let target = &self.low.device.target;
         match target.arch {
-            GpuArch::Cuda(_) if target.approx_div && x.dtype() == DType::Float32 => div_approx(x, y),
+            TargetArch::Gpu(GpuArch::Cuda(_)) if target.approx_div && x.dtype() == DType::Float32 => div_approx(x, y),
             _ => x.try_div(y).expect("quotient"),
         }
     }
@@ -327,7 +353,7 @@ impl Emit<'_> {
             let x = self.reg_load(v, j);
             lane = self.push(lane.try_or_op(&x).expect("a boolean or"));
         }
-        if !matches!(self.low.device.target.lane_move, LaneMove::SimdShuffle) {
+        if !matches!(self.low.device.target.lane_move, LaneMove::SimdShuffle | LaneMove::None) {
             let pin = UOp::custom(
                 smallvec![lane.clone()],
                 "call void asm sideeffect \"\", \"~{{memory}}\"()".to_string(),
@@ -336,6 +362,7 @@ impl Emit<'_> {
             self.push(pin);
         }
         let vote = match self.low.device.target.lane_move {
+            LaneMove::None => return lane,
             LaneMove::Shuffle => vote_any(&lane),
             LaneMove::SimdShuffle => UOp::custom(smallvec![lane], "simd_any({0})".to_string(), DType::Bool),
             LaneMove::Permute | LaneMove::Dpp => {
@@ -349,6 +376,7 @@ impl Emit<'_> {
 
     pub(super) fn shuffle_xor(&mut self, value: &Arc<UOp>, mask: u32) -> Arc<UOp> {
         match self.low.device.target.lane_move {
+            LaneMove::None => unreachable!("single-lane target issues no cross-lane shuffles"),
             LaneMove::Shuffle => shfl_bfly(value, &c32(mask as i64)),
             LaneMove::SimdShuffle => svod_metal::simd_shuffle_xor(value, &c32(mask as i64)),
             LaneMove::Dpp if mask < 32 => super::amdgpu::dpp_xor(value, mask),

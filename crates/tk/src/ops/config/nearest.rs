@@ -7,10 +7,13 @@ use std::sync::Arc;
 
 use svod_dtype::ScalarDType;
 
-use crate::atoms::{Fill, Target};
+use crate::atoms::{Core, Fill, Target};
 use crate::ir::{Axis, Orient, Schedule, Shape};
 use crate::kernels::attention::WARP_ROWS;
-use crate::kernels::nearest::{Floors, LANES, LaneQueue, Metric, NearestCfg, Pow2, SelectCfg, Way, select_runs};
+use crate::kernels::nearest::{
+    Floors, GEMV_MAX_ROWS, INT8_GEMV_MAX_D, LANES, LaneQueue, Metric, NearestCfg, Pow2, SelectCfg, Way, scratch,
+    select_runs,
+};
 use crate::layouts::{TileLayout, WarpGrid, chunked, fills_in_chunks};
 
 use super::attention::{FA_STAGES, QUERY_BLOCKS};
@@ -37,11 +40,36 @@ impl NearestCfg {
     /// ([`fills_in_chunks`]); a streamed depth is whole 16-byte chunks too,
     /// which an overhanging chunk's fill zeroes past it.
     pub(crate) fn fits(&self, target: &Target, d: usize, dtype: ScalarDType) -> bool {
-        let Some(atom) = target.geometry_of(dtype) else { return false };
+        if self.is_gemv() {
+            let gemv_core = if target.geometry_on_dtype(Core::Wide, dtype).is_some() { Core::Wide } else { Core::Warp };
+            return target.is_single_lane()
+                && self.core == gemv_core
+                && self.splits == 1
+                && self.bq == 1
+                && self.bkv == 1
+                && self.warp_rows == 1
+                && self.bk.is_none()
+                && self.lanes.is_none()
+                && target.fill.runs(self.schedule)
+                && target.geometry_on_dtype(gemv_core, dtype).is_some()
+                && (dtype != ScalarDType::Int8 || d <= INT8_GEMV_MAX_D);
+        }
+        let Some(atom) = target.geometry_on_dtype(self.core, dtype) else { return false };
         let (bq, bkv, rows, depth) = (self.bq, self.bkv, self.warp_rows, self.depth(d));
         let threads = self.warps() as usize * target.wave as usize;
         let chunk = 16 / dtype.bytes();
         let fills = self.filled().all(|rows| fills_in_chunks(Shape::new(rows, depth), dtype.bytes(), threads));
+        if target.is_single_lane() {
+            return rows == bq
+                && bq > 0
+                && bq.is_multiple_of(atom.m as usize)
+                && bkv > 0
+                && bkv.is_multiple_of(atom.n as usize)
+                && depth.is_multiple_of(atom.k as usize)
+                && d.is_multiple_of(if self.bk.is_some() { chunk } else { atom.k as usize })
+                && fills
+                && target.fill.runs(self.schedule);
+        }
         atom.m as usize == WARP_ROWS
             && rows.is_multiple_of(WARP_ROWS)
             && rows > 0
@@ -62,6 +90,9 @@ impl NearestCfg {
     /// Addressing and the row vectors are not counted, but for the `k`
     /// least scores and indices a row's list holds past one.
     pub(crate) fn registers(&self, target: &Target, d: usize, k: usize, dtype: ScalarDType) -> Option<u32> {
+        if self.is_gemv() {
+            return Some(32);
+        }
         let [operands, scores] = self.lane_parts(target, d, dtype)?;
         Some(operands + 2 * scores + self.list_registers(target, d, k, dtype)?)
     }
@@ -121,7 +152,7 @@ impl NearestCfg {
     /// quarter).
     fn scores_layout(&self, target: &Target, d: usize, dtype: ScalarDType) -> Option<TileLayout> {
         let grid = WarpGrid { rows: self.warps(), cols: 1 };
-        Some(target.geometry_of(dtype)?.narrow(grid, self.bq, self.bkv, self.depth(d)).ok()?.1.c)
+        Some(target.geometry_on_dtype(self.core, dtype)?.narrow(grid, self.bq, self.bkv, self.depth(d)).ok()?.1.c)
     }
 
     /// The lanes the products spread a row of the scores over
@@ -137,12 +168,13 @@ impl NearestCfg {
     fn lane_parts(&self, target: &Target, d: usize, dtype: ScalarDType) -> Option<[u32; 2]> {
         let (warps, depth) = (self.warps(), self.depth(d));
         let grid = WarpGrid { rows: warps, cols: 1 };
-        let qk = target.geometry_of(dtype)?.issue(Orient::Direct, grid, self.bq, self.bkv, depth).ok()?;
+        let qk =
+            target.geometry_on_dtype(self.core, dtype)?.issue(Orient::Direct, grid, self.bq, self.bkv, depth).ok()?;
         let bytes = dtype.bytes();
         let half = |regs: u32| regs.div_ceil(4 / bytes as u32);
         let staged = |rows| chunked(Shape::new(rows, depth), bytes, warps, target.wave, Axis::Col).map(|l| l.regs());
         let fill = match target.fill {
-            Fill::CpAsync => 0,
+            Fill::CpAsync | Fill::Direct => 0,
             Fill::Staged => half(self.filled().map(staged).sum::<Option<u32>>()?),
         };
         Some([half(qk.a.regs()) + half(qk.b.regs()) + fill, qk.c.regs()])
@@ -340,20 +372,26 @@ impl NearestProblem {
         target: &Target,
         &(d, dtype, k): &(usize, ScalarDType, usize),
     ) -> Result<u32, TargetRejected> {
+        if cfg.is_gemv() {
+            return if cfg.fits(target, d, dtype) { Ok(32) } else { Err(TargetRejected::Lowers) };
+        }
         if cfg.queue().is_none() && cfg.select().is_none() && k > REGISTER_K {
             return Err(TargetRejected::TopK { k, most: REGISTER_K });
         }
-        if cfg.lists(k).is_err() || !cfg.fits(target, d, dtype) || target.geometry_of(dtype).is_none() {
+        if cfg.lists(k).is_err() || !cfg.fits(target, d, dtype) || target.geometry_on_dtype(cfg.core, dtype).is_none() {
             return Err(TargetRejected::Lowers);
         }
         let smem = cfg.smem_bytes(d, dtype);
-        if smem > target.smem_bytes {
-            return Err(TargetRejected::Smem { need: smem, have: target.smem_bytes });
+        let need = if target.is_single_lane() && cfg.bk.is_none() { smem + cfg.bq * d * dtype.bytes() } else { smem };
+        if need > target.smem_bytes {
+            return Err(TargetRejected::Smem { need, have: target.smem_bytes });
         }
         let regs = cfg.registers(target, d, k, dtype).ok_or(TargetRejected::Layout)?;
-        let held = cfg.held(target, d, k, dtype).ok_or(TargetRejected::Layout)?;
-        if held > target.lane_budget(cfg.warps()) {
-            return Err(TargetRejected::Registers { need: held, have: target.lane_budget(cfg.warps()) });
+        if !target.is_single_lane() {
+            let held = cfg.held(target, d, k, dtype).ok_or(TargetRejected::Layout)?;
+            if held > target.lane_budget(cfg.warps()) {
+                return Err(TargetRejected::Registers { need: held, have: target.lane_budget(cfg.warps()) });
+            }
         }
         if k > 1 && cfg.select().is_none() {
             let lanes = cfg.lane_queue();
@@ -373,9 +411,23 @@ impl NearestProblem {
     /// times the trip's atom columns.
     pub(crate) fn claim(&self, planner: &Planner, cfg: &NearestCfg, regs: u32) -> Result<Claim, Rejected> {
         let target = &planner.device.target;
+        if cfg.is_gemv() {
+            if !(1..=GEMV_MAX_ROWS).contains(&self.n)
+                || cfg.splits != 1
+                || (self.dtype == ScalarDType::Int8 && self.d > INT8_GEMV_MAX_D)
+            {
+                return Err(ShapeRejected::Divides.into());
+            }
+            let most = scratch(target.memory_bytes);
+            let need = self.n.saturating_mul(self.m);
+            if need > most {
+                return Err(ShapeRejected::Partials { need, most }.into());
+            }
+            return Ok(self.claim_gemv(planner, cfg, regs));
+        }
         let (bq, bkv, d, k) = (cfg.bq, cfg.bkv, self.d, self.k);
         let dtype = self.dtype;
-        let atom = target.geometry_of(dtype).ok_or(Rejected::Target(TargetRejected::Lowers))?;
+        let atom = target.geometry_on_dtype(cfg.core, dtype).ok_or(Rejected::Target(TargetRejected::Lowers))?;
         let elem = dtype.bytes();
         if cfg.bk.is_some_and(|bk| bk < 2 * atom.k as usize && d.is_multiple_of(2 * atom.k as usize)) {
             return Err(ShapeRejected::Shallow.into());
@@ -405,7 +457,11 @@ impl NearestProblem {
             Some(_) => (bq + bkv, waves * (cfg.warp_rows + bkv)),
         };
         let tile = filled * depth * elem;
-        let steps = (bq * bkv * depth).div_ceil(STEP);
+        let steps = if target.is_single_lane() {
+            (bq * bkv * depth) as f64 / STEP as f64
+        } else {
+            (bq * bkv * depth).div_ceil(STEP) as f64
+        };
         let trips = tiles * chunks;
         let unique = ((self.n + self.m) * d * elem) as f64;
         let flight = planner.sms().min(blocks).max(1);
@@ -419,7 +475,15 @@ impl NearestProblem {
             }
         };
         let distinct = queries * (filled - bkv) + shares * bkv;
-        let shared = 1.0 - distinct as f64 / (flight * filled) as f64;
+        let shared = if target.is_single_lane() && self.n <= bq {
+            // Single query block split across candidate shares: every share
+            // reads disjoint candidate rows of `c` and only shares the small
+            // query tile (already accounted for in `reread`). Avoid double-
+            // discounting `c`'s unique DRAM bytes on large-L3 CPUs.
+            0.0
+        } else {
+            1.0 - distinct as f64 / (flight * filled) as f64
+        };
         // A trip stores its f32 scores, a row's at least a line; filtered,
         // each row's least of the trip too, a sector a row.
         let stores = match cfg.select() {
@@ -435,14 +499,36 @@ impl NearestProblem {
         // A trip's pair epilogue: the bundle over the chunk's share of a
         // tile's pairs, and every further operation each of them carries.
         let pairs = (bq * bkv) as f64 / chunks as f64;
+        let matrix_ops = match cfg.select() {
+            Some(s) if target.is_single_lane() => {
+                if s.filter {
+                    3.0
+                } else {
+                    2.0
+                }
+            }
+            _ => MATRIX_OPS,
+        };
         let mut ops = match cfg.select().is_some() {
-            true => Ops::of(Kind::Scan, pairs * MATRIX_OPS),
+            true => Ops::of(Kind::Scan, pairs * matrix_ops),
             false => Ops::of(Kind::Pair, pairs * PAIR_OPS),
         }
         .add(Kind::Pair, pairs * (companions as f64 + if self.groups { GROUPS_PAIR } else { 0.0 }));
         if k > 1 && cfg.select().is_none() {
             let lanes = cfg.lane_queue();
             ops = ops.plus(share.listing(cfg, lanes, target.wave).scaled(waves as f64 / (tiles * chunks) as f64));
+        }
+        let contention = target.streaming_vec_contention(cfg.core, &planner.device.costs);
+        if contention > 1.0 {
+            match cfg.select() {
+                // Unfiltered score matrices only emit a straight-line vector
+                // epilogue (like GEMM), avoiding in-streaming reductions.
+                Some(s) if !s.filter => {}
+                // Filtered score matrices run an in-streaming `reduce(Min)`
+                // plus `MINS_RUN` select per trip, paying streaming contention.
+                Some(_) => ops = ops.add(Kind::Pair, pairs * PAIR_OPS * contention),
+                None => ops = ops.scaled(contention),
+            }
         }
         // A streamed tile's ring starts empty at every tile: a memory
         // latency a round of blocks waits unhidden.
@@ -455,7 +541,7 @@ impl NearestProblem {
         };
         let mut sections = [Spread::default(); 2];
         if let Some(select) = &cfg.select() {
-            sections = self.select_spreads(select, bkv);
+            sections = self.select_spreads(select, bkv, target.is_single_lane());
         } else if splits > 1 {
             sections[0] = self.merge_spread(splits);
         }
@@ -465,7 +551,11 @@ impl NearestProblem {
             regs,
             waves,
             atoms,
-            steps: if elem == 1 { Steps::I8(steps as f64) } else { Steps::F16(steps as f64) },
+            steps: match (cfg.core, elem) {
+                (Core::Wide, _) => Steps::Wide(steps),
+                (_, 1) => Steps::I8(steps),
+                _ => Steps::F16(steps),
+            },
             trips,
             reads: (read * depth * elem) as f64,
             ops,
@@ -479,6 +569,68 @@ impl NearestProblem {
             waits,
             sections,
         })
+    }
+
+    /// Resource claim for the direct-load thin-batch CPU GEMV path
+    /// ([`Way::Gemv`]): exact SIMD dot work with zero `bq` padding and zero
+    /// Smem staging, streaming `c` rows across `n_panels` query panels plus
+    /// writing `scores [n, m]` and listing via single-lane `nearest_select`.
+    fn claim_gemv(&self, planner: &Planner, cfg: &NearestCfg, regs: u32) -> Claim {
+        let (n, m, d) = (self.n, self.m, self.d);
+        let elem = self.dtype.bytes();
+        let tile_n = if n <= 4 {
+            n
+        } else if n.is_multiple_of(4) {
+            4
+        } else if n.is_multiple_of(3) {
+            3
+        } else {
+            4
+        };
+        let tile_m = if n <= 2 { 2 } else { 1 };
+        let n_panels = n.div_ceil(tile_n);
+        let m_tiles = m.div_ceil(tile_m);
+        let sms = planner.sms().max(1);
+        let chunks = sms.min(m_tiles).max(1);
+        let blocks = n_panels * chunks;
+        let cands_per_block = m as f64 / chunks as f64;
+        let rows_per_panel = n as f64 / n_panels as f64;
+        let steps = (rows_per_panel * cands_per_block * d as f64) / STEP as f64;
+        let Floors { row, col } = self.floors;
+        let clamp = self.metric == Metric::L2 && !(row || col);
+        let scaled = if elem == 1 { 3 } else { 0 };
+        let companions = [self.metric.row_norms(), row, col, clamp].into_iter().filter(|&on| on).count() + scaled;
+        let pairs = rows_per_panel * cands_per_block;
+        let ops = Ops::of(Kind::Scan, pairs * 2.0)
+            .add(Kind::Pair, pairs * (companions as f64 + if self.groups { GROUPS_PAIR } else { 0.0 }));
+        let unique = ((n + m) * d * elem) as f64;
+        let shared = 1.0 - 1.0 / n_panels as f64;
+        let select = SelectCfg { warps: 1, queue: 1, filter: false };
+        let sections = self.select_spreads(&select, 1, true);
+        Claim {
+            blocks,
+            smem: 0,
+            regs,
+            waves: 1,
+            atoms: (tile_n * tile_m).max(1),
+            steps: match (cfg.core, elem) {
+                (Core::Wide, _) => Steps::Wide(steps),
+                (_, 1) => Steps::I8(steps),
+                _ => Steps::F16(steps),
+            },
+            trips: 1,
+            reads: 0.0,
+            ops,
+            fill: Stream { bytes: cands_per_block * (d * elem) as f64, unique, shared, ..Stream::default() },
+            side: Stream::default(),
+            stores: pairs * 4.0,
+            out: 0.0,
+            ring: 1,
+            ahead: 0,
+            unroll: false,
+            waits: 0.0,
+            sections,
+        }
     }
 
     /// What [`crate::kernels::nearest::nearest_merge`] folds of `splits`
@@ -504,14 +656,17 @@ impl NearestProblem {
     /// bound's listing), then of about `k` trips' scores a row (a step of
     /// [`LANES`] reads both of two shorter trips), every other step passed
     /// over at [`SKIP_STEP`].
-    fn select_spreads(&self, select: &SelectCfg, bkv: usize) -> [Spread; 2] {
+    fn select_spreads(&self, select: &SelectCfg, bkv: usize, single_lane: bool) -> [Spread; 2] {
         if !select.filter {
-            return [self.scan_spread(select, self.m, 0), Spread::default()];
+            return [self.scan_spread(select, self.m, 0, single_lane), Spread::default()];
         }
         let groups = self.m.div_ceil(bkv);
         let read = (self.k * bkv.max(LANES)).min(self.m);
         let skipped = (self.m - read).div_ceil(LANES);
-        [NearestProblem { m: groups, ..*self }.scan_spread(select, groups, 0), self.scan_spread(select, read, skipped)]
+        [
+            NearestProblem { m: groups, ..*self }.scan_spread(select, groups, 0, single_lane),
+            self.scan_spread(select, read, skipped, single_lane),
+        ]
     }
 
     /// [`Self::select_spreads`] reading `read` scores a row and passing over
@@ -521,7 +676,17 @@ impl NearestProblem {
     /// time its lanes queue [`SELECT_FILLED`] of what they hold: the queues'
     /// bitonic sort and the list's bitonic merge, one exchange a slot a
     /// stage.
-    fn scan_spread(&self, select: &SelectCfg, read: usize, skipped: usize) -> Spread {
+    fn scan_spread(&self, select: &SelectCfg, read: usize, skipped: usize, single_lane: bool) -> Spread {
+        if single_lane {
+            let offers = if self.k == 1 { 0.0 } else { NearestProblem { m: read, ..*self }.offers() };
+            let insert_ops = offers * self.k as f64 * INSERT_SLOT;
+            return Spread {
+                rows: self.n as f64,
+                ops: Ops::of(Kind::Scan, read as f64 * SCAN_SCORE + skipped as f64 * SKIP_STEP + insert_ops),
+                bytes: (read * 4) as f64,
+                waits: 0.0,
+            };
+        }
         let (k, queued) = (self.k as f64, (LANES * select.queue) as f64);
         let steps = read.div_ceil(LANES) as f64;
         let busy = steps.min(k * (1.0 + (steps / k).max(1.0).ln()));
@@ -646,7 +811,7 @@ impl NearestProblem {
     /// candidate block, the rows resident or streamed at every depth chunk,
     /// every ring depth and unrolling.
     pub fn lattice(&self, target: &Target) -> Vec<NearestCfg> {
-        self.span(target, &self.lists())
+        self.span(target, &self.lists(target))
     }
 
     /// The list forms the lattice spans: a list in registers up to their
@@ -654,7 +819,20 @@ impl NearestProblem {
     /// outputs and listed from a score matrix as well, the listings
     /// [filtered](SelectCfg::filter) where a row's trips are many to its
     /// list's slots ([`FILTER_GROUPS`]).
-    fn lists(&self) -> Vec<Way> {
+    fn lists(&self, target: &Target) -> Vec<Way> {
+        if target.is_single_lane() {
+            if self.k == 1 {
+                return vec![Way::Registers, Way::Matrix(SelectCfg { warps: 1, queue: 1, filter: false }), Way::Gemv];
+            }
+            let registers = (self.k <= 16).then_some(Way::Registers);
+            let filters =
+                [false, true].into_iter().filter(|&f| !f || self.m >= FILTER_GROUPS * self.k * CANDIDATE_BLOCKS[0]);
+            let selects = filters
+                .map(|filter| SelectCfg { warps: 1, queue: 1, filter })
+                .filter(|s| s.fits(self.k))
+                .map(Way::Matrix);
+            return registers.into_iter().chain(selects).chain([Way::Gemv]).collect();
+        }
         let registers = (self.k <= REGISTER_K).then_some(Way::Registers);
         let long = self.k >= LONG_FROM;
         let queued = QUEUES.into_iter().filter(|&q| long && q.get() < self.k).map(Way::Queued);
@@ -666,11 +844,90 @@ impl NearestProblem {
         registers.into_iter().chain(queued).chain(selects).collect()
     }
 
+    /// Single-lane CPU lattice: `warps = 1` (`warp_rows = bq`), one-slot direct
+    /// staging, `(bq, bkv, bk)` tiles sized to each available core's `dtype`
+    /// atom (`Core::Warp` and, where present, `Core::Wide`), plus the
+    /// direct-load thin-batch [`Way::Gemv`] candidate.
+    fn single_lane_span(&self, target: &Target, lists: &[Way]) -> Vec<NearestCfg> {
+        let chunk = 16 / self.dtype.bytes();
+        let mut out = vec![];
+        if lists.contains(&Way::Gemv) {
+            let gemv_core =
+                if target.geometry_on_dtype(Core::Wide, self.dtype).is_some() { Core::Wide } else { Core::Warp };
+            if target.geometry_on_dtype(gemv_core, self.dtype).is_some()
+                && (self.dtype != ScalarDType::Int8 || self.d <= INT8_GEMV_MAX_D)
+            {
+                out.push(NearestCfg {
+                    bq: 1,
+                    bkv: 1,
+                    schedule: Schedule::ring(1, false),
+                    warp_rows: 1,
+                    bk: None,
+                    splits: 1,
+                    list: Way::Gemv,
+                    lanes: None,
+                    core: gemv_core,
+                });
+            }
+        }
+        for core in [Core::Warp, Core::Wide] {
+            let Some(atom) = target.geometry_on_dtype(core, self.dtype) else { continue };
+            let (am, an, ak) = (atom.m as usize, atom.n as usize, atom.k as usize);
+            let bqs: Vec<usize> =
+                if atom.reads_smem() { vec![am, 2 * am] } else { vec![(2 * am).max(4), (4 * am).max(8)] };
+            let min_bkv = 16usize.next_multiple_of(an);
+            let bkvs = [min_bkv, 2 * min_bkv, 4 * min_bkv];
+            let mut bks: Vec<Option<usize>> = vec![None];
+            for cand in [ak, 2 * ak, 4 * ak, 16, 32, 64, 128, 256] {
+                if cand >= chunk && cand.is_multiple_of(ak) && cand.is_multiple_of(chunk) && !bks.contains(&Some(cand))
+                {
+                    bks.push(Some(cand));
+                }
+            }
+            for &bq in &bqs {
+                for bkv in bkvs {
+                    for &bk in &bks {
+                        for &list in lists {
+                            if matches!(list, Way::Gemv) {
+                                continue;
+                            }
+                            let cfg = NearestCfg {
+                                schedule: Schedule::ring(1, false),
+                                warp_rows: bq,
+                                bk,
+                                list,
+                                core,
+                                ..NearestCfg::new(bq, bkv, 1)
+                            };
+                            if self.k == 1 || matches!(list, Way::Matrix(_)) {
+                                out.push(cfg);
+                                continue;
+                            }
+                            if bq > am.max(16) || bkv > 32 {
+                                continue;
+                            }
+                            let Some(sharing) = cfg.sharing(target, self.d, self.dtype) else { continue };
+                            let width = sharing.max(4).min(bkv);
+                            if let Some(width) = Pow2::new(width) {
+                                let lanes = Some(LaneQueue { width, depth: LANE_DEPTHS[0], passes: false });
+                                out.push(NearestCfg { lanes, ..cfg });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// The tiles, depth chunks and pipelines the lattice spans each list
     /// form of [`Self::lists`] over: the body of [`Self::lattice`], handed
     /// the list forms to span (the bounds' fire-log prices what they cut
     /// over the same tiles).
     fn span(&self, target: &Target, lists: &[Way]) -> Vec<NearestCfg> {
+        if target.is_single_lane() {
+            return self.single_lane_span(target, lists);
+        }
         let stages: &[usize] = if target.fill == Fill::CpAsync { &FA_STAGES } else { &NEAREST_STAGED };
         let mut out = vec![];
         for bq in QUERY_BLOCKS {
@@ -777,11 +1034,12 @@ impl NearestProblem {
                 .collect::<Vec<_>>()
         };
         // The queued and score-matrix forms under LONG_FROM.
+        let select_warps = if target.is_single_lane() { 1 } else { SELECT_WARPS };
         if self.k < LONG_FROM {
             let queued = QUEUES.into_iter().filter(|&q| q.get() < self.k).map(Way::Queued);
             let selects = SELECT_QUEUES
                 .into_iter()
-                .map(|queue| SelectCfg { warps: SELECT_WARPS, queue, filter: false })
+                .map(|queue| SelectCfg { warps: select_warps, queue, filter: false })
                 .filter(|s| s.fits(self.k))
                 .map(Way::Matrix);
             fired("LONG_FROM", &price(queued.chain(selects).collect()), kept);
@@ -791,7 +1049,7 @@ impl NearestProblem {
         if self.k >= LONG_FROM && self.m < FILTER_GROUPS * self.k * CANDIDATE_BLOCKS[0] {
             let filtered = SELECT_QUEUES
                 .into_iter()
-                .map(|queue| SelectCfg { warps: SELECT_WARPS, queue, filter: true })
+                .map(|queue| SelectCfg { warps: select_warps, queue, filter: true })
                 .filter(|s| s.fits(self.k))
                 .map(Way::Matrix)
                 .collect();
@@ -878,6 +1136,9 @@ impl Planner {
     /// shares), streamed up to [`REREAD_K`] at
     /// least as the rereads split, which the model does not see.
     pub(crate) fn nearest_split(&self, p: &NearestProblem, cfg: &NearestCfg) -> Option<usize> {
+        if cfg.is_gemv() {
+            return None;
+        }
         let (target, d) = (&self.device.target, p.d);
         let blocks = p.n.div_ceil(cfg.bq);
         // A score matrix splits only to fill SMs its query blocks leave
@@ -926,8 +1187,10 @@ impl Planner {
     }
 
     /// The depth a nearest kernel over `dtype` runs `d` at: a multiple of
-    /// its matrix core's, the columns past `d` zero.
+    /// its matrix core's depth and 16-byte fill chunks, the columns past `d`
+    /// zero.
     pub fn nearest_depth(&self, d: usize, dtype: ScalarDType) -> Option<usize> {
-        Some(d.next_multiple_of(self.device.target.geometry_of(dtype)?.k as usize))
+        let align = (self.device.target.geometry_of(dtype)?.k as usize).max(16 / dtype.bytes());
+        Some(d.next_multiple_of(align))
     }
 }

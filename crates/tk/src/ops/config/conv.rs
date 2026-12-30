@@ -9,7 +9,6 @@ use crate::atoms::{Fill, Target};
 use crate::kernels::conv::{ConvCfg, ConvGeom};
 use crate::kernels::gemm::{Epilogue, GemmCfg};
 
-use super::cost::ELEM;
 use super::cost::{Claim, Family, Feasible, Kept, Planner, cached};
 use super::gemm::{GemmProblem, gemm_lattice};
 use super::search::{Rejected, ShapeRejected, TargetRejected, sorted, spread};
@@ -57,7 +56,7 @@ impl ConvProblem {
             (Fill::CpAsync, Some(atom)) => 2 * atom.k as usize,
             _ => 0,
         };
-        if cfg.tail.is_some() {
+        if cfg.tail.is_some() || cfg.packed {
             return Err(ShapeRejected::Tail.into());
         }
         if !self.geom.cin.is_multiple_of(cfg.tile[2]) {
@@ -69,9 +68,10 @@ impl ConvProblem {
         if self.gemm.padding(cfg) > CONV_PADDING {
             return Err(ShapeRejected::Padding.into());
         }
-        let mut claim = self.gemm.claim(planner, cfg, regs)?;
+        let mut claim = self.gemm.claim_conv(planner, cfg, regs, self.geom.cin)?;
         let ConvGeom { h, w, cin, cout, .. } = self.geom;
-        claim.fill.unique = (self.gemm.batches * (h * w * cin + cout * self.geom.k()) * ELEM) as f64;
+        let elem = planner.device.target.gemm_smem_elem_bytes();
+        claim.fill.unique = (self.gemm.batches * (h * w * cin + cout * self.geom.k()) * elem) as f64;
         claim.fill.reach = Default::default();
         Ok(claim)
     }
@@ -142,6 +142,9 @@ impl Planner {
     /// 1/16 and at 1/8 padding also split over the reduction, in counts
     /// dividing the steps that keep at most 16 blocks per SM.
     pub(crate) fn conv_splits(&self, batches: usize, m: usize, g: &ConvGeom, admitted: &[ConvCfg]) -> Vec<ConvCfg> {
+        if !self.device.target.supports_split_k() {
+            return admitted.to_vec();
+        }
         let Some(&ConvCfg { gemm: base, .. }) = admitted.first() else { return vec![] };
         let (p, k) = (GemmProblem::new(batches, m, g.cout, g.k(), &Epilogue::DEFAULT), g.k());
         let mut out = admitted.to_vec();

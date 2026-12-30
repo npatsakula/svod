@@ -129,6 +129,7 @@ impl Expander<'_> {
                 self.cp_async(extent, stages, carried, produce, consume, fill)
             }
             Fill::CpAsync => self.single_stage(extent, carried, produce, consume),
+            Fill::Direct => self.direct_stage(extent, carried, produce, consume),
             Fill::Staged => self.register_staged(extent, stages, carried, produce, consume),
         };
         if !unroll {
@@ -416,6 +417,35 @@ impl Expander<'_> {
         body.extend(consume.body.0);
         body.push(self.barrier());
         vec![Stmt::Loop(Loop { iv, start, extent, carried, body: Block(body), unroll: 1, trip: Some(Trip::Steady) })]
+    }
+
+    /// One local L1d slot on CPU: direct global → local copy followed
+    /// immediately by consume in a single rolled loop, with no register
+    /// staging bounce and no GPU async synchronization.
+    fn direct_stage(
+        &mut self,
+        extent: ScalarId,
+        carried: Vec<Carried>,
+        produce: Stage<Expanded>,
+        consume: Stage<Expanded>,
+    ) -> Vec<Stmt<Expanded>> {
+        let iv = self.scalar(Scalar::Induction);
+        let zero = self.c(0);
+        for stage in [&produce, &consume] {
+            self.define(stage.step, Scalar::Bin(BinOp::Add, iv, zero));
+            self.define(stage.slot, Scalar::Const(0));
+        }
+        let mut body = produce.body.0;
+        body.extend(consume.body.0);
+        vec![Stmt::Loop(Loop {
+            iv,
+            start: zero,
+            extent,
+            carried,
+            body: Block(body),
+            unroll: 1,
+            trip: Some(Trip::Steady),
+        })]
     }
 
     /// Every global→shared copy of a produce body split into its load half

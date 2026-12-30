@@ -17,7 +17,7 @@ fn device_facts_match_the_hand_tables() {
     assert_eq!(facts.arch, target.arch, "the facts and the target name one architecture");
     assert_eq!(facts.sms, target.sms.expect("a device reports its SMs"), "the SM count the planner scales by");
     assert_eq!(facts.wave, target.wave, "the wave size the layouts tile over");
-    let GpuArch::Cuda(c) = facts.arch else {
+    let crate::atoms::TargetArch::Gpu(GpuArch::Cuda(c)) = facts.arch else {
         // The AMD overlaps are the KFD topology's own (lds, XCCs); the tables
         // they replace land with the AMD facts commit.
         assert_eq!(facts.smem_per_block_optin, Some(target.smem_bytes as u64), "the LDS budget");

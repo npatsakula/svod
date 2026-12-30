@@ -101,8 +101,9 @@ pub fn heads(qkv: &Tensor, opts: Qkv) -> Result<(Tensor, Tensor, Tensor)> {
         .context(GraphSnafu { op: OP })?;
     let ins: Vec<&Tensor> =
         [Some(qkv), q_norm, k_norm, cos, sin, Some(&q), Some(&k), Some(&v)].into_iter().flatten().collect();
-    let mut outs = launch::graph_launch_all(typed!(qkv.dtype(), kernel, &spec), &Lowering::new(&planner.device), &ins)
-        .context(LaunchSnafu { op: OP })?;
+    let mut outs =
+        launch::graph_launch_all(typed!(qkv.dtype(), kernel, &spec, f32), &Lowering::new(&planner.device), &ins)
+            .context(LaunchSnafu { op: OP })?;
     let v = outs.pop().expect("v");
     let k = outs.pop().expect("k");
     let q = outs.pop().expect("q");
@@ -113,7 +114,12 @@ pub fn heads(qkv: &Tensor, opts: Qkv) -> Result<(Tensor, Tensor, Tensor)> {
 /// pick among `ranked`, through `store`.
 pub fn tuned(store: &TuneStore, planner: &Planner, dtype: DType, ranked: &[NormCfg], spec: HeadsSpec) -> HeadsSpec {
     let shape = [spec.batch.capacity(), spec.t, spec.heads, spec.kv_heads, spec.d];
-    let build = |cfg| vec![(typed!(dtype, kernel, &HeadsSpec { cfg, ..spec.clone() }), Lowering::new(&planner.device))];
+    let build = |cfg| {
+        vec![crate::tune::CandidateStep::Tk(
+            typed!(dtype, kernel, &HeadsSpec { cfg, ..spec.clone() }, f32),
+            Lowering::new(&planner.device),
+        )]
+    };
     let run = |salt: &dyn std::fmt::Debug| {
         Tuner::new(store, &planner.device, dtype.clone(), &shape, salt, build).tuned(OP, ranked, <[_]>::to_vec)
     };

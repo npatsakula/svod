@@ -816,7 +816,7 @@ fn device_attention(planner: &Planner, spec: &AttnSpec) -> (Vec<FaCfg>, FaCfg) {
     let AttnSpec { t, tk, heads, d, mask, .. } = *spec;
     let tiles = spec.batch.capacity() * heads;
     let ranked = planner.attention_ranked(tiles, t, tk, d, mask.causal, mask.bias.is_some());
-    let build = |cfg: FaCfg| vec![(flash_attention(&assumed(spec.clone(), cfg)), cfg.lowering(&planner.device))];
+    let build = |cfg: FaCfg| vec![(flash_attention(&assumed(spec.clone(), cfg)), cfg.lowering(&planner.device)).into()];
     let shape = [spec.batch.capacity(), t, tk, heads, d];
     let mut tuner =
         crate::ops::Tuner::new(crate::tune::TuneStore::global(), &planner.device, DType::BFloat16, &shape, mask, build);
@@ -873,9 +873,9 @@ fn label(c: &FaCfg) -> String {
 /// registers, won the 4×8×2048² shape so).
 #[test]
 fn the_tuned_d128_attention_compiles_on_gfx1151() {
-    let Some(planner) = super::device_planner()
-        .filter(|p| p.device.target.arch == svod_dtype::GpuArch::Amd(svod_dtype::AmdArch::Gfx1151))
-    else {
+    let Some(planner) = super::device_planner().filter(|p| {
+        p.device.target.arch == crate::atoms::TargetArch::Gpu(svod_dtype::GpuArch::Amd(svod_dtype::AmdArch::Gfx1151))
+    }) else {
         eprintln!("skipped: no gfx1151");
         return;
     };

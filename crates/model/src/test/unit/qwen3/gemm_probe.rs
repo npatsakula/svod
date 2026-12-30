@@ -38,6 +38,7 @@ const fn cfg(tile: [usize; 3], warps: [u32; 2], unroll: bool) -> GemmCfg {
         order: TileOrder::DEFAULT,
         tail: None,
         store: svod_tk::kernels::gemm::Store::Direct,
+        packed: false,
     }
 }
 

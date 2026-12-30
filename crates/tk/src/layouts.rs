@@ -14,7 +14,11 @@ use crate::layout::{self as frag, Layout};
 #[derive(Debug, Snafu)]
 pub enum Error {
     #[snafu(display("no {dtype_in:?} → {dtype_out:?} matrix core on {arch:?}"))]
-    NoMatrixCore { arch: svod_dtype::GpuArch, dtype_in: svod_dtype::ScalarDType, dtype_out: svod_dtype::ScalarDType },
+    NoMatrixCore {
+        arch: crate::atoms::TargetArch,
+        dtype_in: svod_dtype::ScalarDType,
+        dtype_out: svod_dtype::ScalarDType,
+    },
     #[snafu(display("a {rows}×{cols} tile does not tile a {wr}×{wc} warp grid of {m}×{n} atoms"))]
     NotTileable { rows: usize, cols: usize, wr: u32, wc: u32, m: u32, n: u32 },
     #[snafu(display("the reduction dim {k} is not a multiple of the atom's {atom_k}"))]
@@ -1199,6 +1203,9 @@ fn scatter_lines(prog: &Program<Expanded>, lay: &TileLayout, from: &Value, lanes
     } else {
         return None;
     };
+    if lanes <= 1 {
+        return None;
+    }
     let bytes = from.dtype.bytes() as u32;
     let run = lay.runs(lanes, (16 / bytes).max(1), along).first().map_or(1, |r| r.1);
     let ((r0, c0), next) = (lay.coord(0, 0, 0), lay.coord(0, 1, 0));
@@ -1665,9 +1672,14 @@ impl<'a> Infer<'a> {
             | TileOp::Move { src }
             | TileOp::Shift { src, .. }
             | TileOp::Flip { src, .. } => self.unify(dst, src),
-            // A row's columns dealt over the lanes holding it.
+            // A row's columns dealt over the lanes holding it. On single-lane
+            // targets (`wave == 1`), every layout of `dst`'s shape holds all
+            // columns on lane 0, so preserve an already-assigned layout (e.g.
+            // `natural`'s chunked row layout in `nearest_select`).
             TileOp::Deal { src, .. } => {
-                if let Some(l) = &self.lay[src.index()] {
+                if let Some(l) = &self.lay[src.index()]
+                    && !(self.target.wave == 1 && self.lay[dst.index()].is_some())
+                {
                     let want = TileLayout::spread_row(&l.row_vector(), self.shape(dst).cols as u32);
                     self.demand(dst, want);
                 }

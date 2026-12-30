@@ -149,11 +149,15 @@ pub struct GemmCfg {
     /// tile data-parallel where `None`.
     pub tail: Option<TailSplit>,
     pub store: Store,
+    /// Pre-pack `(A, B)` into target-native panel buffers before contracting
+    /// (`[pack_sme_pair, gemm_packed]`), competing in the tuner against
+    /// unpacked `gemm` and SIMD candidates.
+    pub packed: bool,
 }
 
 /// The raster prints only off [`TileOrder::DEFAULT`], the tail split only
-/// where there is one and the store only where staged, so a ranking's text
-/// names them only where a config differs.
+/// where there is one, the store only where staged, and `packed` only when
+/// enabled, so a ranking's text names them only where a config differs.
 impl fmt::Debug for GemmCfg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("GemmCfg");
@@ -167,6 +171,9 @@ impl fmt::Debug for GemmCfg {
         }
         if self.store != Store::Direct {
             s.field("store", &self.store);
+        }
+        if self.packed {
+            s.field("packed", &true);
         }
         s.finish()
     }
@@ -457,6 +464,14 @@ impl Admits for GemmSpec {
     /// batch of whole batches (a per-batch count within the capacity) over
     /// no bulk fill or store and no tail split.
     fn admit(self, planner: &Planner, cfg: GemmCfg) -> Result<Admitted<'_, Self>, Rejected> {
+        if cfg.packed
+            && (self.batch != Batch::Static(1)
+                || self.windows.a.is_some()
+                || self.windows.c.is_some()
+                || self.epilogue.rope.is_some())
+        {
+            return Err(ShapeRejected::Live.into());
+        }
         if let Some(live) = &self.live {
             let held = match live {
                 LiveRows::PerBatch(ld) => ld.capacity() == self.m,
@@ -500,6 +515,53 @@ impl GemmSpec {
 /// stay below 2^24.
 pub fn gemm<T: MmaIn>(spec: &Admitted<GemmSpec>) -> Program {
     gemm_over::<T>(spec, Tiles::Grid, 1)
+}
+
+/// Matrix contraction over pre-packed tile-panel buffers (`a [gm, bm * k]`,
+/// `b [halves, gn, bn * k]`), reusing the full [`finish`] epilogue (`bias`,
+/// `act`, `gated`, `scale`, `residual`, rounding cast, and bounded stores)
+/// with a single accumulator-resident contraction per output tile.
+pub fn gemm_packed<T: MmaIn>(spec: &Admitted<GemmSpec>) -> Program {
+    if spec.epilogue.out_f32 {
+        Kernel::record("gemm_packed", |k| build_packed::<T, F32>(k, spec))
+    } else {
+        Kernel::record("gemm_packed", |k| build_packed::<T, T>(k, spec))
+    }
+}
+
+fn build_packed<'k, T: MmaIn, U: Elem>(k: &mut Kernel<'k>, spec: &Admitted<GemmSpec>) {
+    let GemmSpec { m, n, k: kk, ref live, epilogue, windows, .. } = **spec;
+    let cfg = spec.cfg();
+    let [bm, bn, _] = cfg.tile;
+    let halves = if epilogue.gated { 2 } else { 1 };
+    let live_sc = live.as_ref().map(|live| live.sc(k));
+    let gm_cap = m.div_ceil(bm);
+    let gm = launched(&live_sc, m, bm);
+    let gn = n.div_ceil(bn);
+    let a = k.input::<T>("a", gm_cap * bm * kk);
+    let b = k.input::<T>("b", halves * gn * bn * kk);
+    let bias = epilogue.bias.then(|| k.input::<T>("bias", halves * n));
+    let (rw, cw) = (windows.residual(n), windows.c(n));
+    let residual = epilogue.residual.then(|| k.input::<U>("residual", rw.elems(m)));
+    let c = k.output::<U>("c", cw.elems(m));
+    k.grid([gm.clone(), Sc::from(gn), Sc::from(1)]);
+    k.warps(WarpGrid { rows: cfg.warps[0], cols: cfg.warps[1] });
+    let order =
+        if live.is_none() && gm_cap >= 8 && gn >= 8 { TileOrder::grouped(8).unwrap() } else { TileOrder::default() };
+    let (bx, by) = Tiles::Grid.tile(k, order, gm, gn);
+    let (row0, col0) = (bx.clone() * bm, by.clone() * bn);
+    let a_view = k.view_packed(a, bx * (bm * kk), Shape::new(bm, kk));
+    let mut accs = Vec::with_capacity(halves);
+    for half in 0..halves {
+        let b_base = (by.clone() + half * gn) * (bn * kk);
+        let b_view = k.view_packed(b, b_base, Shape::new(bn, kk));
+        let zero = k.zeros::<T::Acc>(Shape::new(bm, bn));
+        let acc = k.mma(zero, a_view, false, b_view, true);
+        accs.push(T::widened(k, acc));
+    }
+    let flat = live.as_ref().and_then(LiveRows::flat).map(|f| FlatMap::new(k, f, row0.clone()));
+    let tile = Tile2 { m, n, bm, bn, row0, col0, bounds: [live_bound(&live_sc, m, bm), bound(n, bn)], flat };
+    finish::<T, U>(k, accs, epilogue, bias, residual.map(|r| (r, rw)), None, Dest::Tile(c, cw), &None, &tile, None);
 }
 
 /// [`gemm`] over `tiles`, split `split` ways along K as [`mainloop_gemm`]
@@ -603,7 +665,7 @@ pub(crate) fn mainloop_gemm<T: MmaIn>(
     split: usize,
     a: impl for<'k> FnOnce(&mut Kernel<'k>, ParamRef<'k, T, In>, &Option<Sc<'k>>, Sc<'k>) -> ASource<'k, T>,
 ) -> Program {
-    assert!(T::DTYPE.bytes() == 2 || spec.epilogue.out_f32 || split > 1, "an 8-bit product stores f32");
+    assert!(T::DTYPE.bytes() >= 2 || spec.epilogue.out_f32 || split > 1, "an 8-bit product stores f32");
     if split > 1 {
         Kernel::record(name, |k| build::<T, F32>(k, spec, a_elems, tiles, split, a))
     } else if spec.epilogue.out_f32 {
