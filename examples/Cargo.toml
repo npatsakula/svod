@@ -17,31 +17,31 @@ amd = ["dep:svod-amd"]
 ane = ["dep:svod-ane"]
 
 [dependencies]
-svod-arch = { path = "../arch" }
-svod-device = { path = "../device" }
-svod-dtype = { path = "../dtype" }
-svod-ir = { path = "../ir" }
-svod-macros = { path = "../macros" }
-svod-model = { path = "../model" }
-svod-runtime = { path = "../runtime" }
-svod-tensor = { path = "../tensor" }
-svod-tk = { path = "../tk" }
+svod-arch.workspace = true
+svod-device.workspace = true
+svod-dtype.workspace = true
+svod-ir.workspace = true
+svod-macros.workspace = true
+svod-model.workspace = true
+svod-runtime.workspace = true
+svod-tensor.workspace = true
+svod-tk.workspace = true
 
-svod-cpu = { path = "../backends/svod-cpu", optional = true }
-svod-metal = { path = "../backends/svod-metal", optional = true }
-svod-cuda = { path = "../backends/svod-cuda", optional = true }
-svod-amd = { path = "../backends/svod-amd", optional = true }
-svod-ane = { path = "../backends/svod-ane", optional = true }
+svod-cpu = { workspace = true, optional = true }
+svod-metal = { workspace = true, optional = true }
+svod-cuda = { workspace = true, optional = true }
+svod-amd = { workspace = true, optional = true }
+svod-ane = { workspace = true, optional = true }
 
-bytemuck = "1.25.0"
+bytemuck.workspace = true
 clap = { version = "4.5", features = ["derive"] }
-hf-hub = { version = "1.0", features = ["blocking"] }
-hound = "3.5.1"
+hf-hub.workspace = true
+hound.workspace = true
 ndarray.workspace = true
 ndarray-npy = "0.10"
-rustc-hash = "2"
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.149"
-tiktoken-rs = "0.12"
-tracing-subscriber = "0.3.23"
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tiktoken-rs.workspace = true
+tracing-subscriber.workspace = true
 unicode-normalization = "0.1.25"

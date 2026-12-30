@@ -9,13 +9,13 @@ description = "Backend code generation for the Svod ML compiler"
 readme = "README.md"
 
 [dependencies]
-svod-dtype = { path = "../dtype", version = "=0.6.0" }
-svod-ir = { path = "../ir", version = "=0.6.0" }
-svod-device = { path = "../device", version = "=0.6.0" }
-svod-schedule = { path = "../schedule", version = "=0.6.0" }
-snafu = "0.9"
-tracing = "0.1"
+svod-dtype.workspace = true
+svod-ir.workspace = true
+svod-device.workspace = true
+svod-schedule.workspace = true
+snafu.workspace = true
+tracing.workspace = true
 smallvec.workspace = true
 
 [dev-dependencies]
-test-case = "3.3.1"
+test-case.workspace = true

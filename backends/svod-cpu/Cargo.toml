@@ -13,30 +13,30 @@ dlopen-fallback = ["dep:tempfile"]
 onnx-conformance = ["svod-conformance/onnx"]
 
 [dependencies]
-svod-dtype = { path = "../../dtype", version = "=0.6.0" }
-svod-ir = { path = "../../ir", version = "=0.6.0" }
-svod-device = { path = "../../device", version = "=0.6.0" }
-svod-codegen = { path = "../../codegen", version = "=0.6.0" }
-svod-runtime = { path = "../../runtime", version = "=0.6.0" }
+svod-dtype.workspace = true
+svod-ir.workspace = true
+svod-device.workspace = true
+svod-codegen.workspace = true
+svod-runtime.workspace = true
 
-libc = "0.2"
+libc.workspace = true
 libffi = "5.1.0"
-libloading = "0.9"
-memmap2 = "0.9"
-object = { version = "0.40", default-features = false, features = ["elf", "macho", "read"] }
-parking_lot = "0.12"
-rayon = "1.11"
+libloading.workspace = true
+memmap2.workspace = true
+object = { workspace = true, features = ["elf", "macho", "read"] }
+parking_lot.workspace = true
+rayon.workspace = true
 smallvec.workspace = true
-snafu = "0.9"
-tempfile = { version = "3", optional = true }
-tracing = "0.1"
+snafu.workspace = true
+tempfile = { workspace = true, optional = true }
+tracing.workspace = true
 
 [dev-dependencies]
-libtest-mimic = "0.8"
-svod-conformance = { path = "../../conformance" }
-svod-tensor = { path = "../../tensor" }
-tempfile = "3"
-test-case = "3.3.1"
+libtest-mimic.workspace = true
+svod-conformance.workspace = true
+svod-tensor.workspace = true
+tempfile.workspace = true
+test-case.workspace = true
 
 [[test]]
 name = "conformance"

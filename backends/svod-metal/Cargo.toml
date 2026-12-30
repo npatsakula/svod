@@ -13,24 +13,24 @@ hw-tests = []
 onnx-conformance = ["svod-conformance/onnx"]
 
 [dependencies]
-svod-dtype = { path = "../../dtype", version = "=0.6.0" }
-svod-ir = { path = "../../ir", version = "=0.6.0" }
-svod-schedule = { path = "../../schedule", version = "=0.6.0" }
-svod-device = { path = "../../device", version = "=0.6.0" }
-svod-codegen = { path = "../../codegen", version = "=0.6.0" }
-svod-runtime = { path = "../../runtime", version = "=0.6.0" }
+svod-dtype.workspace = true
+svod-ir.workspace = true
+svod-schedule.workspace = true
+svod-device.workspace = true
+svod-codegen.workspace = true
+svod-runtime.workspace = true
 
-libloading = "0.9"
-parking_lot = "0.12"
+libloading.workspace = true
+parking_lot.workspace = true
 smallvec.workspace = true
-tracing = "0.1"
+tracing.workspace = true
 
 [dev-dependencies]
-proptest = "1.9"
-svod-conformance = { path = "../../conformance" }
-svod-cpu = { path = "../svod-cpu" }
-svod-tensor = { path = "../../tensor" }
-test-case = "3.3.1"
+proptest.workspace = true
+svod-conformance.workspace = true
+svod-cpu.workspace = true
+svod-tensor.workspace = true
+test-case.workspace = true
 
 [[test]]
 name = "conformance"

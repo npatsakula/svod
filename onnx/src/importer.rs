@@ -318,7 +318,7 @@ impl OnnxImporter {
                         details: format!("DISK shrink '{}': {e}", init.name),
                     })?;
                 let bitcasted = view.bitcast(dtype);
-                let ir_dims: smallvec::SmallVec<[SInt; 4]> = dims.iter().map(|&d| SInt::from(d)).collect();
+                let ir_dims: svod_ir::shape::Shape = dims.iter().map(|&d| SInt::from(d)).collect();
                 let reshaped = bitcasted.try_reshape(&ir_dims).map_err(|e| crate::error::Error::IrConstruction {
                     details: format!("DISK reshape '{}': {e}", init.name),
                 })?;

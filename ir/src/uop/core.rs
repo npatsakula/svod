@@ -116,9 +116,8 @@ impl Hash for UOpKey {
 ///
 /// Shape inference is lazy and cached - computed on first access via `shape()` method.
 ///
-/// Note: Debug uses derive_more with `#[debug(skip)]` on cache fields to prevent
-/// stack overflow from recursive `Arc<UOp>` references in caches.
-#[derive(derive_more::Debug)]
+/// Note: `Debug` skips lazy cache/storage fields to prevent stack overflow
+/// from recursive `Arc<UOp>` references in caches.
 pub struct UOp {
     /// Unique stable ID for this UOp instance.
     /// Used for identity-based caching instead of fragile raw pointers.
@@ -127,11 +126,9 @@ pub struct UOp {
     pub(crate) dtype: DType,
     /// Cached shape - computed lazily on first access.
     /// OnceLock provides thread-safe lazy initialization.
-    #[debug(skip)]
     pub(crate) shape_cache: std::sync::OnceLock<Result<Option<shape::Shape>, Box<crate::error::Error>>>,
     /// Cached list of RANGE operations in this UOp's graph.
     /// Computed lazily via toposort to collect all RANGE ops.
-    #[debug(skip)]
     // NOTE: never contains self (see `RangesProperty` — a cached self-`Arc`
     // is a refcount cycle that leaks the node).
     pub(crate) ranges_cache: std::sync::OnceLock<Vec<Arc<UOp>>>,
@@ -140,38 +137,30 @@ pub struct UOp {
     /// this contains only the ranges that are currently "active" (not yet
     /// ended). Ids rather than `Arc`s: a RANGE's own cache entry would
     /// otherwise be a refcount cycle (permanent leak).
-    #[debug(skip)]
     pub(crate) in_scope_ranges_cache: std::sync::OnceLock<RangeIds>,
     /// Cached vmin/vmax range analysis values.
     /// Computed lazily via range propagation through the computation graph.
     /// Returns (vmin, vmax) as ConstValue types.
-    #[debug(skip)]
     pub(crate) vmin_vmax_cache: std::sync::OnceLock<(ConstValue, ConstValue)>,
     /// Sound vmin/vmax: `None` for ops where range analysis is unsound (LOAD, Pow, etc.).
     /// Used by patterns that must not act on unsound bounds (e.g., vmin_vmax_collapse).
-    #[debug(skip)]
     pub(crate) sound_vmin_vmax_cache: std::sync::OnceLock<Option<(ConstValue, ConstValue)>>,
     /// Whether this node or any of its sources is an INDEX op.
     /// Cached O(1) lookup used by `simplify_valid` to skip And chains inside INDEX trees.
-    #[debug(skip)]
     pub(crate) has_index_in_sources_cache: std::sync::OnceLock<bool>,
     /// Whether this node or any node in its backward slice has a weak-float dtype.
     /// Cached O(1) lookup used by the value-sensitive symbolic guard.
-    #[debug(skip)]
     pub(crate) has_weak_float_cache: std::sync::OnceLock<bool>,
     /// Whether this node or any non-call-body ancestor carries sharding
     /// (`Op::Multi`, `Op::MStack`, `Op::MSelect`, or a sharded `Param`/`Buffer`
     /// with `axis.is_some()`). Cached O(1) amortized lookup used by semantic
     /// `Op::Function` wrapping.
-    #[debug(skip)]
     pub(crate) has_sharding_cache: std::sync::OnceLock<bool>,
     /// Cached device specification carried by this node's backward slice.
     /// Without the memo the recursive walk is exponential on shared (diamond) DAGs.
-    #[debug(skip)]
     pub(crate) device_spec_cache: std::sync::OnceLock<Option<svod_dtype::DeviceSpec>>,
     /// Cached storage address space carried by this value. Same exponential-blowup
     /// reason as `device_spec_cache`.
-    #[debug(skip)]
     pub(crate) addrspace_cache: std::sync::OnceLock<Option<svod_dtype::AddrSpace>>,
     /// Structural content hash — deterministic regardless of allocation order.
     /// Computed at creation time: hash(op_discriminant, dtype, op_data, children_content_hashes).
@@ -183,7 +172,6 @@ pub struct UOp {
     /// Drives the pattern matcher's early reject: a compiled pattern whose fixed-position
     /// sources demand an op kind absent here cannot match, so its closure is skipped.
     /// Tinygrad equivalent: `UOp._src_ops` (uop/ops.py:1480), memoised there instead.
-    #[debug(skip)]
     pub(crate) src_ops: crate::op::OpMask,
     /// Tag for tracking tensor identity through the rangeify pipeline.
     ///
@@ -211,13 +199,24 @@ pub struct UOp {
     ///
     /// Uses `Arc<dyn Any>` to allow attaching any metadata type without
     /// circular dependencies (e.g., schedule::KernelInfo).
-    #[debug(skip)]
     pub(crate) metadata: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
     /// Storage this BUFFER node owns for as long as it lives. Not part of hash
     /// consing (like `metadata`), bound once, released synchronously with the
     /// node. Type-erased: this crate cannot name the device `Buffer`.
-    #[debug(skip)]
     pub(crate) storage: std::sync::OnceLock<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl std::fmt::Debug for UOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UOp")
+            .field("id", &self.id)
+            .field("op", &self.op)
+            .field("dtype", &self.dtype)
+            .field("content_hash", &self.content_hash)
+            .field("tag", &self.tag)
+            .field("origin", &self.origin)
+            .finish()
+    }
 }
 
 /// Hashes by the precomputed structural content hash, so a derived `Hash` on a

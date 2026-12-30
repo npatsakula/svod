@@ -35,5 +35,58 @@ license = "MIT"
 repository = "https://github.com/npatsakula/svod"
 
 [workspace.dependencies]
+# Internal workspace crates
+svod-amd = { path = "backends/svod-amd", version = "=0.6.0" }
+svod-ane = { path = "backends/svod-ane", version = "=0.6.0" }
+svod-arch = { path = "arch", version = "=0.6.0" }
+svod-codegen = { path = "codegen", version = "=0.6.0" }
+svod-conformance = { path = "conformance", version = "=0.6.0" }
+svod-cpu = { path = "backends/svod-cpu", version = "=0.6.0" }
+svod-cuda = { path = "backends/svod-cuda", version = "=0.6.0" }
+svod-device = { path = "device", version = "=0.6.0" }
+svod-dtype = { path = "dtype", version = "=0.6.0" }
+svod-ir = { path = "ir", version = "=0.6.0" }
+svod-macros = { path = "macros", version = "=0.6.0" }
+svod-metal = { path = "backends/svod-metal", version = "=0.6.0" }
+svod-model = { path = "model", version = "=0.6.0" }
+svod-onnx = { path = "onnx", version = "=0.6.0" }
+svod-ops = { path = "ops", version = "=0.6.0" }
+svod-runtime = { path = "runtime", version = "=0.6.0" }
+svod-schedule = { path = "schedule", version = "=0.6.0" }
+svod-tensor = { path = "tensor", version = "=0.6.0" }
+svod-tk = { path = "tk", version = "=0.6.0" }
+
+# Shared external dependencies
+bincode = { version = "2", features = ["serde"] }
+bindgen = "0.73"
+bon = "3.10"
+bytemuck = "1.25"
+criterion = "0.8"
+enumset = "1.1"
+half = "2.7"
+hf-hub = { version = "1.0", features = ["blocking"] }
+hound = "3.5"
+libc = "0.2"
+libloading = "0.9"
+libm = "0.2.16"
+libtest-mimic = "0.8"
+memmap2 = "0.9"
 ndarray = "0.17"
+object = { version = "0.40", default-features = false }
+papaya = "0.2.3"
+parking_lot = "0.12"
+proptest = "1.11"
+prost = "0.14"
+rayon = "1.12"
+rustc-hash = "2.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
 smallvec = "1.15"
+snafu = "0.9"
+strum = "0.28"
+tempfile = "3.27"
+test-case = "3.3.1"
+tiktoken-rs = "0.12"
+tracing = "0.1"
+tracing-subscriber = "0.3"

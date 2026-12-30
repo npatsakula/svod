@@ -10,32 +10,31 @@ description = "Device abstraction layer for the Svod ML compiler"
 readme = "README.md"
 
 [dependencies]
-svod-dtype = { path = "../dtype", version = "=0.6.0", features = ["serde"] }
-svod-ir = { path = "../ir", version = "=0.6.0" }
+svod-dtype = { workspace = true, features = ["serde"] }
+svod-ir.workspace = true
 
 ndarray.workspace = true
 
-snafu = "0.9"
-parking_lot = "0.12"
-smallvec = { workspace = true }
-tracing = "0.1"
-sha2 = "0.11"
-serde = { version = "1", features = ["derive"] }
+snafu.workspace = true
+parking_lot.workspace = true
+smallvec.workspace = true
+tracing.workspace = true
+sha2.workspace = true
+serde.workspace = true
 
-proptest-derive = { version = "0.8", optional = true }
-proptest = { version = "1.9", optional = true }
-memmap2 = "0.9"
-object = { version = "0.40", default-features = false, features = ["elf", "read"] }
-libloading = "0.9"
+proptest = { workspace = true, optional = true }
+memmap2.workspace = true
+object = { workspace = true, features = ["elf", "read"] }
+libloading.workspace = true
 
 [dev-dependencies]
-svod-dtype = { path = "../dtype", version = "=0.6.0", features = ["proptest"] }
-proptest = "1.9"
-strum = "0.28"
-test-case = "3.3.1"
-serde_json = "1.0.151"
+svod-dtype = { workspace = true, features = ["proptest"] }
+proptest.workspace = true
+strum.workspace = true
+test-case.workspace = true
+serde_json.workspace = true
 
 [features]
 default = []
-proptest = ["dep:proptest", "dep:proptest-derive", "svod-dtype/proptest"]
+proptest = ["dep:proptest", "svod-dtype/proptest"]
 testing = []

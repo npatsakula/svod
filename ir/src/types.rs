@@ -68,7 +68,7 @@ pub struct BinaryStageIdentity {
 /// equality (`to_bits()`), matching the `Hash` impl below. Without this,
 /// `-0.0 == 0.0` and `NaN != NaN` under `PartialEq` would diverge from the
 /// hash semantics, breaking Rust's `Hash`/`Eq` contract for hash-cons keys.
-#[derive(Debug, Clone, Copy, derive_more::From)]
+#[derive(Debug, Clone, Copy)]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub enum ConstValue {
     /// Canonical poison value. Its UOp dtype is always bool and consumers treat
@@ -78,6 +78,30 @@ pub enum ConstValue {
     UInt(u64),
     Float(f64),
     Bool(bool),
+}
+
+impl From<i64> for ConstValue {
+    fn from(v: i64) -> Self {
+        Self::Int(v)
+    }
+}
+
+impl From<u64> for ConstValue {
+    fn from(v: u64) -> Self {
+        Self::UInt(v)
+    }
+}
+
+impl From<f64> for ConstValue {
+    fn from(v: f64) -> Self {
+        Self::Float(v)
+    }
+}
+
+impl From<bool> for ConstValue {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
 }
 
 impl PartialEq for ConstValue {
