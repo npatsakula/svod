@@ -10,26 +10,25 @@ description = "Optimization passes and pattern engine for the Svod ML compiler"
 readme = "README.md"
 
 [dependencies]
-svod-ir = { path = "../ir", version = "=0.6.0" }
-svod-dtype = { path = "../dtype", version = "=0.6.0" }
-svod-device = { path = "../device", version = "=0.6.0" }
-svod-macros = { path = "../macros", version = "=0.6.0" }
+svod-ir.workspace = true
+svod-dtype.workspace = true
+svod-device.workspace = true
+svod-macros.workspace = true
 smallvec = { workspace = true, features = ["union"] }
 sled = "0.34"
-dirs = "7"
-bon = "3.10"
-serde = { version = "1", features = ["derive"] }
-bincode = { version = "2", features = ["serde"] }
+bon.workspace = true
+serde.workspace = true
+bincode.workspace = true
 
 z3 = { version = "0.21", optional = true }
-snafu = "0.9"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = [
+snafu.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = [
   "env-filter",
   "json",
 ], optional = true }
 indexmap = "2.14.2"
-rustc-hash = "2.1.3"
+rustc-hash.workspace = true
 
 [features]
 default = []
@@ -38,8 +37,6 @@ z3 = ["dep:z3"]
 proptest = ["svod-ir/proptest"]
 
 [dev-dependencies]
-proptest = "1.9.0"
-svod-ir = { path = "../ir", version = "=0.6.0", features = [
-  "proptest",
-] }
-test-case = "3.3.1"
+proptest.workspace = true
+svod-ir = { workspace = true, features = ["proptest"] }
+test-case.workspace = true

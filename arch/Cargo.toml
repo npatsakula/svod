@@ -9,16 +9,16 @@ repository.workspace = true
 description = "Host-side pipelines for Svod: CTC and RNN-T decoders, VAD-driven chunking, a long-form ASR pipeline, diarization post-processing, and encoder text pipelines (tokenize, chunk, batch, aggregate)"
 
 [dependencies]
-serde = { version = "1.0", features = ["derive"], optional = true }
-snafu = "0.9"
-svod-ir = { path = "../ir", version = "=0.6.0" }
-svod-runtime = { path = "../runtime", version = "=0.6.0" }
+serde = { workspace = true, optional = true }
+snafu.workspace = true
+svod-ir.workspace = true
+svod-runtime.workspace = true
 tokenizers = { version = "0.23", default-features = false, features = ["onig"], optional = true }
 
 [dev-dependencies]
-proptest = "1.9"
-serde_json = "1.0"
-test-case = "3.3.1"
+proptest.workspace = true
+serde_json.workspace = true
+test-case.workspace = true
 
 [features]
 default = ["serde", "hf-tokenizers"]

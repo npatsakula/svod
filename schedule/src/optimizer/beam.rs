@@ -961,14 +961,14 @@ pub fn get_applied_opts(scheduler: &Scheduler) -> &[Opt] {
 /// `SVOD_OBJECT_CACHE_DIR`. sled takes an **exclusive lock** on the database, so
 /// two processes sharing one location cannot both open it — under a
 /// process-per-test runner that means every process after the first sees `None`.
-/// The override is the only portable way to give them separate roots:
-/// `dirs::cache_dir()` reads `XDG_CACHE_HOME` on Linux but returns
-/// `~/Library/Caches` unconditionally on macOS, so redirecting that variable
-/// isolates the tests on one platform and silently does nothing on the other.
 static CACHE_DB: LazyLock<Option<sled::Db>> = LazyLock::new(|| {
-    let cache_dir = match std::env::var_os("SVOD_BEAM_CACHE_DIR") {
-        Some(path) => std::path::PathBuf::from(path),
-        None => dirs::cache_dir()?.join("svod"),
+    let cache_dir = if let Some(path) = std::env::var_os("SVOD_BEAM_CACHE_DIR") {
+        std::path::PathBuf::from(path)
+    } else if let Some(path) = std::env::var_os("XDG_CACHE_HOME") {
+        std::path::PathBuf::from(path).join("svod")
+    } else {
+        let path = std::env::var_os("HOME")?;
+        std::path::PathBuf::from(path).join(".cache/svod")
     };
     std::fs::create_dir_all(&cache_dir).ok()?;
     match sled::open(cache_dir.join("beam_cache")) {

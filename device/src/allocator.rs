@@ -78,7 +78,6 @@ impl Drop for AlignedBuffer {
 /// the same spec are interchangeable, because a recycled one is re-zeroed on
 /// demand. Ordering groups storage of one class together in the pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "proptest", derive(proptest_derive::Arbitrary))]
 pub struct BufferSpec {
     /// GTT-coherent uncached memory. Distinct cache type
     /// from VRAM — can't be reused as cached.
@@ -96,6 +95,24 @@ pub struct BufferSpec {
 impl Default for BufferSpec {
     fn default() -> Self {
         Self { uncached: false, cpu_access: true, host: false }
+    }
+}
+
+#[cfg(feature = "proptest")]
+impl proptest::arbitrary::Arbitrary for BufferSpec {
+    type Parameters = ();
+    type Strategy = proptest::strategy::Map<
+        <(bool, bool, bool) as proptest::arbitrary::Arbitrary>::Strategy,
+        fn((bool, bool, bool)) -> Self,
+    >;
+
+    fn arbitrary_with((): Self::Parameters) -> Self::Strategy {
+        use proptest::strategy::Strategy;
+        proptest::arbitrary::any::<(bool, bool, bool)>().prop_map(|(uncached, cpu_access, host)| Self {
+            uncached,
+            cpu_access,
+            host,
+        })
     }
 }
 

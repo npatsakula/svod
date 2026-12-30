@@ -35,5 +35,5 @@ sed "${SED_INPLACE[@]}" "s/^version = \"$CURRENT_VERSION\"/version = \"$NEW_VERS
 find "$WORKSPACE_ROOT" -name Cargo.toml -not -path '*/target/*' -not -path '*/submodules/*' \
   -exec sed "${SED_INPLACE[@]}" "s/version = \"=$CURRENT_VERSION\"/version = \"=$NEW_VERSION\"/g" {} +
 
-echo "Updated $(grep -rl "=$NEW_VERSION" "$WORKSPACE_ROOT"/*/Cargo.toml | wc -l) crate Cargo.toml files"
+echo "Updated $(find "$WORKSPACE_ROOT" -name Cargo.toml -not -path '*/target/*' -not -path '*/submodules/*' -exec grep -l "=$NEW_VERSION" {} + | wc -l) Cargo.toml files"
 echo "Done. Run 'cargo check' to verify."

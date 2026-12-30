@@ -9,44 +9,44 @@ description = "Ready-to-run model implementations (ASR, embeddings, vision) for 
 
 [dependencies]
 base64 = "0.23"
-bon = "3.10"
-hf-hub = { version = "1.0", features = ["blocking"] }
-svod-arch = { path = "../arch", version = "=0.6.0" }
-svod-device = { path = "../device", version = "=0.6.0" }
-svod-dtype = { path = "../dtype", version = "=0.6.0" }
-svod-ir = { path = "../ir", version = "=0.6.0" }
-svod-macros = { path = "../macros", version = "=0.6.0" }
-svod-runtime = { path = "../runtime", version = "=0.6.0" }
-svod-tensor = { path = "../tensor", version = "=0.6.0" }
-svod-tk = { path = "../tk", version = "=0.6.0" }
+bon.workspace = true
+hf-hub.workspace = true
+svod-arch.workspace = true
+svod-device.workspace = true
+svod-dtype.workspace = true
+svod-ir.workspace = true
+svod-macros.workspace = true
+svod-runtime.workspace = true
+svod-tensor.workspace = true
+svod-tk.workspace = true
 ndarray.workspace = true
-prost = "0.14.3"
+prost.workspace = true
 nom = "7.1"
-repugnant-pickle = { version = "0.0.1", features = ["torch"] }
+repugnant-pickle = "0.0.1"
 safetensors = "0.8"
 zip = { version = "8", default-features = false }
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.149"
-snafu = "0.9.0"
-tracing = "0.1.44"
-bytemuck = "1.25.0"
+serde.workspace = true
+serde_json.workspace = true
+snafu.workspace = true
+tracing.workspace = true
+bytemuck.workspace = true
 flate2 = "1.1.10"
 rand = "0.10"
-rustc-hash = "2"
-tiktoken-rs = "0.12"
+rustc-hash.workspace = true
+tiktoken-rs.workspace = true
 fearless_simd = "1"
 
 [dev-dependencies]
-svod-amd = { path = "../backends/svod-amd" }
-svod-ane = { path = "../backends/svod-ane" }
-svod-cpu = { path = "../backends/svod-cpu" }
-svod-cuda = { path = "../backends/svod-cuda" }
-svod-metal = { path = "../backends/svod-metal" }
-hound = "3.5.1"
-tempfile = "3.27.0"
-test-case = "3.3.1"
-proptest = "1.11.0"
-criterion = "0.8"
+svod-amd.workspace = true
+svod-ane.workspace = true
+svod-cpu.workspace = true
+svod-cuda.workspace = true
+svod-metal.workspace = true
+hound.workspace = true
+tempfile.workspace = true
+test-case.workspace = true
+proptest.workspace = true
+criterion.workspace = true
 
 [[bench]]
 name = "qwen3_embed"

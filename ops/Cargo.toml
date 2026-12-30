@@ -9,6 +9,6 @@ repository.workspace = true
 description = "Sealed semantic Op::Function constructors for layout-heavy tensor operators"
 
 [dependencies]
-smallvec = { workspace = true }
-svod-dtype = { path = "../dtype", version = "=0.6.0" }
-svod-ir = { path = "../ir", version = "=0.6.0" }
+smallvec.workspace = true
+svod-dtype.workspace = true
+svod-ir.workspace = true

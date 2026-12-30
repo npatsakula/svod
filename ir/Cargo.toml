@@ -10,31 +10,28 @@ description = "Intermediate representation for the Svod ML compiler"
 readme = "README.md"
 
 [dependencies]
-svod-dtype = { path = "../dtype", version = "=0.6.0", features = [
-  "serde",
-] }
-svod-macros = { path = "../macros", version = "=0.6.0" }
+svod-dtype = { workspace = true, features = ["serde"] }
+svod-macros.workspace = true
 smallvec = { workspace = true, features = ["serde"] }
-snafu = "0.9"
-proptest = { version = "1.9.0", optional = true }
-half = { version = "2.7.1", optional = true }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-derive_more = { version = "2.1", features = ["debug", "display", "from"] }
-libm = "0.2.15"
-papaya = "0.2.3"
-tracing = "0.1"
-strum = { version = "0.28", features = ["derive"] }
+snafu.workspace = true
+proptest = { workspace = true, optional = true }
+half = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+libm.workspace = true
+papaya.workspace = true
+tracing.workspace = true
+strum = { workspace = true, features = ["derive"] }
 xxhash-rust = { version = "0.8.15", features = ["xxh64"] }
-bon = "3.10"
-rustc-hash = "2.1.3"
-bincode = { version = "2", features = ["serde"] }
+bon.workspace = true
+rustc-hash.workspace = true
+bincode.workspace = true
 
 [dev-dependencies]
-half = "2.7.1"
-svod-dtype = { path = "../dtype", version = "=0.6.0", features = ["proptest"] }
-proptest = "1.9.0"
-test-case = "3.3.1"
+half.workspace = true
+svod-dtype = { workspace = true, features = ["proptest"] }
+proptest.workspace = true
+test-case.workspace = true
 
 [features]
 proptest = ["dep:proptest", "dep:half", "svod-dtype/proptest"]

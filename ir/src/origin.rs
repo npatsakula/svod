@@ -26,13 +26,18 @@ use serde::{Deserialize, Serialize};
 
 /// Source location with a workspace-relative path, serializable unlike
 /// [`std::panic::Location`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash, derive_more::Display, Serialize)]
-#[display("{file}:{line}:{column}")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct SourceLocation {
     /// Path relative to the workspace root (e.g. `tensor/src/ops.rs`).
     pub file: std::borrow::Cow<'static, str>,
     pub line: u32,
     pub column: u32,
+}
+
+impl std::fmt::Display for SourceLocation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}:{}", self.file, self.line, self.column)
+    }
 }
 
 impl SourceLocation {

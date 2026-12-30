@@ -1,5 +1,4 @@
 /target
-book/build
 .direnv
 website/node_modules/
 website/.docusaurus/

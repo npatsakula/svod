@@ -100,7 +100,6 @@ pub enum ImageKind {
 #[derive(Debug, Hash, PartialOrd, Ord)]
 #[derive(strum::EnumCount, strum::EnumIter, strum::VariantArray, strum::FromRepr)]
 #[derive(enumset::EnumSetType)]
-#[cfg_attr(feature = "proptest", derive(proptest_derive::Arbitrary))]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[enumset(repr = "u32")]
 pub enum ScalarDType {
@@ -136,6 +135,17 @@ pub enum ScalarDType {
 
     /// Index type for array indexing and loop iteration.
     Index = 18,
+}
+
+#[cfg(feature = "proptest")]
+impl proptest::arbitrary::Arbitrary for ScalarDType {
+    type Parameters = ();
+    type Strategy = proptest::sample::Select<Self>;
+
+    fn arbitrary_with((): Self::Parameters) -> Self::Strategy {
+        use strum::VariantArray;
+        proptest::sample::select(Self::VARIANTS)
+    }
 }
 
 /// Data type including scalars, vectors, pointers, and images.
