@@ -22,7 +22,7 @@ svod-tensor.workspace = true
 svod-tk.workspace = true
 ndarray.workspace = true
 prost.workspace = true
-nom = "7.1"
+nom = "8.0"
 repugnant-pickle = "0.0.1"
 safetensors = "0.8"
 zip = { version = "9", default-features = false }

@@ -415,7 +415,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6fac387a98bb7c37292057cffc56d62ecb629900026402633ae9160df93a8766"
 dependencies = [
- "nom",
+ "nom 7.1.3",
 ]
 
 [[package]]
@@ -2197,6 +2197,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nom"
+version = "8.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df9761775871bdef83bee530e60050f7e54b1105350d6884eb0fb4f46c2f9405"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "ntapi"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2999,7 +3008,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4a4a65fb8b2ce90d27a650246c8e1c0d709c766e8ac963961b7a11f0cbf9a6a"
 dependencies = [
  "anyhow",
- "nom",
+ "nom 7.1.3",
  "num-bigint",
  "once_cell",
 ]
@@ -3494,7 +3503,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5851699c4033c63636f7ea4cf7b7c1f1bf06d0cc03cfb42e711de5a5c46cf326"
 dependencies = [
  "base64 0.13.1",
- "nom",
+ "nom 7.1.3",
  "serde",
  "unicode-segmentation",
 ]
@@ -3837,7 +3846,7 @@ dependencies = [
  "hf-hub",
  "hound",
  "ndarray",
- "nom",
+ "nom 8.0.0",
  "proptest",
  "prost",
  "rand 0.10.5",
@@ -5301,9 +5310,9 @@ dependencies = [
 
 [[package]]
 name = "z3"
-version = "0.21.1"
+version = "0.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83c8c28827f094697c982c88a730ef2511b5cb551f86f532a0bba2723178a37a"
+checksum = "4d0e9c3e7e5a45b3b8a990847d1c8e4dbc820d23d374abc427533bd83c3f2fcf"
 dependencies = [
  "log",
  "z3-sys",
@@ -5311,9 +5320,9 @@ dependencies = [
 
 [[package]]
 name = "z3-sys"
-version = "0.13.1"
+version = "0.14.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1343ed2cd33696498898195eb63613ef7891d9353bbc33ddc87d0292c6e3b1e6"
+checksum = "287a598f670122a43cfe263c0f6f0ff13888aa2c569801cd2177e41e6db159af"
 dependencies = [
  "pkg-config",
 ]
