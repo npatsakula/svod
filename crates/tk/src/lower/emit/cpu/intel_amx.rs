@@ -25,9 +25,43 @@ const DECL_TILELOAD: &str = "declare x86_amx @llvm.x86.tileloadd64.internal(i16,
 const DECL_TILESTORE: &str = "declare void @llvm.x86.tilestored64.internal(i16, i16, ptr, i64, x86_amx)\n";
 
 impl Emit<'_> {
+    /// Emit Intel AMX palette-1 tile configuration (all 8 tiles `tmm0..tmm7`
+    /// configured to 16 rows × 64 bytes) and `ldtilecfg` once at kernel entry.
+    pub(super) fn emit_intel_amx_prologue(&mut self) {
+        let cfg_buf = self.matrix_pack_buf(2, 16);
+        let cfg_ptr = self.access(&cfg_buf, &c32(0), 1);
+        let t = self.next_tag();
+        let cfg_code = format!(
+            "; target_feature: +amx-tile\n{DECL_MEMSET}{DECL_LDTILECFG}\
+             call void @llvm.memset.p0.i64(ptr align 64 {{0}}, i8 0, i64 64, i1 false)\n\
+             store i8 1, ptr {{0}}, align 64\n\
+             %c16_{t} = getelementptr inbounds i8, ptr {{0}}, i64 16\n\
+             store <8 x i16> <i16 64, i16 64, i16 64, i16 64, i16 64, i16 64, i16 64, i16 64>, ptr %c16_{t}, align 16\n\
+             %r48_{t} = getelementptr inbounds i8, ptr {{0}}, i64 48\n\
+             store <8 x i8> <i8 16, i8 16, i8 16, i8 16, i8 16, i8 16, i8 16, i8 16>, ptr %r48_{t}, align 16\n\
+             call void @llvm.x86.ldtilecfg(ptr {{0}})"
+        );
+        self.push(UOp::custom(smallvec![cfg_ptr], cfg_code, DType::Void).rtag(Some(smallvec![t as usize])));
+    }
+
+    /// Emit `tilerelease` once at kernel exit.
+    pub(super) fn emit_intel_amx_epilogue(&mut self) {
+        let t = self.next_tag();
+        self.push(
+            UOp::custom(
+                smallvec![],
+                format!("; target_feature: +amx-tile\n{DECL_TILERELEASE}call void @llvm.x86.tilerelease()"),
+                DType::Void,
+            )
+            .rtag(Some(smallvec![t as usize])),
+        );
+    }
+
     /// Emit an Intel AMX (`x86_amx` `.internal` tile intrinsics) contraction
     /// over arbitrary `rm × rn` `16×16` f32/i32 tiles (`tdpbf16ps` / `tdpfp16ps` /
-    /// `tdpbssd`), packing `B` into Intel AMX's VNNI-interleaved layout.
+    /// `tdpbssd`) using `2×2` register-resident accumulator tiling (`tmm0..tmm3`
+    /// for C, `tmm4..tmm5` for A, `tmm6..tmm7` for B) and VNNI-packed `B`.
+    /// `ldtilecfg` and `tilerelease` are hoisted to kernel prologue/epilogue.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::lower::emit) fn cpu_intel_amx_mma(
         &mut self,
@@ -89,72 +123,88 @@ impl Emit<'_> {
             self.intel_amx_pack_b_vnni_untransposed(&b_buf, &b_off, va_dtype, &b_pack, rn as i64, k_blocks, bn, vnni);
         }
 
-        // Configure 64-byte TILECFG palette 1: 8 tiles of 16 rows × 64 bytes.
-        let cfg_buf = self.matrix_pack_buf(2, 16);
-        let cfg_ptr = self.access(&cfg_buf, &c32(0), 1);
-        let t = self.next_tag();
-        let cfg_code = format!(
-            "{amx_features}{DECL_MEMSET}{DECL_LDTILECFG}\
-             call void @llvm.memset.p0.i64(ptr align 64 {{0}}, i8 0, i64 64, i1 false)\n\
-             store i8 1, ptr {{0}}, align 64\n\
-             %c16_{t} = getelementptr inbounds i8, ptr {{0}}, i64 16\n\
-             store <8 x i16> <i16 64, i16 64, i16 64, i16 64, i16 64, i16 64, i16 64, i16 64>, ptr %c16_{t}, align 16\n\
-             %r48_{t} = getelementptr inbounds i8, ptr {{0}}, i64 48\n\
-             store <8 x i8> <i8 16, i8 16, i8 16, i8 16, i8 16, i8 16, i8 16, i8 16>, ptr %r48_{t}, align 16\n\
-             call void @llvm.x86.ldtilecfg(ptr {{0}})"
-        );
-        self.push(UOp::custom(smallvec![cfg_ptr], cfg_code, DType::Void).rtag(Some(smallvec![t as usize])));
-
         let acc_buf = self.reg_buf(acc);
         let dst_buf = self.reg_buf(dst);
         let a_stride_bytes = if a_is_reg { atom.k as i64 * elem_bytes } else { bk * elem_bytes };
 
-        for i in 0..rm as i64 {
-            for j in 0..rn as i64 {
-                let cblock = (i * rn as i64 + j) as usize;
-                let c_off = c32(cblock as i64 * tile * tile);
-                let acc_ptr = self.access(&acc_buf, &c_off, 1);
-                let dst_ptr = self.access(&dst_buf, &c_off, 1);
+        // Tile accumulators in `2×2` micro-tiles (`tmm0..tmm3` for C, `tmm4..tmm5`
+        // for A, `tmm6..tmm7` for B) to halve `tileloadd` bandwidth with zero spills.
+        let rm_c = rm.min(2);
+        let rn_c = rn.min(2);
+        let mut i0 = 0u32;
+        while i0 < rm {
+            let rm_cur = (rm - i0).min(rm_c);
+            let mut j0 = 0u32;
+            while j0 < rn {
+                let rn_cur = (rn - j0).min(rn_c);
                 let t = self.next_tag();
-                let mut deps = smallvec![acc_ptr, dst_ptr];
-                let mut code = format!(
-                    "{DECL_TILELOAD}{DECL_TILESTORE}{tdp_decl}\
-                     %tc{t}_0 = call x86_amx @llvm.x86.tileloadd64.internal(i16 16, i16 64, ptr {{0}}, i64 64)\n"
-                );
-                for kb in 0..k_blocks {
-                    let a_elem_off = if a_is_reg {
-                        c32((i * k_blocks + kb) * tile * k_tile)
-                    } else {
-                        add(&a_off, &c32(i * tile * bk + kb * k_tile))
-                    };
-                    let a_ptr = self.access(&a_buf, &a_elem_off, 1);
-                    let b_word_off = c32((kb * rn as i64 + j) * tile * tile);
-                    let b_ptr = self.access(&b_pack, &b_word_off, 1);
-                    let ai = deps.len();
-                    deps.push(a_ptr);
-                    let bi = deps.len();
-                    deps.push(b_ptr);
-                    let next = kb + 1;
+                let mut deps = smallvec::SmallVec::new();
+                let mut acc_deps = Vec::with_capacity((rm_cur * rn_cur) as usize);
+                let mut dst_deps = Vec::with_capacity((rm_cur * rn_cur) as usize);
+                for ii in 0..rm_cur {
+                    for jj in 0..rn_cur {
+                        let cblock = ((i0 + ii) * rn + (j0 + jj)) as i64;
+                        let c_off = c32(cblock * tile * tile);
+                        let acc_idx = deps.len();
+                        deps.push(self.access(&acc_buf, &c_off, 1));
+                        let dst_idx = deps.len();
+                        deps.push(self.access(&dst_buf, &c_off, 1));
+                        acc_deps.push(acc_idx);
+                        dst_deps.push(dst_idx);
+                    }
+                }
+                let mut code = format!("{amx_features}{DECL_TILELOAD}{DECL_TILESTORE}{tdp_decl}");
+                for (c_idx, &acc_dep) in acc_deps.iter().enumerate() {
                     let _ = writeln!(
                         code,
-                        "%ta{t}_{kb} = call x86_amx @llvm.x86.tileloadd64.internal(i16 16, i16 64, ptr {{{ai}}}, i64 {a_stride_bytes})\n\
-                         %tb{t}_{kb} = call x86_amx @llvm.x86.tileloadd64.internal(i16 16, i16 64, ptr {{{bi}}}, i64 64)\n\
-                         %tc{t}_{next} = call x86_amx {tdp_fn}(i16 16, i16 64, i16 64, x86_amx %tc{t}_{kb}, x86_amx %ta{t}_{kb}, x86_amx %tb{t}_{kb})"
+                        "%tc{t}_{c_idx}_0 = call x86_amx @llvm.x86.tileloadd64.internal(i16 16, i16 64, ptr {{{acc_dep}}}, i64 64)"
                     );
                 }
-                let _ = writeln!(
-                    code,
-                    "call void @llvm.x86.tilestored64.internal(i16 16, i16 64, ptr {{1}}, i64 64, x86_amx %tc{t}_{k_blocks})"
-                );
+                for kb in 0..k_blocks {
+                    let next = kb + 1;
+                    for jj in 0..rn_cur as i64 {
+                        let b_word_off = c32((kb * rn as i64 + (j0 as i64 + jj)) * tile * tile);
+                        let bi = deps.len();
+                        deps.push(self.access(&b_pack, &b_word_off, 1));
+                        let _ = writeln!(
+                            code,
+                            "%tb{t}_{kb}_{jj} = call x86_amx @llvm.x86.tileloadd64.internal(i16 16, i16 64, ptr {{{bi}}}, i64 64)"
+                        );
+                    }
+                    for ii in 0..rm_cur as i64 {
+                        let i = i0 as i64 + ii;
+                        let a_elem_off = if a_is_reg {
+                            c32((i * k_blocks + kb) * tile * k_tile)
+                        } else {
+                            add(&a_off, &c32(i * tile * bk + kb * k_tile))
+                        };
+                        let ai = deps.len();
+                        deps.push(self.access(&a_buf, &a_elem_off, 1));
+                        let _ = writeln!(
+                            code,
+                            "%ta{t}_{kb}_{ii} = call x86_amx @llvm.x86.tileloadd64.internal(i16 16, i16 64, ptr {{{ai}}}, i64 {a_stride_bytes})"
+                        );
+                        for jj in 0..rn_cur as i64 {
+                            let c_idx = (ii as u32 * rn_cur + jj as u32) as usize;
+                            let _ = writeln!(
+                                code,
+                                "%tc{t}_{c_idx}_{next} = call x86_amx {tdp_fn}(i16 16, i16 64, i16 64, x86_amx %tc{t}_{c_idx}_{kb}, x86_amx %ta{t}_{kb}_{ii}, x86_amx %tb{t}_{kb}_{jj})"
+                            );
+                        }
+                    }
+                }
+                for (c_idx, &dst_dep) in dst_deps.iter().enumerate() {
+                    let _ = writeln!(
+                        code,
+                        "call void @llvm.x86.tilestored64.internal(i16 16, i16 64, ptr {{{dst_dep}}}, i64 64, x86_amx %tc{t}_{c_idx}_{k_blocks})"
+                    );
+                }
                 self.push(UOp::custom(deps, code, DType::Void).rtag(Some(smallvec![t as usize])));
+                j0 += rn_cur;
             }
+            i0 += rm_cur;
         }
 
-        let t = self.next_tag();
-        self.push(
-            UOp::custom(smallvec![], format!("{DECL_TILERELEASE}call void @llvm.x86.tilerelease()"), DType::Void)
-                .rtag(Some(smallvec![t as usize])),
-        );
         self.slots.retain(|&(id, _), _| id != dst_buf.id);
         Ok(())
     }

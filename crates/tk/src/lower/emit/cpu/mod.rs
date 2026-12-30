@@ -26,12 +26,35 @@ use crate::lower::Result;
 use super::*;
 
 impl Emit<'_> {
+    /// Whether this program executes any `Mma` lowered to the given CPU matrix emitter.
+    fn uses_cpu_mma_matching(&self, pred: impl Fn(&AtomEmit) -> bool) -> bool {
+        self.prog.walk().any(|(_, s)| {
+            if let Stmt::Let { dst, op: TileOp::Mma { a, .. } } = s {
+                self.low
+                    .device
+                    .target
+                    .mma_on(self.low.core, self.value(*a).dtype, self.value(*dst).dtype)
+                    .is_some_and(|atom| pred(&atom.emit))
+            } else {
+                false
+            }
+        })
+    }
+
     /// Execute `prog.body` over the program's 3D grid on a single-lane CPU
     /// target: partition the flattened grid tiles contiguously across
     /// `target.sms` threads using the runtime `core_id` parameter, binding
     /// `self.blocks[0..3]` inside the outer tile loop while `alloca` buffers
     /// stay at level 0.
     pub(super) fn cpu_grid_body(&mut self) -> Result<()> {
+        let apple_amx = self.uses_cpu_mma_matching(|e| matches!(e, AtomEmit::CpuAppleAmx { .. }));
+        let intel_amx = self.uses_cpu_mma_matching(|e| matches!(e, AtomEmit::CpuIntelAmx));
+        if apple_amx {
+            self.emit_apple_amx_prologue();
+        }
+        if intel_amx {
+            self.emit_intel_amx_prologue();
+        }
         let ends: [Arc<UOp>; 3] = [
             self.sc(self.prog.grid[0]).cast(DType::Int32),
             self.sc(self.prog.grid[1]).cast(DType::Int32),
@@ -71,6 +94,12 @@ impl Emit<'_> {
         self.blocks = [Some(bx), Some(by), Some(bz)];
         self.block(&self.prog.body)?;
         self.close_range(range);
+        if intel_amx {
+            self.emit_intel_amx_epilogue();
+        }
+        if apple_amx {
+            self.emit_apple_amx_epilogue();
+        }
         Ok(())
     }
 

@@ -913,7 +913,7 @@ impl Target {
             let Some(atom) = self.geometry_on(core) else { continue };
             let (am, an) = (atom.m as usize, atom.n as usize);
             let (max_reps, depths): (usize, &[usize]) =
-                if atom.reads_smem() { (2, &[16, 32, 64, 128]) } else { (4, &[8, 16]) };
+                if atom.reads_smem() { (2, &[16, 32, 64, 128]) } else { (4, &[8, 16, 32, 64]) };
             for rm in 1..=max_reps {
                 for rn in 1..=max_reps {
                     let (bm, bn) = (rm * am, rn * an);

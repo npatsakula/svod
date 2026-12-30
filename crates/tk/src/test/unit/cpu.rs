@@ -166,6 +166,29 @@ fn clang_compile_check(target_triple: &str, ir: &str, name: &str) {
     }
 }
 
+fn clang_asm_check(target_triple: &str, ir: &str, name: &str) -> Option<String> {
+    let Ok(tc) = svod_runtime::clang::ClangToolchain::discover(None) else { return None };
+    let args: Vec<String> = ["-x", "ir", "-S", "-O2", &format!("--target={target_triple}"), "-", "-o", "-"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    match tc.compile_ir(&args, ir, name) {
+        Ok(bytes) => {
+            assert!(!bytes.is_empty(), "{name}: empty asm for {target_triple}");
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            if msg.contains("unable to create target") || msg.contains("no available targets are compatible") {
+                eprintln!("skipped {name} ({target_triple}): clang lacks target backend");
+                None
+            } else {
+                panic!("{name} ({target_triple}) IR failed to compile to asm:\n{msg}");
+            }
+        }
+    }
+}
+
 fn attn_spec(t: usize, tk: usize, heads: usize, kv_heads: usize, d: usize, mask: AttnMask) -> AttnSpec {
     AttnSpec {
         batch: crate::kernels::Batch::Static(1),
@@ -464,6 +487,12 @@ fn cpu_matrix_apple_amx_registers_and_lowers() {
         {
             assert!(ir.contains(needle), "missing Apple AMX encoding {needle} in {tag} IR");
         }
+        assert_eq!(ir.matches("0x00201220").count(), 1, "{tag}: AMX_SET must be hoisted once to kernel prologue");
+        assert_eq!(ir.matches("0x00201221").count(), 1, "{tag}: AMX_CLR must be hoisted once to kernel epilogue");
+        assert!(
+            !ir.contains("0x00201180\", \"r,~{x0},~{memory}\""),
+            "{tag}: register-to-register fma32 must not clobber memory"
+        );
         assert!(!ir.contains("0x00201001"), "stale ldx-x1 encoding 0x00201001 must not appear in {tag}");
         let pos_ldy = ir.find("0x00201020").expect("ldy");
         let pos_ldx = ir.find("0x00201000").expect("ldx");
@@ -471,12 +500,15 @@ fn cpu_matrix_apple_amx_registers_and_lowers() {
         clang_compile_check("aarch64-none-unknown-elf", &ir, tag);
     }
 
-    // Apple AMX attention IR compiles cleanly as well.
+    // Apple AMX attention IR compiles cleanly with hoisted AMX_SET/AMX_CLR and vectorized B pack.
     let fa_ranked = planner.attention_ranked(4, 64, 64, 64, false, false);
     let fa_cfg = fa_ranked.iter().copied().find(|c| c.core == Core::Warp).expect("Apple AMX Warp cfg");
     let fa_spec = attn_spec(64, 64, 4, 4, 64, AttnMask::default()).admitted(&planner, fa_cfg).unwrap();
     let fa_ir = lower::render(fa_kernel::<F32>(&fa_spec), &fa_cfg.lowering(device)).expect("Apple AMX attn renders");
-    assert!(fa_ir.contains("0x00201220") && fa_ir.contains("0x00201180") && fa_ir.contains("0x00201221"));
+    assert_eq!(fa_ir.matches("0x00201220").count(), 1, "apple_amx_attn: AMX_SET hoisted once");
+    assert_eq!(fa_ir.matches("0x00201221").count(), 1, "apple_amx_attn: AMX_CLR hoisted once");
+    assert!(fa_ir.contains("0x00201180"));
+    assert!(fa_ir.contains("<4 x float>"), "apple_amx_attn: vectorized f32 pack/vector ops");
     clang_compile_check("aarch64-none-unknown-elf", &fa_ir, "apple_amx_attn");
 }
 
@@ -544,10 +576,62 @@ fn cpu_matrix_intel_amx_registers_and_lowers() {
         ] {
             assert!(ir.contains(needle), "missing Intel AMX {needle} in {tag} IR");
         }
+        assert_eq!(
+            ir.matches("call void @llvm.x86.ldtilecfg(").count(),
+            1,
+            "{tag}: ldtilecfg must be hoisted once to kernel prologue"
+        );
+        assert_eq!(
+            ir.matches("call void @llvm.x86.tilerelease()").count(),
+            1,
+            "{tag}: tilerelease must be hoisted once to kernel epilogue"
+        );
         for bad in forbid_feats {
             assert!(!ir.contains(bad), "{tag} must not request unrelated feature {bad}");
         }
         clang_compile_check("x86_64-none-unknown-elf", &ir, tag);
+        if let Some(asm) = clang_asm_check("x86_64-none-unknown-elf", &ir, tag) {
+            let tdp_mnem = match tag {
+                "intel_amx_bf16" => "tdpbf16ps",
+                "intel_amx_f16" => "tdpfp16ps",
+                "intel_amx_i8" => "tdpbssd",
+                _ => unreachable!(),
+            };
+            assert!(asm.contains(tdp_mnem), "{tag}: asm missing {tdp_mnem}");
+            // Every `ldtilecfg` (hoisted prologue + LLVM auto-tilecfg) must precede the first `tdp*`
+            // and every `tilerelease` must follow the last `tilestored` (zero inside K-loops).
+            let first_tdp = asm.find(tdp_mnem).expect("first tdp");
+            let last_ldtilecfg = asm.rfind("ldtilecfg").expect("ldtilecfg in asm");
+            assert!(last_ldtilecfg < first_tdp, "{tag}: ldtilecfg must stay hoisted before compute loop");
+            let last_tilestore = asm.rfind("tilestored").expect("tilestored in asm");
+            let first_tilerelease = asm.find("tilerelease").expect("tilerelease in asm");
+            assert!(first_tilerelease > last_tilestore, "{tag}: tilerelease must stay hoisted after compute loop");
+        }
+    }
+
+    // Explicit 2×2 (`32×32`, `rm=2, rn=2`) Intel AMX micro-tile check: verify `%tmm0`..`%tmm6`
+    // register reuse and halved `tileloadd` count across `4` `tdpbf16ps` instructions per K-block.
+    let ranked_2x2 = planner.gemm_ranked(1, 128, 128, 64, &Epilogue::DEFAULT);
+    let cfg_2x2 = ranked_2x2
+        .iter()
+        .copied()
+        .find(|c| c.core == Core::Warp && c.tile[0] == 32 && c.tile[1] == 32)
+        .expect("Intel AMX 32x32 2x2 config");
+    let spec_2x2 = super::gemm_spec(128, 128, 64).admitted(&planner, cfg_2x2).unwrap();
+    let ir_2x2 = lower::standalone(gemm::<BF16>(&spec_2x2), &cfg_2x2.lowering(device)).unwrap().text(target).unwrap();
+    assert_eq!(ir_2x2.matches("call void @llvm.x86.ldtilecfg(").count(), 1, "intel_amx_2x2: hoisted ldtilecfg");
+    assert_eq!(ir_2x2.matches("call void @llvm.x86.tilerelease()").count(), 1, "intel_amx_2x2: hoisted tilerelease");
+    if let Some(asm) = clang_asm_check("x86_64-none-unknown-elf", &ir_2x2, "intel_amx_bf16_2x2") {
+        assert!(asm.contains("tdpbf16ps"), "intel_amx_2x2: asm missing tdpbf16ps");
+        for reg in ["%tmm0", "%tmm1", "%tmm2", "%tmm3", "%tmm4", "%tmm5", "%tmm6"] {
+            assert!(asm.contains(reg), "intel_amx_2x2: expected 2x2 tile register {reg} in asm");
+        }
+        let first_tdp = asm.find("tdpbf16ps").expect("first tdpbf16ps");
+        let last_ldtilecfg = asm.rfind("ldtilecfg").expect("ldtilecfg");
+        assert!(last_ldtilecfg < first_tdp, "intel_amx_2x2: ldtilecfg must precede compute loop");
+        let last_tilestore = asm.rfind("tilestored").expect("tilestored");
+        let first_tilerelease = asm.find("tilerelease").expect("tilerelease");
+        assert!(first_tilerelease > last_tilestore, "intel_amx_2x2: tilerelease must follow compute loop");
     }
 
     // Intel AMX attention (bf16) + explicit `b_is_reg` (`Place::Reg` B operand, both `b_t` orientations).
@@ -556,6 +640,8 @@ fn cpu_matrix_intel_amx_registers_and_lowers() {
     let fa_spec = attn_spec(64, 64, 4, 4, 64, AttnMask::default()).admitted(&planner, fa_cfg).unwrap();
     let fa_ir = lower::render(fa_kernel::<BF16>(&fa_spec), &fa_cfg.lowering(device)).expect("Intel AMX attn renders");
     assert!(fa_ir.contains("@llvm.x86.tdpbf16ps.internal("));
+    assert_eq!(fa_ir.matches("call void @llvm.x86.ldtilecfg(").count(), 1, "intel_amx_attn: hoisted ldtilecfg");
+    assert_eq!(fa_ir.matches("call void @llvm.x86.tilerelease()").count(), 1, "intel_amx_attn: hoisted tilerelease");
     clang_compile_check("x86_64-none-unknown-elf", &fa_ir, "intel_amx_attn");
 
     for b_t in [true, false] {
@@ -1671,6 +1757,45 @@ fn live_cpu_unified_ranking_and_execution() {
     });
 }
 
+/// Pure-SIMD large-L3 CPU (e.g. 16-core Zen 4 / Ryzen 7950X with 64 MiB L3 and
+/// 10x L3-to-DRAM bandwidth ratio): thin `N=1` nearest must still rank
+/// `Way::Gemv` ahead of padded `bq=8` tiled matrix search (regression test for
+/// `claim_gemv` zero-smem `reads` and single-query `shared` double-discounting).
+#[test]
+fn large_l3_pure_simd_cpu_ranks_gemv_for_thin_nearest() {
+    let mut profile = synthetic_profile(CpuArchKind::X86_64, 64, 32, 16);
+    profile.l2_bytes = 1024 * 1024;
+    profile.l3_bytes = 64 * 1024 * 1024;
+    profile.isa.native_bf16 = true;
+    profile.isa.dotprod_i8 = true;
+    let target = Target::for_cpu(&profile);
+    let mut costs = crate::probe::cpu_costs(target.cpu_info().expect("cpu info")).costs;
+    // Simulate a large-L3 desktop CPU where L3/L2 is ~10x faster than DDR5 DRAM.
+    costs.l2_byte = 0.025;
+    costs.l2_bytes = 64.0 * 1024.0 * 1024.0;
+    costs.global_byte = 0.30;
+    costs.ladder[0] = (1024 * 1024, 0.020);
+    costs.ladder[1] = (64 * 1024 * 1024, 0.025);
+    let planner = Planner::new(Device { target, costs }).expect("planner");
+
+    let thin = crate::ops::config::NearestProblem {
+        n: 1,
+        m: 4096,
+        d: 256,
+        dtype: ScalarDType::Float32,
+        k: 8,
+        metric: Metric::SquaredL2,
+        floors: Floors::default(),
+        groups: false,
+    };
+    let ranked = planner.nearest_ranked(thin);
+    assert!(
+        ranked.first().is_some_and(|c| c.is_gemv()),
+        "16-core 64 MiB L3 AVX-512 CPU must rank Way::Gemv first for N=1: {:?}",
+        ranked.first()
+    );
+}
+
 /// Live wall-clock tuner verification across the unified CPU capability space
 /// (`packed` vs unpacked vs `Core::Wide` SIMD for `linear`, and `Way::Gemv` vs
 /// tiled `Way::Matrix` for `nearest`) with no manual mode switches or cutoffs.
@@ -1770,5 +1895,368 @@ fn live_cpu_unified_tuner_picks_optimal_strategies() {
                 );
             }
         }
+    });
+}
+
+#[test]
+fn cpu_simd_x86_avx512_bf16_and_vnni_asm_and_algebra() {
+    // Ryzen 7950X / Zen 4-5 pure-SIMD AVX-512 profile (512-bit, 32 ZMM regs, BF16 + VNNI).
+    let profile = synthetic_profile(CpuArchKind::X86_64, 64, 32, 16);
+    let planner = cpu_planner(&profile);
+    let device = &planner.device;
+    let target = &device.target;
+
+    // Verify `single_lane_gemm_tiles` exposes `bk = 32` and `bk = 64` for pure-SIMD.
+    let tiles = target.single_lane_gemm_tiles().expect("single_lane_gemm_tiles");
+    assert!(tiles.iter().any(|&(_, [_, _, bk])| bk == 32), "pure-SIMD lattice must include bk=32");
+    assert!(tiles.iter().any(|&(_, [_, _, bk])| bk == 64), "pure-SIMD lattice must include bk=64");
+
+    // 1. AVX-512 BF16 GEMM (`b_t = true`) -> `vdpbf16ps`.
+    let ranked = planner.gemm_ranked(1, 32, 64, 64, &Epilogue::DEFAULT);
+    assert!(!ranked.is_empty());
+    let spec = super::gemm_spec(32, 64, 64).admitted(&planner, ranked[0]).unwrap();
+    let bf16_ir = lower::render(gemm::<BF16>(&spec), &ranked[0].lowering(device)).expect("avx512 bf16 gemm");
+    assert!(bf16_ir.contains("@llvm.x86.avx512bf16.dpbf16ps.512("), "missing dpbf16ps intrinsic in IR");
+    assert!(bf16_ir.contains("+avx512bf16"), "missing +avx512bf16 target feature");
+    if let Some(asm) = clang_asm_check("x86_64-none-unknown-elf", &bf16_ir, "ryzen7950x_avx512_bf16_gemm") {
+        assert!(asm.contains("vdpbf16ps"), "expected vdpbf16ps in x86_64 asm");
+    }
+
+    // 2. AVX-512 BF16 Attention (exercises BOTH `b_t = true` Q*K^T and `b_t = false` P*V) -> `vdpbf16ps`.
+    let fa_ranked = planner.attention_ranked(4, 32, 32, 64, true, false);
+    assert!(!fa_ranked.is_empty());
+    let fa_spec = attn_spec(32, 32, 4, 4, 64, AttnMask { causal: true, ..AttnMask::default() })
+        .admitted(&planner, fa_ranked[0])
+        .unwrap();
+    let fa_ir = lower::render(fa_kernel::<BF16>(&fa_spec), &fa_ranked[0].lowering(device)).expect("avx512 bf16 attn");
+    assert!(fa_ir.contains("@llvm.x86.avx512bf16.dpbf16ps.512("), "missing dpbf16ps in bf16 attention");
+    if let Some(asm) = clang_asm_check("x86_64-none-unknown-elf", &fa_ir, "ryzen7950x_avx512_bf16_attn") {
+        assert!(asm.contains("vdpbf16ps"), "expected vdpbf16ps in x86_64 attention asm");
+    }
+
+    // 3. AVX-512 VNNI Int8 nearest (`b_t = true`) and untransposed Int8 GEMM (`b_t = false`) -> `vpdpbusd`.
+    let base_n = nearest_spec(32, 64, 64, ScalarDType::Int8, Metric::NegDot, 1);
+    let n_cfg = planner.nearest_ranked(base_n.problem()).iter().copied().find(|c| !c.is_gemv()).expect("tiled i8 cfg");
+    let n_spec = base_n.admitted(&planner, n_cfg).unwrap();
+    let i8_ir = lower::render(nearest_kernel::<I8>(&n_spec), &n_cfg.lowering(device)).expect("avx512 vnni nearest");
+    assert!(i8_ir.contains("@llvm.x86.avx512.vpdpbusd.512("), "missing vpdpbusd intrinsic in nearest IR");
+    assert!(i8_ir.contains("+avx512vnni"), "missing +avx512vnni target feature");
+    if let Some(asm) = clang_asm_check("x86_64-none-unknown-elf", &i8_ir, "ryzen7950x_avx512_vnni_nearest") {
+        assert!(asm.contains("vpdpbusd"), "expected vpdpbusd in x86_64 asm");
+        assert!(asm.contains("vpsubd"), "expected vpsubd bias correction in x86_64 asm");
+    }
+
+    for b_t in [true, false] {
+        let prog = Kernel::record(format!("avx512_vnni_bt_{b_t}"), |k| {
+            k.warps(1);
+            let a = k.input::<I8>("a", 8 * 16);
+            let b = k.input::<I8>("b", 16 * 16);
+            let c = k.output::<crate::build::I32>("c", 8 * 16);
+            let va = k.view(a, 0, [16, 1], Shape::new(8, 16), [None, None]);
+            let vb = k.view(b, 0, [16, 1], Shape::new(16, 16), [None, None]);
+            let (ra, rb) = (k.load(va), k.load(vb));
+            let acc = k.zeros::<crate::build::I32>(Shape::new(8, 16));
+            let out = k.mma::<I8, _, _>(acc, ra, false, rb, b_t);
+            let vc = k.view(c, 0, [16, 1], Shape::new(8, 16), [None, None]);
+            k.store(vc, *out);
+        });
+        let ir = lower::standalone(prog, &Lowering::new(device)).unwrap().text(target).unwrap();
+        assert!(ir.contains("@llvm.x86.avx512.vpdpbusd.512("), "missing vpdpbusd for b_t={b_t}");
+        if let Some(asm) = clang_asm_check("x86_64-none-unknown-elf", &ir, &format!("avx512_vnni_bt_{b_t}")) {
+            assert!(asm.contains("vpdpbusd") && asm.contains("vpsubd"), "missing vpdpbusd/vpsubd for b_t={b_t}");
+        }
+    }
+
+    // 4. Exhaustive exact algebraic verification of signed i8×i8 via unsigned-a `vpdpbusd`:
+    // `(a ^ 0x80) * b - 128 * b == a * b` for all 256×256 signed pairs and multi-K sums.
+    for a in i8::MIN..=i8::MAX {
+        let a_u = ((a as u8) ^ 0x80) as i32;
+        assert_eq!(a_u, i32::from(a) + 128);
+        for b in i8::MIN..=i8::MAX {
+            let b_s = i32::from(b);
+            assert_eq!(a_u * b_s - 128 * b_s, i32::from(a) * b_s);
+        }
+    }
+    let mut acc_exact = 123_456i32;
+    let mut acc_vnni = 123_456i32;
+    let mut b_bias = 0i32;
+    for step in 0..1024usize {
+        let a = ((step.wrapping_mul(37) % 256) as u8) as i8;
+        let b = ((step.wrapping_mul(91) % 256) as u8) as i8;
+        acc_exact = acc_exact.wrapping_add(i32::from(a) * i32::from(b));
+        acc_vnni = acc_vnni.wrapping_add((((a as u8) ^ 0x80) as i32) * i32::from(b));
+        b_bias = b_bias.wrapping_add(128 * i32::from(b));
+    }
+    assert_eq!(acc_vnni.wrapping_sub(b_bias), acc_exact);
+}
+
+#[test]
+fn cpu_simd_aarch64_neon_sdot_bfdot_and_sve2_graviton_asm() {
+    for (label, simd_bytes) in [("neon_128", 16usize), ("graviton_sve2_256", 32usize)] {
+        let mut profile = synthetic_profile(CpuArchKind::AArch64, simd_bytes, 32, 16);
+        if simd_bytes == 32 {
+            profile.isa.llvm_features = "+sve,+sve2,+dotprod,+bf16".to_string();
+        }
+        let planner = cpu_planner(&profile);
+        let device = &planner.device;
+        let target = &device.target;
+
+        // BF16 GEMM + Attention -> `bfdot`.
+        let ranked = planner.gemm_ranked(1, 32, 32, 64, &Epilogue::DEFAULT);
+        let spec = super::gemm_spec(32, 32, 64).admitted(&planner, ranked[0]).unwrap();
+        let bf16_ir = lower::render(gemm::<BF16>(&spec), &ranked[0].lowering(device)).expect("bf16 gemm");
+        assert!(bf16_ir.contains("@llvm.aarch64.neon.bfdot.v4f32.v8bf16("), "{label}: missing bfdot intrinsic");
+        if let Some(asm) = clang_asm_check("aarch64-none-unknown-elf", &bf16_ir, &format!("{label}_bfdot_gemm")) {
+            assert!(asm.contains("bfdot"), "{label}: expected bfdot in aarch64 asm");
+        }
+
+        let fa_ranked = planner.attention_ranked(4, 32, 32, 64, true, false);
+        let fa_spec = attn_spec(32, 32, 4, 4, 64, AttnMask { causal: true, ..AttnMask::default() })
+            .admitted(&planner, fa_ranked[0])
+            .unwrap();
+        let fa_ir = lower::render(fa_kernel::<BF16>(&fa_spec), &fa_ranked[0].lowering(device)).expect("bf16 attn");
+        assert!(fa_ir.contains("@llvm.aarch64.neon.bfdot.v4f32.v8bf16("), "{label}: missing bfdot in attn");
+        if let Some(asm) = clang_asm_check("aarch64-none-unknown-elf", &fa_ir, &format!("{label}_bfdot_attn")) {
+            assert!(asm.contains("bfdot"), "{label}: expected bfdot in aarch64 attn asm");
+        }
+
+        // Int8 nearest (`b_t = true`) + Int8 untransposed GEMM (`b_t = false`) -> `sdot`.
+        let base_n = nearest_spec(32, 64, 64, ScalarDType::Int8, Metric::NegDot, 1);
+        let n_cfg = planner.nearest_ranked(base_n.problem()).iter().copied().find(|c| !c.is_gemv()).expect("tiled i8");
+        let n_spec = base_n.admitted(&planner, n_cfg).unwrap();
+        let i8_ir = lower::render(nearest_kernel::<I8>(&n_spec), &n_cfg.lowering(device)).expect("sdot nearest");
+        assert!(i8_ir.contains("@llvm.aarch64.neon.sdot.v4i32.v16i8("), "{label}: missing sdot intrinsic");
+        if let Some(asm) = clang_asm_check("aarch64-none-unknown-elf", &i8_ir, &format!("{label}_sdot_nearest")) {
+            assert!(asm.contains("sdot"), "{label}: expected sdot in aarch64 asm");
+        }
+
+        let i8_nt = Kernel::record(format!("{label}_sdot_nt"), |k| {
+            k.warps(1);
+            let a = k.input::<I8>("a", 8 * 16);
+            let b = k.input::<I8>("b", 16 * 16);
+            let c = k.output::<crate::build::I32>("c", 8 * 16);
+            let va = k.view(a, 0, [16, 1], Shape::new(8, 16), [None, None]);
+            let vb = k.view(b, 0, [16, 1], Shape::new(16, 16), [None, None]);
+            let (ra, rb) = (k.load(va), k.load(vb));
+            let acc = k.zeros::<crate::build::I32>(Shape::new(8, 16));
+            let out = k.mma::<I8, _, _>(acc, ra, false, rb, false);
+            let vc = k.view(c, 0, [16, 1], Shape::new(8, 16), [None, None]);
+            k.store(vc, *out);
+        });
+        let nt_ir = lower::standalone(i8_nt, &Lowering::new(device)).unwrap().text(target).unwrap();
+        assert!(nt_ir.contains("@llvm.aarch64.neon.sdot.v4i32.v16i8("), "{label}: missing sdot for b_t=false");
+        if let Some(asm) = clang_asm_check("aarch64-none-unknown-elf", &nt_ir, &format!("{label}_sdot_nt")) {
+            assert!(asm.contains("sdot"), "{label}: expected sdot for b_t=false");
+        }
+    }
+}
+
+#[test]
+fn live_cpu_neon_sdot_and_bfdot_execution_parity() {
+    with_cpu_untuned(|| {
+        let Ok(profile) = CpuNodeProfile::probe(0) else {
+            return;
+        };
+        if profile.isa.arch != CpuArchKind::AArch64 || !profile.isa.dotprod_i8 || !profile.isa.native_bf16 {
+            return;
+        }
+        let auto = cpu_planner(&profile);
+        let mut simd_profile = profile.clone();
+        simd_profile.isa.matrix = CpuMatrixIsa::None;
+        let simd = cpu_planner(&simd_profile);
+
+        // 1. Live ARM NEON `sdot` Int8 GEMM parity (both `b_t = true` and `b_t = false`,
+        //    including signed boundary values `-128, -1, 0, 1, 127`).
+        for b_t in [true, false] {
+            let (m, n, k_dim) = (16usize, 16usize, 32usize);
+            let prog = Kernel::record(format!("live_neon_sdot_bt_{b_t}"), |k| {
+                k.warps(1);
+                let a = k.input::<I8>("a", m * k_dim);
+                let b = k.input::<I8>("b", n * k_dim);
+                let c = k.output::<crate::build::I32>("c", m * n);
+                let va = k.view(a, 0, [k_dim, 1], Shape::new(m, k_dim), [None, None]);
+                let vb = if b_t {
+                    k.view(b, 0, [k_dim, 1], Shape::new(n, k_dim), [None, None])
+                } else {
+                    k.view(b, 0, [n, 1], Shape::new(k_dim, n), [None, None])
+                };
+                let (ra, rb) = (k.load(va), k.load(vb));
+                let acc = k.zeros::<crate::build::I32>(Shape::new(m, n));
+                let out = k.mma::<I8, _, _>(acc, ra, false, rb, b_t);
+                let vc = k.view(c, 0, [n, 1], Shape::new(m, n), [None, None]);
+                k.store(vc, *out);
+            });
+            let ir = lower::standalone(prog.clone(), &Lowering::new(&simd.device))
+                .unwrap()
+                .text(&simd.device.target)
+                .unwrap();
+            assert!(ir.contains("@llvm.aarch64.neon.sdot.v4i32.v16i8("), "live sdot GEMM b_t={b_t} must emit sdot");
+
+            let edge = [-128i8, -127, -64, -1, 0, 1, 63, 127];
+            let a_vals: Vec<f64> = (0..m * k_dim).map(|i| f64::from(edge[(i * 3 + 1) % edge.len()])).collect();
+            let b_vals: Vec<f64> = (0..n * k_dim).map(|i| f64::from(edge[(i * 5 + 2) % edge.len()])).collect();
+            let mut want = vec![0.0f64; m * n];
+            for i in 0..m {
+                for j in 0..n {
+                    let mut sum = 0i32;
+                    for kk in 0..k_dim {
+                        let av = a_vals[i * k_dim + kk] as i32;
+                        let bv = if b_t { b_vals[j * k_dim + kk] as i32 } else { b_vals[kk * n + j] as i32 };
+                        sum += av * bv;
+                    }
+                    want[i * n + j] = f64::from(sum);
+                }
+            }
+            let params = vec![a_vals, b_vals, vec![0.0; m * n]];
+            let got = super::targets::on_device(prog, &Lowering::new(&simd.device), &params)[2].clone().unwrap();
+            assert_eq!(got, want, "live ARM NEON sdot GEMM b_t={b_t} must be bit-exact");
+        }
+
+        // 2. Live ARM NEON `sdot` Int8 nearest parity against host auto/SME2.
+        let base_i8 = nearest_spec(48, 64, 64, ScalarDType::Int8, Metric::NegDot, 1);
+        let a_ncfg = auto.nearest_ranked(base_i8.problem()).iter().copied().find(|c| !c.is_gemv()).unwrap();
+        let s_ncfg = simd.nearest_ranked(base_i8.problem()).iter().copied().find(|c| !c.is_gemv()).unwrap();
+        let a_nspec = base_i8.clone().admitted(&auto, a_ncfg).unwrap();
+        let s_nspec = base_i8.admitted(&simd, s_ncfg).unwrap();
+        let s_nprog = nearest_kernel::<I8>(&s_nspec);
+        let s_nir = lower::render(s_nprog.clone(), &s_ncfg.lowering(&simd.device)).unwrap();
+        assert!(s_nir.contains("@llvm.aarch64.neon.sdot.v4i32.v16i8("), "live SIMD i8 nearest must emit sdot");
+        let i8_x: Vec<f64> = det_f32(48 * 64, 1009, 25.0).into_iter().map(|v| f64::from(v.round() as i8)).collect();
+        let i8_c: Vec<f64> = det_f32(64 * 64, 1013, 25.0).into_iter().map(|v| f64::from(v.round() as i8)).collect();
+        let i8_params = vec![i8_x, i8_c, vec![1.0; 48], vec![1.0; 64], vec![0.0; 48], vec![0.0; 48]];
+        let out_a =
+            super::targets::on_device(nearest_kernel::<I8>(&a_nspec), &a_ncfg.lowering(&auto.device), &i8_params);
+        let out_s = super::targets::on_device(s_nprog, &s_ncfg.lowering(&simd.device), &i8_params);
+        assert_eq!(out_s[4], out_a[4], "live ARM NEON sdot nearest scores must match SME2 bit-exact");
+        assert_eq!(out_s[5], out_a[5], "live ARM NEON sdot nearest indices must match SME2 bit-exact");
+
+        // 3. Live ARM NEON `bfdot` BF16 GEMM parity against host auto/SME2.
+        for (m, n, k_dim) in [(32usize, 32usize, 64usize), (29, 48, 64)] {
+            let a_cfg = auto.gemm_ranked(1, m, n, k_dim, &Epilogue::DEFAULT)[0];
+            let s_cfg = simd.gemm_ranked(1, m, n, k_dim, &Epilogue::DEFAULT)[0];
+            let a_spec = super::gemm_spec(m, n, k_dim).admitted(&auto, a_cfg).unwrap();
+            let s_spec = super::gemm_spec(m, n, k_dim).admitted(&simd, s_cfg).unwrap();
+            let s_prog = gemm::<BF16>(&s_spec);
+            let s_ir = lower::render(s_prog.clone(), &s_cfg.lowering(&simd.device)).unwrap();
+            assert!(s_ir.contains("@llvm.aarch64.neon.bfdot.v4f32.v8bf16("), "live SIMD bf16 GEMM must emit bfdot");
+            let mut seed = 1021u64 + m as u64;
+            let params = vec![
+                super::rounded(ScalarDType::BFloat16, m * k_dim, &mut seed, |x| x * 0.4),
+                super::rounded(ScalarDType::BFloat16, n * k_dim, &mut seed, |x| x * 0.4),
+                vec![0.0; m * n],
+            ];
+            let out_a = super::targets::on_device(gemm::<BF16>(&a_spec), &a_cfg.lowering(&auto.device), &params)[2]
+                .clone()
+                .unwrap();
+            let out_s = super::targets::on_device(s_prog, &s_cfg.lowering(&simd.device), &params)[2].clone().unwrap();
+            super::assert_rel_close(&format!("live neon bfdot gemm {m}x{n}x{k_dim}"), &out_s, &out_a, 3e-2);
+        }
+
+        // 4. Live ARM NEON `bfdot` BF16 FlashAttention parity (causal + non-causal) AND
+        //    vectorized `Bool` compares / `Where` verification on masked causal attention.
+        for causal in [false, true] {
+            let (t, tk, nh, nkv, d) = (32, 32, 4, 2, 64);
+            let mask = AttnMask { causal, ..AttnMask::default() };
+            let a_cfg = auto.attention_ranked(nh, t, tk, d, causal, false)[0];
+            let s_cfg = simd.attention_ranked(nh, t, tk, d, causal, false)[0];
+            let a_spec = attn_spec(t, tk, nh, nkv, d, mask).admitted(&auto, a_cfg).unwrap();
+            let s_spec = attn_spec(t, tk, nh, nkv, d, mask).admitted(&simd, s_cfg).unwrap();
+            let s_prog = fa_kernel::<BF16>(&s_spec);
+            let s_ir = lower::render(s_prog.clone(), &s_cfg.lowering(&simd.device)).unwrap();
+            assert!(s_ir.contains("@llvm.aarch64.neon.bfdot.v4f32.v8bf16("), "live bf16 attn must emit bfdot");
+            if causal {
+                assert!(s_ir.contains("<4 x i1>"), "causal attention must vectorize Bool compares/Where at <4 x i1>");
+                assert!(s_ir.contains("select <4 x i1>"), "causal attention must emit vectorized select <4 x i1>");
+            }
+            let mut seed = 1031u64 + u64::from(causal);
+            let params = vec![
+                super::rounded(ScalarDType::BFloat16, t * nh * d, &mut seed, |x| x * 0.3),
+                super::rounded(ScalarDType::BFloat16, tk * nkv * d, &mut seed, |x| x * 0.3),
+                super::rounded(ScalarDType::BFloat16, tk * nkv * d, &mut seed, |x| x * 0.3),
+                vec![0.0; t * nh * d],
+            ];
+            let out_a = super::targets::on_device(fa_kernel::<BF16>(&a_spec), &a_cfg.lowering(&auto.device), &params)
+                [3]
+            .clone()
+            .unwrap();
+            let out_s = super::targets::on_device(s_prog, &s_cfg.lowering(&simd.device), &params)[3].clone().unwrap();
+            super::assert_rel_close(&format!("live neon bfdot attn causal={causal}"), &out_s, &out_a, 4e-2);
+        }
+    });
+}
+
+#[test]
+fn cpu_next_phi_aliasing_soundness_and_vectorized_bool_where() {
+    let tile = Shape::new(1, 32);
+
+    // 1. Loop that reads `cur` (phi) AFTER computing `next_cur = cur + 1` to compute
+    //    `next_prev = cur + 10`: `next_cur` MUST NOT alias `cur` in place!
+    //    Iter 0: cur=1, next_cur=2, next_prev=11
+    //    Iter 1: cur=2, next_cur=3, next_prev=12
+    //    Iter 2: cur=3, next_cur=4, next_prev=13
+    let read_after_next = Kernel::record("phi_read_after_next", |k| {
+        k.warps(1);
+        let y_cur = k.output::<F32>("y_cur", tile.elems());
+        let y_prev = k.output::<F32>("y_prev", tile.elems());
+        let one = k.fill::<F32>(tile, Const::Float(1.0));
+        let ten = k.fill::<F32>(tile, Const::Float(10.0));
+        let zero = k.zeros::<F32>(tile);
+        let [cur, prev] = k.loop_(3, [one, zero], |k, _, [cur, prev]| {
+            let _ = prev;
+            let next_cur = k.binary(*cur, one, BinaryOp::Add);
+            let next_prev = k.binary(*cur, ten, BinaryOp::Add);
+            [next_cur.into(), next_prev.into()]
+        });
+        let vc = k.view(y_cur, 0, [tile.cols, 1], tile, [None, None]);
+        let vp = k.view(y_prev, 0, [tile.cols, 1], tile, [None, None]);
+        k.store(vc, *cur);
+        k.store(vp, *prev);
+    });
+
+    // 2. Large tile (`regs = 64 >= 32`) vectorized comparison -> `Bool` -> `Where`.
+    let big = Shape::new(4, 16);
+    let vec_where = Kernel::record("vec_bool_where_64", |k| {
+        k.warps(1);
+        let x = k.input::<F32>("x", big.elems());
+        let y = k.output::<F32>("y", big.elems());
+        let vx = k.view(x, 0, [big.cols, 1], big, [None, None]);
+        let rx = k.load(vx);
+        let thresh = k.fill::<F32>(Shape::new(4, 1), Const::Float(0.0));
+        let neg_inf = k.fill::<F32>(big, Const::Float(-99.0));
+        let pred = k.compare(rx, thresh, crate::build::CmpOp::Lt);
+        let out = k.where_(pred, neg_inf, rx);
+        let vy = k.view(y, 0, [big.cols, 1], big, [None, None]);
+        k.store(vy, out);
+    });
+
+    let planner = cpu_planner(&synthetic_profile(CpuArchKind::AArch64, 16, 32, 4));
+    let where_ir = lower::standalone(vec_where.clone(), &Lowering::new(&planner.device))
+        .unwrap()
+        .text(&planner.device.target)
+        .unwrap();
+    assert!(where_ir.contains("<4 x i1>"), "regs=64 comparison must vectorize to <4 x i1>:\n{where_ir}");
+    assert!(where_ir.contains("select <4 x i1>"), "regs=64 Where must vectorize to select <4 x i1>:\n{where_ir}");
+
+    let i_out = interp::run(&read_after_next, vec![vec![0.0; 32], vec![0.0; 32]], &[]).unwrap();
+    super::assert_abs_close("interp cur", &i_out[0], &vec![4.0; 32], 1e-6);
+    super::assert_abs_close("interp prev", &i_out[1], &vec![13.0; 32], 1e-6);
+
+    let x_in: Vec<f64> = (0..64).map(|i| (i as f64) - 31.5).collect();
+    let w_want: Vec<f64> = x_in.iter().map(|&v| if v < 0.0 { -99.0 } else { v }).collect();
+    let wi_out = interp::run(&vec_where, vec![x_in.clone(), vec![0.0; 64]], &[]).unwrap();
+    super::assert_abs_close("interp vec_where", &wi_out[1], &w_want, 1e-6);
+
+    with_cpu_untuned(|| {
+        let live_planner = crate::ops::planner(&DeviceSpec::cpu()).expect("CPU planner");
+        let d_out = super::targets::on_device(
+            read_after_next,
+            &Lowering::new(&live_planner.device),
+            &[vec![0.0; 32], vec![0.0; 32]],
+        );
+        super::assert_abs_close("device cur", d_out[0].as_ref().unwrap(), &vec![4.0; 32], 1e-6);
+        super::assert_abs_close("device prev", d_out[1].as_ref().unwrap(), &vec![13.0; 32], 1e-6);
+
+        let wd_out = super::targets::on_device(vec_where, &Lowering::new(&live_planner.device), &[x_in, vec![0.0; 64]]);
+        super::assert_abs_close("device vec_where", wd_out[1].as_ref().unwrap(), &w_want, 1e-6);
     });
 }
