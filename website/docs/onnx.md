@@ -12,7 +12,7 @@ runs on every backend. There is no ONNX Runtime underneath.
 | Capability | Status |
 |---|---|
 | Forward inference | Supported |
-| Operators | 162 / 200 standard ops ([parity table](https://github.com/npatsakula/svod/blob/main/onnx/PARITY.md)) |
+| Operators | 162 / 200 standard ops ([parity table](https://github.com/npatsakula/svod/blob/main/crates/onnx/PARITY.md)) |
 | Conformance | 1357 ONNX backend node tests plus `light/` models via the pluggable `svod-conformance/onnx` suite across CPU, AMD, CUDA, Metal, and ANE |
 | Dynamic dimensions | Bound at import time (see [Dynamic dimensions](#dynamic-dimensions)) |
 | Microsoft contrib ops | `Attention`, `RotaryEmbedding`, `SkipLayerNormalization`, `EmbedLayerNormalization`, `BiasGelu`, `FastGelu` |
@@ -352,7 +352,7 @@ scripts/test-hw.sh --onnx
 | **Entry points** | `import(path, dims)`, `import_model_with_inputs(proto, inputs, dims)`, `import_model(proto, dims)` |
 | **Runtime inputs** | Build the tensors, pass them to `import_model_with_inputs`, write through `with_host_write` between runs |
 | **Dynamic dims** | Bind at import: `&[("batch", 8)]`; one import per batch size |
-| **Operators** | 162 / 200 ([parity table](https://github.com/npatsakula/svod/blob/main/onnx/PARITY.md)) |
+| **Operators** | 162 / 200 ([parity table](https://github.com/npatsakula/svod/blob/main/crates/onnx/PARITY.md)) |
 | **Conformance** | Pluggable `svod-conformance/onnx` (`light/` + `node/`) across CPU, AMD, CUDA, Metal, and ANE |
 | **Extensions** | com.microsoft `Attention`, `RotaryEmbedding`, `SkipLayerNormalization`, `EmbedLayerNormalization`, `BiasGelu`, `FastGelu` |
 | **Limitations** | No training, no `Loop` / `Scan`, no shape-polymorphic `If`, no runtime rebinding of dynamic dims |

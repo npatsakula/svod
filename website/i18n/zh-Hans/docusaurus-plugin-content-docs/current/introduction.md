@@ -56,11 +56,11 @@ Svod 自带语音、文本和视觉模型，均已对照各自的 PyTorch 参考
 | 文本分类 | ModernBERT、XLM-RoBERTa（均支持整段文本与逐 token 分类） |
 | 断句 | SaT |
 | 视觉 | YOLO26、ResNet |
-| 其他一切 | [ONNX 导入器](https://github.com/npatsakula/svod/tree/main/onnx/)（[算子覆盖](https://github.com/npatsakula/svod/tree/main/onnx/PARITY.md)） |
+| 其他一切 | [ONNX 导入器](https://github.com/npatsakula/svod/tree/main/crates/onnx/)（[算子覆盖](https://github.com/npatsakula/svod/tree/main/crates/onnx/PARITY.md)） |
 
 权重直接来自 Hugging Face Hub，输出与参考实现逐一比对。
-[`model/`](https://github.com/npatsakula/svod/tree/main/model/) 列出了各个变体、上游链接和可运行示例；
-[`arch`](https://github.com/npatsakula/svod/tree/main/arch/) 包含 CTC 与 RNN-T 解码器、长音频流水线和文本流水线。文本流水线把长文本切成窗口，分批送入编码器，再合并各窗口的结果，使嵌入、分数或标注覆盖整段文本。
+[`crates/model/`](https://github.com/npatsakula/svod/tree/main/crates/model/) 列出了各个变体、上游链接和可运行示例；
+[`arch`](https://github.com/npatsakula/svod/tree/main/crates/arch/) 包含 CTC 与 RNN-T 解码器、长音频流水线和文本流水线。文本流水线把长文本切成窗口，分批送入编码器，再合并各窗口的结果，使嵌入、分数或标注覆盖整段文本。
 
 ## 引擎
 
@@ -171,20 +171,20 @@ Morok 是 Svod 之前的名字。
 
 | Crate | 职责 |
 |---|---|
-| [`dtype`](https://github.com/npatsakula/svod/tree/main/dtype/) | 标量、向量、指针和图像类型（包括 bf16 和 fp8），开放的 `DeviceId`/`DeviceSpec` |
-| [`ir`](https://github.com/npatsakula/svod/tree/main/ir/) | 带哈希合并、符号整数、`OpaqueGraph` 和来源信息的 UOp 图 IR |
-| [`macros`](https://github.com/npatsakula/svod/tree/main/macros/) | `patterns!` 重写 DSL 与 `jit_wrapper!` |
-| [`schedule`](https://github.com/npatsakula/svod/tree/main/schedule/) | RANGEIFY、rangeify 前图规划器钩子、重写遍、启发式与 BEAM、Z3 验证 |
-| [`codegen`](https://github.com/npatsakula/svod/tree/main/codegen/) | 通用 LLVM IR 与 C 渲染器，提供开放的 `LlvmTargetHooks` 与 `CDialectHooks` 扩展点 |
-| [`device`](https://github.com/npatsakula/svod/tree/main/device/) | 缓冲区、基于能力的 `Storage`/`Allocator`、`DeviceClass` 注册表、可组合 `Device` 与图卸载 trait |
-| [`runtime`](https://github.com/npatsakula/svod/tree/main/runtime/) | 开放的 `DEVICE_FACTORIES` 注册表、目标缓存、`ExecutionPlan`（内核、拷贝、`CompiledGraph`）与性能分析器 |
+| [`dtype`](https://github.com/npatsakula/svod/tree/main/crates/dtype/) | 标量、向量、指针和图像类型（包括 bf16 和 fp8），开放的 `DeviceId`/`DeviceSpec` |
+| [`ir`](https://github.com/npatsakula/svod/tree/main/crates/ir/) | 带哈希合并、符号整数、`OpaqueGraph` 和来源信息的 UOp 图 IR |
+| [`macros`](https://github.com/npatsakula/svod/tree/main/crates/macros/) | `patterns!` 重写 DSL 与 `jit_wrapper!` |
+| [`schedule`](https://github.com/npatsakula/svod/tree/main/crates/schedule/) | RANGEIFY、rangeify 前图规划器钩子、重写遍、启发式与 BEAM、Z3 验证 |
+| [`codegen`](https://github.com/npatsakula/svod/tree/main/crates/codegen/) | 通用 LLVM IR 与 C 渲染器，提供开放的 `LlvmTargetHooks` 与 `CDialectHooks` 扩展点 |
+| [`device`](https://github.com/npatsakula/svod/tree/main/crates/device/) | 缓冲区、基于能力的 `Storage`/`Allocator`、`DeviceClass` 注册表、可组合 `Device` 与图卸载 trait |
+| [`runtime`](https://github.com/npatsakula/svod/tree/main/crates/runtime/) | 开放的 `DEVICE_FACTORIES` 注册表、目标缓存、`ExecutionPlan`（内核、拷贝、`CompiledGraph`）与性能分析器 |
 | [`backends/svod-{cpu,metal,cuda,amd,ane}`](https://github.com/npatsakula/svod/tree/main/backends/) | 可插拔后端 crate：CPU、Metal、CUDA、AMD（KFD/AQL/PM4）与 Apple Neural Engine（MIL/`e5rt`） |
-| [`tensor`](https://github.com/npatsakula/svod/tree/main/tensor/) | 惰性张量 API、`nn` 模块和内存规划器（`--no-default-features` 不包含任何后端） |
-| [`tk`](https://github.com/npatsakula/svod/tree/main/tk/) | 算子层背后的 tile 语言、内核库、规划器和调优器 |
-| [`onnx`](https://github.com/npatsakula/svod/tree/main/onnx/) | ONNX 导入器与可复用的测试一致性运行器 |
-| [`arch`](https://github.com/npatsakula/svod/tree/main/arch/) | 宿主端解码器、VAD 分段、音频与文本流水线 |
-| [`model`](https://github.com/npatsakula/svod/tree/main/model/) | 预训练模型与 Hugging Face Hub 加载器 |
-| [`conformance`](https://github.com/npatsakula/svod/tree/main/conformance/) | 能力驱动的后端与 ONNX 一致性测试套件（`svod-conformance`） |
+| [`tensor`](https://github.com/npatsakula/svod/tree/main/crates/tensor/) | 惰性张量 API、`nn` 模块和内存规划器（`--no-default-features` 不包含任何后端） |
+| [`tk`](https://github.com/npatsakula/svod/tree/main/crates/tk/) | 算子层背后的 tile 语言、内核库、规划器和调优器 |
+| [`onnx`](https://github.com/npatsakula/svod/tree/main/crates/onnx/) | ONNX 导入器与可复用的测试一致性运行器 |
+| [`arch`](https://github.com/npatsakula/svod/tree/main/crates/arch/) | 宿主端解码器、VAD 分段、音频与文本流水线 |
+| [`model`](https://github.com/npatsakula/svod/tree/main/crates/model/) | 预训练模型与 Hugging Face Hub 加载器 |
+| [`conformance`](https://github.com/npatsakula/svod/tree/main/crates/conformance/) | 能力驱动的后端与 ONNX 一致性测试套件（`svod-conformance`） |
 | [`examples`](https://github.com/npatsakula/svod/tree/main/examples/) | 带特性开关控制后端的可运行模型与基准测试二进制（`svod-examples`） |
 
 ## 使用这个库

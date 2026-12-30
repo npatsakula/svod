@@ -4,7 +4,7 @@ sidebar_label: Late rewrites & linearizer
 
 # Late Rewrites, the Program Boundary and the Linearizer (stages 19–20 and beyond)
 
-The last post-optimization stages make the graph renderable for one concrete backend: operations the target lacks are decomposed, validity becomes a `gate`, weak dtypes are committed. Then `svod-codegen` adds control-flow edges, numbers the parameters and flattens the DAG into an instruction list. Source: `optimizer/mod.rs`, `late/gater.rs`, `late/dtype.rs`, `optimizer/implicit_barriers.rs`, `linearize/`, `codegen/src/program_pipeline.rs`.
+The last post-optimization stages make the graph renderable for one concrete backend: operations the target lacks are decomposed, validity becomes a `gate`, weak dtypes are committed. Then `svod-codegen` adds control-flow edges, numbers the parameters and flattens the DAG into an instruction list. Source: `optimizer/mod.rs`, `late/gater.rs`, `late/dtype.rs`, `optimizer/implicit_barriers.rs`, `linearize/`, `crates/codegen/src/program_pipeline.rs`.
 
 Every matcher below is built from the renderer's capability table (`renderer.supported_ops()`, `supports_dtype`), which is why `optimize_kernel_with_config` refuses a renderer without one (`OptError::MissingRendererCapabilities`).
 
@@ -23,7 +23,7 @@ symbolic_simple + pm_fold_cast_const + pm_mod_to_and + divmod_decomposition_patt
   + pm_erf_decomposition      if !supports(Erf)
 ```
 
-`divmod_decomposition_patterns` (`ir/src/decompositions/mod.rs`) lowers floor division and modulo (`FloorDiv`/`FloorMod`) to the truncating `CDiv`/`CMod` with a sign correction — the form every backend has. `pm_mod_to_and` is here as well as in the late set so power-of-two modulos fold before the truncating lowering sees them.
+`divmod_decomposition_patterns` (`crates/ir/src/decompositions/mod.rs`) lowers floor division and modulo (`FloorDiv`/`FloorMod`) to the truncating `CDiv`/`CMod` with a sign correction — the form every backend has. `pm_mod_to_and` is here as well as in the late set so power-of-two modulos fold before the truncating lowering sees them.
 
 ## 19c — dtype decompositions
 
@@ -54,7 +54,7 @@ pm_mod_to_and + pm_half_bf16_cast                       always
 + pm_fdiv_to_mul                                        if supports(Fdiv)
 ```
 
-`get_transcendental_patterns` (`ir/src/decompositions/`) replaces `Exp2`, `Log2`, `Sin` with the `xexp2`/`xlog2`/`xsin` polynomial approximations for f16/f32/f64 (other floats compute in f32) and `Sqrt` with `xpow(x, 0.5)`, for each op the renderer lacks, or for all of them when `TRANSCENDENTAL=2`. The `decomposition_matcher` is the optimizer-side copy of the device `Renderer::decompositor()` hook; Metal installs `amd_decomposition_patterns` there (`Exp`, `Log`, `Cos`, `Tan` and binary `Pow` over native `exp2`/`log2`).
+`get_transcendental_patterns` (`crates/ir/src/decompositions/`) replaces `Exp2`, `Log2`, `Sin` with the `xexp2`/`xlog2`/`xsin` polynomial approximations for f16/f32/f64 (other floats compute in f32) and `Sqrt` with `xpow(x, 0.5)`, for each op the renderer lacks, or for all of them when `TRANSCENDENTAL=2`. The `decomposition_matcher` is the optimizer-side copy of the device `Renderer::decompositor()` hook; Metal installs `amd_decomposition_patterns` there (`Exp`, `Log`, `Cos`, `Tan` and binary `Pow` over native `exp2`/`log2`).
 
 In the worked example this stage turns `R1 * 64` into `R1 << 6` and `R0 * 4 + (R1 << 6)` into `MulAcc(R0, 4, R1 << 6)` — the integer FMA built by `pm_shl_add_to_mulacc`.
 

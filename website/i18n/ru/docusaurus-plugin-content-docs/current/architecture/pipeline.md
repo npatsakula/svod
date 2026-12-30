@@ -69,7 +69,7 @@ Reshape, permute и подобные операции создают новую 
 
 ### Глобальный реестр
 
-`tensor/src/tensor_registry.rs` хранит две lock-free карты `papaya`:
+`crates/tensor/src/tensor_registry.rs` хранит две lock-free карты `papaya`:
 
 | Карта | Ключ → значение | Назначение |
 |-----|-------------|---------|
@@ -94,7 +94,7 @@ let y = a.try_add(&b)?;
 
 ## Что делает `realize()`
 
-`Tensor::realize` (`tensor/src/realize.rs`) короткий:
+`Tensor::realize` (`crates/tensor/src/realize.rs`) короткий:
 
 ```rust
 pub fn realize(&self) -> Result<()> {
@@ -125,7 +125,7 @@ pub fn realize(&self) -> Result<()> {
 
 ### Rangeify: делаем циклы явными
 
-Когда вы пишете `tensor.reshape([2, 3]).expand([4, 2, 3]).sum(axis=0)`, эти movement-операции — высокоуровневые описания. Чтобы сгенерировать циклы, итерация должна стать явной. **Rangeify** (`rangeify_with_map`, `schedule/src/rangeify/transforms.rs`) превращает movement-операции в циклы `RANGE` и арифметику `INDEX`:
+Когда вы пишете `tensor.reshape([2, 3]).expand([4, 2, 3]).sum(axis=0)`, эти movement-операции — высокоуровневые описания. Чтобы сгенерировать циклы, итерация должна стать явной. **Rangeify** (`rangeify_with_map`, `crates/schedule/src/rangeify/transforms.rs`) превращает movement-операции в циклы `RANGE` и арифметику `INDEX`:
 
 | Шаг | Код | Назначение |
 |------|------|---------|
@@ -141,7 +141,7 @@ pub fn realize(&self) -> Result<()> {
 
 Каждый шаг — переписывание на основе паттернов (см. [Движок паттернов](./optimizations/pattern-system.md)). Проходы над отдельными ядрами, которые [глава о Rangeify](./codegen/rangeify.md) описывает как стадии 1–7 (ранние movement-операции, свёртка загрузок, разбиение диапазонов, начальная символьная оптимизация, упрощение диапазонов), выполняются позже, в `apply_pre_optimization()`, когда граф уже разрезан на ядра.
 
-Каждая movement-операция понижается в конкретное преобразование индекса (`apply_movement_op`, `schedule/src/rangeify/indexing.rs`):
+Каждая movement-операция понижается в конкретное преобразование индекса (`apply_movement_op`, `crates/schedule/src/rangeify/indexing.rs`):
 
 | Операция | Преобразование |
 |-----------|----------------|
@@ -172,7 +172,7 @@ flowchart TD
 
 ### Разрез на ядра
 
-`try_get_kernel_graph` (`schedule/src/rangeify/kernel.rs`) разбивает граф после rangeify на ядра:
+`try_get_kernel_graph` (`crates/schedule/src/rangeify/kernel.rs`) разбивает граф после rangeify на ядра:
 
 **Шаг 1: STAGE → STORE** (`pm_add_buffers_patterns`, `bufferize_to_store`). Каждый `STAGE` получает свежий узел `BUFFER` (пока без памяти устройства) и становится записью под своими диапазонами, обёрнутой в `AFTER` над этим буфером:
 
@@ -193,7 +193,7 @@ After:  AFTER(BUFFER, [CALL(SINK[KERNEL](END(STORE(...), ranges)), args = [AFTER
 
 ### Предрасписание и инстанцирование
 
-`create_pre_schedule` (`tensor/src/schedule.rs`) обходит граф ядер, сортирует вызываемые объекты по Кану по их зависимостям `AFTER` и записывает для каждого ядра AST и *идентичности* буферов, которых оно касается, — но не сами буферы. Именно это хранит кэш. Затем `instantiate_schedule` восстанавливает реальные `BUFFER`, выделяет хендлы `Buffer` для промежуточных значений и выходов (выходы остаются видимыми с хоста, если не задан `PrepareConfig::device_local_outputs`), привязывает символьные значения и выдаёт:
+`create_pre_schedule` (`crates/tensor/src/schedule.rs`) обходит граф ядер, сортирует вызываемые объекты по Кану по их зависимостям `AFTER` и записывает для каждого ядра AST и *идентичности* буферов, которых оно касается, — но не сами буферы. Именно это хранит кэш. Затем `instantiate_schedule` восстанавливает реальные `BUFFER`, выделяет хендлы `Buffer` для промежуточных значений и выходов (выходы остаются видимыми с хоста, если не задан `PrepareConfig::device_local_outputs`), привязывает символьные значения и выдаёт:
 
 ```rust
 pub struct ScheduleResult {
@@ -218,11 +218,11 @@ pub struct ScheduleItem {
 
 ## Подготовка плана
 
-`prepare_execution_plan` (`tensor/src/realize.rs`) превращает элементы расписания в `ExecutionPlan`. Он выполняется вне какой-либо области происхождения и сначала задаёт размер общего пула потоков из `PrepareConfig::threads`.
+`prepare_execution_plan` (`crates/tensor/src/realize.rs`) превращает элементы расписания в `ExecutionPlan`. Он выполняется вне какой-либо области происхождения и сначала задаёт размер общего пула потоков из `PrepareConfig::threads`.
 
 ### Планировщик памяти
 
-До того как что-либо выделено, планировщик (`tensor/src/memory_planner/`) решает, какие промежуточные буферы могут разделять память. Время жизни измеряется в **уровнях выполнения** — волнах Кана по DAG ядер (`compute_topological_levels`, общая с рантаймом), — и буфер, последний раз использованный на уровне *L*, может переиспользовать память, впервые используемую на уровне после *L*. Планировщик не добавляет рёбер упорядочивания; безопасность обеспечивает барьер между уровнями, который исполнитель и так соблюдает.
+До того как что-либо выделено, планировщик (`crates/tensor/src/memory_planner/`) решает, какие промежуточные буферы могут разделять память. Время жизни измеряется в **уровнях выполнения** — волнах Кана по DAG ядер (`compute_topological_levels`, общая с рантаймом), — и буфер, последний раз использованный на уровне *L*, может переиспользовать память, впервые используемую на уровне после *L*. Планировщик не добавляет рёбер упорядочивания; безопасность обеспечивает барьер между уровнями, который исполнитель и так соблюдает.
 
 | `SVOD_MEMORY_PLANNER` | Режим | Эффект |
 |---|---|---|
@@ -245,7 +245,7 @@ ast ──► apply_pre_optimization ──► heuristics | BEAM ──► post-
 - `apply_pre_optimization()`: очистка movement-операций, `pm_load_collapse`, `pm_split_ranges + pm_flatten_range`, `sym + pm_fold_cast_const`, `pm_simplify_ranges`.
 - Оптимизатор выбирает типы осей и тайлинг: по умолчанию [эвристики](./optimizations/kernel-search.md), [BEAM-поиск](./optimizations/kernel-search.md) при `BEAM=N` или явный список `opts_to_apply` для ядер, пониженных вручную.
 - Пост-оптимизация понижает ядро через стадии, которые [обзор кодогенерации](./codegen/overview.md) обозначает метками 08–20: символьная оптимизация после opt, экспандер (диапазоны `Upcast`/`Unroll` → линии), локальные буферы, `pm_add_gpudims` (диапазоны `Global`/`Local` → `SPECIAL`), `pm_add_loads`, девекторизатор (с `bool_storage_patterns`), коалесцирование доступа к памяти, понижение dtype индексов, декомпозиции dtype (`pm_float_decomp`, `pm_long_decomp`), поздние переписывания (`pm_fma_decomposition`, когда у цели есть `MulAcc`, быстрое деление, …), `pm_move_gates_from_index` и финальное переписывание (`pm_split_ends`, неявные барьеры). `SVOD_DUMP_STAGE=<prefix>` печатает ядро после любой из них.
-- `program_from_sink_with_renderer` добавляет поток управления, нумерует оставшиеся слоты `PARAM` и строит узел `PROGRAM`; `do_linearize` / `do_render` / `do_compile` заполняют его поля `LINEAR`, `SOURCE` и `BINARY` (`codegen/src/program_pipeline.rs`).
+- `program_from_sink_with_renderer` добавляет поток управления, нумерует оставшиеся слоты `PARAM` и строит узел `PROGRAM`; `do_linearize` / `do_render` / `do_compile` заполняют его поля `LINEAR`, `SOURCE` и `BINARY` (`crates/codegen/src/program_pipeline.rs`).
 
 Три кэша в процессе и один на диске делают повторную работу бесплатной:
 
@@ -260,7 +260,7 @@ ast ──► apply_pre_optimization ──► heuristics | BEAM ──► post-
 
 ### ExecutionPlan
 
-Результат (`runtime/src/execution_plan.rs`):
+Результат (`crates/runtime/src/execution_plan.rs`):
 
 ```rust
 pub struct ExecutionPlan {
@@ -316,7 +316,7 @@ pub trait Renderer {
 
 Рантайм оборачивает каждый из них в `svod_device::device::Renderer` уровня устройства, который добавляет возможности цели (`supported_ops`, `gpu_arch`, дополнительные и ISA-матчеры) и возвращает `ProgramSpec`: исходник, точку входа, имена переменных и слоты буферов `globals` / `outs` / `ins`, через которые план привязывает аргументы.
 
-LLVM-рендерер (`codegen/src/llvm/text/`) обходит поток операций `LINEAR` и выдаёт по одной функции на ядро. Каждый буфер — прямой параметр `ptr noalias align 32 %dataN`, без массива аргументов, а символьные переменные (плюс `core_id` для многопоточности на CPU) — типизированные скалярные параметры:
+LLVM-рендерер (`crates/codegen/src/llvm/text/`) обходит поток операций `LINEAR` и выдаёт по одной функции на ядро. Каждый буфер — прямой параметр `ptr noalias align 32 %dataN`, без массива аргументов, а символьные переменные (плюс `core_id` для многопоточности на CPU) — типизированные скалярные параметры:
 
 ```llvm
 define void @E_128(ptr noalias align 32 %data0, ptr noalias align 32 %data1, i32 %N) #0 {
@@ -343,7 +343,7 @@ exit:
 
 1. **Компиляция** с `-O2` — через libLLVM, привязанную в процессе с помощью `libloading`, если она доступна (`SVOD_LLVM_INPROCESS=0` отключает это, `SVOD_LLVM_LIB` указывает на библиотеку), иначе `clang -x ir -c -O2 … -o -` через stdin/stdout.
 2. **Переиспользование** объекта из дискового кэша, если исходник и идентичность компилятора совпадают.
-3. **Загрузка** ELF-загрузчиком: секции в анонимный mmap, применение релокаций, страницы переключаются в исполняемые (`runtime/src/jit_loader.rs`; см. [JIT-компилятор](../backends/jit-loader.md)).
+3. **Загрузка** ELF-загрузчиком: секции в анонимный mmap, применение релокаций, страницы переключаются в исполняемые (`crates/runtime/src/jit_loader.rs`; см. [JIT-компилятор](../backends/jit-loader.md)).
 
 ```rust
 let object = cache.get_or_compile(key, validate_relocatable_object, |ir| producer.compile(ir))?;

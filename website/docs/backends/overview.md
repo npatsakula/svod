@@ -28,7 +28,7 @@ content-addressed directory.
 
 ## Open `DeviceId` / `DeviceSpec` and selecting a device
 
-Device identity (`dtype/src/device_id.rs`) is an open, interned `DeviceId`
+Device identity (`crates/dtype/src/device_id.rs`) is an open, interned `DeviceId`
 (aliased as `DeviceSpec`) rather than a closed enum, so out-of-tree backends
 introduce new device families without editing `svod-dtype`:
 
@@ -67,7 +67,7 @@ Every backend crate compiles on every host (`svod-metal`, `svod-cuda`, and
 KFD bindings are `cfg(unix)`). Each crate exposes an idempotent `register()`
 entry point (called by applications, tests, or `svod_examples::init()`):
 
-1. Registers its [`DeviceClass`](https://github.com/npatsakula/svod/blob/main/device/src/registry.rs)
+1. Registers its [`DeviceClass`](https://github.com/npatsakula/svod/blob/main/crates/device/src/registry.rs)
    with `svod_device::register_device_class` (canonical name, aliases,
    `max_buffers`, allocator factory, `use_buffer_pool`, `has_kernel_backend`,
    and storage/compute dtype hooks).
@@ -87,7 +87,7 @@ entry point (called by applications, tests, or `svod_examples::init()`):
 ## Capability-based `Storage` and `Allocator`
 
 Every allocator returns a capability-based `Box<dyn Storage>`
-(`device/src/allocator.rs`) exposing optional hardware capabilities:
+(`crates/device/src/allocator.rs`) exposing optional hardware capabilities:
 
 | Capability | Method | Role |
 |---|---|---|
@@ -103,7 +103,7 @@ Every allocator returns a capability-based `Box<dyn Storage>`
 
 ## Composable `Device` architecture
 
-A `Device` (`device/src/device.rs`) pairs an `Allocator` with optional
+A `Device` (`crates/device/src/device.rs`) pairs an `Allocator` with optional
 kernel-level and/or graph-level execution capabilities:
 
 ```rust
@@ -133,7 +133,7 @@ This supports three accelerator shapes behind one interface:
 | `PlanContext` | Per-plan state for async queues, completion tokens, timestamps, PMC/SQTT profiling, and native linked replay |
 | `GraphFactory` / `Graph` | Optional capture/replay of static kernel chains (CUDA Graphs, AMD AQL/PM4, Metal ICBs) |
 
-### Graph offload (`device/src/graph_offload.rs`)
+### Graph offload (`crates/device/src/graph_offload.rs`)
 
 | Trait | Phase | Role |
 |---|---|---|
@@ -146,17 +146,17 @@ This supports three accelerator shapes behind one interface:
 
 Backends plug into shared compiler infrastructure without modifying core crates:
 
-- **`OptimizerSpec` & `OptimizerProfile`** (`device/src/device.rs`): pure-data
+- **`OptimizerSpec` & `OptimizerProfile`** (`crates/device/src/device.rs`): pure-data
   target specification (wave size, vector access width, tensor-core shapes,
   local/shared limits, tile policy, BEAM parallel compile flag) returned from
   `Renderer::optimizer_spec()`.
-- **`CDialectHooks`** (`codegen/src/c/dialect.rs`): specializes `CRenderer` via
+- **`CDialectHooks`** (`crates/codegen/src/c/dialect.rs`): specializes `CRenderer` via
   `CRenderer::with_hooks` (used by `svod-metal` for MSL).
-- **`LlvmTargetHooks`** (`codegen/src/llvm/common/target.rs`): specializes
+- **`LlvmTargetHooks`** (`crates/codegen/src/llvm/common/target.rs`): specializes
   `LlvmTextRenderer` via `LlvmTextRenderer::with_hooks` (used by `svod-amd` and
   `svod-cuda`).
 - **`CodegenFactory` & `unsafe fn register_worker_init_symbol`**
-  (`runtime/src/device_registry.rs`): lets spawned BEAM worker processes
+  (`crates/runtime/src/device_registry.rs`): lets spawned BEAM worker processes
   register a backend via `dlsym` before `main()` and compile candidates without
   opening hardware contexts.
 
@@ -164,7 +164,7 @@ Backends plug into shared compiler infrastructure without modifying core crates:
 
 ## Conformance and hardware testing
 
-`svod-conformance` (`conformance/`) provides a capability-driven test harness
+`svod-conformance` (`crates/conformance/`) provides a capability-driven test harness
 (`libtest-mimic`) shared by every in-tree and out-of-tree backend. A backend
 implements `ConformanceTarget` returning `BackendCapabilities` (supported
 `DTypeSet`, `FeatureFlags`, numerical tolerances, and explicit

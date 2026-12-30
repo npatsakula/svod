@@ -43,7 +43,7 @@ flowchart TD
 
 **UOp**（micro-operation，微操作）是计算图中的一个节点。但与其他 IR 中的节点不同，UOp 可以表示*任意*抽象层级的操作——从高层的张量 reshape 一直到单条 CPU 指令。
 
-关键洞察在于：我们不为“张量操作”、“循环结构”和“内存访问”分别设立 IR，而是把它们全部放进同一个枚举（`ir/src/op.rs`）：
+关键洞察在于：我们不为“张量操作”、“循环结构”和“内存访问”分别设立 IR，而是把它们全部放进同一个枚举（`crates/ir/src/op.rs`）：
 
 ```rust
 pub enum Op {
@@ -127,10 +127,10 @@ assert!(Arc::ptr_eq(&a.uop(), &b.uop()));  // Same pointer!
 在 `SVOD_ORIGIN=1` 下，每个节点还携带构建它时所处的 `OriginScope`，并将其折入内容哈希。于是在不同作用域下构建的两个相同子图就成了*不同*的节点，在内核切分剥除来源之前都不会共享。不透明于来源的节点是例外：`CONST`、`VCONST`、`BUFFER`、`PARAM`、`UNIQUE`、`LUNIQUE`、`STACK`、`BIND`、`DEFINE_VAR`、`NOOP` 以及任何 dtype 为 `Index` 的节点——两个作用域会各自独立地构建同一个常量，在这些节点上带来源只会拆开一个切分处又会合并回来的节点。参见[内核来源](./kernel-origins.md#costs-and-trade-offs)。
 :::
 
-intern 表（`ir/src/uop/hash_consing.rs`）是一个无锁的 `papaya::HashMap`，其键保存预先计算好的结构哈希和一个 `Weak<UOp>`，因此不再被引用的节点会在最后一个 `Arc` 释放时离开该表，而不会泄漏：
+intern 表（`crates/ir/src/uop/hash_consing.rs`）是一个无锁的 `papaya::HashMap`，其键保存预先计算好的结构哈希和一个 `Weak<UOp>`，因此不再被引用的节点会在最后一个 `Arc` 释放时离开该表，而不会泄漏：
 
 ```rust
-// Simplified from ir/src/uop/hash_consing.rs
+// Simplified from crates/ir/src/uop/hash_consing.rs
 struct InternKey { hash: u64, node: Weak<UOp> }
 static UOPS: OnceLock<papaya::HashMap<InternKey, (), PrecomputedHash>>;
 

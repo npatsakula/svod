@@ -75,7 +75,7 @@ cached PTX targets sm_80, not sm_86                          # a corrupt or fore
 第一个才是要紧的陷阱：一个拼错的 `llvm.nvvm.*` intrinsic 并不是 clang 错误，
 它会变成一次外部调用。修复之处在 `backends/svod-cuda/src/nvptx/`（包括
 `backends/svod-cuda/src/nvptx/mod.rs` 中的 `NvptxTargetHooks::target_intrinsic_declarations`），或者
-`codegen/src/llvm/text/mod.rs` 中的共享 intrinsic 声明表。
+`crates/codegen/src/llvm/text/mod.rs` 中的共享 intrinsic 声明表。
 
 一条 cubin 缓存项则改由 `validate_cubin` 检查（一个面向 `EM_CUDA` 的小端
 ELF64，且把入口定义为代码），而它的 `.param` 列表是在汇编之前就在 PTX 文本上

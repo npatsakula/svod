@@ -4,7 +4,7 @@ sidebar_label: Late rewrites और linearizer
 
 # Late Rewrites, प्रोग्राम सीमा और Linearizer (स्टेज 19–20 और आगे)
 
-आख़िरी post-optimization स्टेज ग्राफ़ को एक ठोस backend के लिए render करने योग्य बनाते हैं: जो operations target में नहीं हैं उन्हें decompose किया जाता है, validity एक `gate` बन जाती है, weak dtypes commit किए जाते हैं। फिर `svod-codegen` control-flow edges जोड़ता है, parameters को क्रमांकित करता है और DAG को instruction सूची में समतल करता है। सोर्स: `optimizer/mod.rs`, `late/gater.rs`, `late/dtype.rs`, `optimizer/implicit_barriers.rs`, `linearize/`, `codegen/src/program_pipeline.rs`।
+आख़िरी post-optimization स्टेज ग्राफ़ को एक ठोस backend के लिए render करने योग्य बनाते हैं: जो operations target में नहीं हैं उन्हें decompose किया जाता है, validity एक `gate` बन जाती है, weak dtypes commit किए जाते हैं। फिर `svod-codegen` control-flow edges जोड़ता है, parameters को क्रमांकित करता है और DAG को instruction सूची में समतल करता है। सोर्स: `optimizer/mod.rs`, `late/gater.rs`, `late/dtype.rs`, `optimizer/implicit_barriers.rs`, `linearize/`, `crates/codegen/src/program_pipeline.rs`।
 
 नीचे का हर matcher renderer की क्षमता तालिका (`renderer.supported_ops()`, `supports_dtype`) से बनता है, इसीलिए `optimize_kernel_with_config` ऐसे renderer को अस्वीकार करता है जिसके पास यह तालिका नहीं है (`OptError::MissingRendererCapabilities`)।
 
@@ -23,7 +23,7 @@ symbolic_simple + pm_fold_cast_const + pm_mod_to_and + divmod_decomposition_patt
   + pm_erf_decomposition      if !supports(Erf)
 ```
 
-`divmod_decomposition_patterns` (`ir/src/decompositions/mod.rs`) floor division और modulo (`FloorDiv`/`FloorMod`) को sign सुधार के साथ truncating `CDiv`/`CMod` में lower करता है — वह रूप जो हर backend के पास है। `pm_mod_to_and` यहाँ भी है और late सेट में भी, ताकि दो की घात वाले modulo truncating lowering के देखने से पहले fold हो जाएँ।
+`divmod_decomposition_patterns` (`crates/ir/src/decompositions/mod.rs`) floor division और modulo (`FloorDiv`/`FloorMod`) को sign सुधार के साथ truncating `CDiv`/`CMod` में lower करता है — वह रूप जो हर backend के पास है। `pm_mod_to_and` यहाँ भी है और late सेट में भी, ताकि दो की घात वाले modulo truncating lowering के देखने से पहले fold हो जाएँ।
 
 ## 19c — dtype decompositions
 
@@ -54,7 +54,7 @@ pm_mod_to_and + pm_half_bf16_cast                       always
 + pm_fdiv_to_mul                                        if supports(Fdiv)
 ```
 
-`get_transcendental_patterns` (`ir/src/decompositions/`) f16/f32/f64 के लिए `Exp2`, `Log2`, `Sin` को `xexp2`/`xlog2`/`xsin` polynomial सन्निकटनों से बदलता है (अन्य floats f32 में गणना करते हैं) और `Sqrt` को `xpow(x, 0.5)` से — हर उस op के लिए जो renderer में नहीं है, या `TRANSCENDENTAL=2` होने पर सभी के लिए। `decomposition_matcher` डिवाइस के `Renderer::decompositor()` hook की ऑप्टिमाइज़र-पक्ष वाली प्रति है; Metal वहाँ `amd_decomposition_patterns` स्थापित करता है (native `exp2`/`log2` के ऊपर `Exp`, `Log`, `Cos`, `Tan` और binary `Pow`)।
+`get_transcendental_patterns` (`crates/ir/src/decompositions/`) f16/f32/f64 के लिए `Exp2`, `Log2`, `Sin` को `xexp2`/`xlog2`/`xsin` polynomial सन्निकटनों से बदलता है (अन्य floats f32 में गणना करते हैं) और `Sqrt` को `xpow(x, 0.5)` से — हर उस op के लिए जो renderer में नहीं है, या `TRANSCENDENTAL=2` होने पर सभी के लिए। `decomposition_matcher` डिवाइस के `Renderer::decompositor()` hook की ऑप्टिमाइज़र-पक्ष वाली प्रति है; Metal वहाँ `amd_decomposition_patterns` स्थापित करता है (native `exp2`/`log2` के ऊपर `Exp`, `Log`, `Cos`, `Tan` और binary `Pow`)।
 
 उदाहरण में यह स्टेज `R1 * 64` को `R1 << 6` में और `R0 * 4 + (R1 << 6)` को `MulAcc(R0, 4, R1 << 6)` में बदलता है — `pm_shl_add_to_mulacc` द्वारा बनाया गया integer FMA।
 

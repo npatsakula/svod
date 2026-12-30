@@ -69,7 +69,7 @@ Reshape, permute और ऐसे ही ऑपरेशन एक नई lazy e
 
 ### ग्लोबल रजिस्ट्री {#the-global-registry}
 
-`tensor/src/tensor_registry.rs` दो lock-free `papaya` maps रखता है:
+`crates/tensor/src/tensor_registry.rs` दो lock-free `papaya` maps रखता है:
 
 | Map | Key → Value | उद्देश्य |
 |-----|-------------|---------|
@@ -94,7 +94,7 @@ let y = a.try_add(&b)?;
 
 ## `realize()` क्या करता है {#what-realize-does}
 
-`Tensor::realize` (`tensor/src/realize.rs`) छोटा है:
+`Tensor::realize` (`crates/tensor/src/realize.rs`) छोटा है:
 
 ```rust
 pub fn realize(&self) -> Result<()> {
@@ -125,7 +125,7 @@ Cache miss क्रम से चलाता है: `rangeify_with_map` → `
 
 ### Rangeify: लूप्स को एक्सप्लिसिट बनाना {#rangeify-making-loops-explicit}
 
-जब आप `tensor.reshape([2, 3]).expand([4, 2, 3]).sum(axis=0)` लिखते हैं, तो ये movement ऑपरेशन हाई-लेवल विवरण हैं। लूप्स बनाने के लिए iteration को एक्सप्लिसिट होना होगा। **Rangeify** (`rangeify_with_map`, `schedule/src/rangeify/transforms.rs`) movement ops को `RANGE` लूप्स और `INDEX` अरिथमेटिक में बदलता है:
+जब आप `tensor.reshape([2, 3]).expand([4, 2, 3]).sum(axis=0)` लिखते हैं, तो ये movement ऑपरेशन हाई-लेवल विवरण हैं। लूप्स बनाने के लिए iteration को एक्सप्लिसिट होना होगा। **Rangeify** (`rangeify_with_map`, `crates/schedule/src/rangeify/transforms.rs`) movement ops को `RANGE` लूप्स और `INDEX` अरिथमेटिक में बदलता है:
 
 | कदम | कोड | उद्देश्य |
 |------|------|---------|
@@ -141,7 +141,7 @@ Cache miss क्रम से चलाता है: `rangeify_with_map` → `
 
 हर कदम pattern-based rewriting है ([पैटर्न इंजन](./optimizations/pattern-system.md) देखें)। जिन per-kernel passes को [Rangeify चैप्टर](./codegen/rangeify.md) स्टेज 1–7 कहता है (early movement ops, load collapse, split ranges, initial symbolic, simplify ranges), वे बाद में `apply_pre_optimization()` में चलते हैं, जब ग्राफ़ kernels में कट चुका होता है।
 
-हर movement op एक ख़ास index transformation में lower होता है (`apply_movement_op`, `schedule/src/rangeify/indexing.rs`):
+हर movement op एक ख़ास index transformation में lower होता है (`apply_movement_op`, `crates/schedule/src/rangeify/indexing.rs`):
 
 | ऑपरेशन | Transformation |
 |-----------|----------------|
@@ -172,7 +172,7 @@ flowchart TD
 
 ### कर्नेल कट {#the-kernel-cut}
 
-`try_get_kernel_graph` (`schedule/src/rangeify/kernel.rs`) rangeified ग्राफ़ को kernels में बाँटता है:
+`try_get_kernel_graph` (`crates/schedule/src/rangeify/kernel.rs`) rangeified ग्राफ़ को kernels में बाँटता है:
 
 **कदम 1: STAGE → STORE** (`pm_add_buffers_patterns`, `bufferize_to_store`)। हर `STAGE` को एक नया `BUFFER` node मिलता है (अभी कोई device मेमोरी नहीं) और वह अपनी ranges के नीचे एक store बन जाता है, उस बफ़र पर एक `AFTER` में लिपटा हुआ:
 
@@ -193,7 +193,7 @@ After:  AFTER(BUFFER, [CALL(SINK[KERNEL](END(STORE(...), ranges)), args = [AFTER
 
 ### Pre-schedule और instantiation {#pre-schedule-and-instantiation}
 
-`create_pre_schedule` (`tensor/src/schedule.rs`) kernel ग्राफ़ पर चलता है, callables को उनकी `AFTER` dependencies से Kahn-sort करता है और हर kernel के लिए AST और उसके छुए बफ़रों की *identities* दर्ज करता है — लेकिन बफ़र नहीं। Cache यही रखता है। फिर `instantiate_schedule` असली `BUFFER`s वापस लाता है, intermediates और outputs के लिए `Buffer` हैंडल एलोकेट करता है (outputs host-visible रहते हैं जब तक `PrepareConfig::device_local_outputs` न हो), symbolic values bind करता है और बनाता है:
+`create_pre_schedule` (`crates/tensor/src/schedule.rs`) kernel ग्राफ़ पर चलता है, callables को उनकी `AFTER` dependencies से Kahn-sort करता है और हर kernel के लिए AST और उसके छुए बफ़रों की *identities* दर्ज करता है — लेकिन बफ़र नहीं। Cache यही रखता है। फिर `instantiate_schedule` असली `BUFFER`s वापस लाता है, intermediates और outputs के लिए `Buffer` हैंडल एलोकेट करता है (outputs host-visible रहते हैं जब तक `PrepareConfig::device_local_outputs` न हो), symbolic values bind करता है और बनाता है:
 
 ```rust
 pub struct ScheduleResult {
@@ -218,11 +218,11 @@ pub struct ScheduleItem {
 
 ## प्लान तैयार करना {#preparing-the-plan}
 
-`prepare_execution_plan` (`tensor/src/realize.rs`) schedule items को एक `ExecutionPlan` में बदलता है। यह किसी भी origin scope से अलग होकर चलता है और सबसे पहले शेयर्ड thread pool का आकार `PrepareConfig::threads` से तय करता है।
+`prepare_execution_plan` (`crates/tensor/src/realize.rs`) schedule items को एक `ExecutionPlan` में बदलता है। यह किसी भी origin scope से अलग होकर चलता है और सबसे पहले शेयर्ड thread pool का आकार `PrepareConfig::threads` से तय करता है।
 
 ### मेमोरी प्लानर {#memory-planner}
 
-कुछ भी एलोकेट होने से पहले प्लानर (`tensor/src/memory_planner/`) तय करता है कि कौन-से intermediate बफ़र storage शेयर कर सकते हैं। Liveness **execution levels** में मापी जाती है — kernel DAG की Kahn waves (`compute_topological_levels`, runtime के साथ शेयर्ड) — और जो बफ़र आख़िरी बार level *L* में इस्तेमाल हुआ, वह उस storage को फिर इस्तेमाल कर सकता है जो पहली बार *L* के बाद वाले level में इस्तेमाल हुआ। प्लानर कोई ordering edges नहीं जोड़ता; सुरक्षा उस level barrier से आती है जिसे executor पहले से लागू करता है।
+कुछ भी एलोकेट होने से पहले प्लानर (`crates/tensor/src/memory_planner/`) तय करता है कि कौन-से intermediate बफ़र storage शेयर कर सकते हैं। Liveness **execution levels** में मापी जाती है — kernel DAG की Kahn waves (`compute_topological_levels`, runtime के साथ शेयर्ड) — और जो बफ़र आख़िरी बार level *L* में इस्तेमाल हुआ, वह उस storage को फिर इस्तेमाल कर सकता है जो पहली बार *L* के बाद वाले level में इस्तेमाल हुआ। प्लानर कोई ordering edges नहीं जोड़ता; सुरक्षा उस level barrier से आती है जिसे executor पहले से लागू करता है।
 
 | `SVOD_MEMORY_PLANNER` | Mode | असर |
 |---|---|---|
@@ -244,7 +244,7 @@ ast ──► apply_pre_optimization ──► heuristics | BEAM ──► post-
 - `apply_pre_optimization()`: movement-op cleanup, `pm_load_collapse`, `pm_split_ranges + pm_flatten_range`, `sym + pm_fold_cast_const`, `pm_simplify_ranges`।
 - ऑप्टिमाइज़र axis types और tiling चुनता है: default में [heuristics](./optimizations/kernel-search.md), `BEAM=N` के साथ [BEAM search](./optimizations/kernel-search.md), या हाथ से lower किए kernels के लिए एक explicit `opts_to_apply` सूची।
 - Post-optimization kernel को उन स्टेजों से lower करता है जिन्हें [codegen overview](./codegen/overview.md) 08–20 लेबल देता है: post-opt symbolic, expander (`Upcast`/`Unroll` ranges → lanes), local बफ़र, `pm_add_gpudims` (`Global`/`Local` ranges → `SPECIAL`), `pm_add_loads`, devectorizer (`bool_storage_patterns` के साथ), memory coalescing, index-dtype lowering, dtype decompositions (`pm_float_decomp`, `pm_long_decomp`), late rewrites (target में `MulAcc` हो तो `pm_fma_decomposition`, fast division, …), `pm_move_gates_from_index`, और final rewrite (`pm_split_ends`, implicit barriers)। `SVOD_DUMP_STAGE=<prefix>` इनमें से किसी के भी बाद kernel print करता है।
-- `program_from_sink_with_renderer` control flow जोड़ता है, बचे हुए `PARAM` slots को नंबर देता है और `PROGRAM` node बनाता है; `do_linearize` / `do_render` / `do_compile` उसके `LINEAR`, `SOURCE` और `BINARY` fields भरते हैं (`codegen/src/program_pipeline.rs`)।
+- `program_from_sink_with_renderer` control flow जोड़ता है, बचे हुए `PARAM` slots को नंबर देता है और `PROGRAM` node बनाता है; `do_linearize` / `do_render` / `do_compile` उसके `LINEAR`, `SOURCE` और `BINARY` fields भरते हैं (`crates/codegen/src/program_pipeline.rs`)।
 
 तीन in-process कैश और एक on-disk कैश दोहराए जाने वाले काम को मुफ़्त बना देते हैं:
 
@@ -259,7 +259,7 @@ ast ──► apply_pre_optimization ──► heuristics | BEAM ──► post-
 
 ### ExecutionPlan {#the-executionplan}
 
-नतीजा (`runtime/src/execution_plan.rs`):
+नतीजा (`crates/runtime/src/execution_plan.rs`):
 
 ```rust
 pub struct ExecutionPlan {
@@ -315,7 +315,7 @@ pub trait Renderer {
 
 Runtime हर एक को device-level `svod_device::device::Renderer` में लपेटता है, जो target की capabilities (`supported_ops`, `gpu_arch`, extra और ISA matchers) जोड़ता है और एक `ProgramSpec` लौटाता है: source, entry point, variable names और वे `globals` / `outs` / `ins` बफ़र slots जिनसे प्लान arguments bind करता है।
 
-LLVM renderer (`codegen/src/llvm/text/`) `LINEAR` op stream पर चलता है और हर kernel के लिए एक function emit करता है। हर बफ़र एक direct `ptr noalias align 32 %dataN` parameter है — कोई args array नहीं — और symbolic variables (साथ में CPU threading के लिए `core_id`) typed scalar parameters हैं:
+LLVM renderer (`crates/codegen/src/llvm/text/`) `LINEAR` op stream पर चलता है और हर kernel के लिए एक function emit करता है। हर बफ़र एक direct `ptr noalias align 32 %dataN` parameter है — कोई args array नहीं — और symbolic variables (साथ में CPU threading के लिए `core_id`) typed scalar parameters हैं:
 
 ```llvm
 define void @E_128(ptr noalias align 32 %data0, ptr noalias align 32 %data1, i32 %N) #0 {
@@ -342,7 +342,7 @@ CPU पर IR text एक relocatable object बनता है और in-proce
 
 1. **Compile** `-O2` पर — `libloading` से in-process bind की गई libLLVM के ज़रिए, जब वह उपलब्ध हो (`SVOD_LLVM_INPROCESS=0` से opt out, `SVOD_LLVM_LIB` किसी library की ओर इशारा करता है), वरना stdin/stdout पर `clang -x ir -c -O2 … -o -`।
 2. **Reuse** — जब source और compiler identity मेल खाते हों तो on-disk कैश से object।
-3. **Load** — ELF loader से: sections एक anonymous mmap में, relocations लागू, pages executable किए जाते हैं (`runtime/src/jit_loader.rs`; [JIT Compiler](../backends/jit-loader.md) देखें)।
+3. **Load** — ELF loader से: sections एक anonymous mmap में, relocations लागू, pages executable किए जाते हैं (`crates/runtime/src/jit_loader.rs`; [JIT Compiler](../backends/jit-loader.md) देखें)।
 
 ```rust
 let object = cache.get_or_compile(key, validate_relocatable_object, |ir| producer.compile(ir))?;

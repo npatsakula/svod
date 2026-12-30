@@ -4,7 +4,7 @@ sidebar_label: Поздние перезаписи и линеаризатор
 
 # Поздние перезаписи, граница программы и линеаризатор (стадии 19–20 и далее)
 
-Последние post-оптимизационные стадии делают граф пригодным для рендеринга под один конкретный бэкенд: операции, которых нет у цели, раскладываются, валидность становится `gate`, слабые dtype фиксируются. Затем `svod-codegen` добавляет рёбра потока управления, нумерует параметры и сплющивает DAG в список инструкций. Исходники: `optimizer/mod.rs`, `late/gater.rs`, `late/dtype.rs`, `optimizer/implicit_barriers.rs`, `linearize/`, `codegen/src/program_pipeline.rs`.
+Последние post-оптимизационные стадии делают граф пригодным для рендеринга под один конкретный бэкенд: операции, которых нет у цели, раскладываются, валидность становится `gate`, слабые dtype фиксируются. Затем `svod-codegen` добавляет рёбра потока управления, нумерует параметры и сплющивает DAG в список инструкций. Исходники: `optimizer/mod.rs`, `late/gater.rs`, `late/dtype.rs`, `optimizer/implicit_barriers.rs`, `linearize/`, `crates/codegen/src/program_pipeline.rs`.
 
 Каждый матчер ниже строится из таблицы возможностей рендерера (`renderer.supported_ops()`, `supports_dtype`), поэтому `optimize_kernel_with_config` отказывается работать с рендерером без неё (`OptError::MissingRendererCapabilities`).
 
@@ -23,7 +23,7 @@ symbolic_simple + pm_fold_cast_const + pm_mod_to_and + divmod_decomposition_patt
   + pm_erf_decomposition      if !supports(Erf)
 ```
 
-`divmod_decomposition_patterns` (`ir/src/decompositions/mod.rs`) понижает деление и остаток с округлением вниз (`FloorDiv`/`FloorMod`) до усекающих `CDiv`/`CMod` с коррекцией знака — формы, которая есть у любого бэкенда. `pm_mod_to_and` стоит здесь, как и в позднем наборе, чтобы остатки по степени двойки сворачивались до того, как их увидит усекающее понижение.
+`divmod_decomposition_patterns` (`crates/ir/src/decompositions/mod.rs`) понижает деление и остаток с округлением вниз (`FloorDiv`/`FloorMod`) до усекающих `CDiv`/`CMod` с коррекцией знака — формы, которая есть у любого бэкенда. `pm_mod_to_and` стоит здесь, как и в позднем наборе, чтобы остатки по степени двойки сворачивались до того, как их увидит усекающее понижение.
 
 ## 19c — декомпозиции dtype
 
@@ -54,7 +54,7 @@ pm_mod_to_and + pm_half_bf16_cast                       always
 + pm_fdiv_to_mul                                        if supports(Fdiv)
 ```
 
-`get_transcendental_patterns` (`ir/src/decompositions/`) заменяет `Exp2`, `Log2`, `Sin` полиномиальными приближениями `xexp2`/`xlog2`/`xsin` для f16/f32/f64 (остальные float вычисляются в f32), а `Sqrt` — на `xpow(x, 0.5)`, для каждой операции, которой нет у рендерера, либо для всех сразу при `TRANSCENDENTAL=2`. `decomposition_matcher` — копия на стороне оптимизатора хука устройства `Renderer::decompositor()`; Metal устанавливает туда `amd_decomposition_patterns` (`Exp`, `Log`, `Cos`, `Tan` и бинарный `Pow` поверх нативных `exp2`/`log2`).
+`get_transcendental_patterns` (`crates/ir/src/decompositions/`) заменяет `Exp2`, `Log2`, `Sin` полиномиальными приближениями `xexp2`/`xlog2`/`xsin` для f16/f32/f64 (остальные float вычисляются в f32), а `Sqrt` — на `xpow(x, 0.5)`, для каждой операции, которой нет у рендерера, либо для всех сразу при `TRANSCENDENTAL=2`. `decomposition_matcher` — копия на стороне оптимизатора хука устройства `Renderer::decompositor()`; Metal устанавливает туда `amd_decomposition_patterns` (`Exp`, `Log`, `Cos`, `Tan` и бинарный `Pow` поверх нативных `exp2`/`log2`).
 
 В разобранном примере эта стадия превращает `R1 * 64` в `R1 << 6`, а `R0 * 4 + (R1 << 6)` — в `MulAcc(R0, 4, R1 << 6)`, целочисленный FMA, построенный `pm_shl_add_to_mulacc`.
 

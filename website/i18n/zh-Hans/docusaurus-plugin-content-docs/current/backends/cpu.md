@@ -9,8 +9,8 @@ CPU 后端在运行时把每个内核编译为原生机器码，并在进程内�
 
 | `SVOD_CPU_BACKEND` | 渲染器 | 编译器 | 缓存后端 |
 |---|---|---|---|
-| `llvm`（默认；未设置或为空时选中它） | LLVM IR 文本（`codegen/src/llvm/cpu/`） | 进程内绑定的 libLLVM，无法加载时用 `clang -x ir` | `cpu-llvm-inprocess` / `cpu-llvm-clang` |
-| `clang` | C 源码（`codegen/src/c/`，Clang 方言） | `clang -x c` 子进程 | `cpu-clang` |
+| `llvm`（默认；未设置或为空时选中它） | LLVM IR 文本（`crates/codegen/src/llvm/cpu/`） | 进程内绑定的 libLLVM，无法加载时用 `clang -x ir` | `cpu-llvm-inprocess` / `cpu-llvm-clang` |
+| `clang` | C 源码（`crates/codegen/src/c/`，Clang 方言） | `clang -x c` 子进程 | `cpu-clang` |
 
 只接受这两种写法及其大写形式（`CpuBackend::parse`）；其他任何值都会记录一条警告并
 选择 LLVM。两条路径都产出可重定位的 ELF 目标文件，由 [JIT 加载器](./jit-loader.md)
@@ -105,7 +105,7 @@ clang -c -x c -O2 <cpu flag> -fPIC -ffreestanding -fno-math-errno -fno-stack-pro
 系列）。源码是可读的，这正是该路径的用途：无需阅读 LLVM IR 即可查看内核做了什么。
 
 `clang` 只在 `PATH` 上解析（`svod_runtime::clang::ClangToolchain::discover`，位于
-`runtime/src/clang.rs`）；没有 `SVOD_CLANG` 或 `CC` 覆盖。CPU 侧的 C 编译与目标校验
+`crates/runtime/src/clang.rs`）；没有 `SVOD_CLANG` 或 `CC` 覆盖。CPU 侧的 C 编译与目标校验
 位于 `backends/svod-cpu/src/clang.rs`。它在目标缓存中的身份是
 `path=...;sha256=<binary digest>;version=<clang --version>`，C 路径还额外记录从
 `clang -###` 解析出的 `-target-cpu` 与特性（当某个标志为 `native` 时用
@@ -139,7 +139,7 @@ LLVM 路径从其支持的操作中移除了 `Erf`（它会被分解），C 路�
 全局线程池的大小——该池并行编译内核缓存未命中项并运行 CPU 内核——也是每个 CPU
 内核默认的 **`core_id` 切分**：
 
-- 优化器的 THREAD opt（`schedule/src/optimizer/opts.rs`）把一个全局循环轴移到
+- 优化器的 THREAD opt（`crates/schedule/src/optimizer/opts.rs`）把一个全局循环轴移到
   最外层并切分它；启发式依次尝试 32、16、12、8、6、5、4、3 和 2 块，受预算以及
   每 131072 个元素一块的上限约束，选取第一个能整除某轴的数量（否则填充一个轴）。
   该切分被固化进内核及其缓存身份。
@@ -173,7 +173,7 @@ CPU 没有 graph 工厂、没有计划上下文，也没有时间戳：每个内
 
 ## 目标缓存
 
-编译出的目标文件缓存在磁盘上（`runtime/src/object_cache.rs`），位于
+编译出的目标文件缓存在磁盘上（`crates/runtime/src/object_cache.rs`），位于
 `SVOD_OBJECT_CACHE_DIR`，否则 `$XDG_CACHE_HOME/svod/objects`，否则
 `~/.cache/svod/objects`；`SVOD_OBJECT_CACHE=0` 禁用它，
 `SVOD_OBJECT_CACHE_MAX_BYTES` 设置预算（默认 1 GiB，按 mtime 最旧优先淘汰）。

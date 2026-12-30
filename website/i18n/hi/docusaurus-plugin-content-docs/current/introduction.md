@@ -62,11 +62,11 @@ Svod के साथ स्पीच, टेक्स्ट और विज़
 | टेक्स्ट क्लासिफ़िकेशन | ModernBERT और XLM-RoBERTa, दोनों पूरे टेक्स्ट और अलग-अलग टोकन के लिए |
 | वाक्य विभाजन | SaT |
 | विज़न | YOLO26, ResNet |
-| बाकी सब | [ONNX इम्पोर्टर](https://github.com/npatsakula/svod/tree/main/onnx/) ([ऑपरेटर कवरेज](https://github.com/npatsakula/svod/tree/main/onnx/PARITY.md)) |
+| बाकी सब | [ONNX इम्पोर्टर](https://github.com/npatsakula/svod/tree/main/crates/onnx/) ([ऑपरेटर कवरेज](https://github.com/npatsakula/svod/tree/main/crates/onnx/PARITY.md)) |
 
 वेट सीधे Hugging Face Hub से आते हैं, और आउटपुट संदर्भ कार्यान्वयनों के विरुद्ध जाँचे
-जाते हैं। [`model/`](https://github.com/npatsakula/svod/tree/main/model/) में वेरिएंट, अपस्ट्रीम लिंक और चलाने योग्य
-उदाहरण सूचीबद्ध हैं; [`arch`](https://github.com/npatsakula/svod/tree/main/arch/) में CTC और RNN-T डिकोडर, लंबे ऑडियो की पाइपलाइन और टेक्स्ट पाइपलाइन हैं। टेक्स्ट पाइपलाइन लंबे टेक्स्ट को विंडो में बाँटती है, विंडो को बैच में एनकोडर से गुज़ारती है और विंडो के परिणामों को जोड़ती है, ताकि एम्बेडिंग, स्कोर या लेबलिंग पूरे टेक्स्ट के लिए मिले।
+जाते हैं। [`crates/model/`](https://github.com/npatsakula/svod/tree/main/crates/model/) में वेरिएंट, अपस्ट्रीम लिंक और चलाने योग्य
+उदाहरण सूचीबद्ध हैं; [`arch`](https://github.com/npatsakula/svod/tree/main/crates/arch/) में CTC और RNN-T डिकोडर, लंबे ऑडियो की पाइपलाइन और टेक्स्ट पाइपलाइन हैं। टेक्स्ट पाइपलाइन लंबे टेक्स्ट को विंडो में बाँटती है, विंडो को बैच में एनकोडर से गुज़ारती है और विंडो के परिणामों को जोड़ती है, ताकि एम्बेडिंग, स्कोर या लेबलिंग पूरे टेक्स्ट के लिए मिले।
 
 ## इंजन
 
@@ -185,20 +185,20 @@ Morok Svod का पुराना नाम था।
 
 | क्रेट | भूमिका |
 |---|---|
-| [`dtype`](https://github.com/npatsakula/svod/tree/main/dtype/) | स्केलर, वेक्टर, पॉइंटर और इमेज टाइप (bf16 और fp8 सहित), ओपन `DeviceId`/`DeviceSpec` |
-| [`ir`](https://github.com/npatsakula/svod/tree/main/ir/) | हैश-कॉन्सिंग, सिम्बॉलिक पूर्णांक, `OpaqueGraph` और ऑरिजिन वाला UOp ग्राफ़ IR |
-| [`macros`](https://github.com/npatsakula/svod/tree/main/macros/) | `patterns!` रीराइट DSL और `jit_wrapper!` |
-| [`schedule`](https://github.com/npatsakula/svod/tree/main/schedule/) | RANGEIFY, pre-rangeify ग्राफ़-प्लानर हुक, रीराइट पास, ह्यूरिस्टिक और BEAM, Z3 सत्यापन |
-| [`codegen`](https://github.com/npatsakula/svod/tree/main/codegen/) | ओपन `LlvmTargetHooks` और `CDialectHooks` एक्सटेंशन पॉइंट्स के साथ सामान्य LLVM IR और C रेंडरर |
-| [`device`](https://github.com/npatsakula/svod/tree/main/device/) | बफ़र, क्षमता-आधारित `Storage`/`Allocator`, `DeviceClass` रजिस्ट्री, संयोज्य `Device` और ग्राफ़-ऑफ़लोड ट्रेट्स |
-| [`runtime`](https://github.com/npatsakula/svod/tree/main/runtime/) | ओपन `DEVICE_FACTORIES` रजिस्ट्री, ऑब्जेक्ट कैश, `ExecutionPlan` (कर्नेल, कॉपीज़, `CompiledGraph`) और प्रोफ़ाइलर |
+| [`dtype`](https://github.com/npatsakula/svod/tree/main/crates/dtype/) | स्केलर, वेक्टर, पॉइंटर और इमेज टाइप (bf16 और fp8 सहित), ओपन `DeviceId`/`DeviceSpec` |
+| [`ir`](https://github.com/npatsakula/svod/tree/main/crates/ir/) | हैश-कॉन्सिंग, सिम्बॉलिक पूर्णांक, `OpaqueGraph` और ऑरिजिन वाला UOp ग्राफ़ IR |
+| [`macros`](https://github.com/npatsakula/svod/tree/main/crates/macros/) | `patterns!` रीराइट DSL और `jit_wrapper!` |
+| [`schedule`](https://github.com/npatsakula/svod/tree/main/crates/schedule/) | RANGEIFY, pre-rangeify ग्राफ़-प्लानर हुक, रीराइट पास, ह्यूरिस्टिक और BEAM, Z3 सत्यापन |
+| [`codegen`](https://github.com/npatsakula/svod/tree/main/crates/codegen/) | ओपन `LlvmTargetHooks` और `CDialectHooks` एक्सटेंशन पॉइंट्स के साथ सामान्य LLVM IR और C रेंडरर |
+| [`device`](https://github.com/npatsakula/svod/tree/main/crates/device/) | बफ़र, क्षमता-आधारित `Storage`/`Allocator`, `DeviceClass` रजिस्ट्री, संयोज्य `Device` और ग्राफ़-ऑफ़लोड ट्रेट्स |
+| [`runtime`](https://github.com/npatsakula/svod/tree/main/crates/runtime/) | ओपन `DEVICE_FACTORIES` रजिस्ट्री, ऑब्जेक्ट कैश, `ExecutionPlan` (कर्नेल, कॉपीज़, `CompiledGraph`) और प्रोफ़ाइलर |
 | [`backends/svod-{cpu,metal,cuda,amd,ane}`](https://github.com/npatsakula/svod/tree/main/backends/) | प्लगेबल बैकएंड क्रेट्स: CPU, Metal, CUDA, AMD (KFD/AQL/PM4) और Apple Neural Engine (MIL/`e5rt`) |
-| [`tensor`](https://github.com/npatsakula/svod/tree/main/tensor/) | लेज़ी टेंसर API, `nn` मॉड्यूल और मेमोरी प्लानर (`--no-default-features` बैकएंड-मुक्त है) |
-| [`tk`](https://github.com/npatsakula/svod/tree/main/tk/) | op layer के पीछे की टाइल लैंग्वेज, कर्नेल लाइब्रेरी, प्लानर और ट्यूनर |
-| [`onnx`](https://github.com/npatsakula/svod/tree/main/onnx/) | ONNX इम्पोर्टर और पुनः प्रयोज्य अनुरूपता रनर |
-| [`arch`](https://github.com/npatsakula/svod/tree/main/arch/) | होस्ट-साइड डिकोडर, VAD सेगमेंटेशन, ऑडियो और टेक्स्ट पाइपलाइन |
-| [`model`](https://github.com/npatsakula/svod/tree/main/model/) | प्रीट्रेन्ड मॉडल और Hugging Face Hub लोडर |
-| [`conformance`](https://github.com/npatsakula/svod/tree/main/conformance/) | क्षमता-संचालित बैकएंड और ONNX अनुरूपता सूट (`svod-conformance`) |
+| [`tensor`](https://github.com/npatsakula/svod/tree/main/crates/tensor/) | लेज़ी टेंसर API, `nn` मॉड्यूल और मेमोरी प्लानर (`--no-default-features` बैकएंड-मुक्त है) |
+| [`tk`](https://github.com/npatsakula/svod/tree/main/crates/tk/) | op layer के पीछे की टाइल लैंग्वेज, कर्नेल लाइब्रेरी, प्लानर और ट्यूनर |
+| [`onnx`](https://github.com/npatsakula/svod/tree/main/crates/onnx/) | ONNX इम्पोर्टर और पुनः प्रयोज्य अनुरूपता रनर |
+| [`arch`](https://github.com/npatsakula/svod/tree/main/crates/arch/) | होस्ट-साइड डिकोडर, VAD सेगमेंटेशन, ऑडियो और टेक्स्ट पाइपलाइन |
+| [`model`](https://github.com/npatsakula/svod/tree/main/crates/model/) | प्रीट्रेन्ड मॉडल और Hugging Face Hub लोडर |
+| [`conformance`](https://github.com/npatsakula/svod/tree/main/crates/conformance/) | क्षमता-संचालित बैकएंड और ONNX अनुरूपता सूट (`svod-conformance`) |
 | [`examples`](https://github.com/npatsakula/svod/tree/main/examples/) | फ़ीचर-गेटेड बैकएंड्स के साथ चलाने योग्य मॉडल और बेंचमार्क बाइनरी (`svod-examples`) |
 
 ## लाइब्रेरी का उपयोग

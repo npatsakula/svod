@@ -4,7 +4,7 @@ sidebar_label: इंडेक्स अंकगणित
 
 # इंडेक्स अंकगणित
 
-आकार `[H, W]` पर `tensor[i, j]` एक्सेस `i * W + j` है। रेंज विभाजन, विलय, अनरोलिंग और GPU डाइमेंशन पुनर्निर्माण के बाद इंडेक्स एक्सप्रेशन में `FloorDiv`/`FloorMod` शृंखलाएँ जमा हो जाती हैं; बैकएंड तक बचा एक डिवीज़न दसियों साइकिल लेता है, जबकि बाकी पता एक साइकिल लेता है। यह पेज वह पूर्णांक बीजगणित है जो उन्हें हटाता है। स्रोत: `schedule/src/symbolic/patterns.rs` में `range_based_mod_div_patterns`, `advanced_division_dsl_patterns` और `div_mod_recombine_dsl_patterns`, `schedule/src/symbolic/divmod.rs` में `fold_divmod_general`, लोअरिंग `schedule/src/symbolic/index_lowering.rs` में। Tinygrad: `uop/divandmod.py`, `uop/symbolic.py`, `uop/weak.py`।
+आकार `[H, W]` पर `tensor[i, j]` एक्सेस `i * W + j` है। रेंज विभाजन, विलय, अनरोलिंग और GPU डाइमेंशन पुनर्निर्माण के बाद इंडेक्स एक्सप्रेशन में `FloorDiv`/`FloorMod` शृंखलाएँ जमा हो जाती हैं; बैकएंड तक बचा एक डिवीज़न दसियों साइकिल लेता है, जबकि बाकी पता एक साइकिल लेता है। यह पेज वह पूर्णांक बीजगणित है जो उन्हें हटाता है। स्रोत: `crates/schedule/src/symbolic/patterns.rs` में `range_based_mod_div_patterns`, `advanced_division_dsl_patterns` और `div_mod_recombine_dsl_patterns`, `crates/schedule/src/symbolic/divmod.rs` में `fold_divmod_general`, लोअरिंग `crates/schedule/src/symbolic/index_lowering.rs` में। Tinygrad: `uop/divandmod.py`, `uop/symbolic.py`, `uop/weak.py`।
 
 हर नियम के मूल में दो तथ्य हैं:
 

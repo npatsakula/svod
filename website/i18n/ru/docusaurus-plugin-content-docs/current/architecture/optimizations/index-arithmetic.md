@@ -4,7 +4,7 @@ sidebar_label: Индексная арифметика
 
 # Индексная арифметика
 
-Доступ `tensor[i, j]` к форме `[H, W]` — это `i * W + j`. После разбиения, слияния и развёртывания диапазонов и восстановления измерений GPU индексные выражения накапливают цепочки `FloorDiv`/`FloorMod`; деление, дожившее до бэкенда, стоит десятки тактов там, где остальная часть адреса стоит один. Эта страница — целочисленная алгебра, которая их устраняет. Исходники: `range_based_mod_div_patterns`, `advanced_division_dsl_patterns` и `div_mod_recombine_dsl_patterns` в `schedule/src/symbolic/patterns.rs`, `fold_divmod_general` в `schedule/src/symbolic/divmod.rs`, понижение в `schedule/src/symbolic/index_lowering.rs`. Tinygrad: `uop/divandmod.py`, `uop/symbolic.py`, `uop/weak.py`.
+Доступ `tensor[i, j]` к форме `[H, W]` — это `i * W + j`. После разбиения, слияния и развёртывания диапазонов и восстановления измерений GPU индексные выражения накапливают цепочки `FloorDiv`/`FloorMod`; деление, дожившее до бэкенда, стоит десятки тактов там, где остальная часть адреса стоит один. Эта страница — целочисленная алгебра, которая их устраняет. Исходники: `range_based_mod_div_patterns`, `advanced_division_dsl_patterns` и `div_mod_recombine_dsl_patterns` в `crates/schedule/src/symbolic/patterns.rs`, `fold_divmod_general` в `crates/schedule/src/symbolic/divmod.rs`, понижение в `crates/schedule/src/symbolic/index_lowering.rs`. Tinygrad: `uop/divandmod.py`, `uop/symbolic.py`, `uop/weak.py`.
 
 В основе каждого правила лежат два факта:
 

@@ -4,7 +4,7 @@ sidebar_label: Algebraic simplification
 
 # Algebraic Simplification
 
-The symbolic simplifier is three nested matchers in `schedule/src/symbolic/patterns.rs`. Which tier runs where:
+The symbolic simplifier is three nested matchers in `crates/schedule/src/symbolic/patterns.rs`. Which tier runs where:
 
 | Matcher | Composition | Runs at |
 |---------|-------------|---------|
@@ -169,7 +169,7 @@ Associative folding `(x ⊕ c1) ⊕ c2` → `x ⊕ (c1 ⊕ c2)` for `Add`, `Mul`
 
 ### Comparisons (`comparison_dsl_patterns`)
 
-For all six comparisons: `x op x` on non-floats folds (`Lt/Gt/Ne` → `false`, `Le/Ge/Eq` → `true`); constant operands fold; otherwise `ComparisonAnalyzer::analyze` (`ir/src/uop/comparison_analysis.rs`) proves `true` or `false` from the sound bounds — both only for non-weak dtypes. Then: `Lt(Add[c0, x], c1)` → `Lt(x, c1 - c0)`; `Lt(Mul[x, -1], Mul[y, -1])` → `Lt(y, x)`; `Lt(FloorDiv(x, d), c)` → `Lt(x, c * d)` for `d > 0` under a no-wrap check (exact for floor division, any sign of `c`); for `WeakInt`: `Lt(Mul[c0, x], c1)` → `±x < ceil(c1 / |c0|)` and the GCD fold `lt_folding` (`x = d*q + r`, `r ∈ [0, d)`, `d | c` ⇒ `x < c ⇔ q < c/d`).
+For all six comparisons: `x op x` on non-floats folds (`Lt/Gt/Ne` → `false`, `Le/Ge/Eq` → `true`); constant operands fold; otherwise `ComparisonAnalyzer::analyze` (`crates/ir/src/uop/comparison_analysis.rs`) proves `true` or `false` from the sound bounds — both only for non-weak dtypes. Then: `Lt(Add[c0, x], c1)` → `Lt(x, c1 - c0)`; `Lt(Mul[x, -1], Mul[y, -1])` → `Lt(y, x)`; `Lt(FloorDiv(x, d), c)` → `Lt(x, c * d)` for `d > 0` under a no-wrap check (exact for floor division, any sign of `c`); for `WeakInt`: `Lt(Mul[c0, x], c1)` → `±x < ceil(c1 / |c0|)` and the GCD fold `lt_folding` (`x = d*q + r`, `r ∈ [0, d)`, `d | c` ⇒ `x < c ⇔ q < c/d`).
 
 ### Ranges and division
 

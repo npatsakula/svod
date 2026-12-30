@@ -42,7 +42,7 @@ follow-up है (`backends/svod-metal/src/device.rs`)।
 `METAL[:N]` एकमात्र spelling है (`HIP`-style aliases AMD और CUDA के लिए मौजूद हैं, Metal के
 लिए कोई नहीं)। macOS पर यह **platform default** भी है: जब कुछ भी डिवाइस नहीं चुनता तो
 `default_device()` `METAL:0` पर resolve होता है, इसलिए Mac पर CPU बैकएंड पर वापस जाने का
-तरीका `SVOD_DEVICE=CPU` है (`dtype/src/default_device.rs`)।
+तरीका `SVOD_DEVICE=CPU` है (`crates/dtype/src/default_device.rs`)।
 
 ```bash
 SVOD_DEVICE=METAL:0 cargo run --release -p svod-examples --bin gigaam_infer -- ./audio.wav

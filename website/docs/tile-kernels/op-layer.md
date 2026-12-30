@@ -121,7 +121,7 @@ once and the rows past the live `b·l` read zero and are never stored. Any other
 
 ## In a model
 
-Nemotron-3-Diarization's self-attention, from `model/src/nemotron_diar/model.rs`: one stacked
+Nemotron-3-Diarization's self-attention, from `crates/model/src/nemotron_diar/model.rs`: one stacked
 QKV projection, the fused prologue with RoPE, attention under key lengths, and the output
 projection with the residual in its epilogue.
 

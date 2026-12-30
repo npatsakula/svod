@@ -5,11 +5,11 @@ sidebar_position: 0
 
 # 模式引擎
 
-Svod 中几乎每个 pass 都是基于 `patterns!` 宏构建的匹配器的一次 `graph_rewrite`：rangeify 各阶段、符号化简器、expander、devectorizer、各种分解、gate 移动。例外是少数普通的图遍历（`memory_coalescing`、`merge_register_read_ends`、`linearize`）以及在线性指令列表上运行的行重写。本页是该宏和引擎的参考。源码：`macros/src/patterns/`、`ir/src/pattern/`、`ir/src/rewrite/engine.rs`；Tinygrad 中的对应物是 `tinygrad/uop/ops.py` 里的 `UPat` 和 `graph_rewrite`。
+Svod 中几乎每个 pass 都是基于 `patterns!` 宏构建的匹配器的一次 `graph_rewrite`：rangeify 各阶段、符号化简器、expander、devectorizer、各种分解、gate 移动。例外是少数普通的图遍历（`memory_coalescing`、`merge_register_read_ends`、`linearize`）以及在线性指令列表上运行的行重写。本页是该宏和引擎的参考。源码：`crates/macros/src/patterns/`、`crates/ir/src/pattern/`、`crates/ir/src/rewrite/engine.rs`；Tinygrad 中的对应物是 `tinygrad/uop/ops.py` 里的 `UPat` 和 `graph_rewrite`。
 
 ## `patterns!` DSL
 
-一个块是由 `pattern [if guard] => body` 规则组成的列表，前面可以有 `@context Type;`。左侧是 Rust 模式语法，并扩展了 Rust 模式无法跨越 `Arc<UOp>` 边表达的内容。以下是 `schedule/src/symbolic/patterns.rs` 中的真实规则：
+一个块是由 `pattern [if guard] => body` 规则组成的列表，前面可以有 `@context Type;`。左侧是 Rust 模式语法，并扩展了 Rust 模式无法跨越 `Arc<UOp>` 边表达的内容。以下是 `crates/schedule/src/symbolic/patterns.rs` 中的真实规则：
 
 ```rust
 // constant folding over thirteen binary ops, one rule body
@@ -35,7 +35,7 @@ Cast { src: Cast { src: x, dtype: intermediate }, dtype: outer }
     => x.clone(),
 ```
 
-一个有状态的匹配器，来自 `schedule/src/expand.rs`：
+一个有状态的匹配器，来自 `crates/schedule/src/expand.rs`：
 
 ```rust
 crate::cached_patterns! {
@@ -80,7 +80,7 @@ crate::cached_patterns! {
 
 ## 重写引擎
 
-`ir/src/rewrite/engine.rs` 是 Tinygrad `unified_rewrite` 的基于栈的移植。每个节点经历三个阶段：
+`crates/ir/src/rewrite/engine.rs` 是 Tinygrad `unified_rewrite` 的基于栈的移植。每个节点经历三个阶段：
 
 | 阶段 | 发生什么 |
 |-------|--------------|
@@ -110,7 +110,7 @@ crate::cached_patterns! {
 
 ## 用 Z3 验证重写 {#verifying-rewrites-with-z3}
 
-`schedule/src/z3/`（feature `z3`，可选依赖 `z3 = "0.21"`，需要系统 `libz3`；nix flake 会提供）对重写进行检查，而不是盲目信任：
+`crates/schedule/src/z3/`（feature `z3`，可选依赖 `z3 = "0.21"`，需要系统 `libz3`；nix flake 会提供）对重写进行检查，而不是盲目信任：
 
 - `convert.rs` 把 UOp 树翻译为 Z3 项：`CONST`（int、uint、bool；浮点和 `Invalid` 会被拒绝）、作为有界整数的 `DefineVar`、作为满足 `0 <= r < end` 的新变量的 `RANGE`、`Neg`、整数二元算子 `Add, Sub, Mul, FloorDiv, FloorMod, CDiv, CMod, Max, Lt, Eq, Ne`（bool 上的 `And`/`Or`）、整数上的 `WHERE` 和 `MulAcc`，以及作为受 dtype 约束的新变量的 `CAST`（当源的范围能容纳时与其源绑定）。`alu.rs` 赋予 `CDiv`/`CMod` C 语言的截断语义；向下取整除法在其基础上构建。其他一切都是 `ConversionError`。
 - `verify_equivalence(original, simplified)` 把两者转换到同一个上下文中并断言 `original != simplified`：`UNSAT` 证明重写正确，`SAT` 返回 `CounterExample::Found { model, .. }`，超时则为 `Unknown`。
@@ -127,6 +127,6 @@ fn z3_verify_identity_add_zero(x in arb_var_uop(DType::Int32)) {
 }
 ```
 
-覆盖范围（`schedule/src/test/`）：经过 `symbolic_simple` 的手写用例（`unit/z3/symbolic_patterns.rs`），经过 `symbolic_simple` 和 `symbolic`、基于 `arb_arithmetic_tree_bounded_up_to` 与 `arb_known_property_graph` 的 proptest 预言测试（`property/oracles.rs`，每项 300–500 个用例），以及结构化符号测试的双重运行 —— 每个用例只要能转换就再用 Z3 复查一次（`unit/symbolic/mod.rs`）。只有 `Found` 会让测试失败；`Unknown` 和 `ConversionFailed` 是可容忍的，另有一个活性测试保证算术核心仍然可以转换。用 `cargo test -p svod-schedule --features z3,proptest` 运行；CI 通过 `nix flake check` 以相同的 feature 运行。
+覆盖范围（`crates/schedule/src/test/`）：经过 `symbolic_simple` 的手写用例（`unit/z3/symbolic_patterns.rs`），经过 `symbolic_simple` 和 `symbolic`、基于 `arb_arithmetic_tree_bounded_up_to` 与 `arb_known_property_graph` 的 proptest 预言测试（`property/oracles.rs`，每项 300–500 个用例），以及结构化符号测试的双重运行 —— 每个用例只要能转换就再用 Z3 复查一次（`unit/symbolic/mod.rs`）。只有 `Found` 会让测试失败；`Unknown` 和 `ConversionFailed` 是可容忍的，另有一个活性测试保证算术核心仍然可以转换。用 `cargo test -p svod-schedule --features z3,proptest` 运行；CI 通过 `nix flake check` 以相同的 feature 运行。
 
 这一证明是在无界整数上、针对有限算子子集的抽样表达式进行的 —— 它是索引化简器的一张强力回归网，而不是对每个模式的验证。

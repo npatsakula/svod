@@ -12,7 +12,7 @@ sidebar_label: ONNX इन्फ़रेंस
 | क्षमता | स्थिति |
 |---|---|
 | फ़ॉरवर्ड इन्फ़रेंस | समर्थित |
-| ऑपरेटर | 200 में से 162 मानक ऑप ([पैरिटी तालिका](https://github.com/npatsakula/svod/blob/main/onnx/PARITY.md)) |
+| ऑपरेटर | 200 में से 162 मानक ऑप ([पैरिटी तालिका](https://github.com/npatsakula/svod/blob/main/crates/onnx/PARITY.md)) |
 | अनुरूपता | CPU, AMD, CUDA, Metal और ANE पर प्लगेबल `svod-conformance/onnx` सूट के ज़रिए 1357 ONNX backend node टेस्ट तथा `light/` मॉडल |
 | डायनामिक आयाम | इम्पोर्ट के समय बाँधे जाते हैं (देखें [डायनामिक आयाम](#dynamic-dimensions)) |
 | Microsoft contrib ऑप | `Attention`, `RotaryEmbedding`, `SkipLayerNormalization`, `EmbedLayerNormalization`, `BiasGelu`, `FastGelu` |
@@ -350,7 +350,7 @@ scripts/test-hw.sh --onnx
 | **प्रवेश बिंदु** | `import(path, dims)`, `import_model_with_inputs(proto, inputs, dims)`, `import_model(proto, dims)` |
 | **रनटाइम इनपुट** | टेंसर बनाएँ, उन्हें `import_model_with_inputs` को दें, रनों के बीच `with_host_write` के ज़रिए लिखें |
 | **डायनामिक आयाम** | इम्पोर्ट पर बाँधें: `&[("batch", 8)]`; हर batch size के लिए एक इम्पोर्ट |
-| **ऑपरेटर** | 200 में से 162 ([पैरिटी तालिका](https://github.com/npatsakula/svod/blob/main/onnx/PARITY.md)) |
+| **ऑपरेटर** | 200 में से 162 ([पैरिटी तालिका](https://github.com/npatsakula/svod/blob/main/crates/onnx/PARITY.md)) |
 | **अनुरूपता** | CPU, AMD, CUDA, Metal और ANE पर प्लगेबल `svod-conformance/onnx` (`light/` + `node/`) |
 | **एक्सटेंशन** | com.microsoft `Attention`, `RotaryEmbedding`, `SkipLayerNormalization`, `EmbedLayerNormalization`, `BiasGelu`, `FastGelu` |
 | **सीमाएँ** | ट्रेनिंग नहीं, `Loop` / `Scan` नहीं, shape-polymorphic `If` नहीं, डायनामिक आयामों का रनटाइम पर फिर से बाँधना नहीं |

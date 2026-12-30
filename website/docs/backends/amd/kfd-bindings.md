@@ -221,7 +221,7 @@ copies go through DMA: `_copyin`/`_copyout` stage through the copy queue, and
 `_transfer` is a device→device DMA when either side is device-only. When no copy
 queue is present, `has_sdma_queue()` is `false`, so every buffer is forced
 host-visible and copies fall back to a plain host `memmove` after the scoped
-`wait_storage`. The generic `BufferPool` (`device/src/allocator.rs`) pools freed
+`wait_storage`. The generic `BufferPool` (`crates/device/src/allocator.rs`) pools freed
 user `AmdStorage` buffers by `(size, BufferSpec)`; driver-internal allocations
 (`AmdAllocation` — code objects, kernarg arenas, graph / linked-plan command
 buffers, the EOP / CWSR context-save buffers, rings, GART pages, queue error

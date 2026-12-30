@@ -5,11 +5,11 @@ sidebar_position: 0
 
 # पैटर्न इंजन {#the-pattern-engine}
 
-Svod का लगभग हर पास `patterns!` macro से बने मैचर पर एक `graph_rewrite` है: rangeify के चरण, सिम्बॉलिक सरलीकारक, expander, devectorizer, decompositions, gate movement। अपवाद कुछ साधारण graph walks हैं (`memory_coalescing`, `merge_register_read_ends`, `linearize`) और line rewrite, जो रैखिक instruction सूची पर चलता है। यह पृष्ठ macro और इंजन का संदर्भ है। स्रोत: `macros/src/patterns/`, `ir/src/pattern/`, `ir/src/rewrite/engine.rs`; Tinygrad में इनके समकक्ष `tinygrad/uop/ops.py` में `UPat` और `graph_rewrite` हैं।
+Svod का लगभग हर पास `patterns!` macro से बने मैचर पर एक `graph_rewrite` है: rangeify के चरण, सिम्बॉलिक सरलीकारक, expander, devectorizer, decompositions, gate movement। अपवाद कुछ साधारण graph walks हैं (`memory_coalescing`, `merge_register_read_ends`, `linearize`) और line rewrite, जो रैखिक instruction सूची पर चलता है। यह पृष्ठ macro और इंजन का संदर्भ है। स्रोत: `crates/macros/src/patterns/`, `crates/ir/src/pattern/`, `crates/ir/src/rewrite/engine.rs`; Tinygrad में इनके समकक्ष `tinygrad/uop/ops.py` में `UPat` और `graph_rewrite` हैं।
 
 ## `patterns!` DSL {#the-patterns-dsl}
 
-एक ब्लॉक `pattern [if guard] => body` नियमों की सूची है, जिसके पहले वैकल्पिक रूप से `@context Type;` हो सकता है। बायाँ पक्ष Rust pattern syntax है, जिसे उन चीज़ों के लिए विस्तारित किया गया है जो Rust pattern `Arc<UOp>` किनारे के पार व्यक्त नहीं कर सकता। `schedule/src/symbolic/patterns.rs` से वास्तविक नियम:
+एक ब्लॉक `pattern [if guard] => body` नियमों की सूची है, जिसके पहले वैकल्पिक रूप से `@context Type;` हो सकता है। बायाँ पक्ष Rust pattern syntax है, जिसे उन चीज़ों के लिए विस्तारित किया गया है जो Rust pattern `Arc<UOp>` किनारे के पार व्यक्त नहीं कर सकता। `crates/schedule/src/symbolic/patterns.rs` से वास्तविक नियम:
 
 ```rust
 // constant folding over thirteen binary ops, one rule body
@@ -35,7 +35,7 @@ Cast { src: Cast { src: x, dtype: intermediate }, dtype: outer }
     => x.clone(),
 ```
 
-`schedule/src/expand.rs` से एक stateful मैचर:
+`crates/schedule/src/expand.rs` से एक stateful मैचर:
 
 ```rust
 crate::cached_patterns! {
@@ -80,7 +80,7 @@ crate::cached_patterns! {
 
 ## Rewrite इंजन {#the-rewrite-engine}
 
-`ir/src/rewrite/engine.rs` Tinygrad के `unified_rewrite` का stack-आधारित port है। हर नोड तीन चरणों से गुज़रता है:
+`crates/ir/src/rewrite/engine.rs` Tinygrad के `unified_rewrite` का stack-आधारित port है। हर नोड तीन चरणों से गुज़रता है:
 
 | चरण | क्या होता है |
 |-------|--------------|
@@ -110,7 +110,7 @@ crate::cached_patterns! {
 
 ## Z3 से rewrites का सत्यापन {#verifying-rewrites-with-z3}
 
-`schedule/src/z3/` (feature `z3`, वैकल्पिक निर्भरता `z3 = "0.21"`, सिस्टम `libz3`; nix flake इसे प्रदान करता है) rewrites पर भरोसा करने के बजाय उन्हें जाँचता है:
+`crates/schedule/src/z3/` (feature `z3`, वैकल्पिक निर्भरता `z3 = "0.21"`, सिस्टम `libz3`; nix flake इसे प्रदान करता है) rewrites पर भरोसा करने के बजाय उन्हें जाँचता है:
 
 - `convert.rs` एक UOp tree को Z3 term में अनुवादित करता है: `CONST` (int, uint, bool; floats और `Invalid` अस्वीकार), `DefineVar` एक सीमित पूर्णांक के रूप में, `RANGE` `0 <= r < end` वाले नए चर के रूप में, `Neg`, पूर्णांक binary ops `Add, Sub, Mul, FloorDiv, FloorMod, CDiv, CMod, Max, Lt, Eq, Ne` (bools पर `And`/`Or`), पूर्णांकों पर `WHERE` और `MulAcc`, और `CAST` एक dtype-सीमित नए चर के रूप में, जो source range फिट होने पर अपने source से बँधा होता है। `alu.rs` `CDiv`/`CMod` को C truncation semantics देता है; floor division उन्हीं पर बना है। बाकी सब `ConversionError` है।
 - `verify_equivalence(original, simplified)` दोनों को एक context में बदलता है और `original != simplified` assert करता है: `UNSAT` rewrite को सिद्ध करता है, `SAT` `CounterExample::Found { model, .. }` लौटाता है, timeout पर `Unknown`।
@@ -127,6 +127,6 @@ fn z3_verify_identity_add_zero(x in arb_var_uop(DType::Int32)) {
 }
 ```
 
-क्या कवर है (`schedule/src/test/`): `symbolic_simple` से गुज़रती हाथ से लिखी पंक्तियाँ (`unit/z3/symbolic_patterns.rs`), `symbolic_simple` और `symbolic` से गुज़रते `arb_arithmetic_tree_bounded_up_to` और `arb_known_property_graph` पर proptest oracles (`property/oracles.rs`, प्रत्येक 300–500 cases), और संरचनात्मक symbolic tests का दोहरा रन, जो convert होने पर हर पंक्ति को Z3 से दोबारा जाँचता है (`unit/symbolic/mod.rs`)। केवल `Found` test को विफल करता है; `Unknown` और `ConversionFailed` सहन किए जाते हैं, और एक liveness test सुनिश्चित करता है कि अंकगणितीय core अब भी convert होता है। इसे `cargo test -p svod-schedule --features z3,proptest` से चलाएँ; CI वही features `nix flake check` के माध्यम से चलाता है।
+क्या कवर है (`crates/schedule/src/test/`): `symbolic_simple` से गुज़रती हाथ से लिखी पंक्तियाँ (`unit/z3/symbolic_patterns.rs`), `symbolic_simple` और `symbolic` से गुज़रते `arb_arithmetic_tree_bounded_up_to` और `arb_known_property_graph` पर proptest oracles (`property/oracles.rs`, प्रत्येक 300–500 cases), और संरचनात्मक symbolic tests का दोहरा रन, जो convert होने पर हर पंक्ति को Z3 से दोबारा जाँचता है (`unit/symbolic/mod.rs`)। केवल `Found` test को विफल करता है; `Unknown` और `ConversionFailed` सहन किए जाते हैं, और एक liveness test सुनिश्चित करता है कि अंकगणितीय core अब भी convert होता है। इसे `cargo test -p svod-schedule --features z3,proptest` से चलाएँ; CI वही features `nix flake check` के माध्यम से चलाता है।
 
 प्रमाण सीमित op उपसमुच्चय के नमूना expressions पर असीमित पूर्णांकों के लिए है — यह index सरलीकारक के लिए एक मज़बूत regression जाल है, हर pattern का सत्यापन नहीं।

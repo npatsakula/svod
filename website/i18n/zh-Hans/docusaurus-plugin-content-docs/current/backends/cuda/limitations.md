@@ -15,7 +15,7 @@ sidebar_label: 限制与路线图
 |---|---|---|
 | **fp8 转换** | 一次到 `FP8E4M3` / `FP8E5M2` 的 cast（或从它们出发的 cast）会在渲染时失败（`NVPTX fp8 cast ...`）；sm_89 的 `cvt.*.e4m3x2` intrinsic 并未发射。fp8 的 `mma.sync` 行在 `resolve_mma` 中存在，但喂不进去。 | `backends/svod-cuda/src/nvptx/ops.rs` |
 | **流序释放** | `cuMemFree*` 会同步整台设备，并在此期间阻塞其他所有线程的驱动调用；在 `BufferPool` 下释放存储很罕见，但 `cuMemFreeAsync` 未做绑定。 | `backends/svod-cuda/src/allocator.rs` |
-| **点对点复制** | `cuMemcpyPeerAsync` / `cuDeviceCanAccessPeer` 未做绑定。一次 `CUDA:0 → CUDA:1` 的复制在执行器中走 `SyncStrategy::PeerToPeer`，而它回落到 `Buffer::copy_from`；两个分配器就是两台设备，因此字节要经由一个宿主 `Vec` 中转。 | `runtime/src/executor.rs`、`device/src/buffer.rs` |
+| **点对点复制** | `cuMemcpyPeerAsync` / `cuDeviceCanAccessPeer` 未做绑定。一次 `CUDA:0 → CUDA:1` 的复制在执行器中走 `SyncStrategy::PeerToPeer`，而它回落到 `Buffer::copy_from`；两个分配器就是两台设备，因此字节要经由一个宿主 `Vec` 中转。 | `crates/runtime/src/executor.rs`、`crates/device/src/buffer.rs` |
 | **Blackwell 矩阵路径** | 已降低 `mma.sync`（`m16n8kK`）与 Hopper `wgmma.mma_async`（`sm_90a`）；尚未降低 Blackwell `tcgen05`。 | `backends/svod-cuda/src/nvptx/{wmma,wgmma}.rs` |
 | **没有 `ptxas` 的宿主上的 cubin** | 没有 CUDA toolkit 时，对象缓存存的是 PTX 文本，每一次新鲜加载都要付出驱动 JIT 的代价（驱动会把它缓存在 `~/.nv/ComputeCache`）。并不附带汇编器：`ptxas` 装了才用（`object_format: cubin-v1`），否则这活儿交给驱动。 | `backends/svod-cuda/src/compile.rs` |
 | **用户态 NV 驱动** | Tinygrad 的 `ops_nv`（直接的 GPU-FIFO 提交）需要为每个驱动分支生成一套 ABI；Svod 留在稳定的 `libcuda.so.1` API 上。`NV` 在 `SVOD_DEVICE` 中被刻意*不*接受（只接受 `CUDA` 和 `GPU`）；这个名字为那个未来的后端保留。 | `backends/svod-cuda/src/lib.rs` |

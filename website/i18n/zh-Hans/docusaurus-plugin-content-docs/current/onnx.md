@@ -11,7 +11,7 @@ sidebar_label: ONNX 推理
 | 能力 | 状态 |
 |---|---|
 | 前向推理 | 支持 |
-| 算子 | 162 / 200 个标准算子（[覆盖表](https://github.com/npatsakula/svod/blob/main/onnx/PARITY.md)） |
+| 算子 | 162 / 200 个标准算子（[覆盖表](https://github.com/npatsakula/svod/blob/main/crates/onnx/PARITY.md)） |
 | 一致性 | 通过可插拔的 `svod-conformance/onnx` 测试套件覆盖 CPU、AMD、CUDA、Metal 与 ANE 上的 1357 个 ONNX 后端节点测试及 `light/` 模型 |
 | 动态维度 | 在导入时绑定（见[动态维度](#dynamic-dimensions)） |
 | Microsoft contrib 算子 | `Attention`、`RotaryEmbedding`、`SkipLayerNormalization`、`EmbedLayerNormalization`、`BiasGelu`、`FastGelu` |
@@ -325,7 +325,7 @@ scripts/test-hw.sh --onnx
 | **入口** | `import(path, dims)`、`import_model_with_inputs(proto, inputs, dims)`、`import_model(proto, dims)` |
 | **运行时输入** | 构建张量，传给 `import_model_with_inputs`，两次运行之间通过 `with_host_write` 写入 |
 | **动态维度** | 导入时绑定：`&[("batch", 8)]`；每种批大小导入一次 |
-| **算子** | 162 / 200（[覆盖表](https://github.com/npatsakula/svod/blob/main/onnx/PARITY.md)） |
+| **算子** | 162 / 200（[覆盖表](https://github.com/npatsakula/svod/blob/main/crates/onnx/PARITY.md)） |
 | **一致性** | 可插拔 `svod-conformance/onnx`（`light/` + `node/`），覆盖 CPU、AMD、CUDA、Metal 与 ANE |
 | **扩展** | com.microsoft `Attention`、`RotaryEmbedding`、`SkipLayerNormalization`、`EmbedLayerNormalization`、`BiasGelu`、`FastGelu` |
 | **限制** | 不支持训练、`Loop` / `Scan`、形状多态的 `If`，也不支持运行时重新绑定动态维度 |

@@ -24,7 +24,7 @@ KFD, и его модели HCQ (Hardware Command Queue); порт привяз�
 ## Поддерживаемые GPU
 
 Узел поддерживается, если его KFD `gfx_target_version` отображается в `AmdArch`
-(`dtype/src/amd_arch.rs`; кодировка — `major*10000 + minor*100 + step`,
+(`crates/dtype/src/amd_arch.rs`; кодировка — `major*10000 + minor*100 + step`,
 десятичная):
 
 | `gfx_target_version` | `AmdArch` | Семейство | Размер волны | Матричные ядра |

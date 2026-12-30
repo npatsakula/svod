@@ -4,7 +4,7 @@ sidebar_label: Диапазоны и редукции
 
 # Оптимизация диапазонов и редукций
 
-Правила, которые решают, какие циклы существуют: разбиение, слияние и сужение диапазонов, сведение редукций к замкнутым формам, встраивание или материализация промежуточных значений. Они находятся в `schedule/src/rangeify/{patterns,transforms,kernel}.rs` и выполняются в мега-проходе rangeify, при разрезе на ядра и в `apply_pre_optimization` (порядок — на странице [Rangeify](../codegen/rangeify.md)). Tinygrad: `schedule/rangeify.py`, `codegen/simplify.py`.
+Правила, которые решают, какие циклы существуют: разбиение, слияние и сужение диапазонов, сведение редукций к замкнутым формам, встраивание или материализация промежуточных значений. Они находятся в `crates/schedule/src/rangeify/{patterns,transforms,kernel}.rs` и выполняются в мега-проходе rangeify, при разрезе на ядра и в `apply_pre_optimization` (порядок — на странице [Rangeify](../codegen/rangeify.md)). Tinygrad: `schedule/rangeify.py`, `codegen/simplify.py`.
 
 ## Разбиение диапазонов (`pm_split_ranges`)
 

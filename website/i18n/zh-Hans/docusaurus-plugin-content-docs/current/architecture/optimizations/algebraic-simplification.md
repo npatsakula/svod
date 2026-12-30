@@ -4,7 +4,7 @@ sidebar_label: 代数化简
 
 # 代数化简
 
-符号化简器是 `schedule/src/symbolic/patterns.rs` 中三个嵌套的匹配器。各层级在何处运行：
+符号化简器是 `crates/schedule/src/symbolic/patterns.rs` 中三个嵌套的匹配器。各层级在何处运行：
 
 | 匹配器 | 组成 | 运行位置 |
 |---------|-------------|---------|
@@ -169,7 +169,7 @@ dtype 已经匹配时 `CAST(x, dt)` → `x`；当 `x: b` 且 `can_safe_cast(b, a
 
 ### 比较（`comparison_dsl_patterns`）
 
-对全部六种比较：非浮点上的 `x op x` 被折叠（`Lt/Gt/Ne` → `false`，`Le/Ge/Eq` → `true`）；常量操作数被折叠；否则由 `ComparisonAnalyzer::analyze`（`ir/src/uop/comparison_analysis.rs`）根据可靠界限证明 `true` 或 `false` —— 两者都仅限非弱 dtype。然后：`Lt(Add[c0, x], c1)` → `Lt(x, c1 - c0)`；`Lt(Mul[x, -1], Mul[y, -1])` → `Lt(y, x)`；在无回绕检查下，对 `d > 0` 有 `Lt(FloorDiv(x, d), c)` → `Lt(x, c * d)`（对向下取整除法精确成立，`c` 可为任意符号）；对 `WeakInt`：`Lt(Mul[c0, x], c1)` → `±x < ceil(c1 / |c0|)`，以及 GCD 折叠 `lt_folding`（`x = d*q + r`，`r ∈ [0, d)`，`d | c` ⇒ `x < c ⇔ q < c/d`）。
+对全部六种比较：非浮点上的 `x op x` 被折叠（`Lt/Gt/Ne` → `false`，`Le/Ge/Eq` → `true`）；常量操作数被折叠；否则由 `ComparisonAnalyzer::analyze`（`crates/ir/src/uop/comparison_analysis.rs`）根据可靠界限证明 `true` 或 `false` —— 两者都仅限非弱 dtype。然后：`Lt(Add[c0, x], c1)` → `Lt(x, c1 - c0)`；`Lt(Mul[x, -1], Mul[y, -1])` → `Lt(y, x)`；在无回绕检查下，对 `d > 0` 有 `Lt(FloorDiv(x, d), c)` → `Lt(x, c * d)`（对向下取整除法精确成立，`c` 可为任意符号）；对 `WeakInt`：`Lt(Mul[c0, x], c1)` → `±x < ceil(c1 / |c0|)`，以及 GCD 折叠 `lt_folding`（`x = d*q + r`，`r ∈ [0, d)`，`d | c` ⇒ `x < c ⇔ q < c/d`）。
 
 ### Range 与除法
 

@@ -76,7 +76,7 @@ cached PTX targets sm_80, not sm_86                          # a corrupt or fore
 पहला वाला ही असली जाल है: एक ग़लत लिखा गया `llvm.nvvm.*` intrinsic clang के लिए error नहीं
 है, वह एक external call बन जाता है। इसका fix `backends/svod-cuda/src/nvptx/` (जिसमें
 `backends/svod-cuda/src/nvptx/mod.rs` में `NvptxTargetHooks::target_intrinsic_declarations`
-शामिल है) में है या `codegen/src/llvm/text/mod.rs` की साझा intrinsic declaration table में।
+शामिल है) में है या `crates/codegen/src/llvm/text/mod.rs` की साझा intrinsic declaration table में।
 
 एक cubin entry की जाँच इसके बजाय `validate_cubin` करता है (एक little-endian ELF64,
 `EM_CUDA` के लिए, जो entry को code के रूप में define करता है), और उसकी `.param` list की

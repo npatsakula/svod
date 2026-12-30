@@ -4,7 +4,7 @@ sidebar_label: Снижение стоимости операций
 
 # Снижение стоимости операций и поздние декомпозиции
 
-Поздние перезаписи заменяют операции более дешёвыми эквивалентами, а операции, которых нет у бэкенда, — теми, что у него есть. Они выполняются после понижения индексов, на стадиях `19b`–`20` [post-оптимизационного пайплайна](../codegen/linearizer.md), потому что более ранним проходам нужна исходная структура: `Add(Mul(a, b), c)` должен оставаться видимым для объединения слагаемых, прежде чем станет `MulAcc`. Исходники: `early_decomposition_patterns`, `get_late_rewrite_patterns`, `pm_mod_to_idiv` в `schedule/src/optimizer/mod.rs`; правила в `schedule/src/rangeify/patterns.rs` и `schedule/src/symbolic/fast_div.rs`; `ir/src/decompositions/`. Tinygrad: `codegen/decomp/op.py` (`get_late_rewrite_patterns`, `fast_idiv`).
+Поздние перезаписи заменяют операции более дешёвыми эквивалентами, а операции, которых нет у бэкенда, — теми, что у него есть. Они выполняются после понижения индексов, на стадиях `19b`–`20` [post-оптимизационного пайплайна](../codegen/linearizer.md), потому что более ранним проходам нужна исходная структура: `Add(Mul(a, b), c)` должен оставаться видимым для объединения слагаемых, прежде чем станет `MulAcc`. Исходники: `early_decomposition_patterns`, `get_late_rewrite_patterns`, `pm_mod_to_idiv` в `crates/schedule/src/optimizer/mod.rs`; правила в `crates/schedule/src/rangeify/patterns.rs` и `crates/schedule/src/symbolic/fast_div.rs`; `crates/ir/src/decompositions/`. Tinygrad: `codegen/decomp/op.py` (`get_late_rewrite_patterns`, `fast_idiv`).
 
 ## Состав
 
@@ -37,7 +37,7 @@ sidebar_label: Снижение стоимости операций
 
 ## От деления с округлением вниз к усекающему
 
-`divmod_decomposition_patterns` (`ir/src/decompositions/mod.rs`) понижает `FloorDiv`/`FloorMod` до `CDiv`/`CMod` в стиле C, которые есть у любого бэкенда, добавляя коррекцию знака `q - (r != 0 && (a < 0) != (b < 0))` / `r + (correction ? b : 0)`, если только оба операнда не лежат доказуемо по одну сторону от нуля (`same_truncating_bucket`). Все правила для степеней двойки и магических чисел ниже сопоставляют `CDiv`/`CMod` (или `FloorMod` — для `pm_mod_to_and`, который также выполняется на `19b`, чтобы остатки по степени двойки сворачивались до понижения).
+`divmod_decomposition_patterns` (`crates/ir/src/decompositions/mod.rs`) понижает `FloorDiv`/`FloorMod` до `CDiv`/`CMod` в стиле C, которые есть у любого бэкенда, добавляя коррекцию знака `q - (r != 0 && (a < 0) != (b < 0))` / `r + (correction ? b : 0)`, если только оба операнда не лежат доказуемо по одну сторону от нуля (`same_truncating_bucket`). Все правила для степеней двойки и магических чисел ниже сопоставляют `CDiv`/`CMod` (или `FloorMod` — для `pm_mod_to_and`, который также выполняется на `19b`, чтобы остатки по степени двойки сворачивались до понижения).
 
 ## Правила для степеней двойки
 
@@ -88,7 +88,7 @@ sidebar_label: Снижение стоимости операций
 - `pm_max_decomposition`: `Max(a, b)` → `WHERE(a < b, b, a)`.
 - `pm_erf_decomposition`: Абрамовиц–Стиган 7.1.26, `erf(x) = sign(x) * (1 - t * P(t) * exp(-x²))` с `t = 1 / (1 + 0.3275911 |x|)`, где `P` — полином Горнера `1.061405429, -1.453152027, 1.421413741, -0.284496736, 0.254829592`; максимальная погрешность около 1.5e-7. `Erf` остаётся UOp до этого места, потому что `@llvm.erf` — это вызов libm, который JIT в процессе не линкует.
 - `pm_threefry_decomp`: Threefry2x32, пять раундов в арифметике `u32`.
-- `get_transcendental_patterns`: `Exp2`/`Log2`/`Sin` → `xexp2`/`xlog2`/`xsin` (`ir/src/decompositions/transcendentals.rs`) для f16/f32/f64, остальные float направляются через f32; `Sqrt` → `xpow(x, 0.5)`; каждая — только когда у рендерера нет этой операции, все сразу — при `TRANSCENDENTAL=2`.
+- `get_transcendental_patterns`: `Exp2`/`Log2`/`Sin` → `xexp2`/`xlog2`/`xsin` (`crates/ir/src/decompositions/transcendentals.rs`) для f16/f32/f64, остальные float направляются через f32; `Sqrt` → `xpow(x, 0.5)`; каждая — только когда у рендерера нет этой операции, все сразу — при `TRANSCENDENTAL=2`.
 - `decompositor()` устройства (Metal: `amd_decomposition_patterns` — `Exp`, `Log`, `Cos`, `Tan`, бинарный `Pow` поверх нативных `exp2`/`log2`).
 
 ## Эмуляция dtype (`19c`)

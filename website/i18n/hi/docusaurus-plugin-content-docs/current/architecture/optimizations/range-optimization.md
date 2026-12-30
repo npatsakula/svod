@@ -4,7 +4,7 @@ sidebar_label: Range और reduce
 
 # Range और Reduce ऑप्टिमाइज़ेशन
 
-वे नियम जो तय करते हैं कि कौन-से लूप मौजूद रहेंगे: range को विभाजित करना, मिलाना और संकरा करना, reduction को closed form में बदलना, intermediate मानों को inline या materialize करना। ये `schedule/src/rangeify/{patterns,transforms,kernel}.rs` में रहते हैं और rangeify mega-pass में, kernel cut पर तथा `apply_pre_optimization` में चलते हैं (क्रम के लिए [Rangeify](../codegen/rangeify.md) देखें)। Tinygrad: `schedule/rangeify.py`, `codegen/simplify.py`।
+वे नियम जो तय करते हैं कि कौन-से लूप मौजूद रहेंगे: range को विभाजित करना, मिलाना और संकरा करना, reduction को closed form में बदलना, intermediate मानों को inline या materialize करना। ये `crates/schedule/src/rangeify/{patterns,transforms,kernel}.rs` में रहते हैं और rangeify mega-pass में, kernel cut पर तथा `apply_pre_optimization` में चलते हैं (क्रम के लिए [Rangeify](../codegen/rangeify.md) देखें)। Tinygrad: `schedule/rangeify.py`, `codegen/simplify.py`।
 
 ## Range विभाजन (`pm_split_ranges`)
 

@@ -1,12 +1,12 @@
 ---
 name: patterns
-description: Svod `patterns!`/`cached_patterns!` DSL and `graph_rewrite` engine reference (ir/src/pattern, ir/src/rewrite, macros/src/patterns). Use when writing or fixing a rewrite rule, choosing between graph_rewrite / graph_rewrite_bottom_up / graph_rewrite_walk, combining matchers with `+`/`with_context`, or diagnosing a rule that never fires or loops.
+description: Svod `patterns!`/`cached_patterns!` DSL and `graph_rewrite` engine reference (crates/ir/src/pattern, crates/ir/src/rewrite, crates/macros/src/patterns). Use when writing or fixing a rewrite rule, choosing between graph_rewrite / graph_rewrite_bottom_up / graph_rewrite_walk, combining matchers with `+`/`with_context`, or diagnosing a rule that never fires or loops.
 ---
 
 # Svod pattern DSL and rewrite engine
 
 Long-form reference with real rules from the codebase: `website/docs/architecture/optimizations/pattern-system.md`.
-Source of truth: `macros/src/patterns/{parser,codegen}.rs`, `ir/src/pattern/{mod,simplified,helpers}.rs`, `ir/src/rewrite/engine.rs`.
+Source of truth: `crates/macros/src/patterns/{parser,codegen}.rs`, `crates/ir/src/pattern/{mod,simplified,helpers}.rs`, `crates/ir/src/rewrite/engine.rs`.
 
 ## Quick start
 
@@ -34,9 +34,9 @@ pub fn my_pass() -> &'static TypedPatternMatcher<MyCtx> {
 The generated code refers to `svod_ir::{Op, ops, op::{alu, pattern_derived, OpMask}, pattern::helpers}`, so the crate must depend on `svod-ir` under the name `svod_ir`.
 
 ```bash
-cargo test -p svod-ir pattern                         # DSL + early-reject tests: ir/src/test/unit/pattern/
-cargo test -p svod-schedule symbolic                  # symbolic rules: schedule/src/test/
-cargo test -p svod-schedule --features z3,proptest    # Z3-checked rewrites (schedule/src/z3/)
+cargo test -p svod-ir pattern                         # DSL + early-reject tests: crates/ir/src/test/unit/pattern/
+cargo test -p svod-schedule symbolic                  # symbolic rules: crates/schedule/src/test/
+cargo test -p svod-schedule --features z3,proptest    # Z3-checked rewrites (crates/schedule/src/z3/)
 ```
 
 ## Left-hand side
@@ -45,7 +45,7 @@ cargo test -p svod-schedule --features z3,proptest    # Z3-checked rewrites (sch
 |------|---------|
 | `Add(x, y)` | ALU op by kind, positional, ordered. Names resolve through `svod_ir::op::alu`: `UnaryOp`, `BinaryOp` (`Add Mul Sub FloorMod CMod Max Pow FloorDiv CDiv Fdiv Lt Le Eq Ne Gt Ge And Or Xor Shl Shr Threefry`), `TernaryOp` (`Where`, `MulAcc`). Wrong name or arity is a compile error. |
 | `Add[x, y]` | Commutative: both orders tried; guard and body are emitted once, retried per ordering. Nested `[..]` multiply. |
-| `Cast { src: x, dtype }` | Struct op by field (`ir/src/op.rs` field names). A field is a child pattern when it is `_`, `@..`, a snake_case name, or an identifier applied to `(..)`/`[..]`/`{..}`/`@`; anything else is a verbatim Rust pattern (`axis_type: AxisType::Upcast`, `index: 2`, `reduce_op: op @ (ReduceOp::Add \| ReduceOp::Max)`). `..` skips the rest. No positional form for struct ops. |
+| `Cast { src: x, dtype }` | Struct op by field (`crates/ir/src/op.rs` field names). A field is a child pattern when it is `_`, `@..`, a snake_case name, or an identifier applied to `(..)`/`[..]`/`{..}`/`@`; anything else is a verbatim Rust pattern (`axis_type: AxisType::Upcast`, `index: 2`, `reduce_op: op @ (ReduceOp::Add \| ReduceOp::Max)`). `..` skips the rest. No positional form for struct ops. |
 | `Load { alt: None, gate: Some(g), .. }` | `Option<Arc<UOp>>` children match with `Some(pat)` / `None`. |
 | `Noop` | unit variant, bare |
 | `x` / `_` / `name @ pat` | bind a node / ignore / bind the whole sub-match |
@@ -59,13 +59,13 @@ cargo test -p svod-schedule --features z3,proptest    # Z3-checked rewrites (sch
 
 Right-hand side: `Arc<UOp>`, `Option<Arc<UOp>>` (`None` declines) or `RewriteResult` (to `Gate`); `?` works inside a block body; a bare binding returns a clone. A rule that returns the node it was given trips a `debug_assert` in the engine.
 
-Struct field cheat sheet (`ir/src/op.rs`): `Index { buffer, indices }`, `Stage { compute, ranges, opts }`, `Load { index, alt, gate }`, `Store { index, value, gate }`, `Range { end, axis_id, axis_type, deps }`, `End { computation, ranges }`, `Reduce { src, ranges, reduce_op, num_axes }`, `ReduceAxis { src, reduce_op, axes }`, `After { passthrough, deps }`, `Param { shape, arg }`, `Buffer { shape, arg }`, `Stack { sources }`, `VConst { values }`, `Wmma { a, b, c, metadata }`, `Call { body, args, info }`, `GetTuple { src, index }`, `Sink { sources, info }`.
+Struct field cheat sheet (`crates/ir/src/op.rs`): `Index { buffer, indices }`, `Stage { compute, ranges, opts }`, `Load { index, alt, gate }`, `Store { index, value, gate }`, `Range { end, axis_id, axis_type, deps }`, `End { computation, ranges }`, `Reduce { src, ranges, reduce_op, num_axes }`, `ReduceAxis { src, reduce_op, axes }`, `After { passthrough, deps }`, `Param { shape, arg }`, `Buffer { shape, arg }`, `Stack { sources }`, `VConst { values }`, `Wmma { a, b, c, metadata }`, `Call { body, args, info }`, `GetTuple { src, index }`, `Sink { sources, info }`.
 
 ## Matcher type and composition
 
 `SimplifiedPatternMatcher<C>` (`TypedPatternMatcher<C = ()>` alias) is a list of segments, one per `patterns!` block; `rewrite(&self, &Arc<UOp>, &mut C) -> RewriteResult` tries segments in order, skipping those whose root `OpMask` lacks the node's kind, and returns the first non-`NoMatch`. Priority is pure source order; `a + b` appends `b` after `a`.
 
-| API (`ir/src/pattern/simplified.rs`) | Notes |
+| API (`crates/ir/src/pattern/simplified.rs`) | Notes |
 |------|-------|
 | `a + b`, `&a + &b`, `a + &b` | same `C` on both sides |
 | `m.with_context::<D>()` | `&self`, only on `SimplifiedPatternMatcher<()>`; re-tags segments so `()` rules run under `D`. Type is inferred from the `+` operand when omitted. A non-`()` matcher cannot be lifted. |
@@ -73,7 +73,7 @@ Struct field cheat sheet (`ir/src/op.rs`): `Index { buffer, indices }`, `Stage {
 | `m.without_early_reject()` | equivalence hook: must rewrite identically |
 | `add(&[OpKey], f)`, `add_rejecting(keys, early_reject, f)`, `add_wildcard(f)` | hand-written `Fn(&Arc<UOp>, &mut C) -> RewriteResult` rules; empty `keys` = wildcard |
 | `len, is_empty, wildcard_count, indexed_count, early_rejects(&OpKey)` | diagnostics |
-| trait `Matcher<C>` | implement directly for non-DSL matchers (`DemoteFloat` in `schedule/src/late/dtype.rs`) |
+| trait `Matcher<C>` | implement directly for non-DSL matchers (`DemoteFloat` in `crates/schedule/src/late/dtype.rs`) |
 
 Mega-pass pattern (from `rangeify/transforms.rs`):
 ```rust
@@ -82,7 +82,7 @@ let pass = symbolic().with_context::<Ctx>() + pm_reduce_simplify().with_context(
 
 Helpers (`svod_ir::pattern::helpers`): `is_zero is_one is_neg_one is_nonzero is_vconst is_any_const try_const try_vconst try_any_const_values const_matches`.
 
-## Rewrite engine (`ir/src/rewrite/engine.rs`)
+## Rewrite engine (`crates/ir/src/rewrite/engine.rs`)
 
 Stack-based port of Tinygrad `RewriteContext.unified_rewrite` (`tinygrad/uop/ops.py`). Per node:
 
@@ -128,4 +128,4 @@ Pre-built matchers you usually compose rather than rewrite: `svod_schedule::symb
 ```bash
 RUST_LOG=svod_ir::pattern::simplified=trace cargo test -p svod-schedule my_test -- --nocapture
 ```
-logs one `pattern matched` event with `op_key` per successful rewrite — it does NOT list tried or failed rules. To see why a rule misses: dump the tree the pass actually sees (`SVOD_DUMP_STAGE=<label>` for post-opt stages, `RUST_LOG=svod_schedule::optimizer=debug` JSON fields for pre-opt; see `/svod-debug`), check `uop.src_ops()` against the rule's early-reject mask (`matcher.early_rejects(&OpKey::from_op(u.op()))`), and run the rule alone with `graph_rewrite(&patterns!{..}, node, &mut ())` in a unit test under `ir/src/test/unit/pattern/dsl.rs` or `schedule/src/test/`.
+logs one `pattern matched` event with `op_key` per successful rewrite — it does NOT list tried or failed rules. To see why a rule misses: dump the tree the pass actually sees (`SVOD_DUMP_STAGE=<label>` for post-opt stages, `RUST_LOG=svod_schedule::optimizer=debug` JSON fields for pre-opt; see `/svod-debug`), check `uop.src_ops()` against the rule's early-reject mask (`matcher.early_rejects(&OpKey::from_op(u.op()))`), and run the rule alone with `graph_rewrite(&patterns!{..}, node, &mut ())` in a unit test under `crates/ir/src/test/unit/pattern/dsl.rs` or `crates/schedule/src/test/`.

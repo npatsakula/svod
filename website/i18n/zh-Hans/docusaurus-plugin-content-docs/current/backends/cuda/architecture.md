@@ -101,7 +101,7 @@ CUDA cuLaunchKernel failed: CUDA_ERROR_INVALID_VALUE (1): invalid argument
 启动等待，因此它们不会阻塞宿主——例外是一次分配内部相互重叠的范围：它会经由一个临时
 缓冲区中转以保持 `memmove` 语义，并在释放该临时缓冲区时等待。释放会先等待该存储的生产者；若等待失败
 （上下文已被毒化），该分配会被**隔离**（泄漏），而不是在一个仍在飞行中的
-内核之下被释放。与每个计算分配器一样，它坐落在 `BufferPool`（`device/src/allocator.rs`）之下，而后者
+内核之下被释放。与每个计算分配器一样，它坐落在 `BufferPool`（`crates/device/src/allocator.rs`）之下，而后者
 会把一个被回收的分配栅栏在其上一位所有者的生产者上。
 
 ---

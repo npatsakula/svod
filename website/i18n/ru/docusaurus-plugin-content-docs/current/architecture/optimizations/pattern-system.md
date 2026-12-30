@@ -5,11 +5,11 @@ sidebar_position: 0
 
 # Движок паттернов
 
-Почти каждый проход в Svod — это `graph_rewrite` поверх матчера, построенного макросом `patterns!`: стадии rangeify, символьный упроститель, expander, девекторизатор, декомпозиции, перемещение гейтов. Исключения — несколько обычных обходов графа (`memory_coalescing`, `merge_register_read_ends`, `linearize`) и построчная перезапись, работающая над линейным списком инструкций. Эта страница — справочник по макросу и движку. Исходники: `macros/src/patterns/`, `ir/src/pattern/`, `ir/src/rewrite/engine.rs`; аналоги в Tinygrad — `UPat` и `graph_rewrite` в `tinygrad/uop/ops.py`.
+Почти каждый проход в Svod — это `graph_rewrite` поверх матчера, построенного макросом `patterns!`: стадии rangeify, символьный упроститель, expander, девекторизатор, декомпозиции, перемещение гейтов. Исключения — несколько обычных обходов графа (`memory_coalescing`, `merge_register_read_ends`, `linearize`) и построчная перезапись, работающая над линейным списком инструкций. Эта страница — справочник по макросу и движку. Исходники: `crates/macros/src/patterns/`, `crates/ir/src/pattern/`, `crates/ir/src/rewrite/engine.rs`; аналоги в Tinygrad — `UPat` и `graph_rewrite` в `tinygrad/uop/ops.py`.
 
 ## DSL `patterns!`
 
-Блок — это список правил `pattern [if guard] => body`, перед которым может стоять `@context Type;`. Левая часть — синтаксис паттернов Rust, расширенный тем, что паттерн Rust не может выразить сквозь ребро `Arc<UOp>`. Реальные правила из `schedule/src/symbolic/patterns.rs`:
+Блок — это список правил `pattern [if guard] => body`, перед которым может стоять `@context Type;`. Левая часть — синтаксис паттернов Rust, расширенный тем, что паттерн Rust не может выразить сквозь ребро `Arc<UOp>`. Реальные правила из `crates/schedule/src/symbolic/patterns.rs`:
 
 ```rust
 // constant folding over thirteen binary ops, one rule body
@@ -35,7 +35,7 @@ Cast { src: Cast { src: x, dtype: intermediate }, dtype: outer }
     => x.clone(),
 ```
 
-Матчер с состоянием, из `schedule/src/expand.rs`:
+Матчер с состоянием, из `crates/schedule/src/expand.rs`:
 
 ```rust
 crate::cached_patterns! {
@@ -80,7 +80,7 @@ crate::cached_patterns! {
 
 ## Движок перезаписи
 
-`ir/src/rewrite/engine.rs` — стековый порт `unified_rewrite` из Tinygrad. Каждый узел проходит три стадии:
+`crates/ir/src/rewrite/engine.rs` — стековый порт `unified_rewrite` из Tinygrad. Каждый узел проходит три стадии:
 
 | Стадия | Что происходит |
 |-------|--------------|
@@ -110,7 +110,7 @@ crate::cached_patterns! {
 
 ## Проверка перезаписей с помощью Z3 {#verifying-rewrites-with-z3}
 
-`schedule/src/z3/` (фича `z3`, опциональная зависимость `z3 = "0.21"`, системная `libz3`; её предоставляет nix flake) проверяет перезаписи вместо того, чтобы им доверять:
+`crates/schedule/src/z3/` (фича `z3`, опциональная зависимость `z3 = "0.21"`, системная `libz3`; её предоставляет nix flake) проверяет перезаписи вместо того, чтобы им доверять:
 
 - `convert.rs` переводит дерево UOp в терм Z3: `CONST` (int, uint, bool; float и `Invalid` отвергаются), `DefineVar` как ограниченное целое, `RANGE` как свежая переменная с `0 <= r < end`, `Neg`, целочисленные бинарные операции `Add, Sub, Mul, FloorDiv, FloorMod, CDiv, CMod, Max, Lt, Eq, Ne` (`And`/`Or` на bool), `WHERE` и `MulAcc` на целых и `CAST` как свежая переменная, ограниченная dtype и связанная со своим источником, когда диапазон источника укладывается. `alu.rs` задаёт `CDiv`/`CMod` семантику усечения как в C; деление с округлением вниз строится поверх них. Всё остальное — `ConversionError`.
 - `verify_equivalence(original, simplified)` переводит оба выражения в один контекст и утверждает `original != simplified`: `UNSAT` доказывает перезапись, `SAT` возвращает `CounterExample::Found { model, .. }`, таймаут — `Unknown`.
@@ -127,6 +127,6 @@ fn z3_verify_identity_add_zero(x in arb_var_uop(DType::Int32)) {
 }
 ```
 
-Что покрыто (`schedule/src/test/`): написанные вручную строки через `symbolic_simple` (`unit/z3/symbolic_patterns.rs`), proptest-оракулы над `arb_arithmetic_tree_bounded_up_to` и `arb_known_property_graph` через `symbolic_simple` и `symbolic` (`property/oracles.rs`, по 300–500 случаев каждый) и двойной прогон структурных символьных тестов, который перепроверяет каждую строку с помощью Z3, если она переводится (`unit/symbolic/mod.rs`). Тест проваливает только `Found`; `Unknown` и `ConversionFailed` допускаются, а тест живости следит за тем, что арифметическое ядро по-прежнему переводится. Запуск: `cargo test -p svod-schedule --features z3,proptest`; CI запускает те же фичи через `nix flake check`.
+Что покрыто (`crates/schedule/src/test/`): написанные вручную строки через `symbolic_simple` (`unit/z3/symbolic_patterns.rs`), proptest-оракулы над `arb_arithmetic_tree_bounded_up_to` и `arb_known_property_graph` через `symbolic_simple` и `symbolic` (`property/oracles.rs`, по 300–500 случаев каждый) и двойной прогон структурных символьных тестов, который перепроверяет каждую строку с помощью Z3, если она переводится (`unit/symbolic/mod.rs`). Тест проваливает только `Found`; `Unknown` и `ConversionFailed` допускаются, а тест живости следит за тем, что арифметическое ядро по-прежнему переводится. Запуск: `cargo test -p svod-schedule --features z3,proptest`; CI запускает те же фичи через `nix flake check`.
 
 Доказательство проводится над неограниченными целыми на выборке выражений из ограниченного подмножества операций — это сильная сеть против регрессий для упростителя индексов, а не верификация каждого паттерна.

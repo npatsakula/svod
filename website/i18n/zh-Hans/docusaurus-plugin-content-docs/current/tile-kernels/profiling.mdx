@@ -156,7 +156,7 @@ cargo run --release -p svod-tk --example tk_bench -- sqtt --load DIR [--json] [-
 
 ## 阅读报告 {/* #reading-the-report */}
 
-`rdna4_nearest_split` 夹具（`device/src/test/fixtures/sqtt/svod/`）是一个 gfx1201 上的 nearest 内核，n4096 d128 k16。节选后，其报告如下：
+`rdna4_nearest_split` 夹具（`crates/device/src/test/fixtures/sqtt/svod/`）是一个 gfx1201 上的 nearest 内核，n4096 d128 k16。节选后，其报告如下：
 
 ```text
 == verdict: cycles are a traced wave's, a trip (1 an iteration, its statements' unroll copies); exposed: not hidden by other pipes' work
@@ -190,7 +190,7 @@ traced     se0 sa0 wgp0 simd0 (2 waves), se1 sa0 wgp0 simd1 (2 waves) of 2 SEs
 
 ## 结论类别及其调节手段 {/* #verdict-classes-and-their-levers */}
 
-阈值是启发式的，作为常量保存在 `runtime/src/sqtt/verdict.rs` 中。
+阈值是启发式的，作为常量保存在 `crates/runtime/src/sqtt/verdict.rs` 中。
 
 | 类别 | 触发条件 | Knob | tk 中的调节手段 |
 |---|---|---|---|
@@ -266,7 +266,7 @@ cargo run --release -p svod-tk --example tk_bench -- sqtt --compare A B [--json]
 
 ### 注意力：提前一步加载偏置 {/* #attention-loading-the-bias-a-step-ahead */}
 
-一个直接读取的注意力偏置 tile 是在使用它的分数的那一步中加载的，因此它的等待紧跟在加载之后。这正是 `load_exposed` 以 `move_use` 指出的模式。现在内核提前一步加载每个 tile（`tk/src/kernels/attention.rs` 中由 `pipeline_with` 将其带入下一步），因此加载有整整一步的时间完成。PR #230 测得 d128 下 −19%、d64 下 −7%。
+一个直接读取的注意力偏置 tile 是在使用它的分数的那一步中加载的，因此它的等待紧跟在加载之后。这正是 `load_exposed` 以 `move_use` 指出的模式。现在内核提前一步加载每个 tile（`crates/tk/src/kernels/attention.rs` 中由 `pipeline_with` 将其带入下一步），因此加载有整整一步的时间完成。PR #230 测得 d128 下 −19%、d64 下 −7%。
 
 ### Nearest：在 RDNA4 上拆分屏障 {/* #nearest-splitting-the-barrier-on-rdna4 */}
 

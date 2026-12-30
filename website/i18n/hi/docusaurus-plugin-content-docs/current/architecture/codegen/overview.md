@@ -13,14 +13,14 @@ sidebar_label: ओवरव्यू
 | प्रति-kernel ऑप्टिमाइज़ेशन | `optimize_kernel_with_naming` / `beam_search_cached_remote` (`optimizer/`) | Kernel AST → ऑप्टिमाइज़्ड kernel AST (`apply_pre_optimization`, heuristics या BEAM, `apply_post_optimization_configured_with_capture`) |
 | प्रोग्राम सीमा | `program_from_sink` + `do_linearize` (`svod-codegen`, `program_pipeline.rs`) | Kernel AST → control-flow edges → रैखिक instruction सूची → source / binary |
 
-`tensor/src/realize.rs` इन्हें जोड़ता है: `rangeify_with_map` → `try_get_kernel_graph` → हर kernel पर `optimize_kernel_with_naming` (या BEAM) → `program_from_sink` → `do_linearize` → `do_render` → compile।
+`crates/tensor/src/realize.rs` इन्हें जोड़ता है: `rangeify_with_map` → `try_get_kernel_graph` → हर kernel पर `optimize_kernel_with_naming` (या BEAM) → `program_from_sink` → `do_linearize` → `do_render` → compile।
 
 हर पास एक `patterns!` matcher पर `graph_rewrite` है ([pattern इंजन](../optimizations/pattern-system.md) देखें); कुछ अपवाद (`memory_coalescing`, `merge_register_read_ends`, `linearize`) साधारण ग्राफ़-वॉक हैं। Matchers fixpoint तक चलते हैं, फिर अगला पास शुरू होता है।
 
 ## शब्दावली
 
 - **UOp** — एक hash-consed नोड (`Arc<UOp>`): एक op, एक dtype, sources। एक जैसे सबट्री एक ही पॉइंटर होते हैं, इसलिए `Arc::ptr_eq` संरचनात्मक समानता है।
-- **RANGE** — एक लूप वेरिएबल `[0, end)`। इसका `AxisType` बताता है कि यह कैसे चलता है: `Weak` (अभी वर्गीकृत नहीं), `Loop`, `Global`/`Thread` (grid / CPU core), `Warp`, `Local` (workgroup), `GroupReduce`, `Reduce`, `Upcast`, `Unroll`, `Device` (launch पर बँधा)। `AxisType::priority()` इन्हें बाहर से अंदर के क्रम में रखता है: Device −2, Weak/Loop −1, Global/Thread 0, Warp 1, Local/GroupReduce 2, Upcast 3, Reduce 4, Unroll 5 (`ir/src/types.rs`)।
+- **RANGE** — एक लूप वेरिएबल `[0, end)`। इसका `AxisType` बताता है कि यह कैसे चलता है: `Weak` (अभी वर्गीकृत नहीं), `Loop`, `Global`/`Thread` (grid / CPU core), `Warp`, `Local` (workgroup), `GroupReduce`, `Reduce`, `Upcast`, `Unroll`, `Device` (launch पर बँधा)। `AxisType::priority()` इन्हें बाहर से अंदर के क्रम में रखता है: Device −2, Weak/Loop −1, Global/Thread 0, Warp 1, Local/GroupReduce 2, Upcast 3, Reduce 4, Unroll 5 (`crates/ir/src/types.rs`)।
 - **END(x, ranges)** ranges को बंद करता है; **AFTER(buf, deps)** किसी buffer के read को `deps` के बाद क्रमित करता है; **STAGE(compute, ranges, opts)** का अर्थ है "इसे buffer में materialize करो", इससे पहले कि kernel cut तय करे कि ऐसा करना है या नहीं।
 - **STACK** lanes को एक आकार वाले मान में इकट्ठा करता है; **INDEX(STACK(..), c)** उनमें से एक चुनता है। कोई अलग vector op नहीं है।
 - **WeakInt** index dtype है, जब तक `pm_lower_index_dtype` इसे `i32`/`i64` पर तय नहीं कर देता।

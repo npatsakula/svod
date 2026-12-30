@@ -203,7 +203,7 @@ SDMA 复制队列时（在所有型号上都是默认情形——见 [概览](./
 队列暂存，而当任一侧是仅设备缓冲区时，`_transfer` 是一次 设备→设备 DMA。当没有复制
 队列存在时，`has_sdma_queue()` 为 `false`，因此每个缓冲区都被强制为
 宿主可见，而复制回落到作用域化的 `wait_storage` 之后的普通宿主
-`memmove`。通用的 `BufferPool`（`device/src/allocator.rs`）按
+`memmove`。通用的 `BufferPool`（`crates/device/src/allocator.rs`）按
 `(size, BufferSpec)` 池化已释放的用户 `AmdStorage` 缓冲区；驱动内部分配
 （`AmdAllocation`——code object、kernarg 区、graph / linked-plan 命令缓冲区、
 EOP / CWSR 上下文保存缓冲区、环、GART 页、队列错误字、信号槽与 scratch）从不进入

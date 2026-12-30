@@ -4,7 +4,7 @@ sidebar_label: Index arithmetic
 
 # Index Arithmetic
 
-A `tensor[i, j]` access over shape `[H, W]` is `i * W + j`. After range splitting, merging, unrolling and GPU dimension reconstruction, index expressions accumulate `FloorDiv`/`FloorMod` chains; a division that survives to the backend costs tens of cycles where the rest of the address costs one. This page is the integer algebra that removes them. Source: `range_based_mod_div_patterns`, `advanced_division_dsl_patterns` and `div_mod_recombine_dsl_patterns` in `schedule/src/symbolic/patterns.rs`, `fold_divmod_general` in `schedule/src/symbolic/divmod.rs`, lowering in `schedule/src/symbolic/index_lowering.rs`. Tinygrad: `uop/divandmod.py`, `uop/symbolic.py`, `uop/weak.py`.
+A `tensor[i, j]` access over shape `[H, W]` is `i * W + j`. After range splitting, merging, unrolling and GPU dimension reconstruction, index expressions accumulate `FloorDiv`/`FloorMod` chains; a division that survives to the backend costs tens of cycles where the rest of the address costs one. This page is the integer algebra that removes them. Source: `range_based_mod_div_patterns`, `advanced_division_dsl_patterns` and `div_mod_recombine_dsl_patterns` in `crates/schedule/src/symbolic/patterns.rs`, `fold_divmod_general` in `crates/schedule/src/symbolic/divmod.rs`, lowering in `crates/schedule/src/symbolic/index_lowering.rs`. Tinygrad: `uop/divandmod.py`, `uop/symbolic.py`, `uop/weak.py`.
 
 Two facts underlie every rule:
 

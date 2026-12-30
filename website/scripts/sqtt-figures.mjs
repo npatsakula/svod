@@ -11,7 +11,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const fixtures = join(root, "device/src/test/fixtures/sqtt/svod");
+const fixtures = join(root, "crates/device/src/test/fixtures/sqtt/svod");
 const out = join(root, "website/src/data/sqtt");
 const bench = join(process.env.CARGO_TARGET_DIR ?? join(root, "target"), "release/examples/tk_bench");
 

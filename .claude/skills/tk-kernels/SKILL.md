@@ -1,6 +1,6 @@
 ---
 name: tk-kernels
-description: Write, check, debug and profile tile kernels with the `svod-tk` crate (tk/src). Use when adding or changing a tile program (`build::Kernel`), wiring it into `svod_tk::ops` and the config lattice, running it in the host interpreter or on a GPU, reading a lowering/layout/admission rejection, dumping a tk kernel's instruction list, LLVM IR, PTX/SASS or AMDGCN for a card this machine does not have, comparing its main loop with cuBLAS/CUTLASS/ThunderKittens/HipKittens/AITER ISA, reading the planner log or the tune store (or the config a card's store chose, offline), running the device probes and gates, or checking a change for perf regressions or proving a refactor byte-identical. Covers SVOD_DEVICE for the device gate, the tk_dump example (--cfg tuned, --compare), the tk_digest example, SVOD_DUMP_AMD_ASM, RUST_LOG=svod_tk::plan, TK_DUMP_LIST, SVOD_TK_TUNE, SVOD_TK_TUNE_DIR, device_costs_are_physical, families_match_the_interpreter_on_the_device, the tk_bench example, its `sqtt` thread-trace report (SVOD_SQTT, SVOD_SQTT_DIR) and the *_probe tests.
+description: Write, check, debug and profile tile kernels with the `svod-tk` crate (crates/tk/src). Use when adding or changing a tile program (`build::Kernel`), wiring it into `svod_tk::ops` and the config lattice, running it in the host interpreter or on a GPU, reading a lowering/layout/admission rejection, dumping a tk kernel's instruction list, LLVM IR, PTX/SASS or AMDGCN for a card this machine does not have, comparing its main loop with cuBLAS/CUTLASS/ThunderKittens/HipKittens/AITER ISA, reading the planner log or the tune store (or the config a card's store chose, offline), running the device probes and gates, or checking a change for perf regressions or proving a refactor byte-identical. Covers SVOD_DEVICE for the device gate, the tk_dump example (--cfg tuned, --compare), the tk_digest example, SVOD_DUMP_AMD_ASM, RUST_LOG=svod_tk::plan, TK_DUMP_LIST, SVOD_TK_TUNE, SVOD_TK_TUNE_DIR, device_costs_are_physical, families_match_the_interpreter_on_the_device, the tk_bench example, its `sqtt` thread-trace report (SVOD_SQTT, SVOD_SQTT_DIR) and the *_probe tests.
 ---
 
 # tk tile kernels
@@ -13,7 +13,7 @@ References here: [new-kernel.md](new-kernel.md) (wiring a kernel end to end).
 ## Quick start
 
 Always `--release` (~45 s host suite in release, ~14 min in debug). Every device test goes through one gate,
-`device_target()` (`tk/src/test/unit/mod.rs`): it **fails** when a GPU tk supports is attached and `SVOD_DEVICE` is
+`device_target()` (`crates/tk/src/test/unit/mod.rs`): it **fails** when a GPU tk supports is attached and `SVOD_DEVICE` is
 unset, skips (`skipped: …`, test passes) under `SVOD_DEVICE=CPU` or where there is no supported GPU. So: `SVOD_DEVICE=CPU`
 for host work, `SVOD_DEVICE=CUDA` / `AMD` (or `CUDA:0`, `AMD:1`) for device work. One timed process per GPU.
 
@@ -35,8 +35,8 @@ for host work, `SVOD_DEVICE=CUDA` / `AMD` (or `CUDA:0`, `AMD:1`) for device work
 | GEMM TFLOP/s of the tuner's pick and the ranked configs | `SVOD_DEVICE=… cargo run --release -p svod-tk --example tk_bench -- gemm --top 8` (see Measuring) |
 
 Not for tk kernels: `SVOD_DUMP_STAGE`, `SVOD_PER_STAGE_UOPS`, `SVOD_DUMP_LINEAR`, `BEAM`, `SVOD_NOOPT`. A tk body is a
-pre-linearized PROGRAM (`UOp::linear_program`): the optimizer skips it (`schedule/src/optimizer/mod.rs`, "A PROGRAM is past
-optimization"), `do_linearize` returns before the `SVOD_DUMP_LINEAR` dump (`codegen/src/program_pipeline.rs`), and
+pre-linearized PROGRAM (`UOp::linear_program`): the optimizer skips it (`crates/schedule/src/optimizer/mod.rs`, "A PROGRAM is past
+optimization"), `do_linearize` returns before the `SVOD_DUMP_LINEAR` dump (`crates/codegen/src/program_pipeline.rs`), and
 `adopt_program` only verifies it (`SVOD_SPEC`/`SVOD_SPEC_DEBUG` apply).
 
 ## Mental model
@@ -114,7 +114,7 @@ Rules the code enforces:
 
 ## Checking correctness
 
-Tests live in `tk/src/test/unit/<topic>.rs` (never in-place; `test_case` tables, `proptest` shapes). Shared helpers in
+Tests live in `crates/tk/src/test/unit/<topic>.rs` (never in-place; `test_case` tables, `proptest` shapes). Shared helpers in
 `mod.rs`: `device_target()`, `device_planner()`, `cp_async_target()`, `group_target()`, `tuned_on_device`, `measure`,
 `first_eight`, `costs()` (`sweep::costs`, GUESSED), `gfx1151_costs()`, `gfx1151_store_costs()`, `sm86_costs()`, `h200_costs()`, `gfx1201_costs()`, `gfx942_costs()` (declared from each device's probes), `declared`, `planner`, `rounded`, `decode`,
 `assert_rel_close`, `Scratch` (a temp directory a test drops, for a tune store), `self_join` (a nearest problem). Targets: `atoms::sm86()`, `targets::hopper()`, `targets::amd(AmdArch::Gfx1201, 64)`.
@@ -172,7 +172,7 @@ runs the AMD data path on NVIDIA. A target counts as measured only once its gate
 
 `cargo run -p svod-tk --release --example tk_dump -- (--card NAME | --arch sm_90a|gfx942|… [--sms N] [--xcds N])
 --op OP --shape S [--dtype bf16|f16] [--cfg I|tuned] [--top N] [--store DIR] [--out DIR] [--compare FILE [--fun NAME]]`
-(`tk/examples/tk_dump.rs`; `--out` defaults to `./tk_dump`). `OP`/`S`: `gemm MxNxK` (`--bias --residual --gated
+(`crates/tk/examples/tk_dump.rs`; `--out` defaults to `./tk_dump`). `OP`/`S`: `gemm MxNxK` (`--bias --residual --gated
 --act silu|gelu`), `attention BxHxTxD` (`--causal`), `norm RxD` (`--norm rms|layer --residual --bias`), `conv
 BxHxWxCINxCOUT` (`--kernel --stride --pad --dilation`, epilogue flags), `heads BxTxHxKVxD` (`--qk-norm --rope`), each
 through `ops::shape` and `ops::tuned` as the op runs. Prints the costs used (`GUESSED fixture` unless `--store` holds
@@ -275,7 +275,7 @@ alone; the share of them `tk_bench gemm` and `tk_bench attention` reach is how f
 
 ## Thread trace (SQTT)
 
-AMD RDNA3/RDNA4 only (gfx11, gfx12; no CDNA). `runtime/src/sqtt.rs` reads a trace through `svod_device::sqtt` (a port
+AMD RDNA3/RDNA4 only (gfx11, gfx12; no CDNA). `crates/runtime/src/sqtt.rs` reads a trace through `svod_device::sqtt` (a port
 of AMD's rocprof-trace-decoder, checked against its control CSVs) over `llvm-objdump -d` of the kernel's ELF.
 
 - **Capture a tk GEMM**: `SVOD_DEVICE=AMD cargo run --release -p svod-tk --example tk_bench -- sqtt gemm 1500 1280 5120
@@ -283,7 +283,7 @@ of AMD's rocprof-trace-decoder, checked against its control CSVs) over `llvm-obj
   `--gated` as `pin`). It times the config untraced (`tune::measure`), then `tune::profile` runs
   `ExecutionPlan::profile` with `ProfileOptions::sqtt`: one more pass with `set_sqtt` armed. Each kernel lands in
   `<out>/gemm_MxNxK_<i>/p<program>/<index>_<entry>/`, its path printed (`saved …`). `sqtt attention`, `sqtt nearest`
-  and `sqtt conv` trace those ops the same way (their flags: the module doc of `tk/examples/tk_bench.rs`).
+  and `sqtt conv` trace those ops the same way (their flags: the module doc of `crates/tk/examples/tk_bench.rs`).
 - **Any plan**: `ProfileOptions { sqtt: Some(SqttOptions::default()), .. }` adds Tier 5 (`SqttOptions::from_env()?` reads
   `SVOD_SQTT=1`); the profile report then ends with one summary line a kernel, the dirs under `Sink::Disk` (`./sqtt`,
   `SVOD_SQTT_DIR`), or each capture held with `Sink::Memory`. The traced pass syncs after each kernel and frees its `64 MiB × SEs` before the next.
@@ -302,7 +302,7 @@ of AMD's rocprof-trace-decoder, checked against its control CSVs) over `llvm-obj
   latency; LDS load waits apart from the store flush before a barrier; who arrived last at each barrier and after
   what; VALU/SALU issue beside the matrix issue, divergent branches) and knob; `approx` = perturbed (traced > 1.2×
   untraced), untimed_matrix (gfx11: raw shares, no ceiling or pipe-share class), approx_bindings; thresholds are
-  consts in `runtime/src/sqtt/verdict.rs`); `kernel`
+  consts in `crates/runtime/src/sqtt/verdict.rs`); `kernel`
   untraced/traced ns and ratio, wave span, sclk (span over the traced ns), pstate; `traced` each SE's SIMD; `waves`; `time by class` (cycles summed over the
   traced SIMD's waves, `stall` the wait before issue, `exec` the rest: a barrier's or waitcnt's wait sits in `exec`
   where AMD's model books it as latency); `main loop` (innermost backward branch holding a `v_wmma`/`v_mfma`, else the
@@ -316,7 +316,7 @@ of AMD's rocprof-trace-decoder, checked against its control CSVs) over `llvm-obj
   compare less)/`!! TRIPS` (different K a trip: read the `Δ/k exp` column); occupancy, ceiling and bound A → B;
   findings appearing/gone/changed; loop buckets a trip (each side's own trips; per iteration where a side has no statements)
   by |Δ exposed|; loop rows aligned by mnemonic (LCS): inserted/removed grouped by mnemonic with ops, cycles, exposed
-  a trip, then matched rows by |Δ exposed|. Golden: `runtime/src/test/fixtures/sqtt_compare_v1_v3.txt`.
+  a trip, then matched rows by |Δ exposed|. Golden: `crates/runtime/src/test/fixtures/sqtt_compare_v1_v3.txt`.
 - **Statements** (every tk kernel launched on AMD): the launch hands the graph its SOURCE stage (`launch::body`,
   `Lowered::source`: the device's renderer, `svod_runtime::amd::LocatedAmd`, with a line table over
   `Lowered::listing` and the listing as `kernel.tk`'s DWARF 5 source), so the traced code object carries them;
@@ -365,13 +365,13 @@ For a change under `ops/config.rs`, `probe.rs`, `tune.rs`, `schedule.rs`, `layou
 
 | File | Purpose |
 |------|---------|
-| `tk/src/ir.rs`, `build.rs` | statement tree, `Kernel` builder, `Sc` scalars, `CopyMode::{Sync,Async,Staged,Bulk}`, `SmemRef`, `CmpOp` |
-| `tk/src/kernels/{gemm,attention,conv,heads,rows,mod}.rs` | the kernels; `Batch`, `Act`, `bound`, `batch_offset` |
-| `tk/src/lower/{mod,sync}.rs`, `lower/emit/*.rs` | `lower`, `standalone`, `render`, errors; barrier pass; emitter (`TK_DUMP_LIST`) |
-| `tk/src/schedule.rs`, `layouts.rs`, `layout/`, `atoms.rs` | templates; inference, `Swizzle`; F2 algebra; `Target`, `CARDS`, `Costs` |
-| `tk/src/ops/{mod,shape,config,linear,attention,heads,norm,conv}.rs` | op layer, `PLAN`, plan gate, lattice, `Planner`, `Rejected`, `Tuner` |
-| `tk/src/tune.rs`, `probe.rs`, `launch.rs`, `interp.rs` | store, `scoped`, timing; probes, `stored`, `GUESSED`; launch memo; interpreter |
-| `tk/src/test/unit/{mod,targets,device,offline,ops,ops_plan,probe,tune,replay,isa,sweep,emit,sync}.rs` | gate, sweep, device tests, probes, store replay, ISA reader |
-| `tk/src/isa.rs`, `tk/src/sweep.rs` (`#[doc(hidden)]`) | main loop, functions, side-by-side table; the sweep's targets, families, digest set |
-| `tk/examples/tk_dump.rs`, `tk_digest.rs` | offline plan + IR + ISA + `--cfg tuned` + `--compare`; render digests + `--diff` |
-| `runtime/src/sqtt.rs`, `device/src/sqtt/` | SQTT `Capture` (save/load), `Analysis` (classes, main loop, text/JSON); decoder, wave model, stitcher |
+| `crates/tk/src/ir.rs`, `build.rs` | statement tree, `Kernel` builder, `Sc` scalars, `CopyMode::{Sync,Async,Staged,Bulk}`, `SmemRef`, `CmpOp` |
+| `crates/tk/src/kernels/{gemm,attention,conv,heads,rows,mod}.rs` | the kernels; `Batch`, `Act`, `bound`, `batch_offset` |
+| `crates/tk/src/lower/{mod,sync}.rs`, `lower/emit/*.rs` | `lower`, `standalone`, `render`, errors; barrier pass; emitter (`TK_DUMP_LIST`) |
+| `crates/tk/src/schedule.rs`, `layouts.rs`, `layout/`, `atoms.rs` | templates; inference, `Swizzle`; F2 algebra; `Target`, `CARDS`, `Costs` |
+| `crates/tk/src/ops/{mod,shape,config,linear,attention,heads,norm,conv}.rs` | op layer, `PLAN`, plan gate, lattice, `Planner`, `Rejected`, `Tuner` |
+| `crates/tk/src/tune.rs`, `probe.rs`, `launch.rs`, `interp.rs` | store, `scoped`, timing; probes, `stored`, `GUESSED`; launch memo; interpreter |
+| `crates/tk/src/test/unit/{mod,targets,device,offline,ops,ops_plan,probe,tune,replay,isa,sweep,emit,sync}.rs` | gate, sweep, device tests, probes, store replay, ISA reader |
+| `crates/tk/src/isa.rs`, `crates/tk/src/sweep.rs` (`#[doc(hidden)]`) | main loop, functions, side-by-side table; the sweep's targets, families, digest set |
+| `crates/tk/examples/tk_dump.rs`, `tk_digest.rs` | offline plan + IR + ISA + `--cfg tuned` + `--compare`; render digests + `--diff` |
+| `crates/runtime/src/sqtt.rs`, `crates/device/src/sqtt/` | SQTT `Capture` (save/load), `Analysis` (classes, main loop, text/JSON); decoder, wave model, stitcher |

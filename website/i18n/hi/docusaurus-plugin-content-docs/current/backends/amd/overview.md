@@ -23,7 +23,7 @@ tinygrad commit पर pinned है, और packet layouts व bring-up sequenc
 ## समर्थित GPUs
 
 एक node तब supported है जब उसका KFD `gfx_target_version` एक `AmdArch` पर map होता है
-(`dtype/src/amd_arch.rs`; encoding `major*10000 + minor*100 + step` है, decimal):
+(`crates/dtype/src/amd_arch.rs`; encoding `major*10000 + minor*100 + step` है, decimal):
 
 | `gfx_target_version` | `AmdArch` | Family | Wave size | Matrix cores |
 |---|---|---|---|---|

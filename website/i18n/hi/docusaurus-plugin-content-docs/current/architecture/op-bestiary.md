@@ -4,7 +4,7 @@ sidebar_label: Op Bestiary
 
 # Op Bestiary: UOp ऑपरेशनों की फ़ील्ड गाइड {#op-bestiary-a-field-guide-to-uop-operations}
 
-Svod IR डंप डीबग करते समय आपको ऐसे ऑपरेशन मिलेंगे जो नाम से स्पष्ट नहीं होते। यह चैप्टर नॉन-ट्रिवियल ऑपरेशनों को उनके सटीक फ़ील्ड्स (जैसे `ir/src/op.rs` में declare हैं), उनके साथ चलने वाले metadata structs (`ir/src/types.rs`) और उदाहरणों के साथ डॉक्यूमेंट करता है।
+Svod IR डंप डीबग करते समय आपको ऐसे ऑपरेशन मिलेंगे जो नाम से स्पष्ट नहीं होते। यह चैप्टर नॉन-ट्रिवियल ऑपरेशनों को उनके सटीक फ़ील्ड्स (जैसे `crates/ir/src/op.rs` में declare हैं), उनके साथ चलने वाले metadata structs (`crates/ir/src/types.rs`) और उदाहरणों के साथ डॉक्यूमेंट करता है।
 
 **क्या कवर है:** वे ऑपरेशन जिन्हें व्याख्या चाहिए — लूप कंट्रोल, रिडक्शन, मेमोरी ऑपरेशन, कर्नेल स्ट्रक्चर, वेक्टराइज़ेशन, tensor cores।
 
@@ -361,7 +361,7 @@ Program {
 }
 ```
 
-कर्नेल को `codegen/src/program_pipeline.rs` (`do_linearize`/`do_render`/`do_compile`/`get_program`) द्वारा लागू `SINK → LINEAR → SOURCE → PROGRAM_BINARY` staging से होकर ले जाता है। हर स्टेज अगला फ़ील्ड भरती है। `ProgramInfo` में `name`, symbolic `global_size` / `local_size`, कर्नेल के लिए जाने वाले `vars`, `globals` / `outs` / `ins` बफ़र slots और `target` device होते हैं। C/LLVM renderers `Op::Linear` input की उम्मीद करते हैं और panic करने की बजाय per-context `pending_error` के ज़रिए `Error::InvalidGraph` लौटाते हैं; renderer तक पहुँचने वाला multi-index `INDEX` भी इसी तरह reject होता है, इसलिए indices को पहले ही single axis में flatten होना चाहिए।
+कर्नेल को `crates/codegen/src/program_pipeline.rs` (`do_linearize`/`do_render`/`do_compile`/`get_program`) द्वारा लागू `SINK → LINEAR → SOURCE → PROGRAM_BINARY` staging से होकर ले जाता है। हर स्टेज अगला फ़ील्ड भरती है। `ProgramInfo` में `name`, symbolic `global_size` / `local_size`, कर्नेल के लिए जाने वाले `vars`, `globals` / `outs` / `ins` बफ़र slots और `target` device होते हैं। C/LLVM renderers `Op::Linear` input की उम्मीद करते हैं और panic करने की बजाय per-context `pending_error` के ज़रिए `Error::InvalidGraph` लौटाते हैं; renderer तक पहुँचने वाला multi-index `INDEX` भी इसी तरह reject होता है, इसलिए indices को पहले ही single axis में flatten होना चाहिए।
 
 ### LINEAR — Linearized Op Stream {#linear--linearized-op-stream}
 

@@ -4,7 +4,7 @@ sidebar_label: Rangeify и разрез на ядра
 
 # Rangeify, разрез на ядра и предоптимизация
 
-Всё, что описано на этой странице, выполняется до того, как оптимизатор увидит ядро. Исходники: `schedule/src/rangeify/` и `apply_pre_optimization` в `schedule/src/optimizer/mod.rs`.
+Всё, что описано на этой странице, выполняется до того, как оптимизатор увидит ядро. Исходники: `crates/schedule/src/rangeify/` и `apply_pre_optimization` в `crates/schedule/src/optimizer/mod.rs`.
 
 ## Rangeify (`rangeify_with_map`)
 

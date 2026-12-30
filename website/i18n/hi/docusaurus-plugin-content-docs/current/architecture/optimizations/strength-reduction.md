@@ -4,7 +4,7 @@ sidebar_label: स्ट्रेंथ रिडक्शन
 
 # स्ट्रेंथ रिडक्शन और देर से होने वाले विघटन (Late Decompositions) {#strength-reduction-and-late-decompositions}
 
-देर से होने वाले (late) rewrites operations को सस्ते समतुल्यों से बदलते हैं, और जिन operations की backend में कमी है उन्हें उन operations से बदलते हैं जो उसके पास हैं। ये index lowering के बाद, [post-optimization pipeline](../codegen/linearizer.md) के `19b`–`20` चरणों में चलते हैं, क्योंकि पहले के passes को मूल संरचना की ज़रूरत होती है: `Add(Mul(a, b), c)` को `MulAcc` बनने से पहले term combining को दिखाई देते रहना चाहिए। स्रोत: `schedule/src/optimizer/mod.rs` में `early_decomposition_patterns`, `get_late_rewrite_patterns`, `pm_mod_to_idiv`; नियम `schedule/src/rangeify/patterns.rs` और `schedule/src/symbolic/fast_div.rs` में; `ir/src/decompositions/`। Tinygrad: `codegen/decomp/op.py` (`get_late_rewrite_patterns`, `fast_idiv`)।
+देर से होने वाले (late) rewrites operations को सस्ते समतुल्यों से बदलते हैं, और जिन operations की backend में कमी है उन्हें उन operations से बदलते हैं जो उसके पास हैं। ये index lowering के बाद, [post-optimization pipeline](../codegen/linearizer.md) के `19b`–`20` चरणों में चलते हैं, क्योंकि पहले के passes को मूल संरचना की ज़रूरत होती है: `Add(Mul(a, b), c)` को `MulAcc` बनने से पहले term combining को दिखाई देते रहना चाहिए। स्रोत: `crates/schedule/src/optimizer/mod.rs` में `early_decomposition_patterns`, `get_late_rewrite_patterns`, `pm_mod_to_idiv`; नियम `crates/schedule/src/rangeify/patterns.rs` और `crates/schedule/src/symbolic/fast_div.rs` में; `crates/ir/src/decompositions/`। Tinygrad: `codegen/decomp/op.py` (`get_late_rewrite_patterns`, `fast_idiv`)।
 
 ## संरचना {#composition}
 
@@ -37,7 +37,7 @@ sidebar_label: स्ट्रेंथ रिडक्शन
 
 ## Floor से truncating division तक {#floor-to-truncating-division}
 
-`divmod_decomposition_patterns` (`ir/src/decompositions/mod.rs`) `FloorDiv`/`FloorMod` को C-शैली के `CDiv`/`CMod` में lower करता है जो हर backend के पास है, और चिह्न सुधार `q - (r != 0 && (a < 0) != (b < 0))` / `r + (correction ? b : 0)` जोड़ता है, जब तक दोनों operands सिद्ध रूप से शून्य के एक ही ओर न हों (`same_truncating_bucket`)। नीचे के सभी power-of-two और magic-number नियम `CDiv`/`CMod` से मेल खाते हैं (या `FloorMod` से, `pm_mod_to_and` के लिए, जो `19b` में भी चलता है ताकि power-of-two modulo lowering से पहले fold हो जाएँ)।
+`divmod_decomposition_patterns` (`crates/ir/src/decompositions/mod.rs`) `FloorDiv`/`FloorMod` को C-शैली के `CDiv`/`CMod` में lower करता है जो हर backend के पास है, और चिह्न सुधार `q - (r != 0 && (a < 0) != (b < 0))` / `r + (correction ? b : 0)` जोड़ता है, जब तक दोनों operands सिद्ध रूप से शून्य के एक ही ओर न हों (`same_truncating_bucket`)। नीचे के सभी power-of-two और magic-number नियम `CDiv`/`CMod` से मेल खाते हैं (या `FloorMod` से, `pm_mod_to_and` के लिए, जो `19b` में भी चलता है ताकि power-of-two modulo lowering से पहले fold हो जाएँ)।
 
 ## Power-of-two नियम {#power-of-two-rules}
 
@@ -88,7 +88,7 @@ sidebar_label: स्ट्रेंथ रिडक्शन
 - `pm_max_decomposition`: `Max(a, b)` → `WHERE(a < b, b, a)`।
 - `pm_erf_decomposition`: Abramowitz–Stegun 7.1.26, `erf(x) = sign(x) * (1 - t * P(t) * exp(-x²))`, जहाँ `t = 1 / (1 + 0.3275911 |x|)` और `P` Horner बहुपद `1.061405429, -1.453152027, 1.421413741, -0.284496736, 0.254829592` है; अधिकतम त्रुटि लगभग 1.5e-7। `Erf` यहाँ तक UOp बना रहता है क्योंकि `@llvm.erf` एक libm कॉल है जिसे in-process JIT link नहीं करता।
 - `pm_threefry_decomp`: Threefry2x32, `u32` अंकगणित में पाँच rounds।
-- `get_transcendental_patterns`: f16/f32/f64 के लिए `Exp2`/`Log2`/`Sin` → `xexp2`/`xlog2`/`xsin` (`ir/src/decompositions/transcendentals.rs`), अन्य floats f32 के माध्यम से; `Sqrt` → `xpow(x, 0.5)`; हर एक केवल तब जब renderer में वह op न हो, और `TRANSCENDENTAL=2` होने पर सभी।
+- `get_transcendental_patterns`: f16/f32/f64 के लिए `Exp2`/`Log2`/`Sin` → `xexp2`/`xlog2`/`xsin` (`crates/ir/src/decompositions/transcendentals.rs`), अन्य floats f32 के माध्यम से; `Sqrt` → `xpow(x, 0.5)`; हर एक केवल तब जब renderer में वह op न हो, और `TRANSCENDENTAL=2` होने पर सभी।
 - Device का `decompositor()` (Metal: `amd_decomposition_patterns` — native `exp2`/`log2` के ऊपर `Exp`, `Log`, `Cos`, `Tan`, binary `Pow`)।
 
 ## Dtype अनुकरण (`19c`) {#dtype-emulation-19c}

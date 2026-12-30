@@ -13,14 +13,14 @@ sidebar_label: 概览
 | 单内核优化 | `optimize_kernel_with_naming` / `beam_search_cached_remote`（`optimizer/`） | 内核 AST → 优化后的内核 AST（`apply_pre_optimization`、启发式或 BEAM、`apply_post_optimization_configured_with_capture`） |
 | 程序边界 | `program_from_sink` + `do_linearize`（`svod-codegen`，`program_pipeline.rs`） | 内核 AST → 控制流边 → 线性指令列表 → 源码 / 二进制 |
 
-`tensor/src/realize.rs` 把它们串联起来：`rangeify_with_map` → `try_get_kernel_graph` → 对每个内核执行 `optimize_kernel_with_naming`（或 BEAM）→ `program_from_sink` → `do_linearize` → `do_render` → 编译。
+`crates/tensor/src/realize.rs` 把它们串联起来：`rangeify_with_map` → `try_get_kernel_graph` → 对每个内核执行 `optimize_kernel_with_naming`（或 BEAM）→ `program_from_sink` → `do_linearize` → `do_render` → 编译。
 
 每个 pass 都是基于 `patterns!` 匹配器的一次 `graph_rewrite`（参见[模式引擎](../optimizations/pattern-system.md)）；少数例外（`memory_coalescing`、`merge_register_read_ends`、`linearize`）是普通的图遍历。匹配器运行到不动点后，再开始下一个 pass。
 
 ## 术语
 
 - **UOp** —— 一个哈希共享（hash-consed）的节点（`Arc<UOp>`）：包含一个算子、一个 dtype 和若干源。相同的子树就是同一个指针，因此 `Arc::ptr_eq` 即结构相等。
-- **RANGE** —— 取值范围为 `[0, end)` 的循环变量。它的 `AxisType` 说明其执行方式：`Weak`（尚未分类）、`Loop`、`Global`/`Thread`（网格 / CPU 核心）、`Warp`、`Local`（工作组）、`GroupReduce`、`Reduce`、`Upcast`、`Unroll`、`Device`（在启动时绑定）。`AxisType::priority()` 按由外到内排序：Device −2、Weak/Loop −1、Global/Thread 0、Warp 1、Local/GroupReduce 2、Upcast 3、Reduce 4、Unroll 5（`ir/src/types.rs`）。
+- **RANGE** —— 取值范围为 `[0, end)` 的循环变量。它的 `AxisType` 说明其执行方式：`Weak`（尚未分类）、`Loop`、`Global`/`Thread`（网格 / CPU 核心）、`Warp`、`Local`（工作组）、`GroupReduce`、`Reduce`、`Upcast`、`Unroll`、`Device`（在启动时绑定）。`AxisType::priority()` 按由外到内排序：Device −2、Weak/Loop −1、Global/Thread 0、Warp 1、Local/GroupReduce 2、Upcast 3、Reduce 4、Unroll 5（`crates/ir/src/types.rs`）。
 - **END(x, ranges)** 关闭 range；**AFTER(buf, deps)** 让一次缓冲区读取排在 `deps` 之后；**STAGE(compute, ranges, opts)** 表示“把它物化到缓冲区中”，在内核切分决定是否真的物化之前使用。
 - **STACK** 把若干 lane 收集成一个带形状的值；**INDEX(STACK(..), c)** 从中选出一个。没有单独的向量算子。
 - **WeakInt** 是索引的 dtype，直到 `pm_lower_index_dtype` 将其确定为 `i32`/`i64`。

@@ -9,8 +9,8 @@ calls it in process. It has two code paths, selected by `SVOD_CPU_BACKEND`:
 
 | `SVOD_CPU_BACKEND` | Renderer | Compiler | Cache backend |
 |---|---|---|---|
-| `llvm` (default; unset or empty selects it) | LLVM IR text (`codegen/src/llvm/cpu/`) | libLLVM bound in process, or `clang -x ir` when it will not load | `cpu-llvm-inprocess` / `cpu-llvm-clang` |
-| `clang` | C source (`codegen/src/c/`, Clang dialect) | `clang -x c` subprocess | `cpu-clang` |
+| `llvm` (default; unset or empty selects it) | LLVM IR text (`crates/codegen/src/llvm/cpu/`) | libLLVM bound in process, or `clang -x ir` when it will not load | `cpu-llvm-inprocess` / `cpu-llvm-clang` |
+| `clang` | C source (`crates/codegen/src/c/`, Clang dialect) | `clang -x c` subprocess | `cpu-clang` |
 
 Only those two spellings and their upper-case forms are accepted
 (`CpuBackend::parse`); anything else logs a warning and selects LLVM. Both
@@ -115,7 +115,7 @@ ISA family). The source is readable, which is what the path is for: inspecting
 what a kernel does without reading LLVM IR.
 
 `clang` is resolved on `PATH` only (`svod_runtime::clang::ClangToolchain::discover`
-in `runtime/src/clang.rs`); there is no `SVOD_CLANG` or `CC` override. The
+in `crates/runtime/src/clang.rs`); there is no `SVOD_CLANG` or `CC` override. The
 CPU-side C compile and object validation live in `backends/svod-cpu/src/clang.rs`.
 Its identity for the object cache is
 `path=...;sha256=<binary digest>;version=<clang --version>`, and the C path
@@ -156,7 +156,7 @@ is the single thread budget. It sizes rayon's global pool, which compiles kernel
 cache misses in parallel and runs CPU kernels, and it is the default **`core_id`
 split** of every CPU kernel:
 
-- The optimizer's THREAD opt (`schedule/src/optimizer/opts.rs`) moves one global
+- The optimizer's THREAD opt (`crates/schedule/src/optimizer/opts.rs`) moves one global
   loop axis to the outermost position and splits it; the heuristic tries
   32, 16, 12, 8, 6, 5, 4, 3 and 2 chunks, bounded by the budget and by one chunk
   per 131072 elements, picking the first count that divides an axis (else
@@ -195,7 +195,7 @@ wall-clock.
 
 ## Object cache
 
-Compiled objects are cached on disk (`runtime/src/object_cache.rs`) under
+Compiled objects are cached on disk (`crates/runtime/src/object_cache.rs`) under
 `SVOD_OBJECT_CACHE_DIR`, else `$XDG_CACHE_HOME/svod/objects`, else
 `~/.cache/svod/objects`; `SVOD_OBJECT_CACHE=0` disables it and
 `SVOD_OBJECT_CACHE_MAX_BYTES` sets the budget (default 1 GiB, oldest-first

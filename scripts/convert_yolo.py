@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate the PyTorch fixtures for the YOLO26 parity test.
 
-The test input is committed (`model/src/test/data/yolo/bus640.png`, git-lfs);
+The test input is committed (`crates/model/src/test/data/yolo/bus640.png`, git-lfs);
 everything else is generated here, into `data/yolo/`:
 
   - model.safetensors    the Ultralytics checkpoint, fp32, PyTorch key names

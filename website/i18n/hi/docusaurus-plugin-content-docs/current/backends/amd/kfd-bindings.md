@@ -212,7 +212,7 @@ intermediate **device-only** VRAM हो सकता है और copies DMA �
 हो तो `_transfer` एक device→device DMA है। जब कोई
 copy queue मौजूद न हो, `has_sdma_queue()` `false` होता है, इसलिए हर buffer को ज़बरन
 host-visible बना दिया जाता है और copies scoped `wait_storage` के बाद एक सादे host `memmove` पर
-वापस आ जाती हैं। generic `BufferPool` (`device/src/allocator.rs`) freed यूज़र `AmdStorage`
+वापस आ जाती हैं। generic `BufferPool` (`crates/device/src/allocator.rs`) freed यूज़र `AmdStorage`
 buffers को `(size, BufferSpec)` के अनुसार pool करता है; ड्राइवर-आंतरिक allocations
 (`AmdAllocation` — code objects, kernarg arenas, graph / linked-plan command buffers,
 EOP / CWSR context-save buffers, rings, GART pages, queue error words, signal slots, और

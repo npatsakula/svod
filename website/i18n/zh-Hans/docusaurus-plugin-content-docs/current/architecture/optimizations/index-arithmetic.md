@@ -4,7 +4,7 @@ sidebar_label: 索引算术
 
 # 索引算术
 
-形状为 `[H, W]` 的 `tensor[i, j]` 访问就是 `i * W + j`。经过 range 拆分、合并、展开和 GPU 维度重建之后，索引表达式会累积出 `FloorDiv`/`FloorMod` 链；一个残留到后端的除法要花费数十个周期，而地址计算的其余部分只需一个周期。本页介绍消除它们的整数代数。源码：`schedule/src/symbolic/patterns.rs` 中的 `range_based_mod_div_patterns`、`advanced_division_dsl_patterns` 和 `div_mod_recombine_dsl_patterns`，`schedule/src/symbolic/divmod.rs` 中的 `fold_divmod_general`，降级位于 `schedule/src/symbolic/index_lowering.rs`。Tinygrad：`uop/divandmod.py`、`uop/symbolic.py`、`uop/weak.py`。
+形状为 `[H, W]` 的 `tensor[i, j]` 访问就是 `i * W + j`。经过 range 拆分、合并、展开和 GPU 维度重建之后，索引表达式会累积出 `FloorDiv`/`FloorMod` 链；一个残留到后端的除法要花费数十个周期，而地址计算的其余部分只需一个周期。本页介绍消除它们的整数代数。源码：`crates/schedule/src/symbolic/patterns.rs` 中的 `range_based_mod_div_patterns`、`advanced_division_dsl_patterns` 和 `div_mod_recombine_dsl_patterns`，`crates/schedule/src/symbolic/divmod.rs` 中的 `fold_divmod_general`，降级位于 `crates/schedule/src/symbolic/index_lowering.rs`。Tinygrad：`uop/divandmod.py`、`uop/symbolic.py`、`uop/weak.py`。
 
 每条规则都基于两个事实：
 

@@ -5,8 +5,8 @@ description: Verified constructor and accessor signatures for `svod_ir::UOp`, `O
 
 # UOp and DType reference
 
-Source: `ir/src/uop/constructors/{data,compute,control,memory,shape,reduce,hardware,graph}.rs`, `ir/src/uop/core.rs`,
-`ir/src/op.rs`, `ir/src/types.rs`, `dtype/src/{lib,cast}.rs`. Op semantics: `website/docs/architecture/op-bestiary.md`,
+Source: `crates/ir/src/uop/constructors/{data,compute,control,memory,shape,reduce,hardware,graph}.rs`, `crates/ir/src/uop/core.rs`,
+`crates/ir/src/op.rs`, `crates/ir/src/types.rs`, `crates/dtype/src/{lib,cast}.rs`. Op semantics: `website/docs/architecture/op-bestiary.md`,
 `ir-design.md`. Import `svod_ir::prelude::*` (`UOp, Op, DType, DeviceSpec, SInt, IndexSpec, IntoUOp, ...`).
 
 Conventions: `try_*` returns `svod_ir::Result<Arc<UOp>>`; the un-prefixed twin panics on a type error and is for rewrite
@@ -98,7 +98,7 @@ Removed/renamed — do not look for: `define_global/local/reg` (→ `param`/`buf
 `vectorize/gep/unroll/contract` (→ `stack`, `index_axes`, expander `RangeMap`), `view` (→ `contiguous_slice`), `device()`,
 `assign` (→ `store` on an INDEX of the target + `after`), `range_outer_const`.
 
-## Op enum (`ir/src/op.rs`, `#[op_enum]` gives `svod_ir::ops::<Variant>` structs)
+## Op enum (`crates/ir/src/op.rs`, `#[op_enum]` gives `svod_ir::ops::<Variant>` structs)
 
 `Const(ConstValueHash) Unique LUnique Noop Sink{sources,info} Group{sources} Unary(UnaryOp, a) Binary(BinaryOp, a, b)
 Ternary(TernaryOp, a, b, c) Cast{src,dtype} BitCast{src,dtype} MSelect{buffer,device_index} Special{end,name}
@@ -153,7 +153,7 @@ Associated consts: `DType::Float32`, `DType::Int32`, `DType::Bool`, `DType::Inde
 result. Errors are `svod_ir::Error` (snafu): `DTypeMismatch`, `IndexTypeMismatch`, `InvalidDTypeForUnaryOp`,
 `WhereConditionNotBool`, `SymbolicShapeUnsupported`, ...; add context with `.context(MySnafu)`.
 
-## Tensor layer (`tensor/src`)
+## Tensor layer (`crates/tensor/src`)
 
 ```rust
 let c = (&a + &b)?;                                     // std::ops on &Tensor → Result<Tensor> (+ - * / % & | ^ << >>; scalar lhs too)

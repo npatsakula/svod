@@ -110,7 +110,7 @@ range inside one allocation, which bounces through a temporary to keep
 storage's producers first; if the wait fails
 (poisoned context) the allocation is **quarantined** (leaked) rather than
 freed under an in-flight kernel. Like every compute allocator it sits under
-`BufferPool` (`device/src/allocator.rs`), which fences a recycled allocation on
+`BufferPool` (`crates/device/src/allocator.rs`), which fences a recycled allocation on
 its previous owner's producers.
 
 ---

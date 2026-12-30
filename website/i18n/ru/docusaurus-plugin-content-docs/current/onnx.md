@@ -13,7 +13,7 @@ sidebar_label: ONNX-инференс
 | Возможность | Статус |
 |---|---|
 | Прямой инференс | Поддерживается |
-| Операторы | 162 из 200 стандартных операторов ([таблица соответствия](https://github.com/npatsakula/svod/blob/main/onnx/PARITY.md)) |
+| Операторы | 162 из 200 стандартных операторов ([таблица соответствия](https://github.com/npatsakula/svod/blob/main/crates/onnx/PARITY.md)) |
 | Соответствие стандарту | 1357 тестов узлов ONNX backend плюс модели `light/` через подключаемый набор `svod-conformance/onnx` на CPU, AMD, CUDA, Metal и ANE |
 | Динамические размерности | Привязываются при импорте (см. [Динамические размерности](#dynamic-dimensions)) |
 | Contrib-операторы Microsoft | `Attention`, `RotaryEmbedding`, `SkipLayerNormalization`, `EmbedLayerNormalization`, `BiasGelu`, `FastGelu` |
@@ -364,7 +364,7 @@ scripts/test-hw.sh --onnx
 | **Точки входа** | `import(path, dims)`, `import_model_with_inputs(proto, inputs, dims)`, `import_model(proto, dims)` |
 | **Входы во время выполнения** | Создайте тензоры, передайте их в `import_model_with_inputs`, между запусками пишите через `with_host_write` |
 | **Динамические размерности** | Привязка при импорте: `&[("batch", 8)]`; один импорт на каждый размер батча |
-| **Операторы** | 162 из 200 ([таблица соответствия](https://github.com/npatsakula/svod/blob/main/onnx/PARITY.md)) |
+| **Операторы** | 162 из 200 ([таблица соответствия](https://github.com/npatsakula/svod/blob/main/crates/onnx/PARITY.md)) |
 | **Соответствие стандарту** | Подключаемый набор `svod-conformance/onnx` (`light/` + `node/`) на CPU, AMD, CUDA, Metal и ANE |
 | **Расширения** | com.microsoft `Attention`, `RotaryEmbedding`, `SkipLayerNormalization`, `EmbedLayerNormalization`, `BiasGelu`, `FastGelu` |
 | **Ограничения** | Нет обучения, нет `Loop` / `Scan`, нет `If` с полиморфными по форме ветвями, нет перепривязки динамических размерностей во время выполнения |

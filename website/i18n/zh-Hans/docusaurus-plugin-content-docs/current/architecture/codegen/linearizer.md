@@ -4,7 +4,7 @@ sidebar_label: 后期重写与线性化器
 
 # 后期重写、程序边界与线性化器（阶段 19–20 及之后）
 
-最后几个 post-optimization 阶段让图能够被某个具体后端渲染：目标缺少的操作被分解，有效性变成 `gate`，弱 dtype 被确定。然后 `svod-codegen` 添加控制流边、为参数编号，并把 DAG 展平为指令列表。源码：`optimizer/mod.rs`、`late/gater.rs`、`late/dtype.rs`、`optimizer/implicit_barriers.rs`、`linearize/`、`codegen/src/program_pipeline.rs`。
+最后几个 post-optimization 阶段让图能够被某个具体后端渲染：目标缺少的操作被分解，有效性变成 `gate`，弱 dtype 被确定。然后 `svod-codegen` 添加控制流边、为参数编号，并把 DAG 展平为指令列表。源码：`optimizer/mod.rs`、`late/gater.rs`、`late/dtype.rs`、`optimizer/implicit_barriers.rs`、`linearize/`、`crates/codegen/src/program_pipeline.rs`。
 
 下面的每个匹配器都由 renderer 的能力表（`renderer.supported_ops()`、`supports_dtype`）构建，这也是 `optimize_kernel_with_config` 拒绝没有能力表的 renderer 的原因（`OptError::MissingRendererCapabilities`）。
 
@@ -23,7 +23,7 @@ symbolic_simple + pm_fold_cast_const + pm_mod_to_and + divmod_decomposition_patt
   + pm_erf_decomposition      if !supports(Erf)
 ```
 
-`divmod_decomposition_patterns`（`ir/src/decompositions/mod.rs`）把向下取整除法和取模（`FloorDiv`/`FloorMod`）降级为带符号修正的截断式 `CDiv`/`CMod` —— 每个后端都具备的形式。`pm_mod_to_and` 既出现在这里也出现在后期规则集中，这样 2 的幂取模会在截断式降级看到它们之前被折叠。
+`divmod_decomposition_patterns`（`crates/ir/src/decompositions/mod.rs`）把向下取整除法和取模（`FloorDiv`/`FloorMod`）降级为带符号修正的截断式 `CDiv`/`CMod` —— 每个后端都具备的形式。`pm_mod_to_and` 既出现在这里也出现在后期规则集中，这样 2 的幂取模会在截断式降级看到它们之前被折叠。
 
 ## 19c —— dtype 分解
 
@@ -54,7 +54,7 @@ pm_mod_to_and + pm_half_bf16_cast                       always
 + pm_fdiv_to_mul                                        if supports(Fdiv)
 ```
 
-`get_transcendental_patterns`（`ir/src/decompositions/`）对 renderer 缺少的每个算子（或在 `TRANSCENDENTAL=2` 时对全部算子），把 `Exp2`、`Log2`、`Sin` 替换为针对 f16/f32/f64 的 `xexp2`/`xlog2`/`xsin` 多项式近似（其他浮点类型在 f32 中计算），把 `Sqrt` 替换为 `xpow(x, 0.5)`。`decomposition_matcher` 是设备端 `Renderer::decompositor()` 钩子在优化器一侧的副本；Metal 在这里安装了 `amd_decomposition_patterns`（基于原生 `exp2`/`log2` 实现 `Exp`、`Log`、`Cos`、`Tan` 和二元 `Pow`）。
+`get_transcendental_patterns`（`crates/ir/src/decompositions/`）对 renderer 缺少的每个算子（或在 `TRANSCENDENTAL=2` 时对全部算子），把 `Exp2`、`Log2`、`Sin` 替换为针对 f16/f32/f64 的 `xexp2`/`xlog2`/`xsin` 多项式近似（其他浮点类型在 f32 中计算），把 `Sqrt` 替换为 `xpow(x, 0.5)`。`decomposition_matcher` 是设备端 `Renderer::decompositor()` 钩子在优化器一侧的副本；Metal 在这里安装了 `amd_decomposition_patterns`（基于原生 `exp2`/`log2` 实现 `Exp`、`Log`、`Cos`、`Tan` 和二元 `Pow`）。
 
 在完整示例中，这一阶段把 `R1 * 64` 变成 `R1 << 6`，把 `R0 * 4 + (R1 << 6)` 变成 `MulAcc(R0, 4, R1 << 6)` —— 由 `pm_shl_add_to_mulacc` 构建的整数 FMA。
 

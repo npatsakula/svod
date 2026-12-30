@@ -81,7 +81,7 @@ pub fn chosen() -> Option<Chosen>;
 
 ## 在模型中 {#in-a-model}
 
-Nemotron-3-Diarization 的自注意力，摘自 `model/src/nemotron_diar/model.rs`：一次堆叠的 QKV 投影、带 RoPE 的融合前处理、在键长度约束下的注意力，以及在尾处理中加上残差的输出投影。
+Nemotron-3-Diarization 的自注意力，摘自 `crates/model/src/nemotron_diar/model.rs`：一次堆叠的 QKV 投影、带 RoPE 的融合前处理、在键长度约束下的注意力，以及在尾处理中加上残差的输出投影。
 
 ```rust
 fn forward(&self, x: &Tensor, rope: &(Tensor, Tensor), key_lens: &Tensor, residual: &Tensor) -> Result<Tensor> {

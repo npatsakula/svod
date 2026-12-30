@@ -75,7 +75,7 @@ never `repr` or silent erasure.
 
 ## Production Evidence
 
-`tensor/examples/canonical_stages.rs` and
+`crates/tensor/examples/canonical_stages.rs` and
 `scripts/tinygrad-canonical.py --production-stage` start from the same
 one-dimensional tensor expression and
 run cumulatively through rangeification, kernel callification/schedule

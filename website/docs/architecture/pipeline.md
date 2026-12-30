@@ -69,7 +69,7 @@ Reshape, permute, and similar operations create a new lazy entry whose graph is 
 
 ### The Global Registry
 
-`tensor/src/tensor_registry.rs` keeps two lock-free `papaya` maps:
+`crates/tensor/src/tensor_registry.rs` keeps two lock-free `papaya` maps:
 
 | Map | Key → Value | Purpose |
 |-----|-------------|---------|
@@ -94,7 +94,7 @@ This is what makes the caches below cheap: two tensors with the same shape of co
 
 ## What `realize()` Does
 
-`Tensor::realize` (`tensor/src/realize.rs`) is short:
+`Tensor::realize` (`crates/tensor/src/realize.rs`) is short:
 
 ```rust
 pub fn realize(&self) -> Result<()> {
@@ -125,7 +125,7 @@ A cache miss runs, in order: `rangeify_with_map` → `try_get_kernel_graph` → 
 
 ### Rangeify: Making Loops Explicit
 
-When you write `tensor.reshape([2, 3]).expand([4, 2, 3]).sum(axis=0)`, those movement operations are high-level descriptions. To generate loops, iteration has to be explicit. **Rangeify** (`rangeify_with_map`, `schedule/src/rangeify/transforms.rs`) turns movement ops into `RANGE` loops and `INDEX` arithmetic:
+When you write `tensor.reshape([2, 3]).expand([4, 2, 3]).sum(axis=0)`, those movement operations are high-level descriptions. To generate loops, iteration has to be explicit. **Rangeify** (`rangeify_with_map`, `crates/schedule/src/rangeify/transforms.rs`) turns movement ops into `RANGE` loops and `INDEX` arithmetic:
 
 | Step | Code | Purpose |
 |------|------|---------|
@@ -141,7 +141,7 @@ When you write `tensor.reshape([2, 3]).expand([4, 2, 3]).sum(axis=0)`, those mov
 
 Every step is pattern-based rewriting (see the [Pattern Engine](./optimizations/pattern-system.md)). The per-kernel passes the [Rangeify chapter](./codegen/rangeify.md) describes as stages 1–7 (early movement ops, load collapse, split ranges, initial symbolic, simplify ranges) run later, in `apply_pre_optimization()`, once the graph is cut into kernels.
 
-Each movement op lowers to a specific index transformation (`apply_movement_op`, `schedule/src/rangeify/indexing.rs`):
+Each movement op lowers to a specific index transformation (`apply_movement_op`, `crates/schedule/src/rangeify/indexing.rs`):
 
 | Operation | Transformation |
 |-----------|----------------|
@@ -172,7 +172,7 @@ The `EXPAND` became a `RANGE(0..4)` that does not appear in the buffer index—b
 
 ### The Kernel Cut
 
-`try_get_kernel_graph` (`schedule/src/rangeify/kernel.rs`) splits the rangeified graph into kernels:
+`try_get_kernel_graph` (`crates/schedule/src/rangeify/kernel.rs`) splits the rangeified graph into kernels:
 
 **Step 1: STAGE → STORE** (`pm_add_buffers_patterns`, `bufferize_to_store`). Each `STAGE` gets a fresh `BUFFER` node (no device memory yet) and becomes a store under its ranges, wrapped in an `AFTER` on that buffer:
 
@@ -193,7 +193,7 @@ There is no `KERNEL` op: a kernel is a `CALL` of a `SINK[KERNEL]`. The cut is al
 
 ### Pre-schedule and instantiation
 
-`create_pre_schedule` (`tensor/src/schedule.rs`) walks the kernel graph, Kahn-sorts the callables by their `AFTER` dependencies and records, per kernel, the AST and the buffer *identities* it touches — but no buffers. That is what the cache stores. `instantiate_schedule` then restores the real `BUFFER`s, allocates `Buffer` handles for intermediates and outputs (outputs stay host-visible unless `PrepareConfig::device_local_outputs`), binds the symbolic values and produces:
+`create_pre_schedule` (`crates/tensor/src/schedule.rs`) walks the kernel graph, Kahn-sorts the callables by their `AFTER` dependencies and records, per kernel, the AST and the buffer *identities* it touches — but no buffers. That is what the cache stores. `instantiate_schedule` then restores the real `BUFFER`s, allocates `Buffer` handles for intermediates and outputs (outputs stay host-visible unless `PrepareConfig::device_local_outputs`), binds the symbolic values and produces:
 
 ```rust
 pub struct ScheduleResult {
@@ -218,11 +218,11 @@ pub struct ScheduleItem {
 
 ## Preparing the Plan
 
-`prepare_execution_plan` (`tensor/src/realize.rs`) turns schedule items into an `ExecutionPlan`. It runs detached from any origin scope and sizes the shared thread pool from `PrepareConfig::threads` first.
+`prepare_execution_plan` (`crates/tensor/src/realize.rs`) turns schedule items into an `ExecutionPlan`. It runs detached from any origin scope and sizes the shared thread pool from `PrepareConfig::threads` first.
 
 ### Memory planner
 
-Before anything is allocated, the planner (`tensor/src/memory_planner/`) decides which intermediate buffers can share storage. Liveness is measured in **execution levels** — Kahn waves of the kernel DAG (`compute_topological_levels`, shared with the runtime) — and a buffer last used in level *L* may reuse storage first used in a level after *L*. The planner injects no ordering edges; safety comes from the level barrier the executor already enforces.
+Before anything is allocated, the planner (`crates/tensor/src/memory_planner/`) decides which intermediate buffers can share storage. Liveness is measured in **execution levels** — Kahn waves of the kernel DAG (`compute_topological_levels`, shared with the runtime) — and a buffer last used in level *L* may reuse storage first used in a level after *L*. The planner injects no ordering edges; safety comes from the level barrier the executor already enforces.
 
 | `SVOD_MEMORY_PLANNER` | Mode | Effect |
 |---|---|---|
@@ -244,7 +244,7 @@ ast ──► apply_pre_optimization ──► heuristics | BEAM ──► post-
 - `apply_pre_optimization()`: movement-op cleanup, `pm_load_collapse`, `pm_split_ranges + pm_flatten_range`, `sym + pm_fold_cast_const`, `pm_simplify_ranges`.
 - The optimizer picks axis types and tiling: the [heuristics](./optimizations/kernel-search.md) by default, [BEAM search](./optimizations/kernel-search.md) with `BEAM=N`, or an explicit `opts_to_apply` list for hand-lowered kernels.
 - Post-optimization lowers the kernel through the stages the [codegen overview](./codegen/overview.md) labels 08–20: post-opt symbolic, the expander (`Upcast`/`Unroll` ranges → lanes), local buffers, `pm_add_gpudims` (`Global`/`Local` ranges → `SPECIAL`), `pm_add_loads`, the devectorizer (with `bool_storage_patterns`), memory coalescing, index-dtype lowering, dtype decompositions (`pm_float_decomp`, `pm_long_decomp`), late rewrites (`pm_fma_decomposition` when the target has `MulAcc`, fast division, …), `pm_move_gates_from_index`, and the final rewrite (`pm_split_ends`, implicit barriers). `SVOD_DUMP_STAGE=<prefix>` prints the kernel after any one of them.
-- `program_from_sink_with_renderer` adds control flow, numbers any remaining `PARAM` slots and builds the `PROGRAM` node; `do_linearize` / `do_render` / `do_compile` fill its `LINEAR`, `SOURCE` and `BINARY` fields (`codegen/src/program_pipeline.rs`).
+- `program_from_sink_with_renderer` adds control flow, numbers any remaining `PARAM` slots and builds the `PROGRAM` node; `do_linearize` / `do_render` / `do_compile` fill its `LINEAR`, `SOURCE` and `BINARY` fields (`crates/codegen/src/program_pipeline.rs`).
 
 Three in-process caches and one on disk make repeated work free:
 
@@ -259,7 +259,7 @@ All keys are structural hashes, not UOp ids, so a graph rebuilt from scratch —
 
 ### The ExecutionPlan
 
-The result (`runtime/src/execution_plan.rs`):
+The result (`crates/runtime/src/execution_plan.rs`):
 
 ```rust
 pub struct ExecutionPlan {
@@ -315,7 +315,7 @@ pub trait Renderer {
 
 The runtime wraps each in the device-level `svod_device::device::Renderer`, which adds the target's capabilities (`supported_ops`, `gpu_arch`, the extra and ISA matchers) and returns a `ProgramSpec`: source, entry point, the variable names and the `globals` / `outs` / `ins` buffer slots the plan binds arguments with.
 
-The LLVM renderer (`codegen/src/llvm/text/`) walks the `LINEAR` op stream and emits one function per kernel. Every buffer is a direct `ptr noalias align 32 %dataN` parameter — no args array — and symbolic variables (plus `core_id` for CPU threading) are typed scalar parameters:
+The LLVM renderer (`crates/codegen/src/llvm/text/`) walks the `LINEAR` op stream and emits one function per kernel. Every buffer is a direct `ptr noalias align 32 %dataN` parameter — no args array — and symbolic variables (plus `core_id` for CPU threading) are typed scalar parameters:
 
 ```llvm
 define void @E_128(ptr noalias align 32 %data0, ptr noalias align 32 %data1, i32 %N) #0 {
@@ -342,7 +342,7 @@ On the CPU, the IR text becomes a relocatable object and is loaded in-process; t
 
 1. **Compile** at `-O2` — through libLLVM bound in-process with `libloading` when it is available (`SVOD_LLVM_INPROCESS=0` opts out, `SVOD_LLVM_LIB` points at a library), otherwise `clang -x ir -c -O2 … -o -` on stdin/stdout.
 2. **Reuse** the object from the on-disk cache when the source and compiler identity match.
-3. **Load** it with the ELF loader: sections into an anonymous mmap, relocations applied, pages flipped executable (`runtime/src/jit_loader.rs`; see [JIT Compiler](../backends/jit-loader.md)).
+3. **Load** it with the ELF loader: sections into an anonymous mmap, relocations applied, pages flipped executable (`crates/runtime/src/jit_loader.rs`; see [JIT Compiler](../backends/jit-loader.md)).
 
 ```rust
 let object = cache.get_or_compile(key, validate_relocatable_object, |ir| producer.compile(ir))?;

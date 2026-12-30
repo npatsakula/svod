@@ -51,7 +51,7 @@ An origin is a path of frames, root first. Each frame is one of:
 | `Module` | `encoder.layers.3.ffn1` | model code, one segment per module (`OriginScope::module`) |
 | `Label` | `vad`, `GigaAmCtcJit`, `initializer` | pipeline stages, every `jit_wrapper!` build, the ONNX importer |
 | `Onnx` | `/encoder/Conv` or `#12:MatMul` | the ONNX importer, one per node: the node name, or `#index:op_type` when it has none |
-| `Call` | `@ linear model/src/gigaam/ctc/head.rs:52` | every public `Tensor` op, through `origin_call!` at its entry |
+| `Call` | `@ linear crates/model/src/gigaam/ctc/head.rs:52` | every public `Tensor` op, through `origin_call!` at its entry |
 
 Named frames join with `.`; a `Call` frame follows after a space. It is the flat file:line
 layer under the module path: an op opens it only when the current frame is not already a
@@ -82,7 +82,7 @@ fn forward(&self, x: &Tensor) -> Result<Tensor> {
 loop bodies that cannot be closures. Each module opens only its own segment; nesting rebuilds
 the full path, so the path a profile prints equals the state-dict key prefix of the weights it
 touched. GigaAM and Whisper are instrumented this way, and
-`model/src/test/unit/origin.rs` asserts the two sets of paths agree.
+`crates/model/src/test/unit/origin.rs` asserts the two sets of paths agree.
 
 Pipeline stages are the root segment. GigaAM wraps the JIT build in a module scope, an
 `arch` pipeline uses a label — either way the stage name heads every path minted inside:
@@ -110,7 +110,7 @@ literals and buffers never carry an origin.
 
 A hand kernel (`tk`) is attributed by the scope active when it is built — the same rule as a graph
 kernel. The scheduler never sees its body, so `UOp::custom_kernel` harvests and strips it at
-construction (`ir/src/uop/constructors/graph.rs`); two layers launching the same hand kernel
+construction (`crates/ir/src/uop/constructors/graph.rs`); two layers launching the same hand kernel
 still share one compiled program. Inputs it copies in inherit their producer's origin.
 
 ---
@@ -196,7 +196,7 @@ the same origin section, cut at the depth the profile was produced with; `render
     "name": "ctc_head", "wall_ms": 210.1, "gpu_ms": 181.0, "dispatches": 405, "meta": {},
     "kernels": [{
       "name": "r_80_73_32_2_4_192_4", "count": 1, "total_ms": 5.958, "mean_us": 5957.6,
-      "origin": "ctc_head.GigaAmCtcJit.heads.e2e @ linear model/src/gigaam/ctc/head.rs:52",
+      "origin": "ctc_head.GigaAmCtcJit.heads.e2e @ linear crates/model/src/gigaam/ctc/head.rs:52",
       "origin_id": 1104, "origins": ["…"], "origin_ids": [1090, 1096, 1097, 1099, 1104]
     }],
     "origins_exclusive": [{ "path": "ctc_head.GigaAmCtcJit.stacks.2.layers.2", "count": 20, "total_ms": 12.415, "mean_us": 620.8, "percent": 6.9, "kernels": [] }],

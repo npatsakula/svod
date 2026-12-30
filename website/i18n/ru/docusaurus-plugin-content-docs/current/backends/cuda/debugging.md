@@ -83,7 +83,7 @@ clang, она становится внешним вызовом. Исправл
 `backends/svod-cuda/src/nvptx/` (включая
 `NvptxTargetHooks::target_intrinsic_declarations` в
 `backends/svod-cuda/src/nvptx/mod.rs`) или в общей таблице объявлений
-интринсиков в `codegen/src/llvm/text/mod.rs`.
+интринсиков в `crates/codegen/src/llvm/text/mod.rs`.
 
 Запись cubin проверяется иначе — через `validate_cubin` (little-endian ELF64 для
 `EM_CUDA`, определяющий точку входа как код), а её список `.param` сверяется с

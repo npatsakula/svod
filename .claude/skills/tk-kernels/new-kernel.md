@@ -5,7 +5,7 @@ The norms are the smallest complete path: kernel `kernels/rows.rs`, gate `ops/sh
 shape; the excerpts below are trimmed from them. The norms rank nothing, so `NormSpec` carries its config; a ranked
 family's spec is admitted instead (below).
 
-## 1. The kernel (`tk/src/kernels/x.rs`, `pub mod x;` in `kernels/mod.rs`)
+## 1. The kernel (`crates/tk/src/kernels/x.rs`, `pub mod x;` in `kernels/mod.rs`)
 
 - `XCfg` (`Clone + Copy + Debug + PartialEq + Eq + Hash`): the knobs the tuner picks. The program states its warp
   grid (`k.warps(br as u32)`, a column; `k.warps(WarpGrid { rows, cols })`, before any `lone_warps`) and each ring
@@ -130,7 +130,7 @@ pub fn tuned(store: &TuneStore, planner: &Planner, dtype: DType, ranked: &[NormC
 - `output(..)` allocates at capacity with the live batch in dim 0, device-local (`kernel_buffer`).
 - Keep `fn graph(..)` `pub(crate)`: the ops tests compare against it.
 
-## 5. Tests (`tk/src/test/unit/`, the module added to `mod.rs`)
+## 5. Tests (`crates/tk/src/test/unit/`, the module added to `mod.rs`)
 
 | Test | Template |
 |---|---|
@@ -141,7 +141,7 @@ pub fn tuned(store: &TuneStore, planner: &Planner, dtype: DType, ranked: &[NormC
 | op vs graph fallback | `ops::linear_matches_the_graph`, `ops::norms_match_the_graph` (`untuned(f)` = `tune::scoped(false, f)` behind the device gate, `assert_kernel(&y, "<name>")`) |
 | batch variable | `ops::norm_under_a_batch_variable` |
 | no barrier added to the shipped kernel | `sync::shipped_kernels_need_no_barriers` (add a `test_case`) |
-| perf benchmark | a `tk_bench` command (`tk/examples/tk_bench.rs`: `gemm_bench` builds each config's candidate with `ops::candidates`, times it with `tune::measure`), printing, never asserting; an `#[ignore = "perf probe: needs a GPU"]` test only when its rows feed a fit (`device::gemm_tail_probe`) |
+| perf benchmark | a `tk_bench` command (`crates/tk/examples/tk_bench.rs`: `gemm_bench` builds each config's candidate with `ops::candidates`, times it with `tune::measure`), printing, never asserting; an `#[ignore = "perf probe: needs a GPU"]` test only when its rows feed a fit (`device::gemm_tail_probe`) |
 
 Host IR of the new kernel for any target, no GPU: `crate::lower::render(prog, &lowering)`; compile it for AMD with
 `svod_runtime::amd::compile_ir_to_amd_object(&ir, arch)` / to PTX with `svod_runtime::cuda::compile_ir_to_ptx(&ir, arch)`,
