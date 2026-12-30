@@ -631,19 +631,21 @@ impl Tensor {
 
     /// Concatenate by padding each input to the output extent and summing.
     ///
-    /// Shapes are assumed validated by the caller. The output extent is the
-    /// sum of the inputs' along `dim`, and input `i` lands at the running
-    /// offset: symbolic extents make both symbolic, which the pads carry as
-    /// they are — a concrete extent read off a symbolic one would size the
-    /// output without it.
+    /// Sum suffixes directly: `total - prefix - size` loses the correlation
+    /// between symbolic terms, inflating the bound used as the output stride.
     fn cat_padded(tensors: &[&Tensor], dim: usize, ndim: usize) -> Result<Tensor> {
-        let extents: Vec<SInt> = tensors.iter().map(|t| Ok(t.shape()?[dim].clone())).collect::<Result<Vec<_>>>()?;
-        let total: SInt = extents.iter().cloned().reduce(|acc, size| acc + size).unwrap_or(SInt::Const(0));
+        let mut suffix = SInt::Const(0);
+        let mut spans = Vec::with_capacity(tensors.len());
+        for t in tensors.iter().rev() {
+            let size = t.shape()?[dim].clone();
+            let next = &size + &suffix;
+            spans.push((size, suffix));
+            suffix = next;
+        }
 
         let mut offset = SInt::Const(0);
-        let mut padded: Vec<Tensor> = Vec::with_capacity(tensors.len());
-        for (t, size) in tensors.iter().zip(&extents) {
-            let end = total.clone() - offset.clone() - size.clone();
+        let mut padded = Vec::with_capacity(tensors.len());
+        for (t, (size, end)) in tensors.iter().zip(spans.into_iter().rev()) {
             padded.push(if offset == SInt::Const(0) && end == SInt::Const(0) {
                 (*t).clone()
             } else {
@@ -651,7 +653,7 @@ impl Tensor {
                 padding[dim] = (offset.clone(), end);
                 t.uop().try_pad(&padding).map(Self::new).context(UOpSnafu)?
             });
-            offset = offset + size.clone();
+            offset = offset + size;
         }
 
         // Sum all padded tensors

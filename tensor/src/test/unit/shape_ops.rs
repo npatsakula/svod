@@ -867,6 +867,34 @@ fn test_chunk_values_2d_along_dim1() {
     }
 }
 
+/// A non-leading symbolic width is also the stride between rows. Rebind
+/// one plan so that reading the second row checks the capacity, not just
+/// the live shape.
+#[test]
+fn cat_symbolic_width_preserves_row_stride() {
+    use crate::jit::{OutputShape, shrink_axis, to_vec_layout};
+
+    let l = Variable::new("l", 1, 4).bind(4).unwrap();
+    let m = Variable::new("m", 1, 4).bind(4).unwrap();
+    let a = Tensor::from_slice([1, 2, 3, 4, 5, 6, 7, 8]).try_reshape([2, 4]).unwrap();
+    let b = Tensor::from_slice([9, 10, 11, 12, 13, 14, 15, 16]).try_reshape([2, 4]).unwrap();
+    let a = shrink_axis(&a, 1, &l).unwrap();
+    let b = shrink_axis(&b, 1, &m).unwrap();
+    let cat = Tensor::cat(&[&a, &b], 1).unwrap();
+    let shape = OutputShape::capture(&cat, &[&l, &m]).unwrap();
+    assert_eq!(shape.capacity_shape(), [2, 8]);
+
+    let mut plan = cat.prepare().unwrap();
+    for (l, m) in [(4, 4), (3, 2), (1, 1), (2, 4)] {
+        plan.execute_with_vars(&[("l", l), ("m", m)]).unwrap();
+        let layout = shape.layout(&[l, m]).unwrap();
+        let got = to_vec_layout::<i32>(plan.output_buffer_at(0).unwrap(), &layout).unwrap();
+        let expected: Vec<_> =
+            [1, 5].into_iter().flat_map(|i| (i..i + l as i32).chain(i + 8..i + 8 + m as i32)).collect();
+        assert_eq!(got, expected, "widths {l}, {m}");
+    }
+}
+
 /// A concatenation along an axis whose inputs have symbolic extents: the
 /// output extent is their sum, and every input lands at its running offset
 /// whatever the live lengths are.
@@ -887,6 +915,7 @@ fn cat_sums_symbolic_extents_along_the_axis() {
 
     // Read through the live layout: a symbolic shape refuses `as_vec`.
     let shape = crate::jit::OutputShape::capture(&cat, &[&l, &m]).unwrap();
+    assert_eq!(shape.capacity_shape(), [10, 4]);
     assert_eq!(shape.resolve(&[3, 2]).unwrap(), vec![7, 4]);
     cat.realize().unwrap();
     let layout = shape.layout(&[3, 2]).unwrap();
