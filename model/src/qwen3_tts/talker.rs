@@ -10,8 +10,9 @@
 //!
 //! Both stacks are fed projections rather than tokens of their own, so their
 //! `embed_tokens` tables are the one-row placeholders of
-//! [`Qwen3Model::empty_stack`]; the checkpoint's tables live here.
+//! `Qwen3Model::empty_stack`; the checkpoint's tables live here.
 
+use snafu::ensure;
 use svod_dtype::DType;
 use svod_ir::SInt;
 use svod_tensor::Tensor;
@@ -21,7 +22,7 @@ use svod_tk::ops::{self, Act};
 use crate::qwen3::{Qwen3Model, last_token};
 
 use super::config::{CodePredictorConfig, TalkerConfig, TtsConfig};
-use super::error::Result;
+use super::error::{ConfigSnafu, Result};
 
 /// Loads under the checkpoint's `talker.` prefix.
 #[derive(Clone)]
@@ -55,19 +56,26 @@ pub struct Talker {
 impl Talker {
     pub fn empty(config: &TtsConfig, dtype: DType) -> Result<Self> {
         let talker = config.talker_config.clone();
+        ensure!(
+            talker.num_code_groups >= 2 && talker.num_code_groups == talker.code_predictor_config.num_code_groups,
+            ConfigSnafu { message: "talker and predictor must agree on at least two codebooks".to_string() }
+        );
         let stack = Qwen3Model::empty_stack(talker.stack_config(dtype.clone()))?;
-        let linear = |out: usize, input: usize| Linear::with_dims(input, out, true, dtype.clone());
+        let text_embedding = Embedding::with_dims(talker.text_vocab_size, talker.text_hidden_size, dtype.clone());
+        let text_projection = [
+            Linear::with_dims(talker.text_hidden_size, talker.text_hidden_size, true, dtype.clone()),
+            Linear::with_dims(talker.text_hidden_size, talker.hidden_size, true, dtype.clone()),
+        ];
+        // Keep this lazy: loading a checkpoint replaces the initial weights.
+        let tts_pad_embed = pad_embed(&text_embedding, &text_projection, config.tts_pad_token_id)?;
         Ok(Self {
             stack,
-            text_embedding: Embedding::with_dims(talker.text_vocab_size, talker.text_hidden_size, dtype.clone()),
-            text_projection: [
-                linear(talker.text_hidden_size, talker.text_hidden_size),
-                linear(talker.hidden_size, talker.text_hidden_size),
-            ],
+            text_embedding,
+            text_projection,
             codec_embedding: Embedding::with_dims(talker.vocab_size, talker.hidden_size, dtype.clone()),
-            codec_head: linear(talker.vocab_size, talker.hidden_size),
-            code_predictor: CodePredictor::empty(&talker.code_predictor_config, talker.hidden_size, dtype.clone()),
-            tts_pad_embed: Tensor::zeros(&[1, 1, talker.hidden_size], dtype),
+            codec_head: Linear::with_dims(talker.hidden_size, talker.vocab_size, false, dtype.clone()),
+            code_predictor: CodePredictor::empty(&talker.code_predictor_config, talker.hidden_size, dtype)?,
+            tts_pad_embed,
             tts_bos_token_id: config.tts_bos_token_id,
             tts_eos_token_id: config.tts_eos_token_id,
             tts_pad_token_id: config.tts_pad_token_id,
@@ -78,17 +86,7 @@ impl Talker {
     /// Text tokens `ids (..., N)` → the prompt's embeddings `(..., D)`: the
     /// table, then the projection.
     pub fn text(&self, ids: &Tensor) -> Result<Tensor> {
-        let x = self.text_embedding.forward(ids)?;
-        let x = ops::linear(
-            &x,
-            &self.text_projection[0].weight,
-            ops::Linear { bias: self.text_projection[0].bias.as_ref(), act: Act::Silu, ..Default::default() },
-        )?;
-        Ok(ops::linear(
-            &x,
-            &self.text_projection[1].weight,
-            ops::Linear { bias: self.text_projection[1].bias.as_ref(), ..Default::default() },
-        )?)
+        project_text(&self.text_embedding, &self.text_projection, ids)
     }
 
     /// The dtype both stacks compute in.
@@ -121,15 +119,14 @@ impl Talker {
         v_cache: &Tensor,
         key_lens: &Tensor,
     ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
-        let embeds = self.frame_embeds(code0, codes)?;
+        let embeds = self.codebook_sum(code0, codes)?.try_add(&self.tts_pad_embed)?;
         let (h, k, v) = self.stack.forward_step(&embeds, k_cache, v_cache, key_lens)?;
         let logits = self.codec_head.forward(&h.try_squeeze(Some(1))?)?.cast(DType::Float32);
         Ok((logits, h, k, v))
     }
 
-    /// The stack's token of a frame: the sum of its 16 codebooks' embeddings
-    /// plus the pad, `(B, 1, D)`.
-    pub(crate) fn frame_embeds(&self, code0: &Tensor, codes: &Tensor) -> Result<Tensor> {
+    /// A frame's summed codebook embeddings, before the text pad, `(B, 1, D)`.
+    pub(crate) fn codebook_sum(&self, code0: &Tensor, codes: &Tensor) -> Result<Tensor> {
         let groups = self.config.num_code_groups - 1;
         let vocab = self.config.code_predictor_config.vocab_size;
         // Codebook `i + 1`'s rows follow codebook `i`'s in the predictor's
@@ -139,9 +136,20 @@ impl Talker {
         let first = self.codec_embedding.forward(code0)?;
         let rest = self.code_predictor.codec_embeddings.forward(&flat)?;
         // Round to the model dtype only after all 16 codebooks have contributed.
-        let frame = Tensor::cat(&[&first, &rest], 1)?.sum_with().axes(1).keepdim(true).call()?;
-        Ok(frame.try_add(&self.tts_pad_embed)?)
+        Ok(Tensor::cat(&[&first, &rest], 1)?.sum_with().axes(1).keepdim(true).call()?)
     }
+}
+
+fn project_text(embedding: &Embedding, [fc1, fc2]: &[Linear; 2], ids: &Tensor) -> Result<Tensor> {
+    let x = embedding.forward(ids)?;
+    let x =
+        ops::linear(&x, &fc1.weight, ops::Linear { bias: fc1.bias.as_ref(), act: Act::Silu, ..Default::default() })?;
+    Ok(ops::linear(&x, &fc2.weight, ops::Linear { bias: fc2.bias.as_ref(), ..Default::default() })?)
+}
+
+fn pad_embed(embedding: &Embedding, projection: &[Linear; 2], pad: usize) -> Result<Tensor> {
+    let ids = Tensor::from_slice([pad as i64]).try_reshape([1isize, 1])?;
+    project_text(embedding, projection, &ids)
 }
 
 impl Talker {
@@ -173,8 +181,7 @@ impl Talker {
         self.codec_embedding.weight = get_tensor(sd, &prefixed(prefix, "model.codec_embedding.weight"))?;
         self.codec_head.load_state_dict(sd, &prefixed(prefix, "codec_head"))?;
         self.code_predictor.load_state_dict(sd, &prefixed(prefix, "code_predictor"))?;
-        let pad = self.tts_pad_token_id as i64;
-        self.tts_pad_embed = self.text(&Tensor::from_slice([pad]).try_reshape([1isize, 1])?)?;
+        self.tts_pad_embed = pad_embed(&self.text_embedding, &self.text_projection, self.tts_pad_token_id)?;
         self.tts_pad_embed.realize()?;
         Ok(())
     }
@@ -211,10 +218,10 @@ pub struct CodePredictor {
 }
 
 impl CodePredictor {
-    fn empty(config: &CodePredictorConfig, talker_hidden: usize, dtype: DType) -> Self {
+    fn empty(config: &CodePredictorConfig, talker_hidden: usize, dtype: DType) -> Result<Self> {
         let groups = config.num_code_groups - 1;
-        Self {
-            stack: Qwen3Model::empty_stack(config.stack_config(dtype.clone())).expect("code predictor stack"),
+        Ok(Self {
+            stack: Qwen3Model::empty_stack(config.stack_config(dtype.clone()))?,
             codec_embeddings: Embedding::with_dims(groups * config.vocab_size, talker_hidden, dtype.clone()),
             lm_heads: crate::init::fan_in_uniform(
                 &[groups, config.vocab_size, config.hidden_size],
@@ -223,7 +230,7 @@ impl CodePredictor {
             ),
             projection: Linear::with_dims(talker_hidden, config.hidden_size, true, dtype),
             config: config.clone(),
-        }
+        })
     }
 
     /// The frame's first forward: `inputs (B, 2, D)` is the talker's last

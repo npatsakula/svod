@@ -45,8 +45,7 @@ pub use error::{Error, Result};
 pub use generate::{Generated, Generator, Utterance};
 pub use jit::{
     BODY_CAP, CODE_PREDICTOR_CAPACITY, CodePredictorPrefillJit, CodePredictorStepJit, DECODER_CHUNK, DecoderChunkJit,
-    LEAD_CAP, PROMPT_CAP, TalkerPrefillEmbedsJit, TalkerPrefillJit, TalkerPrefillLangEmbedsJit, TalkerPrefillLangJit,
-    TalkerStackJit, TalkerStepJit,
+    LEAD_CAP, PROMPT_CAP, TalkerPrefillEmbedsJit, TalkerPrefillLangEmbedsJit, TalkerStackJit, TalkerStepJit,
 };
 pub use talker::{CodePredictor, Talker};
 pub use tokenizer::TextTokenizer;
@@ -137,8 +136,7 @@ impl Qwen3Tts {
         Self::from_dir(&dir.expect("FILES is not empty"), dtype)
     }
 
-    /// A checkpoint directory in the Hub's layout — the files of [`FILES`]
-    /// —, computing in `dtype`.
+    /// A checkpoint directory in the Hub's layout, computing in `dtype`.
     pub fn from_dir(dir: &Path, dtype: DType) -> Result<Self> {
         let read = |name: &str| -> Result<String> {
             std::fs::read_to_string(dir.join(name))

@@ -51,3 +51,7 @@ criterion = "0.8"
 [[bench]]
 name = "qwen3_embed"
 harness = false
+
+[[bench]]
+name = "qwen3_tts"
+harness = false

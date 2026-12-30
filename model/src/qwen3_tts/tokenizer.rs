@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
 use snafu::{OptionExt, ResultExt};
 use tiktoken_rs::CoreBPE;
@@ -44,7 +44,12 @@ impl TextTokenizer {
         let config: TokenizerConfig = parse(tokenizer_config_json, "tokenizer_config.json")?;
 
         let mut ranks: FxHashMap<Vec<u8>, u32> = FxHashMap::default();
+        // CoreBPE asserts that the inverse table has the same size.
+        let mut seen = FxHashSet::with_capacity_and_hasher(vocab.len(), Default::default());
         for (token, &id) in &vocab {
+            if !seen.insert(id) {
+                return TokenizerSnafu { msg: format!("vocab.json: duplicate rank {id}") }.fail();
+            }
             let bytes: Option<Vec<u8>> = token.chars().map(unicode_to_byte).collect();
             let bytes =
                 bytes.with_context(|| TokenizerSnafu { msg: format!("vocab.json: {token:?} is not byte-level") })?;

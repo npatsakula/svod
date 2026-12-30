@@ -10,7 +10,7 @@ use crate::qwen3_tts::config::{HUB_REPO, TtsConfig};
 use crate::qwen3_tts::generate::{Generator, Utterance, process, sampling_weights};
 use crate::qwen3_tts::{GenerationConfig, Qwen3Tts, Request, Talker};
 
-use super::{golden, max_abs, realized, tensor};
+use super::{golden, max_abs, prompt_embeds, realized, tensor};
 
 #[test_case::test_case(0, 1.0, &[1, 0, 2, 3]; "disabled")]
 #[test_case::test_case(1, 1.0, &[1]; "best only")]
@@ -94,6 +94,39 @@ fn cache_must_hold_every_rows_prompt_and_all_appends() {
 }
 
 #[test]
+fn reserving_the_full_context_does_not_extend_the_frame_budget() {
+    let talker = tiny_talker();
+    let limit = talker.config.max_position_embeddings;
+    let g = GenerationConfig { max_new_tokens: 2, ..Default::default() };
+    for capacity in [0, limit + 1] {
+        assert!(Generator::new(&talker, g, 1, capacity).is_err());
+    }
+    let mut generator = Generator::new(&talker, g, 1, limit).unwrap();
+    assert_eq!(generator.generate(&[utterance(2)], 7).unwrap().steps, 1);
+}
+
+#[test]
+fn invalid_prompt_ids_fail_before_prefilling_any_row() {
+    let talker = tiny_talker();
+    let g = GenerationConfig { max_new_tokens: 2, ..Default::default() };
+    let mut generator = Generator::new(&talker, g, 2, 1024).unwrap();
+    let mut rows = [utterance(2), utterance(1)];
+    for (field, invalid) in [
+        ("lead", Utterance { lead: vec![1, -1, 2], ..utterance(1) }),
+        ("body", Utterance { body: vec![50], ..utterance(1) }),
+        ("speaker", Utterance { speaker: 1025, ..utterance(1) }),
+        ("language", Utterance { language: Some(-1), ..utterance(1) }),
+    ] {
+        rows[1] = invalid;
+        let error = generator.generate_with(&rows, |_, _, _| panic!("sampled an invalid batch")).err().unwrap();
+        assert!(error.to_string().contains(field), "{error}");
+    }
+
+    rows[1] = Utterance { body: vec![49], speaker: 1024, language: Some(0), ..utterance(1) };
+    assert_eq!(generator.generate(&rows, 7).unwrap().steps, 1);
+}
+
+#[test]
 fn prefill_eos_is_never_an_audio_frame() {
     let mut talker = tiny_talker();
     // Make EOS the only permitted code, even before the first full frame.
@@ -106,38 +139,68 @@ fn prefill_eos_is_never_an_audio_frame() {
     assert_eq!(result.steps, 0);
 }
 
+/// Force the same distinct codes for an utterance in any row, recording
+/// the logits that would have decided each of its 16 codebooks.
+fn force_frames(generator: &mut Generator, rows: &[Utterance]) -> (crate::qwen3_tts::Generated, Vec<Vec<Vec<f32>>>) {
+    let mut trace = vec![Vec::new(); rows.len()];
+    let generated = generator
+        .generate_with(rows, |r, history, logits| {
+            let i = trace[r].len();
+            assert_eq!(history.map(<[u32]>::len), i.is_multiple_of(16).then_some(i / 16));
+            trace[r].push(logits.to_vec());
+            Ok(((rows[r].body.len() + i) % 40) as u32)
+        })
+        .unwrap();
+    (generated, trace)
+}
+
 /// Rebind the shared prefill stack to different lengths and both prompt
 /// variants. The next step checks that each row received its own live K/V.
 #[test]
 fn mixed_prompt_prefills_and_cached_steps_match_eager() {
-    use crate::qwen3_tts::prompt::{Prompt, embeds, ids_row};
+    use crate::qwen3_tts::prompt::ids_row;
 
     let talker = tiny_talker();
-    let g = GenerationConfig { max_new_tokens: 2, do_sample: false, subtalker_dosample: false, ..Default::default() };
+    let g = GenerationConfig { max_new_tokens: 2, ..Default::default() };
     let mut generator = Generator::new(&talker, g, 2, 1024).unwrap();
     let mut rows = [Utterance { lead: vec![8, 9, 10, 1, 6, 2], language: Some(27), ..utterance(12) }, utterance(1)];
     for _ in 0..2 {
-        let generated = generator.generate(&rows, 0).unwrap();
+        let (generated, trace) = force_frames(&mut generator, &rows);
         for (r, u) in rows.iter().enumerate() {
-            let language = u.language.map(|id| ids_row(&[id]));
-            let prompt = Prompt {
-                lead_ids: &ids_row(&u.lead),
-                body_ids: &ids_row(&u.body),
-                speaker: &ids_row(&[u.speaker]),
-                language: language.as_ref(),
-            };
-            let (first, _, k, v) = talker.prefill(&embeds(&talker, &prompt).unwrap()).unwrap();
+            let (first, _, k, v) = talker.prefill(&prompt_embeds(&talker, u)).unwrap();
             let frame = generated.frames[r][0].map(|id| id as i32);
             let lens = Tensor::from_slice([u.prompt_len() as i32]);
             let (next, _, _, _) = talker.step(&ids_row(&frame[..1]), &ids_row(&frame[1..]), &k, &v, &lens).unwrap();
             for (step, logits) in [first, next].iter().enumerate() {
-                let err = super::relative_error(&generator.trace()[step][r], &vec_of(logits));
+                let err = super::relative_error(&trace[r][step * 16], &vec_of(logits));
                 assert!(err < 1e-4, "row {r}, step {step}: relative error {err}");
             }
         }
         rows.swap(0, 1);
         rows[0].body = vec![11; 9];
         rows[1].body.truncate(2);
+    }
+}
+
+#[test]
+fn batched_logits_match_single_rows_for_every_codebook() {
+    let talker = tiny_talker();
+    let g = GenerationConfig { max_new_tokens: 4, ..Default::default() };
+    let rows = [utterance(1), Utterance { language: Some(27), ..utterance(9) }, utterance(5)];
+    let mut batch = Generator::new(&talker, g, rows.len(), 1024).unwrap();
+    let mut single = Generator::new(&talker, g, 1, 1024).unwrap();
+    let (generated, traces) = force_frames(&mut batch, &rows);
+    assert_eq!(generated.steps, 3);
+    for (r, u) in rows.iter().enumerate() {
+        let (alone, reference) = force_frames(&mut single, std::slice::from_ref(u));
+        assert_eq!(generated.frames[r], alone.frames[0]);
+        // Three complete frames and the final lookahead for codebook 0.
+        assert_eq!(traces[r].len(), 3 * 16 + 1);
+        assert_eq!(traces[r].len(), reference[0].len());
+        for (i, (batched, alone)) in traces[r].iter().zip(&reference[0]).enumerate() {
+            let err = super::relative_error(batched, alone);
+            assert!(err < 1e-4, "row {r}, frame {}, codebook {}: {err}", i / 16, i % 16);
+        }
     }
 }
 
@@ -312,102 +375,19 @@ fn sampled_generation_runs() {
     }
 }
 
-/// A row of a batch generates the frames it generates alone: every per-row
-/// offset of the generator — the caches, the hidden states, the codes — is
-/// exercised. On the host in f32 the chains agree; should rounding between a
-/// batch's kernels and a single row's flip a near-tie, the frames agree up to
-/// it and the logits that decided it have two codes within rounding of each
-/// other. An f32 model and four generators are the host's to hold: skipped on
-/// a tk device.
-#[test]
-#[ignore = "needs the Qwen3-TTS weights: SVOD_QWEN3_TTS=$PWD/data/qwen3_tts cargo test -p svod-model --release --lib qwen3_tts::generate -- --ignored --nocapture"]
-fn batched_greedy_rows_match_alone() {
-    let device = svod_dtype::default_device::default_device();
-    if svod_tk::ops::supported(&device) {
-        eprintln!("skipped: {device:?} has tk kernels; an f32 model and four generators are the host's to hold");
-        return;
-    }
-    let model = Qwen3Tts::from_dir(&snapshot_dir(), DType::Float32).expect("model");
-    let generation = GenerationConfig {
-        do_sample: false,
-        subtalker_dosample: false,
-        max_new_tokens: 160,
-        ..GenerationConfig::default()
-    };
-    let texts = [TEXT_A, "晚安，好梦。", "Hello there, how are you today?"];
-    let utterances: Vec<Utterance> =
-        texts.iter().map(|t| model.utterance(&Request::new(t, "Ryan")).expect("utterance")).collect();
-    let capacity = generation.required_capacity(&utterances).unwrap();
-    let make = |batch: usize| Generator::new(&model.talker, generation, batch, capacity).expect("generator");
-    let alone: Vec<(Vec<[i64; 16]>, Generator)> = utterances
-        .iter()
-        .map(|u| {
-            let mut generator = make(1);
-            let frames = generator.generate(std::slice::from_ref(u), 0).expect("generate").frames.remove(0);
-            (frames, generator)
-        })
-        .collect();
-    let mut together = make(utterances.len());
-    let batch = together.generate(&utterances, 0).expect("generate");
-    // The margin by which codebook 0 of frame `f` of row `r` won, in the
-    // run `trace` belongs to: the logits of step `f - 1` (the prefill's for
-    // `f = 0`) after the processors.
-    let margin = |trace: &[Vec<Vec<f32>>], r: usize, f: usize, eos: u32| -> f32 {
-        let mut logits = trace[f][r].clone();
-        let vocab = logits.len();
-        process(&mut logits, &[], &generation, vocab, eos, &mut vec![false; vocab]);
-        logits.sort_by(|a, b| b.total_cmp(a));
-        logits[0] - logits[1]
-    };
-    let eos = model.config.talker_config.codec_eos_token_id as u32;
-    for (r, (rows, (want, alone))) in batch.frames.iter().zip(&alone).enumerate() {
-        let agreed = rows.iter().zip(want).take_while(|(a, b)| a == b).count();
-        // The chains diverge at `agreed` when either goes on past it.
-        let diverged = agreed < rows.len() || agreed < want.len();
-        let decided_by = if diverged {
-            margin(together.trace(), r, agreed, eos).min(margin(alone.trace(), 0, agreed, eos))
-        } else {
-            f32::INFINITY
-        };
-        println!(
-            "row {r}: {} frames with the batch, {} alone; agree over {agreed}, where decided by a margin of {decided_by:.2e}",
-            rows.len(),
-            want.len()
-        );
-        // f32 rounding of logits in the tens: margins far above it are real.
-        assert!(
-            !diverged || decided_by < 1e-2,
-            "row {r} leaves the alone run at frame {agreed} on a margin of {decided_by:.2e}: not a tie"
-        );
-    }
-}
-
 /// The prefill graph against the eager prefill of the same prompt — the
 /// reference's, at f32 exactness —, and the prompt-assembly graph against the
 /// eager prompt: the symbolic lead and body lengths concatenate as they should.
 #[test]
 #[ignore = "needs the Qwen3-TTS goldens and weights: SVOD_QWEN3_TTS=$PWD/data/qwen3_tts cargo test -p svod-model --release --lib qwen3_tts::generate -- --ignored --nocapture"]
 fn prefill_graph_matches_eager() {
-    use crate::qwen3_tts::prompt;
     use svod_tensor::jit::InputSpec;
 
     let model = Qwen3Tts::from_dir(&snapshot_dir(), DType::Float32).expect("model");
     let sd = golden("talker.safetensors");
     let utterance = model.utterance(&Request::new(TEXT_A, "Serena")).expect("utterance");
-    let row = |ids: &[i32]| prompt::ids_row(ids);
-    let p = prompt::Prompt {
-        lead_ids: &row(&utterance.lead),
-        body_ids: &row(&utterance.body),
-        speaker: &row(&[utterance.speaker]),
-        language: None,
-    };
-
-    // The prompt-assembly graph.
-    let embeds_eager: Vec<f32> = {
-        let e = prompt::embeds(&model.talker, &p).unwrap();
-        e.realize().unwrap();
-        e.as_vec::<f32>().unwrap()
-    };
+    let prompt = prompt_embeds(&model.talker, &utterance);
+    let embeds_eager = vec_of(&prompt);
     let mut embeds = crate::qwen3_tts::TalkerPrefillEmbedsJit::prepare(
         model.talker.clone(),
         InputSpec::i32(&[1, 1024]),
@@ -431,7 +411,7 @@ fn prefill_graph_matches_eager() {
     // The prefill graph: the reference's last-token logits.
     let mut generator = Generator::new(&model.talker, greedy_generation(&sd), 1, 64).expect("generator");
     let jit = generator.debug_prefill(&utterance).expect("prefill");
-    let (eager, _, _, _) = model.talker.prefill(&prompt::embeds(&model.talker, &p).unwrap()).unwrap();
+    let (eager, _, _, _) = model.talker.prefill(&prompt).unwrap();
     let eager: Vec<f32> = {
         eager.realize().unwrap();
         eager.as_vec::<f32>().unwrap()
@@ -447,8 +427,7 @@ fn prefill_graph_matches_eager() {
 /// On a tk device in bf16, the prefill's logits stay within the reference's
 /// own bf16 drift of its f32 logits, and the greedy chain opens on the
 /// reference's bf16 chain: its first frame is the prefill's decision. Past
-/// that a greedy chain leaves any other at its first near-tie — the reference's
-/// own bf16 chain leaves its f32 one at frame 13 — so the arithmetic along the
+/// that a greedy chain can diverge at the first near-tie, so the arithmetic along the
 /// reference's path is what `bf16_teacher_forced_path_stays_within_rounding_of_reference`
 /// holds. Skipped without a tk device (`SVOD_DEVICE=CUDA|AMD`).
 #[test]
@@ -464,15 +443,7 @@ fn bf16_prefill_and_greedy_prefix_match_reference() {
     let sd = golden("talker.safetensors");
     let bf16 = golden("talker_bf16.safetensors");
     let utterance = model.utterance(&Request::new(TEXT_A, "Serena")).expect("utterance");
-    let row = |ids: &[i32]| Tensor::from_slice(ids).try_reshape([1isize, ids.len() as isize]).unwrap();
-    let prompt = crate::qwen3_tts::prompt::Prompt {
-        lead_ids: &row(&utterance.lead),
-        body_ids: &row(&utterance.body),
-        speaker: &row(&[utterance.speaker]),
-        language: None,
-    };
-    let (logits, _, _, _) =
-        model.talker.prefill(&crate::qwen3_tts::prompt::embeds(&model.talker, &prompt).unwrap()).unwrap();
+    let (logits, ..) = model.talker.prefill(&prompt_embeds(&model.talker, &utterance)).unwrap();
     let logits = {
         let t = logits.cast(DType::Float32);
         t.realize().unwrap();
@@ -496,8 +467,8 @@ fn bf16_prefill_and_greedy_prefix_match_reference() {
     let named =
         model.utterance(&Request::new("晚安，好梦。", "Ryan").language("Chinese").instruct("用温柔的语气说")).unwrap();
     check("b_logits", &generator.debug_prefill(&named).unwrap());
+    check("logits", &generator.debug_prefill(&utterance).unwrap());
     let generated = generator.generate(&[utterance], 0).expect("generate");
-    check("logits", &generator.trace()[0][0]);
     let got: Vec<i64> = generated.frames[0].iter().flat_map(|f| f.iter().copied()).collect();
     let frames_agreeing = |want: &[i64]| got.iter().zip(want).take_while(|(a, b)| a == b).count() / 16;
     let (f32_chain, bf16_chain) =
@@ -530,14 +501,7 @@ fn bf16_teacher_forced_path_stays_within_rounding_of_reference() {
     let c = &model.config.talker_config;
     let vocab = c.vocab_size;
     let utterance = model.utterance(&Request::new(TEXT_A, "Serena")).expect("utterance");
-    let row = |ids: &[i32]| Tensor::from_slice(ids).try_reshape([1isize, ids.len() as isize]).unwrap();
-    let prompt = crate::qwen3_tts::prompt::Prompt {
-        lead_ids: &row(&utterance.lead),
-        body_ids: &row(&utterance.body),
-        speaker: &row(&[utterance.speaker]),
-        language: None,
-    };
-    let embeds = crate::qwen3_tts::prompt::embeds(&model.talker, &prompt).unwrap();
+    let embeds = prompt_embeds(&model.talker, &utterance);
     let l = embeds.dim_const(1).unwrap();
     let f32_of = |t: Tensor| -> Vec<f32> {
         let t = t.cast(DType::Float32);
@@ -558,8 +522,7 @@ fn bf16_teacher_forced_path_stays_within_rounding_of_reference() {
     let code0 = tensor(&sd, "step_code0").cast(DType::Int32);
     let codes = tensor(&sd, "codes").cast(DType::Int32);
     // Eagerly, every step is a new cache length to compile kernels for, so
-    // the path is followed over its first frames: past the 13 over which the
-    // reference's bf16 and f32 chains agree.
+    // limit the teacher-forced path to a short prefix.
     let steps = code0.dim_const(0).unwrap().min(24);
     let (want_step, want_hidden, want_sub) =
         (tensor(&sd, "step_logits"), tensor(&sd, "step_past_hidden"), tensor(&sd, "sub_logits"));
@@ -693,56 +656,4 @@ fn decoder_graph_matches_eager_and_reference() {
         super::relative_rms(&got, &reference) < 1e-5,
         "the chunk graph differs from the reference's chunked decode"
     );
-}
-
-/// Where a frame's time goes on a tk device — the code predictor's 15 steps,
-/// the talker step's inputs and execution, its cache appends, its logits
-/// read and its codebook 0 and cache lengths written — with the step graph
-/// pinned to given cache capacities ([`Generator::start_capacity`]), so a
-/// capacity's own cost per frame shows: batch 1, and the example's batch of
-/// 3 at the frame budget's rounded capacity and the ones below it. A profile,
-/// printed; it asserts only that frames were made.
-#[test]
-#[ignore = "a profile: SVOD_DEVICE=CUDA SVOD_QWEN3_TTS=$PWD/data/qwen3_tts cargo test -p svod-model --release --lib qwen3_tts::generate::frame_phases -- --ignored --nocapture"]
-fn frame_phases_profile() {
-    let device = svod_dtype::default_device::default_device();
-    if !svod_tk::ops::supported(&device) {
-        eprintln!("skipped: {device:?} has no tk kernels");
-        return;
-    }
-    let model = Qwen3Tts::from_dir(&snapshot_dir(), DType::BFloat16).expect("model");
-    let texts = [
-        Request::new(TEXT_A, "Serena"),
-        Request::new("晚安，好梦。", "Ryan"),
-        Request::new("Hello there, how are you today?", "Ryan"),
-    ];
-    for (batch, capacity) in [(1, 1024), (1, 9216), (3, 1024), (3, 8247), (3, 9216)] {
-        let utterances: Vec<Utterance> =
-            texts[..batch].iter().map(|r| model.utterance(r).expect("utterance")).collect();
-        let mut generation = model.generation;
-        generation.max_new_tokens = 40;
-        let required = generation.required_capacity(&utterances).unwrap();
-        // Warm the graphs' kernels with a short run, then time a second.
-        let mut generator = Generator::new(&model.talker, generation, batch, required).expect("generator");
-        generator.start_capacity(capacity).expect("step capacity");
-        let _ = generator.generate(&utterances, 0).expect("warm");
-        let started = std::time::Instant::now();
-        let generated = generator.generate(&utterances, 1).expect("generate");
-        let elapsed = started.elapsed();
-        let phases = generator.timing();
-        let frames = generated.steps as f64;
-        let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3 / frames;
-        println!(
-            "batch {batch}, step cache of {capacity} positions, {} frames in {:.2?} ({:.1} ms/frame): code predictor {:.1}, talker step + inputs {:.1}, cache appends {:.1}, logits read {:.1}, host writes {:.1} ms/frame",
-            generated.steps,
-            elapsed,
-            ms(elapsed),
-            ms(phases[0]),
-            ms(phases[1]),
-            ms(phases[2]),
-            ms(phases[3]),
-            ms(phases[4]),
-        );
-        assert!(generated.steps > 0);
-    }
 }

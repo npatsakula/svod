@@ -14,7 +14,7 @@ use proptest::prelude::*;
 use serde::Deserialize;
 use unicode_normalization::UnicodeNormalization;
 
-use super::data_dir;
+use super::golden_path;
 use crate::qwen3_tts::{Error, HUB_REPO, TextTokenizer};
 
 // ─── Hermetic vocabulary ────────────────────────────────────────────────────
@@ -214,6 +214,10 @@ fn vocabularies_the_prompts_cannot_be_built_from_are_rejected() {
     vocab.remove(&unicode_of(b'a').to_string());
     assert!(error(&vocab, ADDED_TOKENS_CONFIG).contains("lacks a single-byte token"));
 
+    let mut vocab = hermetic_vocab();
+    vocab.insert("a".into(), byte_id(b'b'));
+    assert!(error(&vocab, ADDED_TOKENS_CONFIG).contains("duplicate rank"));
+
     // A token outside the byte-level alphabet.
     let mut vocab = hermetic_vocab();
     vocab.insert("€".into(), 1000);
@@ -297,9 +301,7 @@ const TEXT_B: &str = "晚安，好梦。";
 const INSTRUCT_B: &str = "用温柔的语气说";
 
 fn goldens() -> Goldens {
-    let path = data_dir()
-        .unwrap_or_else(|| panic!("the Qwen3-TTS goldens are absent: run scripts/generate_qwen3_tts_golden.py"))
-        .join("tokenizer.json");
+    let path = golden_path("tokenizer.json");
     let file = std::fs::File::open(&path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
     serde_json::from_reader(file).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()))
 }

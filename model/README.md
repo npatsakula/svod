@@ -65,4 +65,5 @@ cargo run -p svod-model --release --example modernbert_token_infer -- "Barack Ob
 cargo run -p svod-model --release --example modernbert_token_chunks_infer -- < long_doc.txt # long-doc NER via the chunk seam (group_spans_document)
 cargo run -p svod-model --release --example xlm_roberta_rerank_infer -- "what is panda?" "hi" "The giant panda is a bear species endemic to China." # reranking (MaxP over pair windows)
 cargo run -p svod-model --release --example qwen3_tts -- "今天天气不错。" --speaker Serena --out tts   # 24 kHz speech: tts.0.{f32,wav,codes.json}
+SVOD_DEVICE=CUDA SVOD_QWEN3_TTS_REPO=/path/to/snapshot cargo bench -p svod-model --bench qwen3_tts  # generation phases after warm-up
 ```

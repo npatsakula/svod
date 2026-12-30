@@ -5,11 +5,11 @@
 use svod_dtype::DType;
 use svod_tensor::Tensor;
 
-use crate::qwen3_tts::Talker;
 use crate::qwen3_tts::config::{CodePredictorConfig, HUB_REPO, TalkerConfig, TtsConfig};
 use crate::qwen3_tts::prompt::{self, Prompt};
+use crate::qwen3_tts::{Talker, Utterance};
 
-use super::{error_maxima, golden, realized, relative_error as relative, tensor};
+use super::{error_maxima, golden, prompt_embeds, realized, relative_error as relative, tensor};
 
 fn config() -> TtsConfig {
     let repo = crate::hub::HubRepo::open(HUB_REPO, "main").expect("HF Hub API");
@@ -49,10 +49,6 @@ fn vec(t: &Tensor) -> Vec<f32> {
     t.as_vec::<f32>().unwrap()
 }
 
-fn i32_ids(values: Vec<i64>) -> Tensor {
-    Tensor::from_slice(values.into_iter().map(|v| v as i32).collect::<Vec<_>>())
-}
-
 #[test]
 #[should_panic(expected = "non-finite comparison")]
 fn relative_rejects_nan() {
@@ -84,27 +80,20 @@ fn cache_error(ours: &Tensor, reference: &[f32], layers: usize, kv_heads: usize)
     num / den.max(f32::EPSILON)
 }
 
-/// Prompt A: `Serena`, `Auto`, no instruct. Prompt B: `Ryan`, `Chinese`,
-/// instruct. Both from the golden's own ids: the lead is the instruct prompt
-/// (B) over the assistant prompt's first three tokens, the body the text.
-fn prompts(sd: &crate::state::StateDict) -> Vec<(&'static str, Prompt<'static>)> {
-    let text = |key: &str| -> Vec<i64> { realized(sd, key) };
-    let row = |v: Vec<i64>| i32_ids(v.clone()).try_reshape([1isize, v.len() as isize]).unwrap();
-    let a = text("text_ids");
-    let b = text("b_text_ids");
-    let bi = text("b_instruct_ids");
-    let split = |ids: &[i64]| (row(ids[..3].to_vec()), row(ids[3..ids.len() - 5].to_vec()));
-    let (a_lead, a_body) = split(&a);
-    let (b_role, b_body) = split(&b);
-    let b_lead = Tensor::cat(&[&row(bi), &b_role], 1).unwrap();
-    let speaker = |key: &str| row(text(key));
-    let language = speaker("b_language");
-    let a: &'static _ = Box::leak(Box::new((a_lead, a_body, speaker("speaker"))));
-    let b: &'static _ = Box::leak(Box::new((b_lead, b_body, speaker("b_speaker"), language)));
-    vec![
-        ("", Prompt { lead_ids: &a.0, body_ids: &a.1, speaker: &a.2, language: None }),
-        ("b_", Prompt { lead_ids: &b.0, body_ids: &b.1, speaker: &b.2, language: Some(&b.3) }),
-    ]
+/// A: Serena, Auto. B: Ryan, Chinese, with an instruction.
+fn prompts(sd: &crate::state::StateDict) -> [(&'static str, Utterance); 2] {
+    let ids = |key: &str| realized::<i64>(sd, key).into_iter().map(|id| id as i32).collect::<Vec<_>>();
+    let make = |prefix: &str, mut lead: Vec<i32>, language| {
+        let text = ids(&format!("{prefix}text_ids"));
+        lead.extend_from_slice(&text[..3]);
+        Utterance {
+            lead,
+            body: text[3..text.len() - 5].to_vec(),
+            speaker: ids(&format!("{prefix}speaker"))[0],
+            language,
+        }
+    };
+    [("", make("", Vec::new(), None)), ("b_", make("b_", ids("b_instruct_ids"), Some(ids("b_language")[0])))]
 }
 
 #[test]
@@ -113,7 +102,7 @@ fn prompt_embeds_match_reference() {
     let talker = talker();
     let sd = golden("talker.safetensors");
     for (prefix, prompt) in prompts(&sd) {
-        let got = vec(&prompt::embeds(talker, &prompt).unwrap());
+        let got = vec(&prompt_embeds(talker, &prompt));
         let want: Vec<f32> = realized(&sd, &format!("{prefix}input_embeds"));
         let err = relative(&got, &want);
         println!("prompt {prefix:?}: {} tokens, relative error {err:.2e}", want.len() / talker.config.hidden_size);
@@ -128,7 +117,7 @@ fn prefill_matches_reference() {
     let c = &talker.config;
     let sd = golden("talker.safetensors");
     for (prefix, prompt) in prompts(&sd) {
-        let (logits, past_hidden, k, v) = talker.prefill(&prompt::embeds(talker, &prompt).unwrap()).unwrap();
+        let (logits, past_hidden, k, v) = talker.prefill(&prompt_embeds(talker, &prompt)).unwrap();
         let want_logits: Vec<f32> = realized(&sd, &format!("{prefix}logits"));
         let last = &want_logits[want_logits.len() - c.vocab_size..];
         let logits_err = relative(&vec(&logits), last);
@@ -184,8 +173,8 @@ fn talker_steps_match_reference() {
     let talker = talker();
     let c = &talker.config;
     let sd = golden("talker.safetensors");
-    let prompt = prompts(&sd).remove(0).1;
-    let embeds = prompt::embeds(talker, &prompt).unwrap();
+    let [(_, prompt), _] = prompts(&sd);
+    let embeds = prompt_embeds(talker, &prompt);
     let l = embeds.dim_const(1).unwrap();
     let (_, _, mut k, mut v) = talker.prefill(&embeds).unwrap();
     let code0 = tensor(&sd, "step_code0"); // [S]
@@ -267,7 +256,7 @@ pub(super) fn tiny_config() -> TtsConfig {
 }
 
 #[test]
-fn frame_embeds_rounds_once_across_all_codebooks() {
+fn codebook_sum_rounds_once_across_all_codebooks() {
     let mut config = tiny_config();
     let c = &mut config.talker_config;
     c.num_code_groups = 16;
@@ -291,12 +280,24 @@ fn frame_embeds_rounds_once_across_all_codebooks() {
     talker.code_predictor.codec_embeddings.weight = table(rest);
     let code0 = Tensor::from_slice([0i32, 1]).try_reshape([2isize, 1]).unwrap();
     let codes = Tensor::from_slice((0..15i32).collect::<Vec<_>>().repeat(2)).try_reshape([2isize, 15]).unwrap();
-    let frame = talker.frame_embeds(&code0, &codes).unwrap();
+    let frame = talker.codebook_sum(&code0, &codes).unwrap();
     assert_eq!(frame.dims().unwrap(), [2, 1, d]);
     assert_eq!(frame.dtype(), DType::BFloat16);
     let values = vec(&frame.cast(DType::Float32));
     assert_eq!(&values[..d], vec![14.0 / 16.0; d]);
     assert_eq!(&values[d..], vec![256.0; d]);
+}
+
+#[test]
+fn malformed_predictor_config_is_rejected() {
+    let mut config = tiny_config();
+    config.talker_config.code_predictor_config.head_dim = 7;
+    let err = Talker::empty(&config, DType::Float32).err().unwrap();
+    assert!(err.to_string().contains("head_dim"), "{err}");
+
+    let mut config = tiny_config();
+    config.talker_config.code_predictor_config.num_code_groups = 0;
+    assert!(Talker::empty(&config, DType::Float32).is_err());
 }
 
 #[test]
@@ -355,8 +356,21 @@ fn state_dict_round_trip() {
     assert_eq!(sd["talker.code_predictor.lm_head.2.weight"].dims().unwrap(), &[40, 8], "one head");
     assert!(!keys.iter().any(|key| key.contains("embed_tokens")), "no token table of its own");
 
+    assert!(!sd.contains_key("talker.codec_head.bias"));
     let mut reloaded = Talker::empty(&config, DType::Float32).unwrap();
     reloaded.load_state_dict(&sd, "talker").unwrap();
+
+    // The projected pad is derived, not serialized. Check its effect on a step.
+    let (_, _, k, v) = talker.prefill(&Tensor::ones(&[1, 2, 16], DType::Float32)).unwrap();
+    let step = |model: &Talker| {
+        let (logits, ..) = model
+            .step(&prompt::ids_row(&[1]), &prompt::ids_row(&[2, 3, 4]), &k, &v, &Tensor::from_slice([2i32]))
+            .unwrap();
+        vec(&logits)
+    };
+    // A lazy projection can fuse into the step; a loaded pad is already realized.
+    let err = relative(&step(&talker), &step(&reloaded));
+    assert!(err < 1e-5, "round-trip step logits: relative error {err}");
     let reloaded = reloaded.state_dict("talker");
     assert_eq!(keys.len(), reloaded.len());
     for key in &keys {

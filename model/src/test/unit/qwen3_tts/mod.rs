@@ -16,21 +16,33 @@ use std::path::PathBuf;
 
 use svod_tensor::Tensor;
 
+use crate::qwen3_tts::{
+    Talker, Utterance,
+    prompt::{self, Prompt, ids_row},
+};
 use crate::state::{self, StateDict};
 
-/// The goldens' directory, when the fixtures were generated.
-pub(crate) fn data_dir() -> Option<PathBuf> {
-    [std::env::var("SVOD_QWEN3_TTS").ok(), Some(format!("{}/../data/qwen3_tts", env!("CARGO_MANIFEST_DIR")))]
-        .into_iter()
-        .flatten()
+fn prompt_embeds(talker: &Talker, u: &Utterance) -> Tensor {
+    let language = u.language.map(|id| ids_row(&[id]));
+    let prompt = Prompt {
+        lead_ids: &ids_row(&u.lead),
+        body_ids: &ids_row(&u.body),
+        speaker: &ids_row(&[u.speaker]),
+        language: language.as_ref(),
+    };
+    prompt::embeds(talker, &prompt).unwrap()
+}
+
+fn golden_path(name: &str) -> PathBuf {
+    std::env::var_os("SVOD_QWEN3_TTS")
         .map(PathBuf::from)
-        .find(|dir| dir.join("tokenizer.json").exists())
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../data/qwen3_tts"))
+        .join(name)
 }
 
 pub(crate) fn golden(name: &str) -> StateDict {
-    let dir = data_dir()
-        .unwrap_or_else(|| panic!("the Qwen3-TTS goldens are absent: run scripts/generate_qwen3_tts_golden.py"));
-    state::load_safetensors(&dir.join(name)).unwrap_or_else(|e| panic!("load golden {name}: {e}"))
+    let path = golden_path(name);
+    state::load_safetensors(&path).unwrap_or_else(|e| panic!("load golden {}: {e}", path.display()))
 }
 
 /// The golden's `key`, realized.

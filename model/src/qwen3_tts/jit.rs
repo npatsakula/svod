@@ -39,20 +39,9 @@ pub(super) fn prepare_once<J>(slot: &mut Option<J>, prepare: impl FnOnce() -> ji
     })
 }
 
-// The prompt's language: none for `Auto`, the input where declared.
-macro_rules! language {
-    () => {
-        None
-    };
-    ($language:ident) => {
-        Some($language)
-    };
-}
-
-// The public single-graph prefills and the generator's embedding-only
-// variants take the same prompt inputs, with a language id unless `Auto`.
+// Only a named language needs a fourth input.
 macro_rules! prompt_graph {
-    ($name:ident $(, $language:ident)? => $forward:ident($($out:ident),+)) => {
+    ($name:ident $(, $language:ident)?) => {
         jit_wrapper! {
             $name(Talker) {
                 lead_ids: Tensor,
@@ -64,7 +53,7 @@ macro_rules! prompt_graph {
                     body: (1, BODY_CAP),
                 },
 
-                outputs { $($out),+ }
+                outputs { embeds }
 
                 build(lead_ids, body_ids, speaker, $($language,)? lead, body) {
                     let lead_ids = shrink_axis(lead_ids, 1, &lead)?;
@@ -73,23 +62,19 @@ macro_rules! prompt_graph {
                         lead_ids: &lead_ids,
                         body_ids: &body_ids,
                         speaker,
-                        language: language!($($language)?),
+                        language: prompt_graph!(@language $($language)?),
                     };
-                    $forward(model, &prompt)
+                    embeds(model, &prompt)
                 }
             }
         }
     };
+    (@language) => { None };
+    (@language $id:ident) => { Some($id) };
 }
 
-fn prefill(model: &Talker, prompt: &Prompt<'_>) -> super::error::Result<(Tensor, Tensor, Tensor, Tensor)> {
-    model.prefill(&embeds(model, prompt)?)
-}
-
-prompt_graph!(TalkerPrefillJit => prefill(logits, past_hidden, k, v));
-prompt_graph!(TalkerPrefillLangJit, language => prefill(logits, past_hidden, k, v));
-prompt_graph!(TalkerPrefillEmbedsJit => embeds(embeds));
-prompt_graph!(TalkerPrefillLangEmbedsJit, language => embeds(embeds));
+prompt_graph!(TalkerPrefillEmbedsJit);
+prompt_graph!(TalkerPrefillLangEmbedsJit, language);
 
 // The stack needs a single bounded sequence variable for tk kernels, not
 // the prompt graph's compound `lead + body + 7 (or 8)`. Both variants feed
@@ -111,9 +96,8 @@ jit_wrapper! {
 // lengths `key_lens [B]` (their positions) and the caches
 // `[B, cap, layers·Hkv, Dh]` → the next frame's logits `[B, vocab]`, the
 // hidden state `[B, 1, D]`, and the frame's `[B, 1, layers·Hkv, Dh]` keys
-// and values, for the host to append at `key_lens`. The attention reads a
-// row's cache over its `key_lens` live keys alone: the capacity a generator
-// prepares costs nothing per frame.
+// and values, for the host to append at `key_lens`. Only the live prefix
+// of each cache row and the current frame participate in attention.
 jit_wrapper! {
     TalkerStepJit(Talker) {
         code0: Tensor,

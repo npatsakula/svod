@@ -8,14 +8,14 @@
 //! (`<out>.<n>.wav`), and its frames as JSON (`<out>.<n>.codes.json`, a list
 //! of 16-code lists) to compare against the reference's codes.
 //!
-//! The frames are written before the decode, so a failed decode costs the
-//! decode alone (`--decode` reruns it).
+//! Generated frames are saved before decoding. Retry with `--decode` to
+//! write only the audio, leaving all saved codes untouched.
 //!
 //! Usage:
 //!   cargo run -p svod-model --release --example qwen3_tts -- "今天天气不错。" --speaker Serena
 //!   cargo run -p svod-model --release --example qwen3_tts -- "晚安，好梦。" --speaker Ryan \
 //!       --language Chinese --instruct 用温柔的语气说 --seed 7
-//!   cargo run -p svod-model --release --example qwen3_tts -- "Hello there." --greedy   # argmax: reproducible
+//!   cargo run -p svod-model --release --example qwen3_tts -- "Hello there." --greedy --frames 256
 //!   cargo run -p svod-model --release --example qwen3_tts -- --decode run.0.codes.json  # decode only
 //!
 //! Env: `SVOD_DEVICE=CUDA|AMD` selects the device; the compute dtype is bf16
@@ -50,7 +50,8 @@ struct Args {
     #[arg(long, default_value_t = 0)]
     seed: u64,
 
-    /// Sampling off on both talkers: the same frames for the same weights.
+    /// Choose the highest-scoring code instead of sampling on both talkers.
+    /// In BF16, changing the batch or frame limit can tip close decisions.
     #[arg(long)]
     greedy: bool,
 
@@ -100,6 +101,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model = Qwen3Tts::from_hub(&args.revision, dtype)?;
     eprintln!("[load] {} in {:.1?}", args.revision, loading.elapsed());
 
+    let prefix = args.out.file_name().ok_or("--out needs a file name")?.to_string_lossy();
+    let path = |n: usize, extension: &str| args.out.with_file_name(format!("{prefix}.{n}.{extension}"));
     let frames = match &args.decode {
         Some(path) => read_codes(&std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?)?,
         None => {
@@ -144,24 +147,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 generated.ended_by_eos,
                 generated.steps,
             );
+            // Persist generated codes before decoding. Replay must never rewrite them.
+            for (n, frames) in generated.frames.iter().enumerate() {
+                std::fs::write(path(n, "codes.json"), serde_json::to_string(frames)?)?;
+                eprintln!(
+                    "[write] {}: {} frames, {:.2} s",
+                    path(n, "codes.json").display(),
+                    frames.len(),
+                    frames.len() as f64 / 12.5
+                );
+            }
             generated.frames
         }
     };
-
-    // The frames first: a failed decode then costs the decode alone.
-    let path = |n: usize, extension: &str| -> PathBuf {
-        let file = format!("{}.{n}.{extension}", args.out.file_name().unwrap().to_string_lossy());
-        args.out.with_file_name(file)
-    };
-    for (n, frames) in frames.iter().enumerate() {
-        std::fs::write(path(n, "codes.json"), serde_json::to_string(frames)?)?;
-        eprintln!(
-            "[write] {}: {} frames, {:.2} s",
-            path(n, "codes.json").display(),
-            frames.len(),
-            frames.len() as f64 / 12.5
-        );
-    }
 
     let decoding = Instant::now();
     let mut decoder = model.decoder()?;

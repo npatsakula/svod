@@ -13,10 +13,9 @@
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use snafu::{OptionExt, ensure};
-use svod_dtype::DType;
 use svod_tensor::jit::InputSpec;
 
-use super::config::GenerationConfig;
+use super::config::{GenerationConfig, TalkerConfig};
 use super::error::{ConfigSnafu, DecodeSnafu, Result};
 use super::jit::{
     BODY_CAP, CODE_PREDICTOR_CAPACITY, CodePredictorPrefillJit, CodePredictorStepJit, LEAD_CAP, PROMPT_CAP,
@@ -35,6 +34,20 @@ pub struct Utterance {
 }
 
 impl Utterance {
+    fn validate_ids(&self, config: &TalkerConfig) -> Result<()> {
+        for (kind, ids, limit) in [
+            ("lead", self.lead.as_slice(), config.text_vocab_size),
+            ("body", self.body.as_slice(), config.text_vocab_size),
+            ("speaker", std::slice::from_ref(&self.speaker), config.vocab_size),
+            ("language", self.language.as_slice(), config.vocab_size),
+        ] {
+            if let Some(id) = ids.iter().find(|&&id| id < 0 || id as usize >= limit) {
+                return DecodeSnafu { message: format!("{kind} id {id} outside 0..{limit}") }.fail();
+            }
+        }
+        Ok(())
+    }
+
     /// A named language adds a fourth codec token to the prefill.
     pub fn prompt_len(&self) -> usize {
         self.lead.len() + self.body.len() + 7 + usize::from(self.language.is_some())
@@ -114,10 +127,6 @@ pub struct Generated {
 struct Row {
     /// Codebook 0 sampled so far, in order: the repetition penalty's view.
     history: Vec<u32>,
-    /// The logits codebook 0 was last drawn from, before the processors, for
-    /// a test to judge a divergence by their margins.
-    #[cfg(test)]
-    logits: Vec<f32>,
     frames: Vec<[i64; 16]>,
     done: bool,
 }
@@ -141,9 +150,7 @@ pub struct Generator {
     talker: Talker,
     generation: GenerationConfig,
     batch: usize,
-    /// Positions each row's talker cache holds: the prompt and the frame
-    /// budget, rounded up to [`CACHE_TILE`]. The step reads a row's cache over
-    /// its live keys alone, so the capacity costs nothing per frame.
+    /// Positions reserved per row. Only the live prefix participates in attention.
     cache_capacity: usize,
     /// Cache elements per position: the talker stack's and the code
     /// predictor's `layers·Hkv·Dh`.
@@ -153,18 +160,6 @@ pub struct Generator {
     eos: u32,
     vocab: usize,
     code_vocab: usize,
-    /// Scratch of the penalty: which codes a step already penalized.
-    seen: Vec<bool>,
-    /// Every step's logits per row, before the processors, for a test to
-    /// judge a divergence by its margins.
-    #[cfg(test)]
-    trace: Vec<Vec<Vec<f32>>>,
-    /// The time [`Self::generate`] spent in each phase of its frames, for a
-    /// test's profile: the code predictor, the talker step's inputs and
-    /// execution, its cache appends, its logits read, the frame's codebook 0
-    /// and cache lengths written into the graphs.
-    #[cfg(test)]
-    timing: [std::time::Duration; 5],
     /// Prompt assembly by language variant, then one shared prefill stack.
     embeds: Option<TalkerPrefillEmbedsJit>,
     embeds_lang: Option<TalkerPrefillLangEmbedsJit>,
@@ -179,27 +174,12 @@ pub struct Generator {
 /// and its kernels' tunings.
 const CACHE_TILE: usize = 1024;
 
-/// `body`, its time added to the generator's phase `i` under test — a test
-/// profiles the frame's phases through [`Generator::timing`] — and `body`
-/// alone otherwise.
-macro_rules! phase {
-    ($self:ident, $i:literal, $body:expr) => {{
-        #[cfg(test)]
-        let clock = std::time::Instant::now();
-        let out = $body;
-        #[cfg(test)]
-        ($self.timing[$i] += clock.elapsed());
-        out
-    }};
-}
-
 impl Generator {
     /// Prepares the step graphs for `batch` rows over a talker cache of
     /// `cache_capacity` positions each (see [`GenerationConfig::required_capacity`]),
-    /// rounded up within the talker's context to a multiple of
-    /// [`CACHE_TILE`] so that runs with different prompts share the attention
-    /// kernels' shapes and their tunings. The prefill graphs compile on first
-    /// use of their variant.
+    /// rounded up to share the attention kernels' shapes and tunings.
+    /// The cache may exceed the current frame budget but not the talker's
+    /// context. The prefill graphs compile on first use of their variant.
     pub fn new(talker: &Talker, generation: GenerationConfig, batch: usize, cache_capacity: usize) -> Result<Self> {
         generation.validate()?;
         let c = &talker.config;
@@ -214,23 +194,26 @@ impl Generator {
             }
         );
         ensure!(batch >= 1, DecodeSnafu { message: "a generator needs at least one row".to_string() });
-        let limit = c.max_position_embeddings.min(PROMPT_CAP.saturating_add(generation.max_new_tokens));
+        let limit = c.max_position_embeddings;
         ensure!(
             (1..=limit).contains(&cache_capacity),
             DecodeSnafu { message: format!("cache capacity {cache_capacity} outside 1..={limit}") }
         );
-        let cache_capacity = cache_capacity
-            .checked_next_multiple_of(CACHE_TILE)
-            .unwrap_or(c.max_position_embeddings)
-            .min(c.max_position_embeddings);
+        let cache_capacity = cache_capacity.checked_next_multiple_of(CACHE_TILE).unwrap_or(limit).min(limit);
         let dtype = talker.dtype();
         let cache = |cap: usize, per: usize, head_dim: usize| {
             InputSpec::new(&[batch, cap, per, head_dim], dtype.clone()).device_local()
         };
         let (per_position, code_per_position) =
             (c.num_hidden_layers * c.num_key_value_heads, cp.num_hidden_layers * cp.num_key_value_heads);
-        let step =
-            Self::prepare_step(talker, batch, cache_capacity, per_position * c.head_dim, c.head_dim, dtype.clone())?;
+        let step = TalkerStepJit::prepare(
+            talker.clone(),
+            InputSpec::i32(&[batch, 1]),
+            InputSpec::i32(&[batch, c.num_code_groups - 1]),
+            InputSpec::i32(&[batch]),
+            cache(cache_capacity, per_position, c.head_dim),
+            cache(cache_capacity, per_position, c.head_dim),
+        )?;
         let code_prefill = CodePredictorPrefillJit::prepare(
             talker.clone(),
             InputSpec::new(&[batch, 1, c.hidden_size], dtype.clone()).device_local(),
@@ -253,11 +236,6 @@ impl Generator {
             bytes: dtype.bytes(),
             eos: c.codec_eos_token_id as u32,
             vocab: c.vocab_size,
-            seen: vec![false; c.vocab_size],
-            #[cfg(test)]
-            trace: Vec::new(),
-            #[cfg(test)]
-            timing: [std::time::Duration::ZERO; 5],
             code_vocab: cp.vocab_size,
             embeds: None,
             embeds_lang: None,
@@ -275,35 +253,29 @@ impl Generator {
         self.prefill(0, utterance)
     }
 
-    /// Prepares the step graph over caches of `capacity` positions instead,
-    /// for a profile of the step at that capacity.
-    #[cfg(test)]
-    pub(crate) fn start_capacity(&mut self, capacity: usize) -> Result<()> {
-        let c = &self.talker.config;
-        self.step =
-            Self::prepare_step(&self.talker, self.batch, capacity, self.per_position, c.head_dim, self.talker.dtype())?;
-        self.cache_capacity = capacity;
-        Ok(())
-    }
-
-    /// The logits every step drew codebook 0 from, per row, before the
-    /// processors: the prefill's, then each talker step's.
-    #[cfg(test)]
-    pub(crate) fn trace(&self) -> &[Vec<Vec<f32>>] {
-        &self.trace
-    }
-
-    /// The phases' times of the frames generated so far: the code predictor,
-    /// the talker step's inputs and execution, its cache appends, its logits
-    /// read, its codebook 0 and cache lengths written.
-    #[cfg(test)]
-    pub(crate) fn timing(&self) -> [std::time::Duration; 5] {
-        self.timing
-    }
-
     /// Every utterance's frames: `utterances[r]` is row `r`'s prompt, and
     /// `seed` seeds row 0's sampler, deriving the other rows'.
     pub fn generate(&mut self, utterances: &[Utterance], seed: u64) -> Result<Generated> {
+        let (generation, vocab, eos) = (self.generation, self.vocab, self.eos);
+        let mut seen = vec![false; vocab];
+        let mut samplers: Vec<_> =
+            (0..self.batch).map(|r| Sampler::new(crate::whisper::decode::derived_sampling_seed(seed, r))).collect();
+        self.generate_with(utterances, |row, history, logits| {
+            if let Some(history) = history {
+                process(logits, history, &generation, vocab, eos, &mut seen);
+            }
+            let (sample, temperature, top_k, top_p) = generation.sampling(history.is_none());
+            if sample { samplers[row].draw(logits, temperature, top_k, top_p) } else { Ok(argmax(logits)) }
+        })
+    }
+
+    /// Draw from each row's raw logits. Only codebook 0 has a repetition
+    /// history; the other 15 draws belong to the code predictor.
+    pub(crate) fn generate_with(
+        &mut self,
+        utterances: &[Utterance],
+        mut draw: impl FnMut(usize, Option<&[u32]>, &mut [f32]) -> Result<u32>,
+    ) -> Result<Generated> {
         ensure!(
             utterances.len() == self.batch,
             DecodeSnafu { message: format!("{} utterances for a generator of {} rows", utterances.len(), self.batch) }
@@ -320,83 +292,45 @@ impl Generator {
                 )
             }
         );
+        for u in utterances {
+            u.validate_ids(&self.talker.config)?;
+        }
         let mut rows: Vec<Row> = utterances.iter().map(|_| Row::default()).collect();
-        let mut samplers: Vec<Sampler> =
-            (0..self.batch).map(|r| Sampler::new(crate::whisper::decode::derived_sampling_seed(seed, r))).collect();
         let mut lens: Vec<i32> = Vec::with_capacity(self.batch);
 
         // The prompt of each row, prefilled alone into its cache row.
         for (r, u) in utterances.iter().enumerate() {
             let mut logits = self.prefill(r, u)?;
             lens.push(u.prompt_len() as i32);
-            #[cfg(test)]
-            {
-                rows[r].logits = logits.clone();
-            }
-            process(&mut logits, &[], &self.generation, self.vocab, self.eos, &mut self.seen);
-            rows[r].accept(self.draw(&mut samplers[r], &logits, false)?, self.eos);
+            rows[r].accept(draw(r, Some(&[]), &mut logits)?, self.eos);
         }
         let mut steps = 0;
-        #[cfg(test)]
-        {
-            self.trace.clear();
-            self.trace.push(rows.iter().map(|row| row.logits.clone()).collect());
-        }
-        // The first frame of every row: its codebook 0 and hidden state.
-        phase!(self, 4, self.write_code0(&rows)?);
-        phase!(self, 4, Self::set_key_lens(&mut self.step.key_lens_host_write::<i32>()?, &lens)?);
+        self.write_next(&rows, &lens)?;
         while rows.iter().any(|row| !row.done) && steps + 1 < self.generation.max_new_tokens {
-            let frames = phase!(self, 0, self.code_predictor(&rows, &mut samplers)?);
+            let frames = self.code_predictor(&rows, |r, logits| draw(r, None, logits))?;
             for (row, frame) in rows.iter_mut().zip(&frames) {
                 if !row.done {
                     row.frames.push(*frame);
                 }
             }
-            phase!(self, 1, self.write_codes(&frames)?);
-            phase!(self, 1, self.step.execute()?);
-            phase!(self, 2, self.append_cache(&lens)?);
-            let mut logits = phase!(self, 3, self.step.logits_to_vec::<f32>()?);
-            #[cfg(test)]
-            self.trace.push(logits.chunks(self.vocab).map(<[f32]>::to_vec).collect());
+            self.talker_step(&frames)?;
+            self.append_cache(&lens)?;
+            let mut logits = tracing::trace_span!("read_logits").in_scope(|| self.step.logits_to_vec::<f32>())?;
             for (r, row) in rows.iter_mut().enumerate() {
                 if !row.done {
                     let l = &mut logits[r * self.vocab..(r + 1) * self.vocab];
-                    process(l, &row.history, &self.generation, self.vocab, self.eos, &mut self.seen);
-                    row.accept(self.draw(&mut samplers[r], l, false)?, self.eos);
+                    row.accept(draw(r, Some(&row.history), l)?, self.eos);
                 }
                 lens[r] += 1;
             }
             steps += 1;
-            phase!(self, 4, self.write_code0(&rows)?);
-            phase!(self, 4, Self::set_key_lens(&mut self.step.key_lens_host_write::<i32>()?, &lens)?);
+            self.write_next(&rows, &lens)?;
         }
         Ok(Generated {
             ended_by_eos: rows.iter().map(|row| row.done).collect(),
             frames: rows.into_iter().map(|row| row.frames).collect(),
             steps,
         })
-    }
-
-    /// The step graph over caches of `capacity` positions, `per_position`
-    /// elements each: `layers·Hkv·Dh`, the stack's heads of width `head_dim`.
-    fn prepare_step(
-        talker: &Talker,
-        batch: usize,
-        capacity: usize,
-        per_position: usize,
-        head_dim: usize,
-        dtype: DType,
-    ) -> Result<TalkerStepJit> {
-        let heads = per_position / head_dim;
-        let cache = InputSpec::new(&[batch, capacity, heads, head_dim], dtype.clone()).device_local();
-        Ok(TalkerStepJit::prepare(
-            talker.clone(),
-            InputSpec::i32(&[batch, 1]),
-            InputSpec::i32(&[batch, talker.config.num_code_groups - 1]),
-            InputSpec::i32(&[batch]),
-            cache.clone(),
-            cache,
-        )?)
     }
 
     /// Row `r`'s prompt through the prefill graphs: the prompt's K/V into the
@@ -450,16 +384,21 @@ impl Generator {
     /// The frame after every row's codebook 0: the code predictor's prefill
     /// over the rows' hidden states, then its 14 steps, each drawing the next
     /// codebook of every row. → the frames, codebook 0 first.
-    fn code_predictor(&mut self, rows: &[Row], samplers: &mut [Sampler]) -> Result<Vec<[i64; 16]>> {
+    fn code_predictor(
+        &mut self,
+        rows: &[Row],
+        mut draw: impl FnMut(usize, &mut [f32]) -> Result<u32>,
+    ) -> Result<Vec<[i64; 16]>> {
+        let _span = tracing::trace_span!("code_predictor").entered();
         let batch = rows.len();
         let vocab = self.code_vocab;
         let per = self.code_per_position * self.bytes;
         self.code_prefill.execute()?;
-        let logits = self.code_prefill.logits_to_vec::<f32>()?;
+        let mut logits = self.code_prefill.logits_to_vec::<f32>()?;
         let mut codes: Vec<[i64; 16]> = rows.iter().map(|row| frame_of(row.code0())).collect();
         let mut next: Vec<i32> = Vec::with_capacity(batch);
         for (r, frame) in codes.iter_mut().enumerate() {
-            let drawn = self.draw(&mut samplers[r], &logits[r * vocab..(r + 1) * vocab], true)?;
+            let drawn = draw(r, &mut logits[r * vocab..(r + 1) * vocab])?;
             frame[1] = drawn as i64;
             next.push(drawn as i32);
         }
@@ -485,11 +424,11 @@ impl Generator {
         // leaves its own at that slot.
         for j in 1..self.talker.config.num_code_groups - 1 {
             self.code_step.code_host_write::<i32>()?.copy_from(&next)?;
-            Self::set_key_lens(&mut self.code_step.key_lens_host_write::<i32>()?, &vec![(j + 1) as i32; batch])?;
+            self.code_step.key_lens_host_write::<i32>()?.fill((j + 1) as i32);
             self.code_step.execute()?;
-            let logits = self.code_step.logits_to_vec::<f32>()?;
+            let mut logits = self.code_step.logits_to_vec::<f32>()?;
             for r in 0..batch {
-                let drawn = self.draw(&mut samplers[r], &logits[r * vocab..(r + 1) * vocab], true)?;
+                let drawn = draw(r, &mut logits[r * vocab..(r + 1) * vocab])?;
                 codes[r][j + 1] = drawn as i64;
                 next[r] = drawn as i32;
                 let dst = (r * CODE_PREDICTOR_CAPACITY + j + 1) * per;
@@ -500,28 +439,30 @@ impl Generator {
         Ok(codes)
     }
 
-    /// The rows' codebook 0 into the talker step and the code predictor's
-    /// prefill.
-    fn write_code0(&mut self, rows: &[Row]) -> Result<()> {
+    /// Set up the talker and code predictor for the next frame.
+    fn write_next(&mut self, rows: &[Row], lens: &[i32]) -> Result<()> {
+        let _span = tracing::trace_span!("write_inputs").entered();
         let code0: Vec<i32> = rows.iter().map(|row| row.code0() as i32).collect();
         self.step.code0_host_write::<i32>()?.copy_from(&code0)?;
-        Ok(self.code_prefill.code0_host_write::<i32>()?.copy_from(&code0)?)
+        self.code_prefill.code0_host_write::<i32>()?.copy_from(&code0)?;
+        Ok(self.step.key_lens_host_write::<i32>()?.copy_from(lens)?)
     }
 
-    fn write_codes(&mut self, frames: &[[i64; 16]]) -> Result<()> {
+    fn talker_step(&mut self, frames: &[[i64; 16]]) -> Result<()> {
+        let _span = tracing::trace_span!("talker_step").entered();
         let mut guard = self.step.codes_host_write::<i32>()?;
-        let width = guard.len() / frames.len();
-        for (r, frame) in frames.iter().enumerate() {
-            let rest: Vec<i32> = frame[1..].iter().map(|&c| c as i32).collect();
-            guard.copy_at(r * width, &rest)?;
+        for (dst, frame) in guard.as_mut_slice().as_chunks_mut::<15>().0.iter_mut().zip(frames) {
+            *dst = std::array::from_fn(|i| frame[i + 1] as i32);
         }
-        Ok(())
+        drop(guard);
+        Ok(self.step.execute()?)
     }
 
     /// The step's keys and values into every row's cache at its length — the
     /// position they were read at —, and the step's hidden states into the
     /// code predictor's prefill for the next frames.
     fn append_cache(&mut self, lens: &[i32]) -> Result<()> {
+        let _span = tracing::trace_span!("append_cache").entered();
         let per = self.per_position * self.bytes;
         for (r, &len) in lens.iter().enumerate() {
             let dst = (r * self.cache_capacity + len as usize) * per;
@@ -529,21 +470,6 @@ impl Generator {
             self.step.copy_output_to_v_cache(3, dst, r * per, per)?;
         }
         Ok(self.code_prefill.past_hidden_mut().copy_from(self.step.past_hidden())?)
-    }
-
-    fn set_key_lens(guard: &mut svod_device::HostWrite<'_, i32>, lens: &[i32]) -> Result<()> {
-        Ok(guard.copy_from(lens)?)
-    }
-
-    /// The reference's warpers over `logits` and a draw: the argmax when
-    /// sampling is off; else temperature, top-k and top-p, and a draw from the
-    /// softmax. `sub` selects the sub-talker's.
-    fn draw(&self, sampler: &mut Sampler, logits: &[f32], sub: bool) -> Result<u32> {
-        let (do_sample, temperature, top_k, top_p) = self.generation.sampling(sub);
-        if !do_sample {
-            return Ok(argmax(logits));
-        }
-        sampler.draw(logits, temperature, top_k, top_p)
     }
 }
 
