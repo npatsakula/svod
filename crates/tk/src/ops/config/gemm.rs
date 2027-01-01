@@ -106,6 +106,14 @@ impl GemmCfg {
         let k = atom.k as usize;
         let issue = self.issue(target, k)?;
         let halves = halves as u32;
+        if self.packed && target.is_single_lane() && !atom.reads_smem() {
+            // Packed CpuSimd contracts each gated half sequentially inside a
+            // register-resident micro-tile holding `bm * bn / vec_lanes`
+            // accumulator vectors plus `bn / vec_lanes` B vectors and 1 A broadcast.
+            let vec_lanes = target.cpu_vec_lanes_on(self.core).unwrap_or(4);
+            let b_vecs = (issue.c.shape().cols as u32 / vec_lanes).max(1);
+            return Some((issue.c.regs(), (b_vecs + 1) * vec_lanes));
+        }
         let operands = target
             .single_lane_operand_regs(self.core, &issue, halves)
             .unwrap_or_else(|| self.operand_registers(&issue, halves));
@@ -212,11 +220,21 @@ pub fn gemm_lattice(target: &Target) -> Vec<GemmCfg> {
                 continue;
             }
             let (am, an, ak) = (atom.m as usize, atom.n as usize, atom.k as usize);
-            for rm in 1..=2 {
-                for rn in 1..=2 {
+            let (max_rm, max_rn, bk) = if atom.reads_smem() { (2, 2, ak) } else { (4, 4, ak.max(8)) };
+            let simd_regs = target.cpu_info().map_or(16, |c| usize::from(c.simd_regs));
+            let max_acc_vecs = (simd_regs * 3 / 4).max(4);
+            let vec_lanes = target.cpu_vec_lanes_on(core).unwrap_or(4) as usize;
+            for rm in 1..=max_rm {
+                for rn in 1..=max_rn {
                     let (bm, bn) = (rm * am, rn * an);
-                    if target.issue(core, WarpGrid { rows: 1, cols: 1 }, bm, bn, ak).is_some() {
-                        out.push(GemmCfg { core, packed: true, ..gemm_cfg([bm, bn, ak], 1, [1, 1], false) });
+                    if !atom.reads_smem() {
+                        let acc_vecs = bm * (bn / vec_lanes).max(1);
+                        if acc_vecs > max_acc_vecs {
+                            continue;
+                        }
+                    }
+                    if target.issue(core, WarpGrid { rows: 1, cols: 1 }, bm, bn, bk).is_some() {
+                        out.push(GemmCfg { core, packed: true, ..gemm_cfg([bm, bn, bk], 1, [1, 1], false) });
                     }
                 }
             }
@@ -528,7 +546,8 @@ impl GemmProblem {
                     let base = waves * (bm / wr + bn * halves / wc) * bk * elem;
                     if target.has_panel_pack(cfg.core) {
                         let acc_bounce = if trips > 1 { 2 * bm * bn * halves * F32 } else { 0 };
-                        4 * base + acc_bounce
+                        let mult = if atom.reads_smem() { 4 } else { 1 };
+                        mult * base + acc_bounce
                     } else {
                         base
                     }

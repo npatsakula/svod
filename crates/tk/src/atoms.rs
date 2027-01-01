@@ -191,6 +191,7 @@ impl AtomEmit {
     pub const fn panel_pack(&self) -> Option<PanelPackKind> {
         match *self {
             Self::CpuArmSme { svl_bytes, .. } => Some(PanelPackKind::ArmSme { svl_bytes }),
+            Self::CpuSimd { vec_lanes } if vec_lanes >= 4 => Some(PanelPackKind::CpuSimd { vec_lanes }),
             _ => None,
         }
     }
@@ -205,6 +206,10 @@ impl AtomEmit {
 pub enum PanelPackKind {
     /// Hardware ZA-transposed `[k_steps, tile, k_per_step]` panels for ARM SME.
     ArmSme { svl_bytes: u32 },
+    /// Linear BLIS/VNNI panel layout for portable CPU SIMD (`CpuSimd`):
+    /// - `A_pack`: `[M.div_ceil(bm), bm, K]` row-major contiguous panels (padded rows zeroed)
+    /// - `B_pack`: `[halves * N.div_ceil(bn), K / k_step, bn, k_step]` linear VNNI/SIMD panels
+    CpuSimd { vec_lanes: u32 },
 }
 
 /// Which matrix instruction a config's products issue on.
@@ -268,26 +273,37 @@ impl MmaAtom {
         a_t: bool,
         b_t: bool,
     ) -> bool {
-        let AtomEmit::CpuArmSme { svl_bytes, .. } = self.emit else {
-            return false;
-        };
         if a_t || !b_t || grid.count() != 1 {
             return false;
         }
-        let tile = (svl_bytes / 4) as usize;
-        let k_per_step = 4 / self.dtype_in.bytes();
-        if tile == 0 || self.m as usize != tile || self.n as usize != tile {
-            return false;
+        match self.emit {
+            AtomEmit::CpuArmSme { svl_bytes, .. } => {
+                let tile = (svl_bytes / 4) as usize;
+                let k_per_step = 4 / self.dtype_in.bytes();
+                if tile == 0 || self.m as usize != tile || self.n as usize != tile {
+                    return false;
+                }
+                if !c_shape.rows.is_multiple_of(tile)
+                    || !c_shape.cols.is_multiple_of(tile)
+                    || !k.is_multiple_of(tile * k_per_step)
+                {
+                    return false;
+                }
+                let rm = c_shape.rows / tile;
+                let rn = c_shape.cols / tile;
+                rm * rn <= 4
+            }
+            AtomEmit::CpuSimd { vec_lanes } if vec_lanes >= 4 => {
+                let (am, an, ak) = (self.m as usize, self.n as usize, self.k as usize);
+                am > 0
+                    && an > 0
+                    && ak > 0
+                    && c_shape.rows.is_multiple_of(am)
+                    && c_shape.cols.is_multiple_of(an)
+                    && k.is_multiple_of(ak)
+            }
+            _ => false,
         }
-        if !c_shape.rows.is_multiple_of(tile)
-            || !c_shape.cols.is_multiple_of(tile)
-            || !k.is_multiple_of(tile * k_per_step)
-        {
-            return false;
-        }
-        let rm = c_shape.rows / tile;
-        let rn = c_shape.cols / tile;
-        rm * rn <= 4
     }
 
     /// Whether the atom can issue [`crate::ir::Orient::Swapped`]: a square
@@ -867,10 +883,10 @@ impl Target {
         self.mma_on(core, dtype_in, dtype_out).and_then(|a| a.emit.panel_pack())
     }
 
-    /// Whether any atom registered on `core` supports panel pre-packing
+    /// Whether `core`'s geometry atom supports panel pre-packing
     /// (used by the target-level GEMM lattice and feasibility checks).
     pub fn has_panel_pack(&self, core: Core) -> bool {
-        self.atoms(core).iter().any(|a| a.emit.panel_pack().is_some())
+        self.geometry_on(core).is_some_and(|a| a.emit.panel_pack().is_some())
     }
 
     /// Worst-case element size in bytes used to size GEMM scratch/L1d buffers.

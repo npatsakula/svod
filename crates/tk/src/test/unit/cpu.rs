@@ -1,6 +1,7 @@
 //! Unit, lowering, interpreter, and live `ExecutionPlan` parity tests for
 //! CPU capability registration and TK-DSL contraction lowering.
 
+use svod_codegen::Renderer;
 use svod_device::cpu_profile::{CpuArchKind, CpuIsa, CpuMatrixIsa, CpuNodeProfile};
 use svod_dtype::{DType, DeviceSpec, ScalarDType};
 use svod_ir::{Op, ops as ir_ops};
@@ -1497,7 +1498,10 @@ fn cpu_tk_linear_decode_m1_skips_panel_pack() {
 
         // Live CPU `linear`: M=1 never emits `sme_pack_pair`; M=256 does when SME2 chooses `packed: true`.
         let y1 = linear(&x1, &w, Linear::default()).expect("live decode linear M=1");
-        assert!(!has_call(&y1, "sme_pack_pair"), "live decode M=1 linear must not emit sme_pack_pair");
+        assert!(
+            !has_call(&y1, "sme_pack_pair") && !has_call(&y1, "simd_pack_pair"),
+            "live decode M=1 linear must not emit panel packing"
+        );
         super::assert_rel_close(
             "decode linear M=1",
             &cpu_plan_eval(&y1),
@@ -1511,7 +1515,10 @@ fn cpu_tk_linear_decode_m1_skips_panel_pack() {
         if let Some(cfg) = ranked.first()
             && cfg.packed
         {
-            assert!(has_call(&y256, "sme_pack_pair"), "live M=256 linear with packed cfg should emit sme_pack_pair");
+            assert!(
+                has_call(&y256, "sme_pack_pair") || has_call(&y256, "simd_pack_pair"),
+                "live M=256 linear with packed cfg should emit panel packing"
+            );
         }
         super::assert_rel_close(
             "prefill linear M=256",
@@ -2258,5 +2265,384 @@ fn cpu_next_phi_aliasing_soundness_and_vectorized_bool_where() {
 
         let wd_out = super::targets::on_device(vec_where, &Lowering::new(&live_planner.device), &[x_in, vec![0.0; 64]]);
         super::assert_abs_close("device vec_where", wd_out[1].as_ref().unwrap(), &w_want, 1e-6);
+    });
+}
+
+fn clang_asm_opt(target_triple: &str, opt: &str, ir: &str, name: &str) -> Option<String> {
+    let Ok(tc) = svod_runtime::clang::ClangToolchain::discover(None) else { return None };
+    let args: Vec<String> = ["-x", "ir", "-S", opt, &format!("--target={target_triple}"), "-", "-o", "-"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    match tc.compile_ir(&args, ir, name) {
+        Ok(bytes) => {
+            assert!(!bytes.is_empty(), "{name}: empty asm for {target_triple}");
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            if msg.contains("unable to create target") || msg.contains("no available targets are compatible") {
+                eprintln!("skipped {name} ({target_triple}): clang lacks target backend");
+                None
+            } else {
+                panic!("{name} ({target_triple}) IR failed to compile to asm:\n{msg}");
+            }
+        }
+    }
+}
+
+/// Extract the assembly basic block containing `mnemonic` (from its preceding
+/// label through its closing branch) so tests can assert zero stack spills
+/// strictly inside the hot inner K-loop.
+fn is_asm_label(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.starts_with("# %bb.") || trimmed.starts_with("// %bb.") {
+        return true;
+    }
+    let code = trimmed.split('#').next().unwrap_or("").split("//").next().unwrap_or("").trim();
+    !code.is_empty() && code.ends_with(':')
+}
+
+fn extract_loop_block<'a>(asm: &'a str, mnemonic: &str) -> &'a str {
+    let pos = asm.find(mnemonic).unwrap_or_else(|| panic!("missing {mnemonic} in asm"));
+    let start = asm[..pos].rfind('\n').map_or(0, |i| i + 1);
+    let block_start = asm[..start]
+        .rmatch_indices('\n')
+        .find_map(|(idx, _)| {
+            let line = asm[idx + 1..].lines().next().unwrap_or("");
+            is_asm_label(line).then_some(idx + 1)
+        })
+        .unwrap_or(0);
+    let after = &asm[pos..];
+    let block_end = after
+        .match_indices('\n')
+        .find_map(|(idx, _)| {
+            let line = after[idx + 1..].lines().next().unwrap_or("");
+            is_asm_label(line).then_some(pos + idx)
+        })
+        .unwrap_or(asm.len());
+    &asm[block_start..block_end]
+}
+
+#[test]
+fn cpu_simd_packed_gemm_cross_target_asm_zero_spills() {
+    // 1. x86_64 Ryzen 7950X3D (AVX-512, 32 ZMM regs, 16 cores, BF16 + VNNI + F32).
+    let ryzen = synthetic_profile(CpuArchKind::X86_64, 64, 32, 16);
+    let planner = cpu_planner(&ryzen);
+    let device = &planner.device;
+    let target = &device.target;
+
+    // Decode M=1 skips panel pack; large GEMM 1024^3 ranks packed #1.
+    let decode = planner.gemm_ranked(1, 1, 1024, 1024, &Epilogue::DEFAULT);
+    assert!(!decode[0].packed, "Ryzen decode M=1 must not rank packed #1: {:?}", decode[0]);
+    let large = planner.gemm_ranked(1, 1024, 1024, 1024, &Epilogue::DEFAULT);
+    assert!(large[0].packed, "Ryzen 1024^3 must rank packed #1: {:?}", large[0]);
+
+    let cfg_12x32 = gemm_lattice(target)
+        .into_iter()
+        .find(|c| c.packed && c.tile[0] == 12 && c.tile[1] == 32)
+        .expect("AVX-512 packed lattice must include [12, 32, ...] (24 ZMM accumulators)");
+    let spec_f = super::gemm_spec(1024, 1024, 1024).admitted(&planner, cfg_12x32).expect("admit [12, 32] packed");
+    let spec_i8 =
+        GemmSpec { epilogue: Epilogue { out_f32: true, ..Epilogue::DEFAULT }, ..super::gemm_spec(1024, 1024, 1024) }
+            .admitted(&planner, cfg_12x32)
+            .expect("admit [12, 32] packed i8");
+
+    for (tag, prog, dtype, mnem, forbid) in [
+        ("ryzen_packed_bf16_12x32", gemm_packed::<BF16>(&spec_f), ScalarDType::BFloat16, "vdpbf16ps", Some("vpermi2d")),
+        ("ryzen_packed_f32_12x32", gemm_packed::<F32>(&spec_f), ScalarDType::Float32, "vfmadd231ps", None),
+        ("ryzen_packed_i8_12x32", gemm_packed::<I8>(&spec_i8), ScalarDType::Int8, "vpdpbusd", None),
+    ] {
+        let ir = lower::render(prog, &cfg_12x32.lowering(device)).expect(tag);
+        if let Some(asm) = clang_asm_opt("x86_64-none-unknown-elf", "-O3", &ir, tag) {
+            assert!(asm.contains(mnem), "{tag}: missing {mnem} in asm:\n{asm}");
+            if let Some(bad) = forbid {
+                assert!(!asm.contains(bad), "{tag}: forbidden shuffle {bad} in packed asm:\n{asm}");
+            }
+            let loop_asm = extract_loop_block(&asm, mnem);
+            assert!(
+                !loop_asm.contains("(%rsp)"),
+                "{tag}: inner K-loop spilled to stack (%rsp)!\n--- INNER LOOP ---\n{loop_asm}"
+            );
+            assert!(
+                loop_asm.matches(mnem).count() >= 24,
+                "{tag}: expected >= 24 {mnem} ops per unrolled K-loop body, got {}:\n{loop_asm}",
+                loop_asm.matches(mnem).count()
+            );
+        }
+        // Verify the corresponding parallel panel packer compiles cleanly too.
+        let pack_spec = if dtype == ScalarDType::Int8 { &spec_i8 } else { &spec_f };
+        let pack_raw = crate::ops::pack::pack_dense_pair_raw(pack_spec, dtype, device).expect("pack raw");
+        let pack_linear = pack_raw
+            .body
+            .op()
+            .sources()
+            .into_iter()
+            .find(|u| matches!(u.op(), Op::Linear(..)))
+            .expect("pack raw body contains Linear");
+        let pack_ir = svod_codegen::llvm::LlvmTextRenderer::new()
+            .render(&pack_linear, Some(&pack_raw.name))
+            .expect("pack IR")
+            .code;
+        clang_compile_check("x86_64-none-unknown-elf", &pack_ir, &format!("{tag}_pack"));
+    }
+
+    // 2. x86_64 AVX2 (256-bit, 16 YMM regs, 8 cores): packed [12, 8, 8] -> 12 YMM accumulators, zero spills.
+    let avx2 = synthetic_profile(CpuArchKind::X86_64, 32, 16, 8);
+    let avx2_planner = cpu_planner(&avx2);
+    let cfg_avx2 = gemm_lattice(&avx2_planner.device.target)
+        .into_iter()
+        .find(|c| c.packed && c.tile[0] == 12 && c.tile[1] == 8)
+        .expect("AVX2 packed lattice must include [12, 8, ...] (12 YMM accumulators)");
+    let spec_avx2 = super::gemm_spec(256, 256, 256).admitted(&avx2_planner, cfg_avx2).unwrap();
+    let avx2_ir = lower::render(gemm_packed::<F32>(&spec_avx2), &cfg_avx2.lowering(&avx2_planner.device)).unwrap();
+    if let Some(asm) = clang_asm_opt("x86_64-none-unknown-elf", "-O3", &avx2_ir, "avx2_packed_f32_12x8") {
+        let fma_mnem = ["vfmadd231ps", "vfmadd213ps", "vfmadd132ps"]
+            .into_iter()
+            .find(|m| asm.contains(m))
+            .unwrap_or_else(|| panic!("avx2 packed f32 missing vfmadd*ps in asm:\n{asm}"));
+        let loop_asm = extract_loop_block(&asm, fma_mnem);
+        assert!(!loop_asm.contains("(%rsp)"), "avx2 inner K-loop spilled to stack!\n{loop_asm}");
+    }
+
+    // 3. AArch64 NEON (128-bit, 32 Q-regs, 10 cores): packed [12, 8, 8] -> 24 Q-reg accumulators, zero spills.
+    let neon = synthetic_profile(CpuArchKind::AArch64, 16, 32, 10);
+    let neon_planner = cpu_planner(&neon);
+    let neon_dev = &neon_planner.device;
+    let cfg_neon = gemm_lattice(&neon_dev.target)
+        .into_iter()
+        .find(|c| c.packed && c.tile[0] == 12 && c.tile[1] == 8)
+        .expect("NEON packed lattice must include [12, 8, ...] (24 Q-reg accumulators)");
+    let spec_nf = super::gemm_spec(256, 256, 256).admitted(&neon_planner, cfg_neon).unwrap();
+    let spec_ni8 =
+        GemmSpec { epilogue: Epilogue { out_f32: true, ..Epilogue::DEFAULT }, ..super::gemm_spec(256, 256, 256) }
+            .admitted(&neon_planner, cfg_neon)
+            .unwrap();
+    for (tag, prog, dtype, mnem) in [
+        ("neon_packed_bf16_12x8", gemm_packed::<BF16>(&spec_nf), ScalarDType::BFloat16, "bfdot"),
+        ("neon_packed_f32_12x8", gemm_packed::<F32>(&spec_nf), ScalarDType::Float32, "fmla"),
+        ("neon_packed_i8_12x8", gemm_packed::<I8>(&spec_ni8), ScalarDType::Int8, "sdot"),
+    ] {
+        let ir = lower::render(prog, &cfg_neon.lowering(neon_dev)).expect(tag);
+        if let Some(asm) = clang_asm_opt("aarch64-none-unknown-elf", "-O3", &ir, tag) {
+            assert!(asm.contains(mnem), "{tag}: missing {mnem} in aarch64 asm:\n{asm}");
+            let loop_asm = extract_loop_block(&asm, mnem);
+            assert!(
+                !loop_asm.contains("[sp,") && !loop_asm.contains("[sp]"),
+                "{tag}: NEON inner K-loop spilled to stack!\n--- INNER LOOP ---\n{loop_asm}"
+            );
+        }
+        let pack_spec = if dtype == ScalarDType::Int8 { &spec_ni8 } else { &spec_nf };
+        let pack_raw = crate::ops::pack::pack_dense_pair_raw(pack_spec, dtype, neon_dev).expect("neon pack raw");
+        let pack_linear = pack_raw
+            .body
+            .op()
+            .sources()
+            .into_iter()
+            .find(|u| matches!(u.op(), Op::Linear(..)))
+            .expect("neon pack raw body contains Linear");
+        let pack_ir = svod_codegen::llvm::LlvmTextRenderer::new()
+            .render(&pack_linear, Some(&pack_raw.name))
+            .expect("neon pack IR")
+            .code;
+        clang_compile_check("aarch64-none-unknown-elf", &pack_ir, &format!("{tag}_pack"));
+    }
+}
+
+#[test]
+fn live_cpu_simd_packed_gemm_execution_parity() {
+    with_cpu_untuned(|| {
+        let Ok(mut profile) = CpuNodeProfile::probe(0) else {
+            return;
+        };
+        // Force pure-SIMD path (`CpuSimd`, no SME/AMX) on live host hardware.
+        profile.isa.matrix = CpuMatrixIsa::None;
+        let simd = cpu_planner(&profile);
+        let dev = &simd.device;
+        let cfg = gemm_lattice(&dev.target)
+            .into_iter()
+            .find(|c| c.packed && c.tile[0] == 12 && c.tile[1] == 8)
+            .or_else(|| gemm_lattice(&dev.target).into_iter().find(|c| c.packed))
+            .expect("host CPU SIMD must offer a packed GemmCfg");
+        let [bm, bn, _] = cfg.tile;
+
+        let run_packed_linear = |x: &Tensor,
+                                 w: &Tensor,
+                                 m: usize,
+                                 n: usize,
+                                 k: usize,
+                                 epilogue: Epilogue,
+                                 bias: Option<&Tensor>,
+                                 residual: Option<&Tensor>|
+         -> Tensor {
+            let halves = if epilogue.gated { 2 } else { 1 };
+            let spec = GemmSpec { epilogue, ..super::gemm_spec(m, n, k) }.admitted(&simd, cfg).expect("admit packed");
+            let (a_pack, b_pack) =
+                crate::ops::pack::pack_dense_pair(cfg.core, x, w, m, n, k, bm, bn, halves, None, dev)
+                    .expect("pack_simd_pair");
+            assert!(has_call(&a_pack, "simd_pack_pair"), "packed SIMD tensor must invoke simd_pack_pair");
+            let out_dtype = if epilogue.out_f32 { DType::Float32 } else { x.dtype() };
+            let y = Tensor::empty(&[m, n], out_dtype);
+            let prog = match x.dtype().base() {
+                ScalarDType::Float32 => gemm_packed::<F32>(&spec),
+                ScalarDType::Float16 => gemm_packed::<F16>(&spec),
+                ScalarDType::BFloat16 => gemm_packed::<BF16>(&spec),
+                ScalarDType::Int8 => gemm_packed::<I8>(&spec),
+                other => panic!("unexpected dtype {other:?}"),
+            };
+            let lowering = cfg.lowering(dev);
+            let ins: Vec<&Tensor> =
+                [Some(&a_pack), Some(&b_pack), bias, residual, Some(&y)].into_iter().flatten().collect();
+            let ranges = vec![None; ins.len()];
+            crate::launch::graph_launch_ranged(prog, &lowering, &ins, &ranges).expect("launch gemm_packed")
+        };
+
+        // 1. Plain linear across F32, F16, BF16 with aligned and ragged (M, N, K) shapes.
+        for (dtype, m, n, k, tol) in [
+            (DType::Float32, 48usize, 32usize, 64usize, 1e-4),
+            (DType::Float32, 29, 27, 24, 1e-4),
+            (DType::Float16, 37, 28, 64, 2e-2),
+            (DType::BFloat16, 29, 48, 64, 3e-2),
+            (DType::BFloat16, 37, 27, 24, 3e-2),
+        ] {
+            let x = make_tensor(&det_f32(m * k, 2001 + m as u64, 0.35), &[m, k], dtype.clone());
+            let w = make_tensor(&det_f32(n * k, 3001 + n as u64, 0.35), &[n, k], dtype.clone());
+            realize_lowp(&dtype, &[&x, &w]);
+            let got = cpu_plan_eval(&run_packed_linear(&x, &w, m, n, k, Epilogue::DEFAULT, None, None));
+            let want = cpu_plan_eval(&crate::ops::linear::graph(&x, &w, Linear::default()).unwrap());
+            super::assert_rel_close(&format!("live packed simd {dtype:?} {m}x{n}x{k}"), &got, &want, tol);
+        }
+
+        // 2. Int8 (`sdot` / `vpdpbusd` / fallback) with both `k_rem > 0` (`k=24 -> k_steps=6 -> 4+2`)
+        //    and `k_main == 0` (`k=8 -> k_steps=2 -> 0+2`) on ragged M and N.
+        for (m, n, k) in [(29usize, 27usize, 24usize), (17, 19, 8)] {
+            let edge = [-128i8, -64, -7, -1, 0, 1, 13, 63, 127];
+            let xv: Vec<i8> = (0..m * k).map(|i| edge[(i * 3 + 1) % edge.len()]).collect();
+            let wv: Vec<i8> = (0..n * k).map(|i| edge[(i * 5 + 2) % edge.len()]).collect();
+            let x = Tensor::from_slice(&xv).try_reshape([m, k]).unwrap();
+            let w = Tensor::from_slice(&wv).try_reshape([n, k]).unwrap();
+            let epilogue = Epilogue { out_f32: true, ..Epilogue::DEFAULT };
+            let got = cpu_plan_eval(&run_packed_linear(&x, &w, m, n, k, epilogue, None, None));
+            let mut want = vec![0.0f32; m * n];
+            for i in 0..m {
+                for j in 0..n {
+                    let s: i32 = (0..k).map(|kk| i32::from(xv[i * k + kk]) * i32::from(wv[j * k + kk])).sum();
+                    want[i * n + j] = s as f32;
+                }
+            }
+            assert_eq!(got, want, "live packed simd i8 {m}x{n}x{k} must be bit-exact");
+        }
+
+        // 3. Fused bias + SiLU + scale + residual on ragged F32 and BF16.
+        for (dtype, tol) in [(DType::Float32, 1e-4), (DType::BFloat16, 3e-2)] {
+            let (m, n, k) = (29usize, 27usize, 64usize);
+            let x = make_tensor(&det_f32(m * k, 4001, 0.3), &[m, k], dtype.clone());
+            let w = make_tensor(&det_f32(n * k, 4002, 0.3), &[n, k], dtype.clone());
+            let bias = make_tensor(&det_f32(n, 4003, 0.2), &[n], dtype.clone());
+            let res = make_tensor(&det_f32(m * n, 4004, 0.2), &[m, n], dtype.clone());
+            realize_lowp(&dtype, &[&x, &w, &bias, &res]);
+            let epilogue = Epilogue {
+                bias: true,
+                act: Act::Silu,
+                gated: false,
+                residual: true,
+                scale: Some(crate::kernels::gemm::Scale::new(0.5)),
+                out_f32: false,
+                rope: None,
+            };
+            let opts = Linear {
+                bias: Some(&bias),
+                act: Act::Silu,
+                gated: false,
+                residual: Some(&res),
+                scale: Some(0.5),
+                rope: None,
+                into: None,
+            };
+            let got = cpu_plan_eval(&run_packed_linear(&x, &w, m, n, k, epilogue, Some(&bias), Some(&res)));
+            let want = cpu_plan_eval(&crate::ops::linear::graph(&x, &w, opts).unwrap());
+            super::assert_rel_close(&format!("live packed simd fused {dtype:?}"), &got, &want, tol);
+        }
+
+        // 4. Gated SwiGLU (`halves_b = 2`) with bias on ragged F32 and BF16.
+        for (dtype, tol) in [(DType::Float32, 1e-4), (DType::BFloat16, 3e-2)] {
+            let (m, n, k) = (29usize, 27usize, 64usize);
+            let x = make_tensor(&det_f32(m * k, 5001, 0.3), &[m, k], dtype.clone());
+            let w = make_tensor(&det_f32(2 * n * k, 5002, 0.3), &[2 * n, k], dtype.clone());
+            let bias = make_tensor(&det_f32(2 * n, 5003, 0.2), &[2 * n], dtype.clone());
+            realize_lowp(&dtype, &[&x, &w, &bias]);
+            let epilogue = Epilogue { bias: true, act: Act::Silu, gated: true, ..Epilogue::DEFAULT };
+            let opts = Linear { bias: Some(&bias), act: Act::Silu, gated: true, ..Linear::default() };
+            let got = cpu_plan_eval(&run_packed_linear(&x, &w, m, n, k, epilogue, Some(&bias), None));
+            let want = cpu_plan_eval(&crate::ops::linear::graph(&x, &w, opts).unwrap());
+            super::assert_rel_close(&format!("live packed simd swiglu {dtype:?}"), &got, &want, tol);
+        }
+
+        // 5. Dynamic `LiveRows::Flat` (multi-batch flattened gather with padded per-batch stride).
+        {
+            let (b_cap, t_cap, n, k) = (2usize, 16usize, 24usize, 64usize);
+            let t_live = 11usize;
+            let x_data = det_f32(b_cap * t_cap * k, 6001, 0.3);
+            let w_data = det_f32(n * k, 6002, 0.3);
+            let x = make_tensor(&x_data, &[b_cap, t_cap, k], DType::Float32);
+            let w = make_tensor(&w_data, &[n, k], DType::Float32);
+            let _t_var = Variable::new("t_pk", 1, t_cap as i64);
+            let x_sym = x.try_shrink([(0, b_cap as isize), (0, t_cap as isize), (0, k as isize)]).unwrap();
+            let live_dim = crate::kernels::LiveDim::unit(Var { name: "t_pk".into(), min: 1, max: t_cap as i64 });
+            let live = crate::kernels::LiveRows::Flat(crate::kernels::FlatRows {
+                batch: crate::kernels::PerBatch::Static(b_cap),
+                per_batch: crate::kernels::PerBatch::Dim(live_dim),
+                cap_per_batch: t_cap,
+            });
+            let spec = GemmSpec {
+                m: b_cap * t_cap,
+                n,
+                k,
+                batch: crate::kernels::Batch::Static(1),
+                live: Some(live.clone()),
+                epilogue: Epilogue::DEFAULT,
+                windows: Default::default(),
+            }
+            .admitted(&simd, cfg)
+            .expect("admit flat live packed");
+            let (a_pack, b_pack) = crate::ops::pack::pack_dense_pair(
+                cfg.core,
+                &x_sym,
+                &w,
+                b_cap * t_cap,
+                n,
+                k,
+                bm,
+                bn,
+                1,
+                Some(&live),
+                dev,
+            )
+            .expect("pack flat live");
+            let y = Tensor::empty(&[b_cap, t_cap, n], DType::Float32);
+            let prog = gemm_packed::<F32>(&spec);
+            let out = crate::launch::graph_launch_ranged(
+                prog,
+                &cfg.lowering(dev),
+                &[&a_pack, &b_pack, &y],
+                &[None, None, None],
+            )
+            .expect("launch flat live packed");
+            let mut plan = out.prepare().expect("prepare flat live");
+            plan.execute_with_vars(&[("t_pk", t_live as i64)]).expect("exec flat live");
+            let got = out.to_vec::<f32>().unwrap();
+            for b in 0..b_cap {
+                for r in 0..t_live {
+                    for c in 0..n {
+                        let want: f32 = (0..k).map(|kk| x_data[(b * t_cap + r) * k + kk] * w_data[c * k + kk]).sum();
+                        let g = got[(b * t_cap + r) * n + c];
+                        assert!(
+                            (g - want).abs() <= 1e-4 * want.abs().max(1.0),
+                            "flat live packed [{b},{r},{c}] = {g}, want {want}"
+                        );
+                    }
+                }
+            }
+        }
     });
 }

@@ -10,7 +10,7 @@ mod apple_amx;
 pub(crate) mod arm_sme;
 mod copy;
 mod intel_amx;
-mod simd;
+pub(crate) mod simd;
 mod vector;
 
 use std::sync::Arc;
@@ -240,37 +240,49 @@ impl Emit<'_> {
     pub(super) fn ro_ptr(&mut self, buf: &Arc<UOp>, off: &Arc<UOp>) -> Arc<UOp> {
         let dtype = DType::Scalar(buf.dtype().base());
         let shrink = ir_ops::Shrink { src: buf.clone(), offsets: off.clone(), sizes: c32(1) };
-        self.push(UOp::new(Op::Shrink(shrink), dtype))
+        self.hoist(UOp::new(Op::Shrink(shrink), dtype))
     }
 
-    /// Block-level peepholes for CPU hardware matrix atoms:
+    /// Block-level peepholes for CPU contractions:
     /// 1. Skip dead `Fill(0.0)` whose only consumer is an ARM SME `Mma` (which
-    ///    issues `zero {za}` directly without touching stack memory).
-    /// 2. Fuse pre-packed `Mma -> [identity f32 Cast] -> global Copy` into a
-    ///    direct hardware tile store into global `C`.
+    ///    issues `zero {za}` directly) or a pre-packed `CpuSimd` `Mma` (which
+    ///    initializes its SSA accumulator phis directly from `zeroinitializer`).
+    /// 2. Fuse pre-packed ARM SME `Mma -> [identity f32 Cast] -> global Copy`
+    ///    into a direct hardware tile store into global `C`.
     ///
     /// Returns `Ok(Some(consumed_stmts))` when a peephole handled `stmts[i..]`.
     pub(super) fn try_cpu_block_peephole(&mut self, stmts: &[Stmt<Laid>], i: usize) -> Result<Option<usize>> {
-        if !self.low.device.target.has_cpu_matrix() {
+        if !self.low.device.target.is_cpu() {
             return Ok(None);
         }
         if let (
             Stmt::Let { dst: z, op: TileOp::Fill(c) },
-            Some(Stmt::Let { dst: mma_dst, op: TileOp::Mma { acc, a, .. } }),
+            Some(Stmt::Let { dst: mma_dst, op: TileOp::Mma { acc, a, b, .. } }),
         ) = (&stmts[i], stmts.get(i + 1))
             && (matches!(c, Const::Int(0)) || matches!(c, Const::Float(v) if *v == 0.0))
             && acc == z
             && !self.phis.contains(&self.root(*z))
             && self.uses.get(z) == Some(&1)
-            && self
+        {
+            let a_packed = matches!(self.value(*a).place, Place::Global { packed: true, .. });
+            let b_packed = matches!(self.value(*b).place, Place::Global { packed: true, .. });
+            let elides_zero = self
                 .low
                 .device
                 .target
                 .mma_on(self.low.core, self.value(*a).dtype, self.value(*mma_dst).dtype)
-                .is_some_and(|atom| matches!(atom.emit, AtomEmit::CpuArmSme { .. }))
-        {
-            self.zero_tiles.insert(*z);
-            return Ok(Some(1));
+                .is_some_and(|atom| {
+                    matches!(atom.emit, AtomEmit::CpuArmSme { .. })
+                        || (a_packed && b_packed && matches!(atom.emit, AtomEmit::CpuSimd { .. }))
+                });
+            if elides_zero {
+                self.zero_tiles.insert(*z);
+                return Ok(Some(1));
+            }
+        }
+
+        if !self.low.device.target.has_cpu_matrix() {
+            return Ok(None);
         }
 
         if let Stmt::Let { dst: mma_dst, op: TileOp::Mma { acc, a, b, a_t, b_t, orient } } = &stmts[i] {

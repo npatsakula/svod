@@ -15,11 +15,140 @@ use svod_device::cpu_profile::CpuArchKind;
 use svod_dtype::{AddrSpace, DType, ScalarDType};
 use svod_ir::{ConstValue, UOp};
 
-use crate::atoms::MmaAtom;
+use crate::atoms::{CpuTargetInfo, MmaAtom, Target};
 use crate::ir::{Place, ValId};
 use crate::layouts::Issue;
 
 use super::super::*;
+
+/// Panel packing inner-K interleave factor (`k_step`) for `PanelPackKind::CpuSimd`.
+/// Shared between `ops/pack/simd.rs` and `lower/emit/cpu/simd.rs` so producer
+/// and consumer panel layouts can never drift.
+pub(crate) fn simd_pack_k_step(target: &Target, dtype: ScalarDType) -> usize {
+    let Some(info) = target.cpu_info() else { return 1 };
+    match (info.arch, dtype) {
+        (CpuArchKind::X86_64, ScalarDType::BFloat16) if info.simd_bytes == 64 && info.native_bf16 => 2,
+        (CpuArchKind::AArch64, ScalarDType::BFloat16) if info.native_bf16 => 2,
+        (CpuArchKind::X86_64, ScalarDType::Int8) if info.simd_bytes == 64 && info.dotprod_i8 => 4,
+        (CpuArchKind::AArch64, ScalarDType::Int8) if info.dotprod_i8 => 4,
+        _ => 1,
+    }
+}
+
+/// Choose a register-resident `(rm_c, rn_c)` micro-tile fitting within
+/// `max_tiles` atom tiles, keeping `(rm, rn)` in a single pass whenever it fits
+/// and otherwise maximizing area (and minimizing perimeter on ties).
+fn choose_simd_microtile(rm: u32, rn: u32, max_tiles: u32) -> (u32, u32) {
+    if rm * rn <= max_tiles {
+        return (rm, rn);
+    }
+    if rm == 1 {
+        return (1, rn.min(max_tiles));
+    }
+    if rn == 1 {
+        return (rm.min(max_tiles), 1);
+    }
+    let mut best = (1u32, 1u32);
+    for rmc in 1..=rm.min(max_tiles) {
+        let rnc = rn.min(max_tiles / rmc);
+        if rnc == 0 {
+            continue;
+        }
+        let area = rmc * rnc;
+        let best_area = best.0 * best.1;
+        if area > best_area || (area == best_area && (rmc + rnc) < (best.0 + best.1)) {
+            best = (rmc, rnc);
+        }
+    }
+    best
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PackedSimdOp {
+    Dot(CpuDotKind),
+    /// Native or widened f32 FMA (`Float32`, `Float16`, fallback `BFloat16`).
+    FmaF32 {
+        src: ScalarDType,
+        lanes: u32,
+    },
+    /// Fallback widened `i8 -> i32` multiply-add when no hardware dotprod ISA exists.
+    MulAddI32 {
+        lanes: u32,
+    },
+}
+
+impl PackedSimdOp {
+    const fn k_step(self) -> u32 {
+        match self {
+            Self::Dot(k) => k.k_step(),
+            Self::FmaF32 { .. } | Self::MulAddI32 { .. } => 1,
+        }
+    }
+
+    const fn lanes(self) -> u32 {
+        match self {
+            Self::Dot(k) => k.dot_lanes(),
+            Self::FmaF32 { lanes, .. } | Self::MulAddI32 { lanes } => lanes,
+        }
+    }
+
+    const fn elem_bytes(self) -> u32 {
+        match self {
+            Self::Dot(k) => k.elem_bytes(),
+            Self::FmaF32 { src, .. } => src.bytes() as u32,
+            Self::MulAddI32 { .. } => 1,
+        }
+    }
+
+    const fn c_elem_ty(self) -> &'static str {
+        match self {
+            Self::Dot(k) => k.c_elem_ty(),
+            Self::FmaF32 { .. } => "float",
+            Self::MulAddI32 { .. } => "i32",
+        }
+    }
+
+    fn c_vec_ty(self) -> String {
+        format!("<{} x {}>", self.lanes(), self.c_elem_ty())
+    }
+
+    fn header(self, cpu: Option<CpuTargetInfo>) -> String {
+        match self {
+            Self::Dot(k) => k.header().to_string(),
+            Self::FmaF32 { src, lanes } => {
+                let mut h = String::new();
+                if let Some(c) = cpu
+                    && c.arch == CpuArchKind::X86_64
+                {
+                    let f16c = if src == ScalarDType::Float16 { ",+f16c" } else { "" };
+                    if c.simd_bytes == 64 {
+                        let _ = writeln!(h, "; target_feature: +avx512f,+fma{f16c}");
+                    } else if c.simd_bytes == 32 {
+                        let _ = writeln!(h, "; target_feature: +avx2,+fma{f16c}");
+                    }
+                }
+                let _ = writeln!(
+                    h,
+                    "declare <{lanes} x float> @llvm.fmuladd.v{lanes}f32(<{lanes} x float>, <{lanes} x float>, <{lanes} x float>)"
+                );
+                h
+            }
+            Self::MulAddI32 { .. } => {
+                let mut h = String::new();
+                if let Some(c) = cpu
+                    && c.arch == CpuArchKind::X86_64
+                {
+                    if c.simd_bytes == 64 {
+                        let _ = writeln!(h, "; target_feature: +avx512f,+avx512bw");
+                    } else if c.simd_bytes == 32 {
+                        let _ = writeln!(h, "; target_feature: +avx2");
+                    }
+                }
+                h
+            }
+        }
+    }
+}
 
 const AVX512_VNNI_SIGN_FLIP_I32: i32 = -2139062144; // 0x8080_8080_u32 as i32
 const AVX512_VNNI_SIGN_FLIP_VEC: &str = "<i32 -2139062144, i32 -2139062144, i32 -2139062144, i32 -2139062144, \
@@ -167,6 +296,14 @@ impl Emit<'_> {
         rk: u32,
         vec_lanes: u32,
     ) {
+        if !a_t
+            && b_t
+            && matches!(self.value(a).place, Place::Global { packed: true, .. })
+            && matches!(self.value(b).place, Place::Global { packed: true, .. })
+        {
+            self.cpu_simd_packed_mma(dst, acc, a, b, atom, issue, vec_lanes);
+            return;
+        }
         if let Some(kind) = self.cpu_dot_kind(a, b, dst, atom) {
             self.cpu_simd_dot_mma(dst, acc, a, b, a_t, b_t, atom, issue, rk, kind);
             return;
@@ -183,12 +320,13 @@ impl Emit<'_> {
         let block_a = |i: u32, kk: u32| if a_t { kk * rm + i } else { i * rk + kk };
         let block_b = |j: u32, kk: u32| if b_t { j * rk + kk } else { kk * rn + j };
 
-        // Size micro-tiles so accumulators occupy at most half the architectural
-        // SIMD register file, leaving headroom for streamed A/B loads without
-        // spilling on both 16-reg (AVX2) and 32-reg (NEON/AVX-512) CPUs.
+        // Size micro-tiles so accumulators occupy up to 3/4 of the
+        // architectural SIMD register file (24 regs on 32-reg AVX-512/NEON,
+        // 12 regs on 16-reg AVX2), leaving headroom for streamed A/B loads
+        // without spilling or splitting `[12, 32]` into two B passes.
         let simd_regs = u32::from(self.low.device.target.cpu_info().map_or(16, |c| c.simd_regs));
         let tile_vecs = (m * n_vecs).max(1);
-        let max_tiles = ((simd_regs / 2).max(4) / tile_vecs).max(1);
+        let max_tiles = ((simd_regs * 3 / 4).max(4) / tile_vecs).max(1);
 
         // For large tiles or deep K (e.g. FlashAttention `d = 64/128`), chunk
         // `(rm, rn)` into register-resident micro-tiles and roll `kk in 0..rk`.
@@ -197,15 +335,7 @@ impl Emit<'_> {
             let b_buf = self.reg_buf(b);
             let acc_buf = self.reg_buf(acc);
             let dst_buf = self.reg_buf(dst);
-            let (rm_c, rn_c) = if rm == 1 {
-                (1, rn.min(max_tiles))
-            } else if rn == 1 {
-                (rm.min(max_tiles), 1)
-            } else {
-                let rm_c = rm.min(2);
-                let rn_c = rn.min((max_tiles / rm_c).max(1));
-                (rm_c, rn_c)
-            };
+            let (rm_c, rn_c) = choose_simd_microtile(rm, rn, max_tiles);
             // Dedicated micro-tile accumulator buffer indexed solely by
             // compile-time constants so LLVM SROA promotes every accumulator
             // vector into registers across `kk` even when `dst_buf` is
@@ -428,16 +558,8 @@ impl Emit<'_> {
 
         let simd_regs = u32::from(self.low.device.target.cpu_info().map_or(16, |c| c.simd_regs));
         let tile_vecs = (m * n_vecs).max(1);
-        let max_tiles = ((simd_regs / 2).max(4) / tile_vecs).max(1);
-        let (rm_c, rn_c) = if rm == 1 {
-            (1, rn.min(max_tiles))
-        } else if rn == 1 {
-            (rm.min(max_tiles), 1)
-        } else {
-            let rm_c = rm.min(2);
-            let rn_c = rn.min((max_tiles / rm_c).max(1));
-            (rm_c, rn_c)
-        };
+        let max_tiles = ((simd_regs * 3 / 4).max(4) / tile_vecs).max(1);
+        let (rm_c, rn_c) = choose_simd_microtile(rm, rn, max_tiles);
 
         let a_buf = self.reg_buf(a);
         let b_buf = self.reg_buf(b);
@@ -732,5 +854,481 @@ impl Emit<'_> {
             i0 += rm_cur;
         }
         self.slots.retain(|&(id, _), _| id != dst_buf.id);
+    }
+
+    fn packed_simd_op(&self, a: ValId, dst: ValId, atom: &MmaAtom, vec_lanes: u32) -> PackedSimdOp {
+        let va_dtype = self.value(a).dtype;
+        let vc_dtype = self.value(dst).dtype;
+        if let Some(cpu) = self.low.device.target.cpu_info() {
+            match (cpu.arch, va_dtype, vc_dtype) {
+                (CpuArchKind::AArch64, ScalarDType::Int8, ScalarDType::Int32)
+                    if cpu.dotprod_i8 && atom.n.is_multiple_of(4) && atom.k.is_multiple_of(4) =>
+                {
+                    return PackedSimdOp::Dot(CpuDotKind::NeonSdot);
+                }
+                (CpuArchKind::AArch64, ScalarDType::BFloat16, ScalarDType::Float32)
+                    if cpu.native_bf16 && atom.n.is_multiple_of(4) && atom.k.is_multiple_of(2) =>
+                {
+                    return PackedSimdOp::Dot(CpuDotKind::NeonBfdot);
+                }
+                (CpuArchKind::X86_64, ScalarDType::Int8, ScalarDType::Int32)
+                    if cpu.simd_bytes == 64
+                        && cpu.dotprod_i8
+                        && atom.n.is_multiple_of(16)
+                        && atom.k.is_multiple_of(4) =>
+                {
+                    return PackedSimdOp::Dot(CpuDotKind::Avx512Vnni);
+                }
+                (CpuArchKind::X86_64, ScalarDType::BFloat16, ScalarDType::Float32)
+                    if cpu.simd_bytes == 64
+                        && cpu.native_bf16
+                        && atom.n.is_multiple_of(16)
+                        && atom.k.is_multiple_of(2) =>
+                {
+                    return PackedSimdOp::Dot(CpuDotKind::Avx512Bf16);
+                }
+                _ => {}
+            }
+        }
+        match vc_dtype {
+            ScalarDType::Int32 => PackedSimdOp::MulAddI32 { lanes: vec_lanes },
+            _ => PackedSimdOp::FmaF32 { src: va_dtype, lanes: vec_lanes },
+        }
+    }
+
+    /// High-throughput direct-packed CPU SIMD contraction over pre-packed
+    /// `A_pack [gm, bm, k]` and `B_pack [halves * gn, k / k_step, bn, k_step]`.
+    ///
+    /// Emits a pure-SSA 4×-unrolled inner K-loop where every accumulator vector
+    /// stays in an SSA `phi` register for the entire `0..k_steps` reduction —
+    /// zero stack spills, zero operand shuffles, zero `Smem` staging.
+    #[allow(clippy::too_many_arguments)]
+    fn cpu_simd_packed_mma(
+        &mut self,
+        dst: ValId,
+        acc: ValId,
+        a: ValId,
+        b: ValId,
+        atom: &MmaAtom,
+        issue: &Issue,
+        vec_lanes: u32,
+    ) {
+        let op = self.packed_simd_op(a, dst, atom, vec_lanes);
+        let va_dtype = self.value(a).dtype;
+        debug_assert_eq!(
+            op.k_step() as usize,
+            simd_pack_k_step(&self.low.device.target, va_dtype),
+            "packed SIMD emitter k_step must match simd_pack_k_step"
+        );
+
+        let (Place::Global { param: pa, offset: a_off, .. }, Place::Global { param: pb, offset: b_off, .. }) =
+            (self.value(a).place.clone(), self.value(b).place.clone())
+        else {
+            unreachable!("packed SIMD operands are global views");
+        };
+        let a_buf = self.params[pa.index()].clone();
+        let b_buf = self.params[pb.index()].clone();
+        let a_base = self.sc(a_off);
+        let b_base = self.sc(b_off);
+
+        let is_zero_acc = self.zero_tiles.contains(&acc);
+        let acc_buf = (!is_zero_acc).then(|| self.reg_buf(acc));
+        let dst_buf = self.reg_buf(dst);
+
+        let [rm, rn] = issue.c.reps;
+        let (am, an, rc) = (atom.m, atom.n, issue.c.frag_regs());
+        let bm = rm * am;
+        let bn = rn * an;
+        let k = self.value(a).shape.cols as u32;
+        let k_step = op.k_step();
+        let k_steps = k / k_step;
+        let lanes = op.lanes();
+        let elem_bytes = op.elem_bytes();
+        let n_vecs_total = bn / lanes;
+
+        let cpu = self.low.device.target.cpu_info();
+        let simd_regs = u32::from(cpu.map_or(16, |c| c.simd_regs));
+        let max_acc_vecs = (simd_regs * 3 / 4).max(4);
+        let unroll = if simd_regs >= 32 {
+            4u32
+        } else if n_vecs_total >= 2 {
+            2u32
+        } else {
+            1u32
+        };
+        let k_main = (k_steps / unroll) * unroll;
+        let k_rem = k_steps - k_main;
+        let is_vnni = matches!(op, PackedSimdOp::Dot(CpuDotKind::Avx512Vnni));
+
+        // Choose micro-tile `(bm_c, nv_c)` in output rows × N-vectors so every
+        // accumulator fits in architectural SIMD registers in ONE pass whenever
+        // possible (e.g. `12 × 2 = 24` ZMMs on AVX-512, `12 × 2 = 24` Q-regs on
+        // NEON, `12 × 1 = 12` YMMs on AVX2).
+        let (bm_c, nv_c) = if bm * n_vecs_total <= max_acc_vecs {
+            (bm, n_vecs_total)
+        } else {
+            let nv_c = n_vecs_total.min((max_acc_vecs / 4).max(1));
+            let bm_c = bm.min((max_acc_vecs / nv_c).max(1));
+            (bm_c, nv_c)
+        };
+
+        let c_elem_ty = op.c_elem_ty();
+        let c_vec_ty = op.c_vec_ty();
+        let header = op.header(cpu);
+        let a_row_bytes = u64::from(k) * u64::from(elem_bytes);
+        let b_step_bytes = u64::from(bn) * u64::from(k_step) * u64::from(elem_bytes);
+        let a_step_bytes = u64::from(k_step) * u64::from(elem_bytes);
+        let b_align = (lanes * k_step * elem_bytes).min(64);
+        let a_align = (k_step * elem_bytes).min(4);
+
+        let tiled_c_off = |row: u32, col: u32| -> u32 {
+            let rep_m = row / am;
+            let local_r = row % am;
+            let rep_n = col / an;
+            let local_c = col % an;
+            (rep_m * rn + rep_n) * rc + local_r * an + local_c
+        };
+
+        let mut r0 = 0u32;
+        while r0 < bm {
+            let bm_cur = (bm - r0).min(bm_c);
+            let mut v0 = 0u32;
+            while v0 < n_vecs_total {
+                let nv_cur = (n_vecs_total - v0).min(nv_c);
+                let n_c = (bm_cur * nv_cur) as usize;
+
+                let a_off_tile = add(&a_base, &c32((r0 * k) as i64));
+                let b_off_tile = add(&b_base, &c32((v0 * lanes * k_step) as i64));
+                let a_ptr = self.ro_ptr(&a_buf, &a_off_tile);
+                let b_ptr = self.ro_ptr(&b_buf, &b_off_tile);
+                let dst_ptr = self.access(&dst_buf, &c32(0), 1);
+
+                let mut deps = smallvec![a_ptr, b_ptr, dst_ptr];
+                if let Some(ref acc_buf) = acc_buf {
+                    deps.push(self.access(acc_buf, &c32(0), 1));
+                }
+
+                let t = self.next_tag();
+                let mut code = header.clone();
+                let _ = writeln!(code, "br label %pk_entry_{t}\npk_entry_{t}:");
+
+                // Load initial accumulators (or bind zeroinitializer directly when `acc` is elided Fill(0)).
+                if acc_buf.is_some() {
+                    for rr in 0..bm_cur {
+                        for vv in 0..nv_cur {
+                            let idx = (rr * nv_cur + vv) as usize;
+                            let off = tiled_c_off(r0 + rr, (v0 + vv) * lanes);
+                            let _ = writeln!(
+                                code,
+                                "%ap_init_{t}_{idx} = getelementptr inbounds {c_elem_ty}, ptr {{3}}, i64 {off}\n\
+                                 %cinit_{t}_{idx} = load {c_vec_ty}, ptr %ap_init_{t}_{idx}, align 4"
+                            );
+                        }
+                    }
+                }
+
+                let (final_c_sfx, final_bs_sfx, tail_ap, tail_bp) = if k_main > 0 {
+                    let _ = writeln!(
+                        code,
+                        "br label %pk_loop_{t}\n\
+                         pk_loop_{t}:\n\
+                         %ks_{t} = phi i64 [ 0, %pk_entry_{t} ], [ %ks_next_{t}, %pk_loop_{t} ]\n\
+                         %ap_{t} = phi ptr [ {{0}}, %pk_entry_{t} ], [ %ap_next_{t}, %pk_loop_{t} ]\n\
+                         %bp_{t} = phi ptr [ {{1}}, %pk_entry_{t} ], [ %bp_next_{t}, %pk_loop_{t} ]"
+                    );
+                    for idx in 0..n_c {
+                        let init =
+                            if acc_buf.is_some() { format!("%cinit_{t}_{idx}") } else { "zeroinitializer".to_string() };
+                        let _ = writeln!(
+                            code,
+                            "%c_{t}_{idx}_0 = phi {c_vec_ty} [ {init}, %pk_entry_{t} ], [ %c_{t}_{idx}_{unroll}, %pk_loop_{t} ]"
+                        );
+                    }
+                    if is_vnni {
+                        for vv in 0..nv_cur {
+                            let _ = writeln!(
+                                code,
+                                "%bs_{t}_{vv}_0 = phi <16 x i32> [ zeroinitializer, %pk_entry_{t} ], [ %bs_{t}_{vv}_{unroll}, %pk_loop_{t} ]"
+                            );
+                        }
+                    }
+                    for u in 0..unroll {
+                        emit_packed_simd_step(
+                            &mut code,
+                            op,
+                            t,
+                            &format!("m{u}"),
+                            &format!("{u}"),
+                            &format!("{}", u + 1),
+                            &format!("%ap_{t}"),
+                            &format!("%bp_{t}"),
+                            u64::from(u) * a_step_bytes,
+                            u64::from(u) * b_step_bytes,
+                            bm_cur,
+                            nv_cur,
+                            a_row_bytes,
+                            b_align,
+                            a_align,
+                        );
+                    }
+                    let _ = writeln!(
+                        code,
+                        "%ks_next_{t} = add nuw nsw i64 %ks_{t}, {unroll}\n\
+                         %ap_next_{t} = getelementptr inbounds i8, ptr %ap_{t}, i64 {}\n\
+                         %bp_next_{t} = getelementptr inbounds i8, ptr %bp_{t}, i64 {}\n\
+                         %cond_{t} = icmp slt i64 %ks_next_{t}, {k_main}\n\
+                         br i1 %cond_{t}, label %pk_loop_{t}, label %pk_exit_{t}\n\
+                         pk_exit_{t}:",
+                        u64::from(unroll) * a_step_bytes,
+                        u64::from(unroll) * b_step_bytes,
+                    );
+                    (unroll.to_string(), unroll.to_string(), format!("%ap_next_{t}"), format!("%bp_next_{t}"))
+                } else {
+                    // `k_steps < 4`: straight-line unrolled remainder from initial values.
+                    for idx in 0..n_c {
+                        let init =
+                            if acc_buf.is_some() { format!("%cinit_{t}_{idx}") } else { "zeroinitializer".to_string() };
+                        let _ = writeln!(
+                            code,
+                            "%c_{t}_{idx}_0 = select i1 true, {c_vec_ty} {init}, {c_vec_ty} zeroinitializer"
+                        );
+                    }
+                    if is_vnni {
+                        for vv in 0..nv_cur {
+                            let _ = writeln!(
+                                code,
+                                "%bs_{t}_{vv}_0 = select i1 true, <16 x i32> zeroinitializer, <16 x i32> zeroinitializer"
+                            );
+                        }
+                    }
+                    ("0".to_string(), "0".to_string(), "{0}".to_string(), "{1}".to_string())
+                };
+
+                let (mut cur_c_sfx, mut cur_bs_sfx) = (final_c_sfx, final_bs_sfx);
+                for u in 0..k_rem {
+                    let next_sfx = format!("r{}", u + 1);
+                    emit_packed_simd_step(
+                        &mut code,
+                        op,
+                        t,
+                        &format!("r{u}"),
+                        &cur_c_sfx,
+                        &next_sfx,
+                        &tail_ap,
+                        &tail_bp,
+                        u64::from(u) * a_step_bytes,
+                        u64::from(u) * b_step_bytes,
+                        bm_cur,
+                        nv_cur,
+                        a_row_bytes,
+                        b_align,
+                        a_align,
+                    );
+                    cur_c_sfx = next_sfx.clone();
+                    cur_bs_sfx = next_sfx;
+                }
+
+                // Store final accumulators (with one-shot VNNI bias subtraction) to `dst_buf`.
+                for rr in 0..bm_cur {
+                    for vv in 0..nv_cur {
+                        let idx = (rr * nv_cur + vv) as usize;
+                        let off = tiled_c_off(r0 + rr, (v0 + vv) * lanes);
+                        let val_name = if is_vnni {
+                            let _ = writeln!(
+                                code,
+                                "%cf_{t}_{idx} = sub <16 x i32> %c_{t}_{idx}_{cur_c_sfx}, %bs_{t}_{vv}_{cur_bs_sfx}"
+                            );
+                            format!("%cf_{t}_{idx}")
+                        } else {
+                            format!("%c_{t}_{idx}_{cur_c_sfx}")
+                        };
+                        let _ = writeln!(
+                            code,
+                            "%dp_{t}_{idx} = getelementptr inbounds {c_elem_ty}, ptr {{2}}, i64 {off}\n\
+                             store {c_vec_ty} {val_name}, ptr %dp_{t}_{idx}, align 4"
+                        );
+                    }
+                }
+
+                self.push(UOp::custom(deps, code, DType::Void).rtag(Some(smallvec![t as usize])));
+                v0 += nv_cur;
+            }
+            r0 += bm_cur;
+        }
+        self.slots.retain(|&(id, _), _| id != dst_buf.id);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_packed_simd_step(
+    code: &mut String,
+    op: PackedSimdOp,
+    t: u64,
+    step: &str,
+    prev: &str,
+    next: &str,
+    ap_ptr: &str,
+    bp_ptr: &str,
+    a_step_byte_off: u64,
+    b_step_byte_off: u64,
+    bm_cur: u32,
+    nv_cur: u32,
+    a_row_bytes: u64,
+    b_align: u32,
+    a_align: u32,
+) {
+    let lanes = op.lanes();
+    let k_step = op.k_step();
+    let elem_bytes = op.elem_bytes();
+    let vec_bytes = u64::from(lanes) * u64::from(k_step) * u64::from(elem_bytes);
+
+    // 1. Load linear pre-packed B vectors (zero shuffles, zero gathers).
+    for vv in 0..nv_cur {
+        let b_off = b_step_byte_off + u64::from(vv) * vec_bytes;
+        let _ = writeln!(code, "%bp_{t}_{step}_{vv} = getelementptr inbounds i8, ptr {bp_ptr}, i64 {b_off}");
+        match op {
+            PackedSimdOp::Dot(kind) => match kind {
+                CpuDotKind::Avx512Vnni => {
+                    let _ = writeln!(
+                        code,
+                        "%bv_{t}_{step}_{vv} = load <16 x i32>, ptr %bp_{t}_{step}_{vv}, align {b_align}\n\
+                         %bs_{t}_{vv}_{next} = call <16 x i32> @llvm.x86.avx512.vpdpbusd.512(<16 x i32> %bs_{t}_{vv}_{prev}, <16 x i32> {AVX512_VNNI_SIGN_FLIP_VEC}, <16 x i32> %bv_{t}_{step}_{vv})"
+                    );
+                }
+                CpuDotKind::Avx512Bf16 | CpuDotKind::NeonBfdot | CpuDotKind::NeonSdot => {
+                    let op_vec_ty = kind.op_vec_ty();
+                    let _ = writeln!(
+                        code,
+                        "%bw_{t}_{step}_{vv} = load <{lanes} x i32>, ptr %bp_{t}_{step}_{vv}, align {b_align}\n\
+                         %bv_{t}_{step}_{vv} = bitcast <{lanes} x i32> %bw_{t}_{step}_{vv} to {op_vec_ty}"
+                    );
+                }
+            },
+            PackedSimdOp::FmaF32 { src, lanes } => match src {
+                ScalarDType::Float32 => {
+                    let _ = writeln!(
+                        code,
+                        "%bv_{t}_{step}_{vv} = load <{lanes} x float>, ptr %bp_{t}_{step}_{vv}, align {b_align}"
+                    );
+                }
+                ScalarDType::Float16 => {
+                    let _ = writeln!(
+                        code,
+                        "%br_{t}_{step}_{vv} = load <{lanes} x half>, ptr %bp_{t}_{step}_{vv}, align {b_align}\n\
+                         %bv_{t}_{step}_{vv} = fpext <{lanes} x half> %br_{t}_{step}_{vv} to <{lanes} x float>"
+                    );
+                }
+                ScalarDType::BFloat16 => {
+                    let _ = writeln!(
+                        code,
+                        "%br_{t}_{step}_{vv} = load <{lanes} x bfloat>, ptr %bp_{t}_{step}_{vv}, align {b_align}\n\
+                         %bv_{t}_{step}_{vv} = fpext <{lanes} x bfloat> %br_{t}_{step}_{vv} to <{lanes} x float>"
+                    );
+                }
+                other => unreachable!("unsupported FmaF32 src dtype {other:?}"),
+            },
+            PackedSimdOp::MulAddI32 { lanes } => {
+                let _ = writeln!(
+                    code,
+                    "%br_{t}_{step}_{vv} = load <{lanes} x i8>, ptr %bp_{t}_{step}_{vv}, align {b_align}\n\
+                     %bv_{t}_{step}_{vv} = sext <{lanes} x i8> %br_{t}_{step}_{vv} to <{lanes} x i32>"
+                );
+            }
+        }
+    }
+
+    // 2. Broadcast each A row's K-unit and issue outer-product accumulations.
+    for rr in 0..bm_cur {
+        let a_off = u64::from(rr) * a_row_bytes + a_step_byte_off;
+        let _ = writeln!(code, "%ap_{t}_{step}_{rr} = getelementptr inbounds i8, ptr {ap_ptr}, i64 {a_off}");
+        match op {
+            PackedSimdOp::Dot(kind) => {
+                let c_vec_ty = kind.c_vec_ty();
+                let op_vec_ty = kind.op_vec_ty();
+                let intr = kind.intrinsic();
+                let _ = writeln!(code, "%aw_{t}_{step}_{rr} = load i32, ptr %ap_{t}_{step}_{rr}, align {a_align}");
+                let word_val = if kind == CpuDotKind::Avx512Vnni {
+                    let _ = writeln!(
+                        code,
+                        "%awu_{t}_{step}_{rr} = xor i32 %aw_{t}_{step}_{rr}, {AVX512_VNNI_SIGN_FLIP_I32}"
+                    );
+                    format!("%awu_{t}_{step}_{rr}")
+                } else {
+                    format!("%aw_{t}_{step}_{rr}")
+                };
+                let _ = writeln!(
+                    code,
+                    "%ai_{t}_{step}_{rr} = insertelement <{lanes} x i32> poison, i32 {word_val}, i32 0\n\
+                     %as_{t}_{step}_{rr} = shufflevector <{lanes} x i32> %ai_{t}_{step}_{rr}, <{lanes} x i32> poison, <{lanes} x i32> zeroinitializer"
+                );
+                let a_op = if kind == CpuDotKind::Avx512Vnni {
+                    format!("%as_{t}_{step}_{rr}")
+                } else {
+                    let _ = writeln!(
+                        code,
+                        "%av_{t}_{step}_{rr} = bitcast <{lanes} x i32> %as_{t}_{step}_{rr} to {op_vec_ty}"
+                    );
+                    format!("%av_{t}_{step}_{rr}")
+                };
+                for vv in 0..nv_cur {
+                    let idx = (rr * nv_cur + vv) as usize;
+                    let _ = writeln!(
+                        code,
+                        "%c_{t}_{idx}_{next} = call {c_vec_ty} {intr}({c_vec_ty} %c_{t}_{idx}_{prev}, {op_vec_ty} {a_op}, {op_vec_ty} %bv_{t}_{step}_{vv})"
+                    );
+                }
+            }
+            PackedSimdOp::FmaF32 { src, lanes } => {
+                match src {
+                    ScalarDType::Float32 => {
+                        let _ = writeln!(code, "%af_{t}_{step}_{rr} = load float, ptr %ap_{t}_{step}_{rr}, align 4");
+                    }
+                    ScalarDType::Float16 => {
+                        let _ = writeln!(
+                            code,
+                            "%ah_{t}_{step}_{rr} = load half, ptr %ap_{t}_{step}_{rr}, align 2\n\
+                             %af_{t}_{step}_{rr} = fpext half %ah_{t}_{step}_{rr} to float"
+                        );
+                    }
+                    ScalarDType::BFloat16 => {
+                        let _ = writeln!(
+                            code,
+                            "%ah_{t}_{step}_{rr} = load bfloat, ptr %ap_{t}_{step}_{rr}, align 2\n\
+                             %af_{t}_{step}_{rr} = fpext bfloat %ah_{t}_{step}_{rr} to float"
+                        );
+                    }
+                    other => unreachable!("unsupported FmaF32 src dtype {other:?}"),
+                }
+                let _ = writeln!(
+                    code,
+                    "%ai_{t}_{step}_{rr} = insertelement <{lanes} x float> poison, float %af_{t}_{step}_{rr}, i32 0\n\
+                     %av_{t}_{step}_{rr} = shufflevector <{lanes} x float> %ai_{t}_{step}_{rr}, <{lanes} x float> poison, <{lanes} x i32> zeroinitializer"
+                );
+                for vv in 0..nv_cur {
+                    let idx = (rr * nv_cur + vv) as usize;
+                    let _ = writeln!(
+                        code,
+                        "%c_{t}_{idx}_{next} = call <{lanes} x float> @llvm.fmuladd.v{lanes}f32(<{lanes} x float> %bv_{t}_{step}_{vv}, <{lanes} x float> %av_{t}_{step}_{rr}, <{lanes} x float> %c_{t}_{idx}_{prev})"
+                    );
+                }
+            }
+            PackedSimdOp::MulAddI32 { lanes } => {
+                let _ = writeln!(
+                    code,
+                    "%ab_{t}_{step}_{rr} = load i8, ptr %ap_{t}_{step}_{rr}, align 1\n\
+                     %ax_{t}_{step}_{rr} = sext i8 %ab_{t}_{step}_{rr} to i32\n\
+                     %ai_{t}_{step}_{rr} = insertelement <{lanes} x i32> poison, i32 %ax_{t}_{step}_{rr}, i32 0\n\
+                     %av_{t}_{step}_{rr} = shufflevector <{lanes} x i32> %ai_{t}_{step}_{rr}, <{lanes} x i32> poison, <{lanes} x i32> zeroinitializer"
+                );
+                for vv in 0..nv_cur {
+                    let idx = (rr * nv_cur + vv) as usize;
+                    let _ = writeln!(
+                        code,
+                        "%pm_{t}_{step}_{idx} = mul <{lanes} x i32> %av_{t}_{step}_{rr}, %bv_{t}_{step}_{vv}\n\
+                         %c_{t}_{idx}_{next} = add <{lanes} x i32> %c_{t}_{idx}_{prev}, %pm_{t}_{step}_{idx}"
+                    );
+                }
+            }
+        }
     }
 }
