@@ -8,10 +8,9 @@
 
 mod apple_amx;
 pub(crate) mod arm_sme;
-mod copy;
+mod chunked;
 mod intel_amx;
 pub(crate) mod simd;
-mod vector;
 
 use std::sync::Arc;
 
