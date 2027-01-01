@@ -1,17 +1,11 @@
 //! Unified chunked / rolled SIMD tile emitter and memory-transfer engine for
 //! single-lane CPU targets (`wave == 1`).
 
-use std::sync::Arc;
+use smallvec::SmallVec;
 
-use smallvec::{SmallVec, smallvec};
-use svod_dtype::{DType, ScalarDType};
-use svod_ir::{ConstValue, UOp};
-
-use crate::ir::{Axis, BinaryOp, Const, Laid, Place, ReduceOp, Round, ScalarId, TileOp, UnaryOp, ValId};
 use crate::layout as frag;
 use crate::layout::Dim::{Col, Row};
-use crate::layouts::{Pick, TileLayout};
-use crate::lower::{Result, UnsupportedSnafu};
+use crate::layouts::Pick;
 
 use super::super::*;
 
@@ -238,22 +232,15 @@ impl Emit<'_> {
         }
     }
 
-    fn cpu_apply_binary(&mut self, x: Arc<UOp>, y: Arc<UOp>, a_dt: ScalarDType, f: BinaryOp, w: u32) -> Arc<UOp> {
-        match f {
-            BinaryOp::Add => x.try_add(&y).expect("binary add"),
-            BinaryOp::Sub => self.vec_sub(&x, &y, a_dt, w),
-            BinaryOp::Mul | BinaryOp::Scale => x.try_mul(&y).expect("binary mul"),
-            BinaryOp::Div if x.dtype().is_float() => self.quotient(&x, &y),
-            BinaryOp::Div => x.try_cdiv(&y).expect("binary div"),
-            BinaryOp::Max => x.try_max(&y).expect("binary max"),
-            BinaryOp::Min => self.vec_min(&x, &y, a_dt, w),
-            BinaryOp::Lt => x.try_cmplt(&y).expect("binary lt"),
-            BinaryOp::Le => x.try_cmple(&y).expect("binary le"),
-            BinaryOp::Eq => x.try_cmpeq(&y).expect("binary eq"),
-            BinaryOp::Ne => x.try_cmpne(&y).expect("binary ne"),
-            BinaryOp::And => x.try_and_op(&y).expect("binary and"),
-            BinaryOp::Or => x.try_or_op(&y).expect("binary or"),
-        }
+    fn try_emit_linear<const N: usize>(
+        &mut self,
+        dst: ValId,
+        srcs: [ValId; N],
+        regs: u32,
+        w: u32,
+        f: impl FnMut(&mut Self, [Arc<UOp>; N]) -> Arc<UOp>,
+    ) -> bool {
+        (regs >= ROLL_THRESHOLD || w > 1) && self.emit_linear(dst, srcs, regs, w, f)
     }
 
     /// Lower a register `TileOp` on single-lane CPU (`wave == 1`) using unified
@@ -268,12 +255,7 @@ impl Emit<'_> {
         let rolled = regs >= ROLL_THRESHOLD;
         match *op {
             TileOp::Fill(_) | TileOp::Splat(_) if rolled => {
-                let v = match *op {
-                    TileOp::Fill(Const::Int(i)) => UOp::const_(dtype, ConstValue::Int(i)),
-                    TileOp::Fill(Const::Float(f)) => UOp::const_(dtype, ConstValue::Float(f)),
-                    TileOp::Splat(id) => self.sc(id).cast(dtype),
-                    _ => unreachable!(),
-                };
+                let v = self.fill_scalar_val(op, dtype);
                 let w = self.cpu_vec_width(d_dt, regs);
                 let vec_v = if w == 1 { v } else { self.hoist_zero(self.splat_vec(v, w)) };
                 Ok(self.emit_linear(dst, [], regs, w, |_, []| vec_v.clone()))
@@ -282,17 +264,7 @@ impl Emit<'_> {
             TileOp::Unary { src, f } if rolled || regs >= 4 => {
                 // Log2 lowers to libm in streaming mode, so keep it scalar.
                 let w = if matches!(f, UnaryOp::Log2) { 1 } else { self.cpu_vec_width(d_dt, regs) };
-                Ok((rolled || w > 1)
-                    && self.emit_linear(dst, [src], regs, w, |this, [x]| match f {
-                        UnaryOp::Neg => this.vec_neg(&x, d_dt, w),
-                        UnaryOp::Exp2 => this.exp2_wide(&x, w as usize),
-                        UnaryOp::Log2 => x.try_log2().expect("log2"),
-                        UnaryOp::Recip => UOp::try_reciprocal(&x).expect("recip"),
-                        UnaryOp::Sqrt => x.try_sqrt().expect("sqrt"),
-                        UnaryOp::Rsqrt => x.try_rsqrt().expect("rsqrt"),
-                        UnaryOp::Abs => x.abs(),
-                        UnaryOp::Not => x.not(),
-                    }))
+                Ok(self.try_emit_linear(dst, [src], regs, w, |this, [x]| this.emit_unary_val(x, f, w)))
             }
             TileOp::Binary { a, b, f } if f != BinaryOp::Scale && (rolled || regs >= 4) => {
                 Ok(self.try_cpu_binary(dst, a, b, f, regs))
@@ -300,21 +272,19 @@ impl Emit<'_> {
             TileOp::Cast { src, to, round } => self.try_cpu_cast(dst, src, to, round, regs),
             TileOp::Where { pred, a, b } if rolled || regs >= 4 => {
                 let w = self.cpu_vec_width(d_dt, regs);
-                Ok((rolled || w > 1)
-                    && self.emit_linear(dst, [pred, a, b], regs, w, |_, [p, x, y]| {
-                        UOp::try_where(p, x, y).expect("cpu where")
-                    }))
+                Ok(self.try_emit_linear(dst, [pred, a, b], regs, w, |_, [p, x, y]| {
+                    UOp::try_where(p, x, y).expect("where")
+                }))
             }
             TileOp::MulAdd { a, b, c } if rolled || regs >= 4 => {
                 let w = self.cpu_vec_width(d_dt, regs);
-                Ok((rolled || w > 1)
-                    && self.emit_linear(dst, [a, b, c], regs, w, |_, [x, y, z]| {
-                        UOp::try_mulacc(x, y, z).expect("cpu mul-add")
-                    }))
+                Ok(self.try_emit_linear(dst, [a, b, c], regs, w, |_, [x, y, z]| {
+                    UOp::try_mulacc(x, y, z).expect("mul-add")
+                }))
             }
             TileOp::Move { src } if rolled || regs >= 4 => {
                 let w = self.cpu_vec_width(d_dt, regs);
-                Ok((rolled || w > 1) && self.emit_linear(dst, [src], regs, w, |_, [x]| x))
+                Ok(self.try_emit_linear(dst, [src], regs, w, |_, [x]| x))
             }
             _ => Ok(false),
         }
@@ -357,7 +327,7 @@ impl Emit<'_> {
         let rolled = regs >= ROLL_THRESHOLD;
         let w_lin = if in_bool { 1 } else { self.cpu_vec_width(a_dt, regs) };
         if (rolled || (w_lin > 1 && f != BinaryOp::Div))
-            && self.emit_linear(dst, [a, b], regs, w_lin, |this, [x, y]| this.cpu_apply_binary(x, y, a_dt, f, w_lin))
+            && self.emit_linear(dst, [a, b], regs, w_lin, |this, [x, y]| this.emit_binary_val(x, y, f, w_lin))
         {
             return true;
         }
@@ -402,7 +372,7 @@ impl Emit<'_> {
             |this, chunk, (f_eff, col_b)| {
                 let x = this.load_chunk(&op_a, chunk, w);
                 let y = col_b.clone().unwrap_or_else(|| this.load_chunk(&op_b, chunk, w));
-                let z = this.cpu_apply_binary(x, y, a_dt, *f_eff, w);
+                let z = this.emit_binary_val(x, y, *f_eff, w);
                 this.store_chunk(dst, &dbuf, chunk, w, z);
             },
             |_, _, _| {},
@@ -414,14 +384,8 @@ impl Emit<'_> {
     fn try_cpu_cast(&mut self, dst: ValId, src: ValId, to: ScalarDType, round: Round, regs: u32) -> Result<bool> {
         let from = self.value(src).dtype;
         if from == to {
-            let (r_src, r_dst) = (self.root(src), self.root(dst));
-            if !self.phis.contains(&r_src) && !self.phis.contains(&r_dst) {
-                let buf = self.reg_buf(src);
-                self.regs.insert(r_dst, buf);
-                return Ok(true);
-            }
             let w = self.cpu_vec_width(to, regs);
-            return Ok((regs >= ROLL_THRESHOLD || w > 1) && self.emit_linear(dst, [src], regs, w, |_, [x]| x));
+            return Ok(self.try_emit_linear(dst, [src], regs, w, |_, [x]| x));
         }
         if round == Round::Zero && (from != ScalarDType::Float32 || to != ScalarDType::BFloat16) {
             return UnsupportedSnafu { what: format!("truncating cast {from:?} -> {to:?}") }.fail();
@@ -429,37 +393,28 @@ impl Emit<'_> {
         if from == ScalarDType::Bool || to == ScalarDType::Bool {
             return Ok(false);
         }
-        let w =
-            if regs >= 4 { self.cpu_vec_width(if from.bytes() >= to.bytes() { from } else { to }, regs) } else { 1 };
+        let wide_dt = if from.bytes() >= to.bytes() { from } else { to };
+        let w = if regs >= 4 { self.cpu_vec_width(wide_dt, regs) } else { 1 };
         if regs < ROLL_THRESHOLD && w <= 1 && round == Round::Nearest {
             return Ok(false);
         }
-        Ok(self.emit_linear(dst, [src], regs, w, |this, [x]| {
-            if round == Round::Zero {
-                let shift16 = this.splat_const(ScalarDType::UInt32, ConstValue::UInt(16), w);
-                x.bitcast(DType::UInt32).try_shr_op(&shift16).expect("shr").cast(DType::UInt16).bitcast(DType::BFloat16)
-            } else {
-                x.cast(DType::Scalar(to))
-            }
-        }))
+        Ok(self.emit_linear(dst, [src], regs, w, |this, [x]| this.emit_cast_val(x, to, round, w)))
     }
 
     // ---- Reductions ---------------------------------------------------------
 
-    fn tree_reduce(&mut self, mut vals: Vec<Arc<UOp>>, dt: ScalarDType, f: BinaryOp, w: u32) -> Arc<UOp> {
+    fn tree_reduce(&mut self, mut vals: Vec<Arc<UOp>>, f: BinaryOp, w: u32) -> Arc<UOp> {
         while vals.len() > 1 {
             vals = vals
                 .chunks(2)
-                .map(|c| {
-                    c.get(1).map_or_else(|| c[0].clone(), |b| self.cpu_apply_binary(c[0].clone(), b.clone(), dt, f, w))
-                })
+                .map(|c| c.get(1).map_or_else(|| c[0].clone(), |b| self.emit_binary_val(c[0].clone(), b.clone(), f, w)))
                 .collect();
         }
         vals.pop().expect("non-empty reduction")
     }
 
-    fn hreduce(&mut self, v: Arc<UOp>, dt: ScalarDType, f: BinaryOp, w: u32) -> Arc<UOp> {
-        if w == 1 { v } else { self.tree_reduce((0..w as usize).map(|k| elem(&v, k, w as usize)).collect(), dt, f, 1) }
+    fn hreduce(&mut self, v: Arc<UOp>, f: BinaryOp, w: u32) -> Arc<UOp> {
+        if w == 1 { v } else { self.tree_reduce((0..w as usize).map(|k| elem(&v, k, w as usize)).collect(), f, 1) }
     }
 
     /// SIMD row/column reduction for single-lane CPU targets (`wave == 1`).
@@ -502,12 +457,12 @@ impl Emit<'_> {
                 |this, chunk, _| {
                     let (x, cur) =
                         (this.mem_load(&sbuf, &chunk.reg_off, w, None), this.mem_load(&acc_buf, &c32(0), w, None));
-                    let next = this.cpu_apply_binary(cur, x, ScalarDType::Float32, bin, w);
+                    let next = this.emit_binary_val(cur, x, bin, w);
                     this.mem_store_wide(&acc_buf, &c32(0), w, next);
                 },
                 |this, row, _| {
                     let acc = this.mem_load(&acc_buf, &c32(0), w, None);
-                    let reduced = this.hreduce(acc, ScalarDType::Float32, bin, w);
+                    let reduced = this.hreduce(acc, bin, w);
                     this.mem_store_wide(&dbuf, row, 1, reduced);
                 },
             );
@@ -529,12 +484,12 @@ impl Emit<'_> {
                 let vecs = (0..m.len() as u32 / w)
                     .map(|c| self.mem_load(&sbuf, &c32(i64::from(m[0] + c * w)), w, None))
                     .collect();
-                let v = self.tree_reduce(vecs, from, bin, w);
-                self.hreduce(v, from, bin, w)
+                let v = self.tree_reduce(vecs, bin, w);
+                self.hreduce(v, bin, w)
             } else {
                 m[1..].iter().fold(self.reg_load(src, m[0]), |acc, &j| {
                     let x = self.reg_load(src, j);
-                    self.cpu_apply_binary(acc, x, from, bin, 1)
+                    self.emit_binary_val(acc, x, bin, 1)
                 })
             };
             self.reg_store(dst, jd, vec![scalar]);
