@@ -194,12 +194,15 @@ fn the_epilogue_clusters_scale_their_own_constants() {
 /// replayed pick is the line's fastest candidate.
 #[test]
 fn the_op_layers_tuning_reads_the_same_line() {
-    let dir = Scratch::new("rank-op");
-    let planner = store(&dir, |at| [900, 800, 700, 600][at]);
-    let ranked = planner.gemm_ranked(1, 512, 512, 512, &Epilogue::DEFAULT);
-    let store = TuneStore::replay(dir.to_path_buf());
-    let pick = tuned::linear(&store, &planner, svod_dtype::DType::BFloat16, &ranked, gemm_spec(512, 512, 512)).cfg();
-    assert_eq!(pick, representatives(&ranked)[3], "the line's fastest, at 600 ns");
+    crate::tune::scoped(true, || {
+        let dir = Scratch::new("rank-op");
+        let planner = store(&dir, |at| [900, 800, 700, 600][at]);
+        let ranked = planner.gemm_ranked(1, 512, 512, 512, &Epilogue::DEFAULT);
+        let store = TuneStore::replay(dir.to_path_buf());
+        let pick =
+            tuned::linear(&store, &planner, svod_dtype::DType::BFloat16, &ranked, gemm_spec(512, 512, 512)).cfg();
+        assert_eq!(pick, representatives(&ranked)[3], "the line's fastest, at 600 ns");
+    });
 }
 
 /// The claim diff's mappings that hold: a trip's matrix steps in the

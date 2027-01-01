@@ -40,7 +40,7 @@
 
         treefmt = treefmtSrc.lib.evalModule pkgs ./nix/treefmt.nix;
 
-        llvm = pkgs.llvmPackages_22;
+        llvm = pkgs.llvmPackages_23;
         stdenv = llvm.stdenv;
         mkShell = pkgs.mkShell.override { inherit stdenv; };
         crane' = (crane.mkLib pkgs).overrideToolchain (pkgs.rust_stable);
@@ -142,6 +142,12 @@
             commonArgs
             // {
               inherit cargoArtifacts;
+              SVOD_TK_TUNE = "0";
+              preCheck = ''
+                export SVOD_TK_TUNE_DIR="$TMPDIR/svod-tk-tune"
+                export SVOD_OBJECT_CACHE_DIR="$TMPDIR/svod-object-cache"
+                mkdir -p "$SVOD_TK_TUNE_DIR" "$SVOD_OBJECT_CACHE_DIR"
+              '';
               cargoNextestExtraArgs = "--features z3,proptest -E 'not test(light_densenet121)'";
             }
           );
