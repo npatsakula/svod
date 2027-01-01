@@ -74,7 +74,7 @@ ndarray = "0.17"
 object = { version = "0.41", default-features = false }
 papaya = "0.2.3"
 parking_lot = "0.13"
-postcard = { version = "1.1", features = ["use-std"] }
+postcard = { version = "1.1", default-features = false, features = ["use-std"] }
 proptest = "1.12"
 prost = "0.14"
 rayon = "1.12"

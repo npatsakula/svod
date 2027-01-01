@@ -51,9 +51,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: rustsec/audit-check@v2.0.0
+      - uses: taiki-e/install-action@v2.91.13
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          tool: cargo-audit
+
+      - name: Run cargo audit
+        run: cargo audit
 
   publish:
     name: Publish crates
