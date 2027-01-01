@@ -132,10 +132,6 @@ pub struct CpuIsa {
     pub dotprod_i8: bool,
     pub i8mm: bool,
     pub matrix: CpuMatrixIsa,
-    /// Explicit LLVM target CPU name for this node, or empty to let LLVM resolve host native.
-    pub llvm_cpu: String,
-    /// Explicit comma-separated LLVM target-features probed for this node's representative P-core.
-    pub llvm_features: String,
 }
 
 /// Hardware topology, cache sizes, and ISA profile owned by a single `CPU:k` device.
@@ -226,8 +222,6 @@ impl CpuNodeProfile {
                 dotprod_i8: false,
                 i8mm: false,
                 matrix: CpuMatrixIsa::None,
-                llvm_cpu: String::new(),
-                llvm_features: String::new(),
             },
         }
     }
@@ -274,7 +268,7 @@ impl CpuNodeProfile {
     /// affects scheduling or codegen on this node.
     pub fn cache_fingerprint(&self) -> String {
         format!(
-            "arch={};simd={}x{};f16={};bf16={};dp={};i8mm={};mat={};p={};c={};cl={};l1={};l2={}/{};l3={};cpu={};feat={}",
+            "arch={};simd={}x{};f16={};bf16={};dp={};i8mm={};mat={};p={};c={};cl={};l1={};l2={}/{};l3={}",
             self.isa.arch.as_str(),
             self.isa.simd_bytes,
             self.isa.simd_regs,
@@ -290,8 +284,6 @@ impl CpuNodeProfile {
             self.l2_bytes,
             self.l2_shared_by,
             self.l3_bytes,
-            self.isa.llvm_cpu,
-            self.isa.llvm_features,
         )
     }
 }

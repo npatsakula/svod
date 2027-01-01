@@ -8,13 +8,11 @@ pub(super) fn probe_linux_aarch64_isa_current_cpu() -> CpuIsa {
     const HWCAP_ASIMDHP: libc::c_ulong = 1 << 10;
     const HWCAP_ASIMDDP: libc::c_ulong = 1 << 20;
     const HWCAP_SVE: libc::c_ulong = 1 << 22;
-    const HWCAP2_SVE2: libc::c_ulong = 1 << 1;
     const HWCAP2_SVEI8MM: libc::c_ulong = 1 << 9;
     const HWCAP2_SVEBF16: libc::c_ulong = 1 << 12;
     const HWCAP2_I8MM: libc::c_ulong = 1 << 13;
     const HWCAP2_BF16: libc::c_ulong = 1 << 14;
     const HWCAP2_SME: libc::c_ulong = 1 << 23;
-    const HWCAP2_SME_I16I64: libc::c_ulong = 1 << 24;
     const HWCAP2_SME_F64F64: libc::c_ulong = 1 << 25;
     const HWCAP2_SME2: libc::c_ulong = 1 << 37;
     const HWCAP2_SME_B16B16: libc::c_ulong = 1 << 41;
@@ -29,7 +27,6 @@ pub(super) fn probe_linux_aarch64_isa_current_cpu() -> CpuIsa {
     let native_f16 = (hwcap & (HWCAP_FPHP | HWCAP_ASIMDHP)) != 0;
     let dotprod_i8 = (hwcap & HWCAP_ASIMDDP) != 0;
     let has_sve = (hwcap & HWCAP_SVE) != 0;
-    let has_sve2 = (hwcap2 & HWCAP2_SVE2) != 0;
     let i8mm = (hwcap2 & (HWCAP2_I8MM | HWCAP2_SVEI8MM)) != 0;
     let native_bf16 = (hwcap2 & (HWCAP2_BF16 | HWCAP2_SVEBF16)) != 0;
     let has_sme = (hwcap2 & HWCAP2_SME) != 0;
@@ -65,54 +62,5 @@ pub(super) fn probe_linux_aarch64_isa_current_cpu() -> CpuIsa {
         CpuMatrixIsa::None
     };
 
-    let mut feats = Vec::new();
-    if native_f16 {
-        feats.push("+fullfp16");
-    }
-    if native_bf16 {
-        feats.push("+bf16");
-    }
-    if dotprod_i8 {
-        feats.push("+dotprod");
-    }
-    if i8mm {
-        feats.push("+i8mm");
-    }
-    if has_sve {
-        feats.push("+sve");
-    }
-    if has_sve2 {
-        feats.push("+sve2");
-    }
-    if let CpuMatrixIsa::ArmSme { sme2, f16f16, b16b16, f64f64, .. } = &matrix {
-        feats.push("+sme");
-        if *sme2 {
-            feats.push("+sme2");
-        }
-        if (hwcap2 & HWCAP2_SME_I16I64) != 0 {
-            feats.push("+sme-i16i64");
-        }
-        if *f64f64 {
-            feats.push("+sme-f64f64");
-        }
-        if *f16f16 {
-            feats.push("+sme-f16f16");
-        }
-        if *b16b16 {
-            feats.push("+sme-b16b16");
-        }
-    }
-
-    CpuIsa {
-        arch: CpuArchKind::AArch64,
-        simd_bytes,
-        simd_regs: 32,
-        native_f16,
-        native_bf16,
-        dotprod_i8,
-        i8mm,
-        matrix,
-        llvm_cpu: String::new(),
-        llvm_features: feats.join(","),
-    }
+    CpuIsa { arch: CpuArchKind::AArch64, simd_bytes, simd_regs: 32, native_f16, native_bf16, dotprod_i8, i8mm, matrix }
 }

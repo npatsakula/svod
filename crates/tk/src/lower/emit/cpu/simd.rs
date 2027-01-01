@@ -10,12 +10,12 @@
 use std::sync::Arc;
 
 use smallvec::SmallVec;
-use svod_cpu::isa::simd_dot::{self, AVX512_VNNI_SIGN_FLIP_I32, CpuDotKind};
+use svod_cpu::isa::simd_dot::{AVX512_VNNI_SIGN_FLIP_I32, CpuDotKind};
 use svod_device::cpu_profile::CpuArchKind;
 use svod_dtype::{DType, ScalarDType};
 use svod_ir::{ConstValue, UOp};
 
-use crate::atoms::{CpuTargetInfo, MmaAtom, Target};
+use crate::atoms::{MmaAtom, Target};
 use crate::ir::{Place, ValId};
 use crate::layouts::Issue;
 
@@ -63,25 +63,6 @@ impl SimdOp {
         match self {
             Self::Dot(k) => (k.lanes(), k.k_step(), k.out_dtype()),
             Self::MulAdd { c, lanes, .. } => (lanes, 1, c),
-        }
-    }
-
-    fn x86_feature_hint(self, cpu: Option<CpuTargetInfo>) -> Option<&'static str> {
-        let c = cpu.filter(|c| c.arch == CpuArchKind::X86_64)?;
-        match self {
-            Self::Dot(_) => None, // `Op::Wmma` hoists its own target-features in `CpuTargetHooks`.
-            Self::MulAdd { a: ScalarDType::Int8, c: ScalarDType::Int32, .. } => match c.simd_bytes {
-                64 => Some("+avx512f,+avx512bw"),
-                32 => Some("+avx2"),
-                _ => None,
-            },
-            Self::MulAdd { a, .. } => match (c.simd_bytes, a == ScalarDType::Float16) {
-                (64, true) => Some("+avx512f,+fma,+f16c"),
-                (64, false) => Some("+avx512f,+fma"),
-                (32, true) => Some("+avx2,+fma,+f16c"),
-                (32, false) => Some("+avx2,+fma"),
-                _ => None,
-            },
         }
     }
 
@@ -237,10 +218,6 @@ impl Emit<'_> {
             });
             let (lanes, k_step, _) = op.params();
             debug_assert_eq!(k_step as usize, simd_pack_k_step(&self.low.device.target, va_dt));
-            if let Some(feats) = op.x86_feature_hint(cpu) {
-                let tag = self.next_tag();
-                self.push(simd_dot::feature_hint(feats, tag));
-            }
             let (Place::Global { param: pa, offset: a_off, .. }, Place::Global { param: pb, offset: b_off, .. }) =
                 (self.value(a).place.clone(), self.value(b).place.clone())
             else {

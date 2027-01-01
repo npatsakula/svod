@@ -32,14 +32,14 @@ fn assert_intel_amx_asm(asm: &str, tag: &str, tdp: &str) {
     assert!(asm.find("tilerelease").unwrap() > asm.rfind("tilestored").unwrap(), "{tag}: tilerelease not hoisted");
 }
 
-fn check_ir_and_asm(triple: &str, ir: &str, ir_needles: &[&str], asm_needles: &[&str], tag: &str) {
+fn check_ir_and_asm(triple: &str, feats: &[&str], ir: &str, ir_needles: &[&str], asm_needles: &[&str], tag: &str) {
     assert_contains_all(ir, ir_needles, tag);
-    if let Some(asm) = clang_check(triple, "-S", "-O2", ir, tag) {
+    if let Some(asm) = clang_check(triple, feats, "-S", "-O2", ir, tag) {
         assert_contains_all(&asm, asm_needles, &format!("{tag} asm"));
     }
 }
 
-type PackedCase<'a> = (&'a str, ScalarDType, &'a [&'a str], Option<&'a str>);
+type PackedCase<'a> = (&'a str, ScalarDType, &'a [&'a str], &'a [&'a str], Option<&'a str>);
 type PackedCfg<'a> = (&'a str, &'a str, usize, usize, usize);
 
 fn verify_packed_suite(p: &Planner, tgt: PackedCfg<'_>, chk: (&[&str], usize, bool), cases: &[PackedCase<'_>]) {
@@ -48,7 +48,7 @@ fn verify_packed_suite(p: &Planner, tgt: PackedCfg<'_>, chk: (&[&str], usize, bo
     let sf = gemm_spec(dim, dim, dim).admitted(p, cfg).unwrap();
     let ep = Epilogue { out_f32: true, ..Epilogue::DEFAULT };
     let si = GemmSpec { epilogue: ep, ..gemm_spec(dim, dim, dim) }.admitted(p, cfg).unwrap();
-    for &(sfx, dt, mnems, forbid) in cases {
+    for &(sfx, dt, feats, mnems, forbid) in cases {
         let tag = format!("{pfx}_{sfx}");
         let (prog, ps) = match dt {
             ScalarDType::BFloat16 => (gemm_packed::<BF16>(&sf), &sf),
@@ -56,7 +56,7 @@ fn verify_packed_suite(p: &Planner, tgt: PackedCfg<'_>, chk: (&[&str], usize, bo
             ScalarDType::Int8 => (gemm_packed::<I8>(&si), &si),
             _ => unreachable!(),
         };
-        if let Some(asm) = clang_check(triple, "-S", "-O3", &render_ir(prog, &cfg.lowering(dev)), &tag) {
+        if let Some(asm) = clang_check(triple, feats, "-S", "-O3", &render_ir(prog, &cfg.lowering(dev)), &tag) {
             let m = mnems.iter().copied().find(|m| asm.contains(m)).unwrap_or_else(|| panic!("{tag}: {mnems:?}"));
             assert!(forbid.is_none_or(|bad| !asm.contains(bad)), "{tag}: forbidden shuffle {forbid:?}");
             let lp = extract_loop_block(&asm, m);
@@ -67,7 +67,7 @@ fn verify_packed_suite(p: &Planner, tgt: PackedCfg<'_>, chk: (&[&str], usize, bo
             let raw = crate::ops::pack::pack_dense_pair_raw(ps, dt, dev).unwrap();
             let lin = raw.body.op().sources().into_iter().find(|u| matches!(u.op(), Op::Linear(..))).unwrap();
             let ir = svod_codegen::llvm::LlvmTextRenderer::new().render(&lin, Some(&raw.name)).unwrap().code;
-            clang_check(triple, "-c", "-O2", &ir, &format!("{tag}_pack"));
+            clang_check(triple, feats, "-c", "-O2", &ir, &format!("{tag}_pack"));
         }
     }
 }
@@ -75,24 +75,24 @@ fn verify_packed_suite(p: &Planner, tgt: PackedCfg<'_>, chk: (&[&str], usize, bo
 fn verify_simd_dot(
     p: &Planner,
     (triple, prefix, gn): (&str, &str, usize),
-    bf: (&[&str], &[&str]),
-    i8: (&[&str], &[&str]),
+    bf: (&[&str], &[&str], &[&str]),
+    i8: (&[&str], &[&str], &[&str]),
     b_ts: &[bool],
 ) {
     let (dev, target) = (&p.device, &p.device.target);
     let g = admit_gemm(p, 32, gn, 64);
     let fa = admit_attn(p, (32, 32, 4, 4, 64), AttnMask { causal: true, ..AttnMask::default() }, false);
     let ns = admit_nearest(p, nearest_spec(32, 64, 64, ScalarDType::Int8, Metric::NegDot, 1), |c| !c.is_gemv());
-    let run = |s: &str, ir: String, (ir_n, asm_n): (&[&str], &[&str])| {
-        check_ir_and_asm(triple, &ir, ir_n, asm_n, &format!("{prefix}_{s}"))
+    let run = |s: &str, ir: String, (feats, ir_n, asm_n): (&[&str], &[&str], &[&str])| {
+        check_ir_and_asm(triple, feats, &ir, ir_n, asm_n, &format!("{prefix}_{s}"))
     };
     run("bf16_gemm", render_ir(gemm::<BF16>(&g), &g.cfg().lowering(dev)), bf);
-    run("bf16_attn", render_ir(fa_kernel::<BF16>(&fa), &fa.cfg().lowering(dev)), (&bf.0[..1], bf.1));
+    run("bf16_attn", render_ir(fa_kernel::<BF16>(&fa), &fa.cfg().lowering(dev)), (bf.0, &bf.1[..1], bf.2));
     run("i8_nearest", render_ir(nearest_kernel::<I8>(&ns), &ns.cfg().lowering(dev)), i8);
     for &b_t in b_ts {
         let s = format!("i8_bt_{b_t}");
         let prog = make_i8_gemm_prog(format!("{prefix}_{s}"), 8, 16, 16, b_t);
-        run(&s, render_standalone(prog, &Lowering::new(dev), target), (&i8.0[..1], i8.1));
+        run(&s, render_standalone(prog, &Lowering::new(dev), target), (i8.0, &i8.1[..1], i8.2));
     }
 }
 
@@ -178,14 +178,14 @@ fn cpu_matrix_apple_amx_registers_and_lowers() {
         assert_hoisted(&ir, tag, "0x00201220", "0x00201221");
         assert!(!ir.contains("0x00201180\", \"r,~{x0},~{memory}\"") && !ir.contains("0x00201001"));
         assert!(ir.find("0x00201020").unwrap() < ir.find("0x00201000").unwrap(), "{tag}: ldy before ldx");
-        clang_check(ARM, "-c", "-O2", &ir, tag);
+        clang_check(ARM, &[], "-c", "-O2", &ir, tag);
     }
 
     let fa = admit_attn(&planner, (64, 64, 4, 4, 64), AttnMask::default(), true);
     let fa_ir = render_ir(fa_kernel::<F32>(&fa), &fa.cfg().lowering(dev));
     assert_hoisted(&fa_ir, "apple_amx_attn", "0x00201220", "0x00201221");
     assert_contains_all(&fa_ir, &["0x00201180", "<4 x float>"], "apple_amx_attn");
-    clang_check(ARM, "-c", "-O2", &fa_ir, "apple_amx_attn");
+    clang_check(ARM, &[], "-c", "-O2", &fa_ir, "apple_amx_attn");
 }
 
 #[test]
@@ -203,7 +203,6 @@ fn cpu_matrix_intel_amx_registers_and_lowers() {
     }
 
     let (ld, rel) = ("call void @llvm.x86.ldtilecfg(", "call void @llvm.x86.tilerelease()");
-    let all_feats = ["+amx-bf16", "+amx-fp16", "+amx-int8"];
     let spec = admit_gemm(&planner, 64, 64, 64);
     let i8s = admit_nearest(&planner, nearest_spec(64, 128, 64, ScalarDType::Int8, Metric::NegDot, 1), |c| {
         c.core == Core::Warp
@@ -220,11 +219,10 @@ fn cpu_matrix_intel_amx_registers_and_lowers() {
         {
             assert!(ir.contains(&format!("@llvm.x86.{s}")), "{tag}: missing {s}");
         }
-        assert!(ir.contains(&format!("\"target-features\"=\"+amx-tile,{feat}\"")), "{tag}: missing {feat}");
         assert_hoisted(&ir, tag, ld, rel);
-        assert!(all_feats.iter().filter(|&&f| f != feat).all(|b| !ir.contains(b)), "{tag} requested unrelated feature");
-        clang_check(X86, "-c", "-O2", &ir, tag);
-        if let Some(asm) = clang_check(X86, "-S", "-O2", &ir, tag) {
+        let feats = ["+amx-tile", feat];
+        clang_check(X86, &feats, "-c", "-O2", &ir, tag);
+        if let Some(asm) = clang_check(X86, &feats, "-S", "-O2", &ir, tag) {
             assert_intel_amx_asm(&asm, tag, tdp);
         }
     }
@@ -235,7 +233,7 @@ fn cpu_matrix_intel_amx_registers_and_lowers() {
     let s2 = gemm_spec(128, 128, 64).admitted(&planner, c2).unwrap();
     let ir2 = render_standalone(gemm::<BF16>(&s2), &c2.lowering(dev), target);
     assert_hoisted(&ir2, "intel_amx_2x2", ld, rel);
-    if let Some(asm) = clang_check(X86, "-S", "-O2", &ir2, "intel_amx_bf16_2x2") {
+    if let Some(asm) = clang_check(X86, &["+amx-tile", "+amx-bf16"], "-S", "-O2", &ir2, "intel_amx_bf16_2x2") {
         assert_contains_all(&asm, &["%tmm0", "%tmm1", "%tmm2", "%tmm3", "%tmm4", "%tmm5", "%tmm6"], "intel_amx_2x2");
         assert_intel_amx_asm(&asm, "intel_amx_2x2", "tdpbf16ps");
     }
@@ -245,7 +243,7 @@ fn cpu_matrix_intel_amx_registers_and_lowers() {
     let fa_ir = render_ir(fa_kernel::<BF16>(&fa), &fa.cfg().lowering(dev));
     assert!(fa_ir.contains("@llvm.x86.tdpbf16ps.internal("));
     assert_hoisted(&fa_ir, "intel_amx_attn", ld, rel);
-    clang_check(X86, "-c", "-O2", &fa_ir, "intel_amx_attn");
+    clang_check(X86, &["+amx-tile", "+amx-bf16"], "-c", "-O2", &fa_ir, "intel_amx_attn");
 
     for b_t in [true, false] {
         let prog = Kernel::record("intel_amx_b_reg", |k| {
@@ -261,7 +259,7 @@ fn cpu_matrix_intel_amx_registers_and_lowers() {
         });
         let ir = render_standalone(prog, &Lowering::new(dev), target);
         assert!(ir.contains("@llvm.x86.tdpbf16ps.internal("));
-        clang_check(X86, "-c", "-O2", &ir, &format!("intel_amx_b_reg_bt_{b_t}"));
+        clang_check(X86, &["+amx-tile", "+amx-bf16"], "-c", "-O2", &ir, &format!("intel_amx_b_reg_bt_{b_t}"));
     }
 }
 
@@ -330,8 +328,8 @@ fn cpu_simd_x86_avx512_bf16_and_vnni_asm_and_algebra() {
     let tiles = planner.device.target.single_lane_gemm_tiles().unwrap();
     assert!(tiles.iter().any(|&(_, [_, _, bk])| bk == 32) && tiles.iter().any(|&(_, [_, _, bk])| bk == 64));
 
-    let bf = (&["@llvm.x86.avx512bf16.dpbf16ps.512(", "+avx512bf16"][..], &["vdpbf16ps"][..]);
-    let i8 = (&["@llvm.x86.avx512.vpdpbusd.512(", "+avx512vnni"][..], &["vpdpbusd", "vpsubd"][..]);
+    let bf = (&["+avx512f", "+avx512bf16"][..], &["@llvm.x86.avx512bf16.dpbf16ps.512("][..], &["vdpbf16ps"][..]);
+    let i8 = (&["+avx512f", "+avx512vnni"][..], &["@llvm.x86.avx512.vpdpbusd.512("][..], &["vpdpbusd", "vpsubd"][..]);
     verify_simd_dot(&planner, (X86, "ryzen7950x_avx512", 64), bf, i8, &[true, false]);
 
     // Exhaustive signed i8xi8 via unsigned-a `vpdpbusd`: `(a ^ 0x80) * b - 128 * b == a * b`.
@@ -354,13 +352,13 @@ fn cpu_simd_x86_avx512_bf16_and_vnni_asm_and_algebra() {
 
 #[test]
 fn cpu_simd_aarch64_neon_sdot_bfdot_and_sve2_graviton_asm() {
-    let bf = (&["@llvm.aarch64.neon.bfdot.v4f32.v8bf16("][..], &["bfdot"][..]);
-    let i8 = (&["@llvm.aarch64.neon.sdot.v4i32.v16i8("][..], &["sdot"][..]);
-    for (label, simd_b) in [("neon_128", 16usize), ("graviton_sve2_256", 32usize)] {
-        let mut p = synthetic_profile(CpuArchKind::AArch64, simd_b, 32, 16);
-        if simd_b == 32 {
-            p.isa.llvm_features = "+sve,+sve2,+dotprod,+bf16".into();
-        }
+    for (label, simd_b, bf_f, i8_f) in [
+        ("neon_128", 16usize, &["+bf16"][..], &["+dotprod"][..]),
+        ("graviton_sve2_256", 32usize, &["+sve", "+sve2", "+bf16"][..], &["+sve", "+sve2", "+dotprod"][..]),
+    ] {
+        let p = synthetic_profile(CpuArchKind::AArch64, simd_b, 32, 16);
+        let bf = (bf_f, &["@llvm.aarch64.neon.bfdot.v4f32.v8bf16("][..], &["bfdot"][..]);
+        let i8 = (i8_f, &["@llvm.aarch64.neon.sdot.v4i32.v16i8("][..], &["sdot"][..]);
         verify_simd_dot(&cpu_planner(&p), (ARM, label, 32), bf, i8, &[false]);
     }
 }
@@ -371,20 +369,20 @@ fn cpu_simd_packed_gemm_cross_target_asm_zero_spills() {
     assert!(!ryzen.gemm_ranked(1, 1, 1024, 1024, &Epilogue::DEFAULT)[0].packed);
     assert!(ryzen.gemm_ranked(1, 1024, 1024, 1024, &Epilogue::DEFAULT)[0].packed);
     let rc: &[PackedCase<'_>] = &[
-        ("bf16_12x32", ScalarDType::BFloat16, &["vdpbf16ps"], Some("vpermi2d")),
-        ("f32_12x32", ScalarDType::Float32, &["vfmadd231ps"], None),
-        ("i8_12x32", ScalarDType::Int8, &["vpdpbusd"], None),
+        ("bf16_12x32", ScalarDType::BFloat16, &["+avx512f", "+avx512bf16"], &["vdpbf16ps"], Some("vpermi2d")),
+        ("f32_12x32", ScalarDType::Float32, &["+avx512f", "+fma"], &["vfmadd231ps"], None),
+        ("i8_12x32", ScalarDType::Int8, &["+avx512f", "+avx512vnni"], &["vpdpbusd"], None),
     ];
     verify_packed_suite(&ryzen, (X86, "ryzen_packed", 1024, 12, 32), (&["(%rsp)"], 24, true), rc);
     let avx2 = cpu_planner(&synthetic_profile(CpuArchKind::X86_64, 32, 16, 8));
     let ac: &[PackedCase<'_>] =
-        &[("f32_12x8", ScalarDType::Float32, &["vfmadd231ps", "vfmadd213ps", "vfmadd132ps"], None)];
+        &[("f32_12x8", ScalarDType::Float32, &["+avx2", "+fma"], &["vfmadd231ps", "vfmadd213ps", "vfmadd132ps"], None)];
     verify_packed_suite(&avx2, (X86, "avx2_packed", 256, 12, 8), (&["(%rsp)"], 1, false), ac);
     let neon = cpu_planner(&synthetic_profile(CpuArchKind::AArch64, 16, 32, 10));
     let nc: &[PackedCase<'_>] = &[
-        ("bf16_12x8", ScalarDType::BFloat16, &["bfdot"], None),
-        ("f32_12x8", ScalarDType::Float32, &["fmla"], None),
-        ("i8_12x8", ScalarDType::Int8, &["sdot"], None),
+        ("bf16_12x8", ScalarDType::BFloat16, &["+bf16"], &["bfdot"], None),
+        ("f32_12x8", ScalarDType::Float32, &[], &["fmla"], None),
+        ("i8_12x8", ScalarDType::Int8, &["+dotprod"], &["sdot"], None),
     ];
     verify_packed_suite(&neon, (ARM, "neon_packed", 256, 12, 8), (&["[sp,", "[sp]"], 1, true), nc);
 }

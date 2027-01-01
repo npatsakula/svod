@@ -181,9 +181,8 @@ impl LlvmTargetHooks for LlvmTarget {
     fn function_attributes(&self, _nodes: &[Arc<UOp>]) -> String {
         // Drop `"no-builtins"` on CPU so LLVM can lower bulk copy/zero loops
         // to libc `memcpy` / `memset` (GPU targets keep `"no-builtins"`, and
-        // any custom emitter that requires `"no-builtins"`, ISA function
-        // attributes, or `"target-features"` hoists them via `; fn_attr:` /
-        // `; target_feature:` directives in `Op::Custom`).
+        // any custom emitter that requires `"no-builtins"` or ISA function
+        // attributes hoists them via `; fn_attr:` directives in `Op::Custom`).
         "nounwind \"no-trapping-math\"=\"true\"".to_string()
     }
 

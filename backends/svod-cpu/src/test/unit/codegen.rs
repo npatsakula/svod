@@ -32,7 +32,6 @@ fn llvm_vec_ty(scalar_ty: &str, lanes: usize) -> String {
 #[test_case(
     CpuDotKind::Avx512Bf16, 2, 32, 16,
     &[
-        "+avx512f,+avx512bf16",
         "declare <16 x float> @llvm.x86.avx512bf16.dpbf16ps.512(<16 x float>, <32 x bfloat>, <32 x bfloat>)",
         "call <16 x float> @llvm.x86.avx512bf16.dpbf16ps.512(<16 x float>",
         "bitcast <2 x bfloat>",
@@ -43,7 +42,6 @@ fn llvm_vec_ty(scalar_ty: &str, lanes: usize) -> String {
 #[test_case(
     CpuDotKind::Avx512Vnni, 4, 64, 16,
     &[
-        "+avx512f,+avx512vnni",
         "declare <16 x i32> @llvm.x86.avx512.vpdpbusd.512(<16 x i32>, <16 x i32>, <16 x i32>)",
         "call <16 x i32> @llvm.x86.avx512.vpdpbusd.512(<16 x i32>",
         "xor i32",
@@ -55,7 +53,6 @@ fn llvm_vec_ty(scalar_ty: &str, lanes: usize) -> String {
 #[test_case(
     CpuDotKind::NeonBfdot, 8, 8, 4,
     &[
-        "+bf16",
         "declare <4 x float> @llvm.aarch64.neon.bfdot.v4f32.v8bf16(<4 x float>, <8 x bfloat>, <8 x bfloat>)",
         "call <4 x float> @llvm.aarch64.neon.bfdot.v4f32.v8bf16(<4 x float>",
     ];
@@ -64,7 +61,6 @@ fn llvm_vec_ty(scalar_ty: &str, lanes: usize) -> String {
 #[test_case(
     CpuDotKind::NeonSdot, 16, 16, 4,
     &[
-        "+dotprod",
         "declare <4 x i32> @llvm.aarch64.neon.sdot.v4i32.v16i8(<4 x i32>, <16 x i8>, <16 x i8>)",
         "call <4 x i32> @llvm.aarch64.neon.sdot.v4i32.v16i8(<4 x i32>",
     ];

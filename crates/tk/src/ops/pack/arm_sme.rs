@@ -7,7 +7,6 @@
 use std::sync::Arc;
 
 use svod_cpu::isa::arm_sme;
-use svod_dtype::ScalarDType;
 use svod_ir::UOp;
 
 use crate::index::{add, c32, mul};
@@ -23,11 +22,7 @@ pub(super) fn emit(
     core_id: Option<&Arc<UOp>>,
 ) {
     let tile = svl_bytes / 4;
-    let header = arm_sme::fn_header(
-        svl_bytes,
-        matches!(p.dtype, ScalarDType::BFloat16),
-        matches!(p.dtype, ScalarDType::Float16),
-    );
+    let header = arm_sme::fn_header(svl_bytes);
     let b_rows = PackRowSpec { static_rows: p.n, live_rows: None, flat_gather: None };
     emit_sme_section(b, p, &header, core_id, (&src_a, &dst_a), a_rows, [p.bm, 1, tile]);
     emit_sme_section(b, p, &header, core_id, (&src_b, &dst_b), &b_rows, [p.bn, p.halves_b, tile]);

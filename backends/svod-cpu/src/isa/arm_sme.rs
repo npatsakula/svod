@@ -16,23 +16,14 @@ pub const DECL_SME_ST1W_H: &str = "declare void @llvm.aarch64.sme.st1w.horiz(<vs
 pub const DECL_SME_ST1W_V: &str = "declare void @llvm.aarch64.sme.st1w.vert(<vscale x 4 x i1>, ptr, i32, i32)\n";
 
 /// Emit ARM SME function-level LLVM directives (`no-builtins`, streaming SVE
-/// body, fresh ZA state, fixed `vscale_range`, and minimal ISA
-/// `; target_feature:` list).
-pub fn fn_header(svl_bytes: usize, need_bf16: bool, need_fp16: bool) -> String {
+/// body, fresh ZA state, and fixed `vscale_range`).
+pub fn fn_header(svl_bytes: usize) -> String {
     let vscale = (svl_bytes / 16).max(1);
-    let mut feats = String::from("+sme");
-    if need_bf16 {
-        feats.push_str(",+bf16");
-    }
-    if need_fp16 {
-        feats.push_str(",+fullfp16");
-    }
     format!(
         "; fn_attr: \"no-builtins\"\n\
          ; fn_attr: \"aarch64_pstate_sm_body\"\n\
          ; fn_attr: \"aarch64_new_za\"\n\
-         ; fn_attr: vscale_range({vscale},{vscale})\n\
-         ; target_feature: {feats}\n"
+         ; fn_attr: vscale_range({vscale},{vscale})\n"
     )
 }
 

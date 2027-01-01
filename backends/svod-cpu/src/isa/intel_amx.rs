@@ -16,7 +16,6 @@ const DECL_TILESTORE: &str = "declare void @llvm.x86.tilestored64.internal(i16, 
 /// Per-dtype Intel AMX `tdp*` intrinsic descriptor.
 #[derive(Clone, Copy, Debug)]
 pub struct IntelAmxOps {
-    pub features: &'static str,
     pub tdp_fn: &'static str,
     pub tdp_decl: &'static str,
 }
@@ -25,17 +24,14 @@ pub struct IntelAmxOps {
 pub const fn ops_for(dtype: ScalarDType) -> Option<IntelAmxOps> {
     match dtype {
         ScalarDType::BFloat16 => Some(IntelAmxOps {
-            features: "; target_feature: +amx-tile,+amx-bf16\n",
             tdp_fn: "@llvm.x86.tdpbf16ps.internal",
             tdp_decl: "declare x86_amx @llvm.x86.tdpbf16ps.internal(i16, i16, i16, x86_amx, x86_amx, x86_amx)\n",
         }),
         ScalarDType::Float16 => Some(IntelAmxOps {
-            features: "; target_feature: +amx-tile,+amx-fp16\n",
             tdp_fn: "@llvm.x86.tdpfp16ps.internal",
             tdp_decl: "declare x86_amx @llvm.x86.tdpfp16ps.internal(i16, i16, i16, x86_amx, x86_amx, x86_amx)\n",
         }),
         ScalarDType::Int8 => Some(IntelAmxOps {
-            features: "; target_feature: +amx-tile,+amx-int8\n",
             tdp_fn: "@llvm.x86.tdpbssd.internal",
             tdp_decl: "declare x86_amx @llvm.x86.tdpbssd.internal(i16, i16, i16, x86_amx, x86_amx, x86_amx)\n",
         }),
@@ -46,7 +42,7 @@ pub const fn ops_for(dtype: ScalarDType) -> Option<IntelAmxOps> {
 /// Configure palette-1 (all 8 tiles `tmm0..tmm7` = 16 rows × 64 bytes) via `ldtilecfg`.
 pub fn prologue_ldtilecfg(cfg_ptr: Arc<UOp>, tag: u64) -> Arc<UOp> {
     let code = format!(
-        "; target_feature: +amx-tile\n{DECL_MEMSET}{DECL_LDTILECFG}\
+        "{DECL_MEMSET}{DECL_LDTILECFG}\
          call void @llvm.memset.p0.i64(ptr align 64 {{0}}, i8 0, i64 64, i1 false)\n\
          store i8 1, ptr {{0}}, align 64\n\
          %c16_{tag} = getelementptr inbounds i8, ptr {{0}}, i64 16\n\
@@ -60,12 +56,8 @@ pub fn prologue_ldtilecfg(cfg_ptr: Arc<UOp>, tag: u64) -> Arc<UOp> {
 
 /// Release Intel AMX tile state at kernel exit (`tilerelease`).
 pub fn epilogue_tilerelease(tag: u64) -> Arc<UOp> {
-    UOp::custom(
-        smallvec![],
-        format!("; target_feature: +amx-tile\n{DECL_TILERELEASE}call void @llvm.x86.tilerelease()"),
-        DType::Void,
-    )
-    .rtag(Some(smallvec![tag as usize]))
+    UOp::custom(smallvec![], format!("{DECL_TILERELEASE}call void @llvm.x86.tilerelease()"), DType::Void)
+        .rtag(Some(smallvec![tag as usize]))
 }
 
 /// Emit a register-resident `rm_cur × rn_cur` (`≤ 2×2`) Intel AMX tile MMA block
@@ -93,7 +85,7 @@ pub fn tile_mma_block(
         dst_deps.push(deps.len());
         deps.push(dst_ptrs[idx].clone());
     }
-    let mut code = format!("{}{DECL_TILELOAD}{DECL_TILESTORE}{}", ops.features, ops.tdp_decl);
+    let mut code = format!("{DECL_TILELOAD}{DECL_TILESTORE}{}", ops.tdp_decl);
     for (c_idx, &acc_dep) in acc_deps.iter().enumerate() {
         let _ = writeln!(
             code,

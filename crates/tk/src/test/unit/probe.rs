@@ -43,8 +43,6 @@ fn cpu_target(arch: CpuArchKind, simd_bytes: usize, simd_regs: usize, cores: usi
             dotprod_i8: true,
             i8mm: false,
             matrix,
-            llvm_cpu: String::new(),
-            llvm_features: String::new(),
         },
     };
     Target::for_cpu(&profile)

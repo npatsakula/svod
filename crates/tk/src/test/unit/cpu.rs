@@ -120,11 +120,23 @@ pub(super) fn assert_contains_all(haystack: &str, needles: &[&str], ctx: &str) {
     needles.iter().for_each(|&n| assert!(haystack.contains(n), "{ctx}: missing `{n}`"));
 }
 
-/// Compile `ir` with clang (`mode`: `"-c"` or `"-S"`) at `opt`.
-pub(super) fn clang_check(triple: &str, mode: &str, opt: &str, ir: &str, name: &str) -> Option<String> {
+/// Compile `ir` with clang (`mode`: `"-c"` or `"-S"`) at `opt`, passing explicit
+/// foreign-target features on the command line (host builds use `-mcpu=native`).
+pub(super) fn clang_check(
+    triple: &str,
+    features: &[&str],
+    mode: &str,
+    opt: &str,
+    ir: &str,
+    name: &str,
+) -> Option<String> {
     let tc = svod_runtime::clang::ClangToolchain::discover(None).ok()?;
     let tf = format!("--target={triple}");
-    let args: Vec<String> = ["-x", "ir", mode, opt, &tf, "-", "-o", "-"].map(String::from).into();
+    let mut args: Vec<String> = ["-x", "ir", mode, opt, &tf].map(String::from).into();
+    for &feat in features {
+        args.extend(["-Xclang", "-target-feature", "-Xclang", feat].map(String::from));
+    }
+    args.extend(["-", "-o", "-"].map(String::from));
     match tc.compile_ir(&args, ir, name) {
         Ok(b) => {
             assert!(!b.is_empty(), "{name}: empty clang ({mode}) output for {triple}");

@@ -55,8 +55,7 @@ impl Emit<'_> {
         let Some(ops) = arm_sme::ops_for(va_dtype) else {
             return UnsupportedSnafu { what: format!("ARM SME input dtype {va_dtype:?}") }.fail();
         };
-        let header =
-            sme_fn_header(svl_bytes as usize, va_dtype == ScalarDType::BFloat16, va_dtype == ScalarDType::Float16);
+        let header = sme_fn_header(svl_bytes as usize);
 
         // Fast path: explicitly pre-packed global panels `[k_steps, rm|rn, tile * k_per_step]`.
         if b_t
@@ -283,8 +282,7 @@ impl Emit<'_> {
         let Some(ops) = arm_sme::ops_for(va_dtype) else {
             return UnsupportedSnafu { what: format!("ARM SME input dtype {va_dtype:?}") }.fail();
         };
-        let header =
-            sme_fn_header(svl_bytes as usize, va_dtype == ScalarDType::BFloat16, va_dtype == ScalarDType::Float16);
+        let header = sme_fn_header(svl_bytes as usize);
         let align = svl_bytes.min(64);
         let (Place::Global { param: pa, offset: a_off, .. }, Place::Global { param: pb, offset: b_off, .. }) =
             (self.value(a).place.clone(), self.value(b).place.clone())

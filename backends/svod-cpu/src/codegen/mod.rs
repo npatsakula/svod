@@ -3,7 +3,7 @@
 //! Wraps [`svod_codegen::llvm::LlvmTarget::Cpu`] and adds CPU-only lowerings:
 //! - Value-level CPU SIMD dot-product `Op::Wmma` intrinsics (`neon.sdot`,
 //!   `neon.bfdot`, `avx512.vpdpbusd`, `avx512.vdpbf16ps`) with automatic
-//!   `target-features` and `declare` hoisting.
+//!   `declare` hoisting.
 //! - NaN-preserving integer IEEE RNE `BFloat16` `Op::Cast` lowering (isolated
 //!   to CPU so NVPTX/AMDGPU keep native GPU `fptrunc`/`fpext`).
 
@@ -89,9 +89,8 @@ fn render_wmma_cpu(
     ctx: &mut RenderContext,
     kernel: &mut Vec<String>,
 ) -> Option<()> {
-    let (feats, decl, intrinsic, lanes, c_ty, op_ty) = match metadata.name.as_str() {
+    let (decl, intrinsic, lanes, c_ty, op_ty) = match metadata.name.as_str() {
         "cpu.neon.sdot" => (
-            "+dotprod",
             "declare <4 x i32> @llvm.aarch64.neon.sdot.v4i32.v16i8(<4 x i32>, <16 x i8>, <16 x i8>)",
             "@llvm.aarch64.neon.sdot.v4i32.v16i8",
             4usize,
@@ -99,7 +98,6 @@ fn render_wmma_cpu(
             "<16 x i8>",
         ),
         "cpu.neon.bfdot" => (
-            "+bf16",
             "declare <4 x float> @llvm.aarch64.neon.bfdot.v4f32.v8bf16(<4 x float>, <8 x bfloat>, <8 x bfloat>)",
             "@llvm.aarch64.neon.bfdot.v4f32.v8bf16",
             4usize,
@@ -107,7 +105,6 @@ fn render_wmma_cpu(
             "<8 x bfloat>",
         ),
         "cpu.avx512.vpdpbusd" => (
-            "+avx512f,+avx512vnni",
             "declare <16 x i32> @llvm.x86.avx512.vpdpbusd.512(<16 x i32>, <16 x i32>, <16 x i32>)",
             "@llvm.x86.avx512.vpdpbusd.512",
             16usize,
@@ -115,7 +112,6 @@ fn render_wmma_cpu(
             "<16 x i32>",
         ),
         "cpu.avx512.vdpbf16ps" => (
-            "+avx512f,+avx512bf16",
             "declare <16 x float> @llvm.x86.avx512bf16.dpbf16ps.512(<16 x float>, <32 x bfloat>, <32 x bfloat>)",
             "@llvm.x86.avx512bf16.dpbf16ps.512",
             16usize,
@@ -128,7 +124,6 @@ fn render_wmma_cpu(
         }
     };
 
-    ctx.push_target_features(feats);
     if !ctx.module_prefix().iter().any(|l| l == decl) {
         ctx.push_module_prefix(decl.to_string());
     }

@@ -607,7 +607,7 @@ fn a_custom_statement_elsewhere_writes_nothing() {
 }
 
 #[test]
-fn custom_hoists_declares_fn_attrs_and_target_features() {
+fn custom_hoists_declares_and_fn_attrs() {
     let param = UOp::param(0, 4, DType::Int32, None);
     let at = UOp::index().buffer(param).indices(vec![UOp::const_(DType::Int32, ConstValue::Int(0))]).call().unwrap();
     let c1 = UOp::custom(
@@ -616,7 +616,6 @@ fn custom_hoists_declares_fn_attrs_and_target_features() {
             "declare void @svod.ext.op(ptr)\n",
             "; fn_attr: \"no-builtins\"\n",
             "; fn_attr: vscale_range(4,4)\n",
-            "; target_feature: +ext-a,+ext-b\n",
             "call void @svod.ext.op(ptr {0})",
         )
         .to_string(),
@@ -624,22 +623,15 @@ fn custom_hoists_declares_fn_attrs_and_target_features() {
     );
     let c2 = UOp::custom(
         smallvec::smallvec![at],
-        concat!(
-            "declare void @svod.ext.op(ptr)\n",
-            "; fn_attr: \"no-builtins\"\n",
-            "; target_feature: +ext-b,+ext-c\n",
-            "call void @svod.ext.op(ptr {0})",
-        )
-        .to_string(),
+        concat!("declare void @svod.ext.op(ptr)\n", "; fn_attr: \"no-builtins\"\n", "call void @svod.ext.op(ptr {0})",)
+            .to_string(),
         DType::Void,
     );
     let rendered = render_linearized(UOp::sink(vec![c1, c2]), "custom_hoist");
     assert_eq!(rendered.code.matches("declare void @svod.ext.op(ptr)").count(), 1, "{}", rendered.code);
     assert!(rendered.code.contains("\"no-builtins\""), "{}", rendered.code);
     assert!(rendered.code.contains("vscale_range(4,4)"), "{}", rendered.code);
-    assert!(rendered.code.contains("\"target-features\"=\"+ext-a,+ext-b,+ext-c\""), "{}", rendered.code);
     assert!(!rendered.code.contains("; fn_attr:"), "{}", rendered.code);
-    assert!(!rendered.code.contains("; target_feature:"), "{}", rendered.code);
 }
 
 #[test]

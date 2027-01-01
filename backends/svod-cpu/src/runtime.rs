@@ -594,7 +594,7 @@ fn create_cpu_codegen_with_profile(
         CpuBackend::Llvm => {
             let cache = ObjectCache::from_env().map_err(runtime_as_device)?.map(Arc::new);
             let (producer, identity) =
-                crate::llvm::llvm_object_producer_for_profile(cache.as_deref(), &profile).map_err(runtime_as_device)?;
+                crate::llvm::llvm_object_producer(cache.as_deref()).map_err(runtime_as_device)?;
             let cache_key = identity.cache_key();
             Ok((
                 Arc::new(LlvmRendererWrapper { device: device_spec, profile }),

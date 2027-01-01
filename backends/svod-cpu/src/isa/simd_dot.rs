@@ -103,10 +103,3 @@ pub fn load_k_word(ptr: Arc<UOp>, align: u32, tag: u64) -> Arc<UOp> {
     UOp::custom(smallvec::smallvec![ptr], format!("load i32, ptr {{0}}, align {align}"), DType::Int32)
         .rtag(Some(smallvec::smallvec![tag as usize]))
 }
-
-/// Hoist x86_64/target LLVM `; target_feature:` hints for pure-UOp SIMD kernels
-/// (e.g. `+avx512f,+fma` or `+avx2,+fma` for offline cross-target compilation).
-pub fn feature_hint(features: &str, tag: u64) -> Arc<UOp> {
-    UOp::custom(smallvec::smallvec![], format!("; target_feature: {features}\n"), DType::Void)
-        .rtag(Some(smallvec::smallvec![tag as usize]))
-}

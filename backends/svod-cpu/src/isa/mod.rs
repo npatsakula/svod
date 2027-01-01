@@ -1,7 +1,7 @@
 //! Typed CPU ISA UOp builders (mirroring `svod-cuda::nvptx`).
 //!
 //! Keeps ISA-specific LLVM intrinsic names, inline assembly encodings, and
-//! `; target_feature:` / `; fn_attr:` directives inside `svod-cpu` rather than
+//! `; fn_attr:` directives inside `svod-cpu` rather than
 //! scattering raw LLVM IR strings across `svod-tk`.
 
 pub mod apple_amx;

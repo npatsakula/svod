@@ -575,7 +575,6 @@ pub fn render_uop(uop: &Arc<UOp>, ctx: &mut RenderContext, kernel: &mut Vec<Stri
         // modifying core codegen:
         // - `declare ...` and `@name = ...`: hoisted to the module prefix.
         // - `; fn_attr: <attr>`: appended to the kernel's `attributes #0`.
-        // - `; target_feature: +a,+b`: merged into `"target-features"` on `#0`.
         // Remaining lines form the body. A `Void` custom is a bare statement
         // block; a typed custom is a single instruction whose rendered text is
         // the assignment RHS (e.g. `fmul float {0}, 2.0` → `%vN = fmul float %op, 2.0`)
@@ -598,8 +597,6 @@ pub fn render_uop(uop: &Arc<UOp>, ctx: &mut RenderContext, kernel: &mut Vec<Stri
                 }
                 if let Some(attr) = trimmed.strip_prefix("; fn_attr:") {
                     ctx.push_fn_attr(attr.trim());
-                } else if let Some(feats) = trimmed.strip_prefix("; target_feature:") {
-                    ctx.push_target_features(feats);
                 } else if trimmed.starts_with("declare ") || trimmed.starts_with('@') {
                     let decl = trimmed.to_string();
                     if !ctx.module_prefix().iter().any(|l| l == &decl) {
