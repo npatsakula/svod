@@ -193,7 +193,7 @@ impl Lowered {
         let renderer = match target.arch {
             TargetArch::Gpu(GpuArch::Cuda(arch)) => svod_cuda::nvptx_renderer(arch),
             TargetArch::Gpu(GpuArch::Amd(arch)) => svod_amd::amd_renderer(arch),
-            TargetArch::Cpu(_) => svod_codegen::llvm::LlvmTextRenderer::new(),
+            TargetArch::Cpu(_) => svod_cpu::cpu_renderer(),
             TargetArch::Gpu(GpuArch::Metal(_)) => return UnsupportedSnafu { what: "Metal's LLVM text" }.fail(),
         }
         .rolled(self.marks.rolled.iter().copied());

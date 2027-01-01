@@ -431,7 +431,7 @@ struct LlvmRendererWrapper {
 
 impl Renderer for LlvmRendererWrapper {
     fn render(&self, ast: &Arc<UOp>, name: Option<&str>) -> Result<ProgramSpec> {
-        let rendered = svod_codegen::llvm::text::render(ast, name.or(Some("kernel")))
+        let rendered = crate::codegen::render_cpu_llvm(ast, name.or(Some("kernel")))
             .map_err(|e| svod_device::Error::Runtime { message: format!("LLVM rendering failed: {}", e) })?;
 
         Ok(svod_runtime::devices::program_spec(&rendered, &self.device, ast))

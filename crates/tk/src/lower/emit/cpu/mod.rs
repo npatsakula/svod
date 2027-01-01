@@ -234,6 +234,46 @@ impl Emit<'_> {
         }
     }
 
+    /// Allocate an isolated 1-vector `AddrSpace::Reg` accumulator buffer
+    /// (`[lanes x dtype]`) indexed solely at constant offset 0 so LLVM `mem2reg`
+    /// promotes it deterministically into a pure SSA `phi` across K-loops.
+    pub(super) fn alloc_vec_acc(&mut self, dtype: ScalarDType, lanes: u32) -> Arc<UOp> {
+        let buf = UOp::committed_buffer(self.reg_slot, lanes as usize, DType::Scalar(dtype), AddrSpace::Reg);
+        self.reg_slot += 1;
+        self.hoist(buf)
+    }
+
+    /// Execute a 2D CPU MMA micro-tile loop over `(0..rm, 0..rn)` in blocks of
+    /// `(rm_c, rn_c)`, resolving `acc_buf` (respecting `zero_tiles` when
+    /// `honor_zero_acc` is true), `dst_buf`, and trailing `slots` invalidation.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn emit_cpu_microtiles(
+        &mut self,
+        acc: ValId,
+        dst: ValId,
+        rm: u32,
+        rn: u32,
+        rm_c: u32,
+        rn_c: u32,
+        honor_zero_acc: bool,
+        mut body: impl FnMut(&mut Self, u32, u32, u32, u32, Option<&Arc<UOp>>, &Arc<UOp>),
+    ) {
+        let acc_buf = (!(honor_zero_acc && self.zero_tiles.contains(&acc))).then(|| self.reg_buf(acc));
+        let dst_buf = self.reg_buf(dst);
+        let mut i0 = 0u32;
+        while i0 < rm {
+            let rm_cur = (rm - i0).min(rm_c);
+            let mut j0 = 0u32;
+            while j0 < rn {
+                let rn_cur = (rn - j0).min(rn_c);
+                body(self, i0, rm_cur, j0, rn_cur, acc_buf.as_ref(), &dst_buf);
+                j0 += rn_cur;
+            }
+            i0 += rm_cur;
+        }
+        self.slots.retain(|&(id, _), _| id != dst_buf.id);
+    }
+
     /// Emit a read-only pointer into `buf` at element offset `off` using
     /// `Op::Shrink` (never `Op::Index`, so `read_modify_writes` keeps read-only
     /// global `Param` buffers classified as inputs).

@@ -17,6 +17,7 @@ svod-codegen.workspace = true
 svod-tensor.workspace = true
 svod-device.workspace = true
 svod-amd.workspace = true
+svod-cpu.workspace = true
 svod-cuda.workspace = true
 svod-metal.workspace = true
 svod-runtime.workspace = true
@@ -29,7 +30,6 @@ half.workspace = true
 libm.workspace = true
 object = { workspace = true, features = ["elf", "read"] }
 proptest.workspace = true
-svod-cpu.workspace = true
 tempfile.workspace = true
 test-case.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
