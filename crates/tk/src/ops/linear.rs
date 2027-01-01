@@ -218,13 +218,14 @@ pub fn linear(x: &Tensor, w: &Tensor, opts: Linear) -> Result<Tensor> {
     let (residual, rw) = (residual.as_ref().map(|(r, _)| r), residual.as_ref().and_then(|(_, w)| *w));
     let can_pack = xw.is_none() && cw.is_none() && epilogue.rope.is_none();
     let x_scalar = x.dtype().base();
+    let acc_scalar = if x_scalar == svod_dtype::ScalarDType::Int8 {
+        svod_dtype::ScalarDType::Int32
+    } else {
+        svod_dtype::ScalarDType::Float32
+    };
     let cfgs: Vec<GemmCfg> = cfgs
         .into_iter()
-        .filter(|c| {
-            !c.packed
-                || (can_pack
-                    && planner.device.target.panel_pack(c.core, x_scalar, svod_dtype::ScalarDType::Float32).is_some())
-        })
+        .filter(|c| !c.packed || (can_pack && planner.device.target.panel_pack(c.core, x_scalar, acc_scalar).is_some()))
         .collect();
     let windows = Windows { a: xw, residual: rw, c: cw };
     let spec_full = GemmSpec { m, n, k, batch: Batch::Static(1), live, epilogue, windows };
