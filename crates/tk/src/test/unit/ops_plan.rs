@@ -1,6 +1,8 @@
 //! The op layer's decisions on the host: which plan each shape, dtype and
 //! target gets, and which requests are errors rather than fallbacks.
 
+mod cpu;
+
 use std::sync::Arc;
 
 use svod_dtype::{AmdArch, DType, DeviceSpec, GpuArch, MetalFamily};

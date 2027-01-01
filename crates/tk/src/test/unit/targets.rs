@@ -3,6 +3,8 @@
 //! toolchain is installed, compiled to the target's code (PTX assembled by
 //! `ptxas`, AMDGPU code objects by clang). A missing tool skips, never fails.
 
+mod cpu;
+
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::Arc;

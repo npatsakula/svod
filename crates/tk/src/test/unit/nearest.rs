@@ -1806,6 +1806,7 @@ fn a_swapped_product_folds_a_row_in_lanes(target: Target, direct: usize, swapped
     assert_eq!(folds(None), as_swapped, "as inferred");
 }
 
+mod cpu;
 mod live;
 
 /// The listing's fitted constants price the resident, depth-4 list under

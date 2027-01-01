@@ -1,6 +1,8 @@
 //! Every op against its own graph fallback on the device, on awkward
 //! shapes; gated as every device test is ([`super::device_target`]).
 
+mod cpu;
+
 use svod_dtype::{DType, ScalarDType, default_device::default_device};
 use svod_ir::{Op, SInt, ops};
 use svod_tensor::{BoundVariable, Tensor, Variable};
