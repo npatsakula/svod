@@ -101,12 +101,12 @@ fn cpu_tk_linear_decode_m1_skips_panel_pack() {
         let r = |sh: &[usize], sd| rand_tensor(sh, sd, 0.3, DType::Float32);
         let (x1, x256, w) = (r(&[1, 512], 967), r(&[256, 512], 971), r(&[512, 512], 977));
         let y1 = linear(&x1, &w, Linear::default()).unwrap();
-        assert!(!has_call(&y1, "sme_pack_pair") && !has_call(&y1, "simd_pack_pair"));
+        assert!(!has_call(&y1, "pack_pair"));
         assert_tensor_close("decode M=1", &y1, &lin_op::graph(&x1, &w, Linear::default()).unwrap(), 1e-4);
         let y256 = linear(&x256, &w, Linear::default()).unwrap();
         let planner = crate::ops::planner(&DeviceSpec::cpu()).unwrap();
         if planner.gemm_ranked(1, 256, 512, 512, &Epilogue::DEFAULT).first().is_some_and(|c| c.packed) {
-            assert!(has_call(&y256, "sme_pack_pair") || has_call(&y256, "simd_pack_pair"));
+            assert!(has_call(&y256, "pack_pair"));
         }
         assert_tensor_close("prefill M=256", &y256, &lin_op::graph(&x256, &w, Linear::default()).unwrap(), 1e-4);
     });

@@ -27,6 +27,10 @@ impl Emit<'_> {
             (Tier::Reg, Tier::Global) => self.load_regs(dst, src, mode),
             (Tier::Smem | Tier::Global, Tier::Reg) => self.store_regs(dst, src),
             (Tier::Global, Tier::Smem) => self.store_bulk(dst, src),
+            (Tier::Global, Tier::Global) if matches!(mode, CopyMode::Pack(_)) => {
+                let CopyMode::Pack(role) = mode else { unreachable!() };
+                self.cpu_pack_panel(dst, src, role)
+            }
             (Tier::Reg, Tier::Reg) => self.relayout(dst, src),
             (d, s) => UnsupportedSnafu { what: format!("a {s:?} → {d:?} copy") }.fail(),
         }

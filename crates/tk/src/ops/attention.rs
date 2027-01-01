@@ -387,14 +387,13 @@ pub fn programs(spec: &Admitted<AttnSpec>, keys: &[usize], dtype: &DType, planne
             if tk == spec.tk || combine_t.is_none() {
                 combine_t = Some((s.t, s.live_t.clone()));
             }
-            crate::tune::CandidateStep::Tk(typed!(dtype, fa, &s, f32), cfg.lowering(&planner.device))
+            (typed!(dtype, fa, &s, f32), cfg.lowering(&planner.device))
         })
         .collect();
     if cfg.splits > 1 {
         let (t, live_t) = combine_t.unwrap_or_else(|| (spec.t, spec.live_t.clone()));
         let merge = merge_for(&planner.device.target, spec.batch.clone(), t, live_t, spec.heads, spec.d, cfg.splits);
-        programs
-            .push(crate::tune::CandidateStep::Tk(typed!(dtype, combine, &merge, f32), Lowering::new(&planner.device)));
+        programs.push((typed!(dtype, combine, &merge, f32), Lowering::new(&planner.device)));
     }
     programs
 }

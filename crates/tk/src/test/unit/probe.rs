@@ -95,7 +95,7 @@ fn find<'a>(probes: &'a [Probe], field: &str) -> &'a Probe {
 /// `(baseline, probe)` programs of a pair.
 fn pair(p: &Probe) -> (&Program, &Program) {
     assert_eq!(p.candidates.len(), 2, "{}: a baseline and a probe", p.op);
-    (p.candidates[0][0].as_tk().expect("tk").0, p.candidates[1][0].as_tk().expect("tk").0)
+    (&p.candidates[0][0].0, &p.candidates[1][0].0)
 }
 
 fn constant(prog: &Program, id: ScalarId) -> usize {
@@ -299,8 +299,7 @@ fn every_probe_renders(target: Target) {
     let cached = crate::probe::cache_probes(&target).unwrap();
     assert!(cached.windows(2).all(|w| w[0].0 < w[1].0), "footprints grow");
     for p in probes.iter().chain(cached.iter().map(|(_, p)| p)) {
-        for step in p.candidates.iter().flatten() {
-            let (prog, lowering) = step.as_tk().expect("probe step is tk");
+        for (prog, lowering) in p.candidates.iter().flatten() {
             let decides = ["probe:lane_move", "probe:smem_trip"].contains(&p.op);
             assert!(decides || lowering.device.costs == Costs::default(), "{}: only a relayout's kind is costed", p.op);
             assert!(!render(prog.clone(), lowering).is_empty(), "{}", p.op);
@@ -348,7 +347,7 @@ fn units_count_the_primitive(target: Target) {
     // Each candidate's ring: unrolled or not, `None` without one.
     let unroll = |p: &Probe| -> Vec<Option<bool>> {
         let ring = |c: &crate::tune::Candidate| {
-            c[0].as_tk().expect("tk").0.walk().find_map(|(_, s)| match s {
+            c[0].0.walk().find_map(|(_, s)| match s {
                 Stmt::Pipeline(p) => {
                     assert_eq!(p.schedule.crews(), 1, "a probe runs every warp alike");
                     Some(p.schedule.unroll())
@@ -459,7 +458,7 @@ fn probes_issue_their_primitive(target: Target, field: &str, needle: &str) {
     let probes = probes(&target);
     let p = find(&probes, field);
     let [base, with] = [0, 1].map(|i| {
-        let (prog, lowering) = p.candidates[i][0].as_tk().expect("tk");
+        let (prog, lowering) = &p.candidates[i][0];
         render(prog.clone(), lowering)
     });
     assert!(in_loop(&with).contains(needle), "{field}: no {needle} in the loop");
@@ -472,7 +471,7 @@ fn probes_issue_their_primitive(target: Target, field: &str, needle: &str) {
 #[test_case(gfx1151(), "@llvm.amdgcn.s.barrier"; "gfx1151")]
 fn shared_reads_are_unfenced(target: Target, barrier: &str) {
     let probes = probes(&target);
-    let (prog, lowering) = find(&probes, "smem_byte").candidates[1][0].as_tk().expect("tk");
+    let (prog, lowering) = &find(&probes, "smem_byte").candidates[1][0];
     let ir = render(prog.clone(), lowering);
     assert!(ir.contains(barrier) && !in_loop(&ir).contains(barrier), "a barrier before the loop only");
 }
@@ -480,7 +479,7 @@ fn shared_reads_are_unfenced(target: Target, barrier: &str) {
 /// The relayouts a re-holding probe's programs make once laid: none in the
 /// baseline, and the probe's per loop trip.
 fn relayouts(target: &Target, p: &Probe, i: usize) -> Vec<Relayout> {
-    let (prog, lowering) = p.candidates[i][0].as_tk().expect("tk");
+    let (prog, lowering) = &p.candidates[i][0];
     let Lowered { tile, .. } = lowered(prog.clone(), lowering).unwrap_or_else(|e| panic!("{}: {e}", prog.name));
     let lay = |v: ValId| tile.layouts[v.index()].clone().expect("laid");
     tile.walk()
@@ -682,7 +681,7 @@ fn trip_baselines_load_as_the_fill_loads(target: Target, l2_only: bool) {
         let tile = (4 * target.wave / 8 * 32) as usize;
         assert_eq!(src(base), target.sms.unwrap() as usize * 16 * tile, "{field}: sixteen tiles per SM");
         assert_eq!(src(base), src(probe), "{field}: one source");
-        let (_, lowering) = p.candidates[0][0].as_tk().expect("tk");
+        let (_, lowering) = &p.candidates[0][0];
         let code = render(base.clone(), lowering);
         assert_eq!(code.contains("ld.global.cg.v4.u32"), l2_only, "{field}: the baseline's load policy");
     }
@@ -704,7 +703,7 @@ fn trip_pairs_load_inside_their_loops(target: Target) {
     let probes = probes(&target);
     for field in ["trip", "trip_rolled", "trip_one"] {
         let p = find(&probes, field);
-        let (_, lowering) = p.candidates[0][0].as_tk().expect("tk");
+        let (_, lowering) = &p.candidates[0][0];
         let (base, probe) = pair(p);
         for (side, prog) in [("baseline", base), ("probe", probe)] {
             let mut clang = std::process::Command::new("clang");

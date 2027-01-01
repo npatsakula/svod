@@ -101,12 +101,8 @@ fn op(kind: Norm) -> &'static str {
 /// tuner's pick among `ranked`, through `store`.
 pub fn tuned(store: &TuneStore, planner: &Planner, dtype: DType, ranked: &[NormCfg], spec: NormSpec) -> NormSpec {
     let shape = [spec.batch.capacity(), spec.rows, spec.d];
-    let build = |cfg| {
-        vec![crate::tune::CandidateStep::Tk(
-            typed!(dtype, kernel, &NormSpec { cfg, ..spec.clone() }, f32),
-            Lowering::new(&planner.device),
-        )]
-    };
+    let build =
+        |cfg| vec![(typed!(dtype, kernel, &NormSpec { cfg, ..spec.clone() }, f32), Lowering::new(&planner.device))];
     let run = |salt: &dyn std::fmt::Debug| {
         Tuner::new(store, &planner.device, dtype.clone(), &shape, salt, build).tuned(
             op(spec.norm),

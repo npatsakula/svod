@@ -10,6 +10,7 @@ mod apple_amx;
 pub(crate) mod arm_sme;
 mod chunked;
 mod intel_amx;
+mod pack;
 pub(crate) mod simd;
 
 use std::sync::Arc;
@@ -17,8 +18,8 @@ use std::sync::Arc;
 use svod_dtype::{AddrSpace, DType, ScalarDType};
 use svod_ir::{ConstValue, Op, UOp, ops as ir_ops};
 
-use crate::atoms::{AtomEmit, MmaAtom};
-use crate::ir::{Const, Laid, Place, Stmt, TileOp, ValId};
+use crate::atoms::{AtomEmit, MmaAtom, PanelPackKind};
+use crate::ir::{Const, CopyMode, Laid, Place, Stmt, TileOp, ValId};
 use crate::layouts::Issue;
 use crate::lower::Result;
 
@@ -60,39 +61,80 @@ impl Emit<'_> {
             self.sc(self.prog.grid[2]).cast(DType::Int32),
         ]
         .map(|e| self.hoist_value(e));
-        let plane = self.hoist_value(mul(&ends[0], &ends[1]));
-        let total = self.hoist_value(mul(&plane, &ends[2]));
-        let threads = self.low.device.target.sms.unwrap_or(1).max(1) as i64;
-        let (range, linear) = if threads > 1 {
-            let slot = self.params.len() + self.prog.vars.len();
-            let core_id =
-                self.hoist(UOp::scalar_param(slot, Some("core_id".to_string()), DType::Int32, 0, threads - 1));
-            let t_const = c32(threads);
-            let base = self.hoist_value(total.try_cdiv(&t_const).expect("base"));
-            let rem = self.hoist_value(total.try_cmod(&t_const).expect("rem"));
-            let extra = self.hoist_value(minimum(&core_id, &rem).expect("extra"));
-            let start = self.hoist_value(add(&mul(&core_id, &base), &extra));
-            let has_extra = self.hoist_value(core_id.try_cmplt(&rem).expect("has_extra").cast(DType::Int32));
-            let count = self.hoist_value(add(&base, &has_extra));
-            let range = self.open_range(count);
-            let tile_level = self.level();
-            let linear = self.hoist_at(add(&start, &range), tile_level);
-            (range, linear)
+        let is_one = |u: &Arc<UOp>| matches!(u.op(), Op::Const(c) if c.0 == ConstValue::Int(1));
+        let sme_pack = self.prog.walk().any(|(_, s)| {
+            if let Stmt::Copy { src, mode: CopyMode::Pack(_), .. } = s {
+                let dt = self.value(*src).dtype;
+                let acc = if dt == ScalarDType::Int8 { ScalarDType::Int32 } else { ScalarDType::Float32 };
+                matches!(self.low.device.target.panel_pack(self.low.core, dt, acc), Some(PanelPackKind::ArmSme { .. }))
+            } else {
+                false
+            }
+        });
+        let threads = if sme_pack {
+            self.low.device.target.cpu_info().map_or_else(
+                || self.low.device.target.sms.unwrap_or(1).max(1) as i64,
+                |i| i.matrix_concurrency() as i64,
+            )
         } else {
-            let range = self.open_range(total);
-            let linear = range.clone();
-            (range, linear)
+            self.low.device.target.sms.unwrap_or(1).max(1) as i64
         };
-        let tile_level = self.level();
-        let hoist_tile = |e: &mut Self, u: Arc<UOp>| {
-            if matches!(u.op(), Op::Const(..) | Op::VConst(..)) { u } else { e.hoist_at(u, tile_level) }
-        };
-        let bx = hoist_tile(self, linear.try_cmod(&ends[0]).expect("bx"));
-        let by = hoist_tile(self, linear.try_cdiv(&ends[0]).expect("row").try_cmod(&ends[1]).expect("by"));
-        let bz = hoist_tile(self, linear.try_cdiv(&plane).expect("bz"));
-        self.blocks = [Some(bx), Some(by), Some(bz)];
-        self.block(&self.prog.body)?;
-        self.close_range(range);
+        let one_per_core = is_one(&ends[1])
+            && is_one(&ends[2])
+            && matches!(ends[0].op(), Op::Const(c) if c.0 == ConstValue::Int(threads));
+        if one_per_core {
+            let bx = if threads > 1 {
+                let slot = self.params.len() + self.prog.vars.len();
+                self.hoist(UOp::scalar_param(slot, Some("core_id".to_string()), DType::Int32, 0, threads - 1))
+            } else {
+                c32(0)
+            };
+            self.blocks = [Some(bx), Some(c32(0)), Some(c32(0))];
+            self.block(&self.prog.body)?;
+        } else {
+            let (plane, total) = if is_one(&ends[1]) && is_one(&ends[2]) {
+                (ends[0].clone(), ends[0].clone())
+            } else {
+                let plane = self.hoist_value(mul(&ends[0], &ends[1]));
+                let total = self.hoist_value(mul(&plane, &ends[2]));
+                (plane, total)
+            };
+            let (range, linear) = if threads > 1 {
+                let slot = self.params.len() + self.prog.vars.len();
+                let core_id =
+                    self.hoist(UOp::scalar_param(slot, Some("core_id".to_string()), DType::Int32, 0, threads - 1));
+                let t_const = c32(threads);
+                let base = self.hoist_value(total.try_cdiv(&t_const).expect("base"));
+                let rem = self.hoist_value(total.try_cmod(&t_const).expect("rem"));
+                let extra = self.hoist_value(minimum(&core_id, &rem).expect("extra"));
+                let start = self.hoist_value(add(&mul(&core_id, &base), &extra));
+                let has_extra = self.hoist_value(core_id.try_cmplt(&rem).expect("has_extra").cast(DType::Int32));
+                let count = self.hoist_value(add(&base, &has_extra));
+                let range = self.open_range(count);
+                let tile_level = self.level();
+                let linear = self.hoist_at(add(&start, &range), tile_level);
+                (range, linear)
+            } else {
+                let range = self.open_range(total);
+                let linear = range.clone();
+                (range, linear)
+            };
+            let tile_level = self.level();
+            let hoist_tile = |e: &mut Self, u: Arc<UOp>| {
+                if matches!(u.op(), Op::Const(..) | Op::VConst(..)) { u } else { e.hoist_at(u, tile_level) }
+            };
+            let (bx, by, bz) = if is_one(&ends[1]) && is_one(&ends[2]) {
+                (linear, c32(0), c32(0))
+            } else {
+                let bx = hoist_tile(self, linear.try_cmod(&ends[0]).expect("bx"));
+                let by = hoist_tile(self, linear.try_cdiv(&ends[0]).expect("row").try_cmod(&ends[1]).expect("by"));
+                let bz = hoist_tile(self, linear.try_cdiv(&plane).expect("bz"));
+                (bx, by, bz)
+            };
+            self.blocks = [Some(bx), Some(by), Some(bz)];
+            self.block(&self.prog.body)?;
+            self.close_range(range);
+        }
         if intel_amx {
             self.emit_intel_amx_epilogue();
         }

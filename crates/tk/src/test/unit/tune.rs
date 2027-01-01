@@ -403,7 +403,7 @@ fn concurrent_writers_of_one_file_lose_no_line() {
 /// A plain bf16 GEMM's programs under `cfg` on sm_86.
 fn gemm_programs(cfg: crate::kernels::gemm::GemmCfg) -> tune::Candidate {
     let spec = assumed(gemm_spec(128, 128, 128), cfg);
-    vec![(gemm::<BF16>(&spec), cfg.lowering(&Device { target: sm86(), costs: super::costs() })).into()]
+    vec![(gemm::<BF16>(&spec), cfg.lowering(&Device { target: sm86(), costs: super::costs() }))]
 }
 
 /// A choice keys by the candidates' programs, each built once: a store
@@ -710,7 +710,7 @@ fn a_gemm_tunes_on_the_device() {
     let batch = Batch::var("b", 1, 1);
     let build = |cfg: GemmCfg| {
         let spec = assumed(GemmSpec { batch: batch.clone(), ..gemm_spec(m, n, k) }, cfg);
-        vec![(gemm::<BF16>(&spec), cfg.lowering(device)).into()]
+        vec![(gemm::<BF16>(&spec), cfg.lowering(device))]
     };
     let key = TuneKey::new("gemm", &device.target, tune::compiler(&spec), ScalarDType::BFloat16, &[1, m, n, k], &cfgs);
     let dir = Scratch::new("tune-device");
@@ -958,7 +958,7 @@ fn a_float_scratch_buffer_is_random_and_an_integer_one_is_zero() {
 fn gemm_candidate(target: crate::atoms::Target, costs: crate::atoms::Costs) -> tune::Candidate {
     let cfg = crate::ops::config::gemm_cfg([128, 128, 32], 2, [2, 4], true);
     let spec = assumed(gemm_spec(4096, 4096, 4096), cfg);
-    vec![(gemm::<BF16>(&spec), cfg.lowering(&Device { target, costs })).into()]
+    vec![(gemm::<BF16>(&spec), cfg.lowering(&Device { target, costs }))]
 }
 
 /// The fingerprint keys the emitted kernel: a target field (the waves a
@@ -1002,7 +1002,7 @@ fn built(dir: &std::path::Path, build: u64) -> TuneStore {
 
 /// The digest of what a candidate's one program is made of, as the memo keys it.
 fn made_of(candidate: &tune::Candidate) -> u64 {
-    let (prog, lowering) = candidate[0].as_tk().expect("tk");
+    let (prog, lowering) = &candidate[0];
     let mut hasher = std::hash::DefaultHasher::new();
     std::hash::Hash::hash(&format!("{prog:?}{lowering:?}"), &mut hasher);
     std::hash::Hasher::finish(&hasher)
@@ -1070,7 +1070,7 @@ fn a_build_unused_for_long_loses_its_memo() {
 #[test]
 fn a_tuning_lowers_each_program_once() {
     let candidate = gemm_candidate(sm86(), super::costs());
-    let [tune::CandidateStep::Tk(prog, lowering)] = &candidate[..] else { unreachable!("one program") };
+    let [(prog, lowering)] = &candidate[..] else { unreachable!("one program") };
     let alone = crate::lower::standalone(prog.clone(), lowering).expect("lowers").program;
     let (store, keep) = (TuneStore::at(None), tune::Lowerings::default());
     let fingerprinted = store.fingerprint_keeping(std::slice::from_ref(&candidate), Some(&keep));
@@ -1089,11 +1089,11 @@ fn a_tuning_lowers_each_program_once() {
 #[test]
 fn a_program_that_does_not_lower_is_lowered_once() {
     let candidate = gemm_candidate(sm86(), super::costs());
-    let [tune::CandidateStep::Tk(prog, lowering)] = &candidate[..] else { unreachable!("one program") };
+    let [(prog, lowering)] = &candidate[..] else { unreachable!("one program") };
     // Half the warps of the grid: the lowering refuses it.
     let prog = &crate::ir::Program { warp_grid: crate::layouts::WarpGrid { rows: 1, cols: 4 }, ..prog.clone() };
     assert!(matches!(crate::lower::standalone(prog.clone(), lowering), Err(crate::lower::Error::Grid { .. })));
-    let candidate = vec![tune::CandidateStep::Tk(prog.clone(), lowering.clone())];
+    let candidate = vec![(prog.clone(), lowering.clone())];
     let (store, keep) = (TuneStore::at(None), tune::Lowerings::default());
     store.fingerprint_keeping(std::slice::from_ref(&candidate), Some(&keep));
     let m = tune::made_of(prog, lowering);

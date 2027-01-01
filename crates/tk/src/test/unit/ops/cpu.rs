@@ -9,13 +9,12 @@ use super::super::cpu::*;
 use crate::build::{BF16, F16, F32};
 use crate::ir::Var;
 use crate::kernels::attention::attention as fa_kernel;
-use crate::kernels::gemm::{GemmCfg, Scale, gemm, gemm_packed};
+use crate::kernels::gemm::{GemmCfg, Scale, gemm, gemm_packed, pack_pair};
 use crate::kernels::nearest::nearest as nearest_kernel;
 use crate::kernels::rows::Norm;
 use crate::kernels::{FlatRows, LiveDim, LiveRows, PerBatch};
-use crate::launch::graph_launch_ranged;
+use crate::launch::{graph_launch_all, graph_launch_ranged};
 use crate::ops::config::gemm_lattice;
-use crate::ops::pack::pack_dense_pair;
 use crate::ops::{
     Act, Attn, Conv, KeyMask, Linear, Qkv, add_layer_norm, add_rms_norm, attention, attention as attn_op,
     attention_packed, conv as conv_op, conv2d, heads, heads as heads_op, layer_norm, linear, linear as lin_op,
@@ -207,18 +206,25 @@ fn run_packed_gemm(simd: &Planner, cfg: GemmCfg, x: &Tensor, w: &Tensor, ep: Epi
     let (m, k) = (x.dim_const(0).unwrap(), x.dim_const(1).unwrap());
     let (halves, n) = if ep.gated { (2, w.dim_const(0).unwrap() / 2) } else { (1, w.dim_const(0).unwrap()) };
     let spec = GemmSpec { epilogue: ep, ..gemm_spec(m, n, k) }.admitted(simd, cfg).unwrap();
-    let (ap, bp) = pack_dense_pair(cfg.core, x, w, m, n, k, bm, bn, halves, None, dev).unwrap();
-    assert!(has_call(&ap, "simd_pack_pair"));
-    let y = Tensor::empty(&[m, n], if ep.out_f32 { DType::Float32 } else { x.dtype() });
-    let prog = match x.dtype().base() {
-        ScalarDType::Float32 => gemm_packed::<F32>(&spec),
-        ScalarDType::Float16 => gemm_packed::<F16>(&spec),
-        ScalarDType::BFloat16 => gemm_packed::<BF16>(&spec),
-        ScalarDType::Int8 => gemm_packed::<I8>(&spec),
+    let (pack_prog, prog) = match x.dtype().base() {
+        ScalarDType::Float32 => (pack_pair::<F32>(&spec), gemm_packed::<F32>(&spec)),
+        ScalarDType::Float16 => (pack_pair::<F16>(&spec), gemm_packed::<F16>(&spec)),
+        ScalarDType::BFloat16 => (pack_pair::<BF16>(&spec), gemm_packed::<BF16>(&spec)),
+        ScalarDType::Int8 => (pack_pair::<I8>(&spec), gemm_packed::<I8>(&spec)),
         other => panic!("unexpected dtype {other:?}"),
     };
+    let (ap_buf, bp_buf) = (
+        Tensor::empty(&[m.div_ceil(bm) * bm * k], x.dtype()),
+        Tensor::empty(&[halves * n.div_ceil(bn) * bn * k], x.dtype()),
+    );
+    let low = cfg.lowering(dev);
+    let mut packed = graph_launch_all(pack_prog, &low, &[x, w, &ap_buf, &bp_buf]).unwrap();
+    let bp = packed.pop().unwrap();
+    let ap = packed.pop().unwrap();
+    assert!(has_call(&ap, "pack_pair"));
+    let y = Tensor::empty(&[m, n], if ep.out_f32 { DType::Float32 } else { x.dtype() });
     let ins: Vec<&Tensor> = [Some(&ap), Some(&bp), opts.bias, opts.residual, Some(&y)].into_iter().flatten().collect();
-    graph_launch_ranged(prog, &cfg.lowering(dev), &ins, &vec![None; ins.len()]).unwrap()
+    graph_launch_ranged(prog, &low, &ins, &vec![None; ins.len()]).unwrap()
 }
 
 #[test]
@@ -312,7 +318,11 @@ fn live_cpu_simd_packed_gemm_execution_parity() {
         let spec =
             GemmSpec { live: Some(live.clone()), ..gemm_spec(b_cap * t_cap, n, k) }.admitted(&simd, cfg).unwrap();
         let (bm, bn, low) = (cfg.tile[0], cfg.tile[1], cfg.lowering(dev));
-        let (ap, bp) = pack_dense_pair(cfg.core, &x_sym, &w, b_cap * t_cap, n, k, bm, bn, 1, Some(&live), dev).unwrap();
+        let ap_buf = Tensor::empty(&[(b_cap * t_cap).div_ceil(bm) * bm * k], DType::Float32);
+        let bp_buf = Tensor::empty(&[n.div_ceil(bn) * bn * k], DType::Float32);
+        let mut packed = graph_launch_all(pack_pair::<F32>(&spec), &low, &[&x_sym, &w, &ap_buf, &bp_buf]).unwrap();
+        let bp = packed.pop().unwrap();
+        let ap = packed.pop().unwrap();
         let y = Tensor::empty(&[b_cap, t_cap, n], DType::Float32);
         let out = graph_launch_ranged(gemm_packed::<F32>(&spec), &low, &[&ap, &bp, &y], &[None, None, None]).unwrap();
         out.prepare().unwrap().execute_with_vars(&[("t_pk", t_live as i64)]).unwrap();

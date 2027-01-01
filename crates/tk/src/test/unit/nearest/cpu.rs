@@ -260,9 +260,9 @@ fn live_cpu_tk_nearest_op_ignores_nan_corpus_rows() {
 fn live_cpu_tk_nearest_int8_gemv_depth_guard() {
     with_cpu_untuned(|| {
         let opts = Nearest { metric: Metric::NegDot, ..Nearest::default() };
-        let ones = |d| Tensor::from_slice(vec![1i8; d]).try_reshape([1isize, d as isize]).unwrap();
+        let ones = |rows, d| Tensor::from_slice(vec![1i8; rows * d]).try_reshape([rows as isize, d as isize]).unwrap();
         for (d, want_gemv) in [(64usize, true), (INT8_GEMV_MAX_D + 1, false)] {
-            let _ = nearest(&ones(d), &ones(d), opts).unwrap();
+            let _ = nearest(&ones(1, d), &ones(128, d), opts).unwrap();
             assert_eq!(format!("{:?}", chosen()).contains("Gemv"), want_gemv, "d={d} got {:?}", chosen());
         }
     });

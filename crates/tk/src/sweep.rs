@@ -1130,10 +1130,8 @@ pub fn digested(target: &Target) -> Vec<Launch> {
     let cached = crate::probe::cache_probes(target).expect("the cache probes build").into_iter().map(|(_, p)| p);
     for probe in probes.into_iter().chain(cached) {
         for (i, candidate) in probe.candidates.iter().enumerate() {
-            for (j, step) in candidate.iter().enumerate() {
-                if let Some((prog, lowering)) = step.as_tk() {
-                    out.push((format!("{} {i} {j}", probe.op), prog.clone(), lowering.clone()));
-                }
+            for (j, (prog, lowering)) in candidate.iter().enumerate() {
+                out.push((format!("{} {i} {j}", probe.op), prog.clone(), lowering.clone()));
             }
         }
     }

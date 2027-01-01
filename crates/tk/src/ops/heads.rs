@@ -114,12 +114,8 @@ pub fn heads(qkv: &Tensor, opts: Qkv) -> Result<(Tensor, Tensor, Tensor)> {
 /// pick among `ranked`, through `store`.
 pub fn tuned(store: &TuneStore, planner: &Planner, dtype: DType, ranked: &[NormCfg], spec: HeadsSpec) -> HeadsSpec {
     let shape = [spec.batch.capacity(), spec.t, spec.heads, spec.kv_heads, spec.d];
-    let build = |cfg| {
-        vec![crate::tune::CandidateStep::Tk(
-            typed!(dtype, kernel, &HeadsSpec { cfg, ..spec.clone() }, f32),
-            Lowering::new(&planner.device),
-        )]
-    };
+    let build =
+        |cfg| vec![(typed!(dtype, kernel, &HeadsSpec { cfg, ..spec.clone() }, f32), Lowering::new(&planner.device))];
     let run = |salt: &dyn std::fmt::Debug| {
         Tuner::new(store, &planner.device, dtype.clone(), &shape, salt, build).tuned(OP, ranked, <[_]>::to_vec)
     };

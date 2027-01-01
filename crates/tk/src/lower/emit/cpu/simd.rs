@@ -22,7 +22,7 @@ use crate::layouts::Issue;
 use super::super::*;
 
 /// Panel packing inner-K interleave factor (`k_step`) for `PanelPackKind::CpuSimd`.
-/// Shared between `ops/pack/simd.rs` and `lower/emit/cpu/simd.rs`.
+/// Shared between `kernels/gemm.rs`, `lower/emit/cpu/pack.rs`, and `lower/emit/cpu/simd.rs`.
 pub(crate) fn simd_pack_k_step(target: &Target, dtype: ScalarDType) -> usize {
     let Some(info) = target.cpu_info() else { return 1 };
     match (info.arch, dtype) {

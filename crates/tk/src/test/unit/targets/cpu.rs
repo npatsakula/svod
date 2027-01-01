@@ -2,14 +2,13 @@
 //! checks (SME2, Apple AMX, Intel AMX, AVX-512 BF16+VNNI, NEON sdot+bfdot,
 //! SVE2), packed SIMD zero-spill assembly checks, and VNNI algebraic invariants.
 
-use svod_codegen::Renderer;
 use test_case::test_case;
 
 use super::super::cpu::*;
 use crate::atoms::{AtomEmit, LaneMove};
 use crate::build::{BF16, F16, F32};
 use crate::kernels::attention::attention as fa_kernel;
-use crate::kernels::gemm::{gemm, gemm_packed};
+use crate::kernels::gemm::{gemm, gemm_packed, pack_pair};
 use crate::kernels::nearest::{
     NearestMergeSpec, nearest as nearest_kernel, nearest_merge_for, nearest_select, nearest_select_for,
 };
@@ -50,10 +49,10 @@ fn verify_packed_suite(p: &Planner, tgt: PackedCfg<'_>, chk: (&[&str], usize, bo
     let si = GemmSpec { epilogue: ep, ..gemm_spec(dim, dim, dim) }.admitted(p, cfg).unwrap();
     for &(sfx, dt, feats, mnems, forbid) in cases {
         let tag = format!("{pfx}_{sfx}");
-        let (prog, ps) = match dt {
-            ScalarDType::BFloat16 => (gemm_packed::<BF16>(&sf), &sf),
-            ScalarDType::Float32 => (gemm_packed::<F32>(&sf), &sf),
-            ScalarDType::Int8 => (gemm_packed::<I8>(&si), &si),
+        let (prog, pack_prog) = match dt {
+            ScalarDType::BFloat16 => (gemm_packed::<BF16>(&sf), pack_pair::<BF16>(&sf)),
+            ScalarDType::Float32 => (gemm_packed::<F32>(&sf), pack_pair::<F32>(&sf)),
+            ScalarDType::Int8 => (gemm_packed::<I8>(&si), pack_pair::<I8>(&si)),
             _ => unreachable!(),
         };
         if let Some(asm) = clang_check(triple, feats, "-S", "-O3", &render_ir(prog, &cfg.lowering(dev)), &tag) {
@@ -64,9 +63,7 @@ fn verify_packed_suite(p: &Planner, tgt: PackedCfg<'_>, chk: (&[&str], usize, bo
             assert!(lp.matches(m).count() >= min_ops, "{tag}: expected >= {min_ops} {m} ops");
         }
         if pack {
-            let raw = crate::ops::pack::pack_dense_pair_raw(ps, dt, dev).unwrap();
-            let lin = raw.body.op().sources().into_iter().find(|u| matches!(u.op(), Op::Linear(..))).unwrap();
-            let ir = svod_codegen::llvm::LlvmTextRenderer::new().render(&lin, Some(&raw.name)).unwrap().code;
+            let ir = render_ir(pack_prog, &cfg.lowering(dev));
             clang_check(triple, feats, "-c", "-O2", &ir, &format!("{tag}_pack"));
         }
     }

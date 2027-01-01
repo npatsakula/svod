@@ -1196,6 +1196,20 @@ impl<'k> Kernel<'k> {
         self.copy(dst.0, src.0, mode);
     }
 
+    /// Pack a global tile into a pre-packed global panel view
+    /// ([`CopyMode::Pack`]) for operand `role`.
+    pub fn pack<T: Elem, AD: Access, AS: Access>(&mut self, dst: Gmem<'k, T, AD>, src: Gmem<'k, T, AS>, role: PackRole)
+    where
+        Global<AD>: Writable,
+        Global<AS>: Readable,
+    {
+        assert!(
+            matches!(self.prog.value(dst.0).place, Place::Global { packed: true, .. }),
+            "pack destination must be a view_packed view"
+        );
+        self.copy(dst.0, src.0, CopyMode::Pack(role));
+    }
+
     /// Shared or global → a fresh register tile.
     ///
     /// ```compile_fail

@@ -250,7 +250,10 @@ impl<P: Phase> Frame<'_, P> {
                     + (if self.prog.smem[alloc.index()].along() == Axis::Row { c * rows + r } else { r * cols + c })
                         as i64,
             ),
-            Place::Global { offset, stride, bounds, rows, period, .. } => {
+            Place::Global { offset, stride, bounds, rows, period, packed, .. } => {
+                if *packed {
+                    return Ok(Some(self.scalar(*offset)? + (r * cols + c) as i64));
+                }
                 let inside = |b: Option<ScalarId>, i: usize| b.map_or(Ok(true), |b| Ok((i as i64) < self.scalar(b)?));
                 let c = period.map_or(c, |p| c % p);
                 let at = |id: ScalarId| self.scalar_at(id, Some(r as i64));

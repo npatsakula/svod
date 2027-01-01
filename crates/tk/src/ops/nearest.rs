@@ -23,7 +23,7 @@ use crate::kernels::nearest::{
 use crate::kernels::{Admits, Admitted};
 use crate::launch;
 use crate::lower::Lowering;
-use crate::tune::{CandidateStep, TuneStore};
+use crate::tune::TuneStore;
 
 const OP: &str = "nearest";
 
@@ -999,16 +999,13 @@ pub fn programs(planner: &Planner, dtype: DType, spec: &Admitted<NearestSpec>) -
             filter: None,
             shares: 1,
         };
-        return vec![
-            CandidateStep::Tk(gemv_prog, lowering.clone()),
-            CandidateStep::Tk(nearest_select_for(&sel_spec, true), lowering),
-        ];
+        return vec![(gemv_prog, lowering.clone()), (nearest_select_for(&sel_spec, true), lowering)];
     }
     if spec.cfg().select().is_some() {
         // Every block's scores, bound and listing, as [`matrix`] launches them.
         let blocks = launches(spec, planner).into_iter().flat_map(|Block { scores, bound, list, .. }| {
-            let scores = CandidateStep::Tk(typed!(dtype.clone(), kernel, &scores, f32_int8), score_lowering.clone());
-            let bound = bound.map(|b| CandidateStep::Tk(nearest_select_for(&b, single_lane), lowering.clone()));
+            let scores = (typed!(dtype.clone(), kernel, &scores, f32_int8), score_lowering.clone());
+            let bound = bound.map(|b| (nearest_select_for(&b, single_lane), lowering.clone()));
             let merge = (list.shares > 1).then(|| {
                 let merge = NearestMergeSpec {
                     n: list.n,
@@ -1017,23 +1014,18 @@ pub fn programs(planner: &Planner, dtype: DType, spec: &Admitted<NearestSpec>) -
                     k: list.k,
                     live: list.live.clone(),
                 };
-                CandidateStep::Tk(nearest_merge_for(&merge, merge_warps), lowering.clone())
+                (nearest_merge_for(&merge, merge_warps), lowering.clone())
             });
-            [
-                Some(scores),
-                bound,
-                Some(CandidateStep::Tk(nearest_select_for(&list, single_lane), lowering.clone())),
-                merge,
-            ]
-            .into_iter()
-            .flatten()
+            [Some(scores), bound, Some((nearest_select_for(&list, single_lane), lowering.clone())), merge]
+                .into_iter()
+                .flatten()
         });
         return blocks.collect();
     }
-    let mut programs = vec![CandidateStep::Tk(typed!(dtype, kernel, spec, f32_int8), score_lowering)];
+    let mut programs = vec![(typed!(dtype, kernel, spec, f32_int8), score_lowering)];
     if spec.cfg().splits > 1 {
         let merge = merge_of(spec);
-        programs.push(CandidateStep::Tk(nearest_merge_for(&merge, merge_warps), lowering));
+        programs.push((nearest_merge_for(&merge, merge_warps), lowering));
     }
     programs
 }

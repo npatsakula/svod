@@ -9,10 +9,11 @@ use super::{
     Act, Admits, Admitted, Batch, FlatRows, LiveRows, PerBatch, Spec, Window, Windows, affine, batch_offset, bound,
     konst, launched, live_bound, load_f32,
 };
-use crate::atoms::{Core, Device};
+use crate::atoms::{Core, Device, PanelPackKind};
 use crate::build::*;
 use crate::ir::*;
 use crate::lower::Lowering;
+use crate::lower::emit::cpu::simd::simd_pack_k_step;
 use crate::ops::config::{GemmProblem, Planner, Rejected, ShapeRejected};
 
 /// What runs on the accumulator before the single rounding at the store.
@@ -491,7 +492,7 @@ impl Admits for GemmSpec {
                 return Err(ShapeRejected::Live.into());
             }
         }
-        planner.claim_of(&self.problem(), &cfg).map(|_| Admitted::mint(self, cfg))
+        planner.claim_of(&self.problem(), &cfg).map(|_| Admitted::mint(self, cfg, Some(&planner.device)))
     }
 }
 
@@ -515,6 +516,144 @@ impl GemmSpec {
 /// stay below 2^24.
 pub fn gemm<T: MmaIn>(spec: &Admitted<GemmSpec>) -> Program {
     gemm_over::<T>(spec, Tiles::Grid, 1)
+}
+
+/// Pre-pack `(a [m, k], b [halves * n, k])` into target-native panel buffers
+/// (`a_pack [gm_cap * bm * k]`, `b_pack [halves * gn * bn * k]`) in a single
+/// parallel dispatch matching [`gemm_packed`].
+pub fn pack_pair<T: MmaIn>(spec: &Admitted<GemmSpec>) -> Program {
+    Kernel::record("pack_pair", |k| build_pack_pair::<T>(k, spec))
+}
+
+fn partition_loop<'k, T: Elem>(
+    k: &mut Kernel<'k>,
+    tid: &Sc<'k>,
+    total: Sc<'k>,
+    threads: usize,
+    body: impl FnOnce(&mut Kernel<'k>, Sc<'k>),
+) {
+    if threads <= 1 {
+        k.loop_vec::<T>(total, vec![], |k, task, _| {
+            body(k, task);
+            vec![]
+        });
+    } else {
+        let base = total.clone() / threads;
+        let rem = total % threads;
+        let start = tid.clone() * base.clone() + tid.clone().min(rem.clone());
+        let count = base + tid.clone().lt(rem);
+        k.loop_vec::<T>(count, vec![], |k, i, _| {
+            body(k, start + i);
+            vec![]
+        });
+    }
+}
+
+fn build_pack_pair<'k, T: MmaIn>(k: &mut Kernel<'k>, spec: &Admitted<GemmSpec>) {
+    let GemmSpec { m, n, k: kk, ref live, epilogue, .. } = **spec;
+    let cfg = spec.cfg();
+    let [bm, bn, _] = cfg.tile;
+    let halves = if epilogue.gated { 2 } else { 1 };
+    let target = &spec.device().target;
+    let kind =
+        target.panel_pack(cfg.core, T::DTYPE, T::Acc::DTYPE).expect("packed GemmCfg requires a panel-packing target");
+    let gm_cap = m.div_ceil(bm);
+    let gn = n.div_ceil(bn);
+    let sms = target.sms.unwrap_or(1).max(1) as usize;
+    let threads = match kind {
+        PanelPackKind::ArmSme { .. } => target.cpu_info().map_or(sms, |i| i.matrix_concurrency().max(1)),
+        PanelPackKind::CpuSimd { .. } => sms,
+    };
+
+    let a = k.input::<T>("a", m * kk);
+    let b = k.input::<T>("b", halves * n * kk);
+    let a_pack = k.output::<T>("a_pack", gm_cap * bm * kk);
+    let b_pack = k.output::<T>("b_pack", halves * gn * bn * kk);
+    k.grid([Sc::from(threads), Sc::from(1), Sc::from(1)]);
+    k.warps(1);
+
+    let tid = k.block(0);
+    let live_sc = live.as_ref().map(|live| live.sc(k));
+    let gm = launched(&live_sc, m, bm);
+    let a_bound = live_bound(&live_sc, m, bm);
+    let flat_gather = live.as_ref().and_then(LiveRows::flat).filter(|f| !f.unbroken());
+    let b_bound = bound(n, bn);
+
+    let a_src = |k: &mut Kernel<'k>, row0: Sc<'k>, col0: Sc<'k>, cols: usize| -> Gmem<'k, T> {
+        match flat_gather {
+            Some(f) => {
+                let flat = FlatMap::new(k, f, row0);
+                let v = k.gather(a, 0, flat.offset(kk), Some(flat.valid), Shape::new(bm, cols), None);
+                k.at(v, 0, col0)
+            }
+            None => {
+                let v = k.view(a, 0, [kk, 1], Shape::new(bm, cols), [a_bound.clone(), None]);
+                k.at(v, row0, col0)
+            }
+        }
+    };
+    let b_src = |k: &mut Kernel<'k>, half: Sc<'k>, row0: Sc<'k>, col0: Sc<'k>, cols: usize| -> Gmem<'k, T> {
+        let base = if halves > 1 { half * (n * kk) } else { Sc::from(0) };
+        let v = k.view(b, base, [kk, 1], Shape::new(bn, cols), [b_bound.clone(), None]);
+        k.at(v, row0, col0)
+    };
+    let split_b = |task: Sc<'k>, k_blocks: usize| -> (Sc<'k>, Sc<'k>, Sc<'k>, Sc<'k>) {
+        let (half, rem) =
+            if halves > 1 { (task.clone() / (gn * k_blocks), task % (gn * k_blocks)) } else { (Sc::from(0), task) };
+        let (pb, kb) = if k_blocks > 1 { (rem.clone() / k_blocks, rem % k_blocks) } else { (rem, Sc::from(0)) };
+        let panel_idx = if halves > 1 { half.clone() * gn + pb.clone() } else { pb.clone() };
+        (half, pb, kb, panel_idx)
+    };
+
+    match kind {
+        PanelPackKind::ArmSme { svl_bytes } => {
+            let tile = (svl_bytes / 4) as usize;
+            let k_per_step = 4 / T::DTYPE.bytes();
+            let k_steps = kk / k_per_step;
+            let k_blocks = k_steps / tile;
+            let col_chunk = tile * k_per_step;
+            partition_loop::<T>(k, &tid, gm * k_blocks, threads, |k, task| {
+                let (pb, kb) =
+                    if k_blocks > 1 { (task.clone() / k_blocks, task % k_blocks) } else { (task, Sc::from(0)) };
+                let src = a_src(k, pb.clone() * bm, kb.clone() * col_chunk, col_chunk);
+                let dst_off = (pb * k_steps + kb * tile) * (bm * k_per_step);
+                let dst = k.view_packed(a_pack, dst_off, Shape::new(bm, col_chunk));
+                k.pack(dst, src, PackRole::A);
+            });
+            partition_loop::<T>(k, &tid, Sc::from(halves * gn * k_blocks), threads, |k, task| {
+                let (half, pb, kb, panel_idx) = split_b(task, k_blocks);
+                let src = b_src(k, half, pb * bn, kb.clone() * col_chunk, col_chunk);
+                let dst_off = (panel_idx * k_steps + kb * tile) * (bn * k_per_step);
+                let dst = k.view_packed(b_pack, dst_off, Shape::new(bn, col_chunk));
+                k.pack(dst, src, PackRole::B);
+            });
+        }
+        PanelPackKind::CpuSimd { .. } => {
+            let k_step = simd_pack_k_step(target, T::DTYPE);
+            let k_steps = kk / k_step;
+            let ub = k_step * T::DTYPE.bytes();
+            let fast_4x4 = ub == 4 && bn.is_multiple_of(4) && k_steps.is_multiple_of(4);
+            let ks_blk = (if fast_4x4 { [16, 8, 4] } else { [8, 4, 1] })
+                .into_iter()
+                .find(|&c| k_steps.is_multiple_of(c))
+                .unwrap_or(if fast_4x4 { 4 } else { 1 });
+            let k_blocks = k_steps / ks_blk;
+            let col_chunk = ks_blk * k_step;
+            partition_loop::<T>(k, &tid, gm, threads, |k, bx| {
+                let src = a_src(k, bx.clone() * bm, Sc::from(0), kk);
+                let dst = k.view_packed(a_pack, bx * (bm * kk), Shape::new(bm, kk));
+                k.pack(dst, src, PackRole::A);
+            });
+            partition_loop::<T>(k, &tid, Sc::from(halves * gn * k_blocks), threads, |k, task| {
+                let (half, pb, kb, panel_idx) = split_b(task, k_blocks);
+                let ks_base = kb * ks_blk;
+                let src = b_src(k, half, pb * bn, ks_base.clone() * k_step, col_chunk);
+                let dst_off = (panel_idx * k_steps + ks_base) * (bn * k_step);
+                let dst = k.view_packed(b_pack, dst_off, Shape::new(bn, col_chunk));
+                k.pack(dst, src, PackRole::B);
+            });
+        }
+    }
 }
 
 /// Matrix contraction over pre-packed tile-panel buffers (`a [gm, bm * k]`,
