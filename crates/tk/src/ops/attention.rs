@@ -315,13 +315,14 @@ fn attend(q: &Tensor, k: &Tensor, v: &Tensor, packed: Option<&Tensor>, opts: Att
         part(&[cfg.splits, batch.capacity(), t, heads])?,
         part(&[cfg.splits, batch.capacity(), t, heads])?,
     );
+    let out_base = operands.len();
     let ins: Vec<&Tensor> =
         operands.into_iter().chain([&o_part, &m_part, &l_part]).chain(extras.into_iter().flatten()).collect();
     let parts =
         launch::graph_launch_all(typed!(q.dtype(), fa, &spec, f32), &lowering, &ins).context(LaunchSnafu { op: OP })?;
     let merge = merge_for(&planner.device.target, batch, t, live_t, heads, d, cfg.splits);
     let o = output_shaped(&qs, q.dtype()).context(GraphSnafu { op: OP })?;
-    let ins = [&parts[3], &parts[4], &parts[5], &o];
+    let ins = [&parts[out_base], &parts[out_base + 1], &parts[out_base + 2], &o];
     launch::graph_launch(typed!(q.dtype(), combine, &merge, f32), &Lowering::new(&planner.device), &ins)
         .context(LaunchSnafu { op: OP })
 }
