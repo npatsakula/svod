@@ -346,7 +346,7 @@ impl Emit<'_> {
                 .target
                 .mma_on(self.low.core, self.value(*a).dtype, self.value(*mma_dst).dtype)
                 .is_some_and(|atom| {
-                    matches!(atom.emit, AtomEmit::CpuArmSme { .. })
+                    matches!(atom.emit, AtomEmit::CpuArmSme { .. } | AtomEmit::CpuAppleAmx { .. })
                         || (a_packed && b_packed && matches!(atom.emit, AtomEmit::CpuSimd { .. }))
                 });
             if elides_zero {

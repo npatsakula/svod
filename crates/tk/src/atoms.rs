@@ -76,7 +76,12 @@ impl CpuTargetInfo {
 
     /// Whether this node's matrix unit supports 8-bit integer contractions.
     pub const fn has_i8_matrix(self) -> bool {
-        matches!(self.matrix, CpuMatrixIsa::ArmSme { i8i32: true, .. } | CpuMatrixIsa::IntelAmx { int8: true, .. })
+        matches!(
+            self.matrix,
+            CpuMatrixIsa::ArmSme { i8i32: true, .. }
+                | CpuMatrixIsa::AppleAmx { .. }
+                | CpuMatrixIsa::IntelAmx { int8: true, .. }
+        )
     }
 
     /// Whether this node's matrix unit executes in streaming vector mode
@@ -1108,31 +1113,30 @@ impl Target {
             }
             CpuMatrixIsa::AppleAmx { version } => {
                 let tile = 16u32;
-                let k = 16u32;
-                let a = frag::row_major_regs(tile, k);
-                let b = frag::col_major_regs(k, tile);
                 let c = frag::row_major_regs(tile, tile);
                 let emit = AtomEmit::CpuAppleAmx { version };
-                for (dtype_in, supported) in
-                    [(ScalarDType::Float32, true), (ScalarDType::Float16, true), (ScalarDType::BFloat16, version >= 2)]
-                {
-                    if supported {
-                        mma.push(MmaAtom {
-                            m: tile,
-                            n: tile,
-                            k,
-                            a: a.clone(),
-                            b: b.clone(),
-                            c: c.clone(),
-                            dtype_in,
-                            dtype_out: ScalarDType::Float32,
-                            emit: emit.clone(),
-                        });
-                    } else {
-                        mma.push(simd_atom(dtype_in, ScalarDType::Float32));
-                    }
+                for (dtype_in, dtype_out) in [
+                    (ScalarDType::Float32, ScalarDType::Float32),
+                    (ScalarDType::Float16, ScalarDType::Float32),
+                    (ScalarDType::BFloat16, ScalarDType::Float32),
+                    (ScalarDType::Int8, ScalarDType::Int32),
+                ] {
+                    // Each AMX Z-row is 64 bytes: k = 16 for f32, 32 for f16/bf16,
+                    // 64 for i8 so `ldz` + `extrv` hardware transpose operates on
+                    // whole 64-byte rows across every dtype.
+                    let k = tile * (4 / dtype_in.bytes() as u32);
+                    mma.push(MmaAtom {
+                        m: tile,
+                        n: tile,
+                        k,
+                        a: frag::row_major_regs(tile, k),
+                        b: frag::col_major_regs(k, tile),
+                        c: c.clone(),
+                        dtype_in,
+                        dtype_out,
+                        emit: emit.clone(),
+                    });
                 }
-                mma.push(simd_atom(ScalarDType::Int8, ScalarDType::Int32));
                 acc_file = 4 * tile * tile;
                 used_matrix = true;
             }
