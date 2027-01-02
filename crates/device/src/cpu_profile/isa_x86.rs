@@ -17,13 +17,13 @@ pub(super) fn probe_x86_64_isa_current_cpu() -> CpuIsa {
     let os_avx512 = os_avx && ((xcr0 & 0xE0) == 0xE0);
     let os_amx = (xcr0 & 0x60000) == 0x60000;
 
+    let zero_cpuid = core::arch::x86_64::CpuidResult { eax: 0, ebx: 0, ecx: 0, edx: 0 };
     let (leaf7_0, leaf7_1) = if max_leaf >= 7 {
-        (unsafe { __cpuid_count(7, 0) }, unsafe { __cpuid_count(7, 1) })
+        let l7_0 = unsafe { __cpuid_count(7, 0) };
+        let l7_1 = if l7_0.eax >= 1 { unsafe { __cpuid_count(7, 1) } } else { zero_cpuid };
+        (l7_0, l7_1)
     } else {
-        (
-            core::arch::x86_64::CpuidResult { eax: 0, ebx: 0, ecx: 0, edx: 0 },
-            core::arch::x86_64::CpuidResult { eax: 0, ebx: 0, ecx: 0, edx: 0 },
-        )
+        (zero_cpuid, zero_cpuid)
     };
 
     let avx2 = os_avx && avx_hw && (leaf7_0.ebx & (1 << 5)) != 0;
@@ -42,7 +42,8 @@ pub(super) fn probe_x86_64_isa_current_cpu() -> CpuIsa {
     // Linux sets XCR0[17:18] globally at boot while arming per-task XFD until
     // `arch_prctl(ARCH_REQ_XCOMP_PERM, XFEATURE_XTILEDATA)` succeeds. Both
     // OS XCR0 support and per-process kernel opt-in are required to avoid SIGILL.
-    let matrix = if amx_tile_hw && os_amx && request_linux_amx_permission() {
+    let amx_any_compute = amx_bf16_hw || amx_fp16_hw || amx_int8_hw;
+    let matrix = if amx_tile_hw && amx_any_compute && os_amx && request_linux_amx_permission() {
         CpuMatrixIsa::IntelAmx { bf16: amx_bf16_hw, fp16: amx_fp16_hw, int8: amx_int8_hw }
     } else {
         CpuMatrixIsa::None
