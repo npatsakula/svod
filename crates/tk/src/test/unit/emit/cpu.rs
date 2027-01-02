@@ -157,3 +157,33 @@ fn cpu_next_phi_aliasing_soundness_and_vectorized_bool_where() {
     let w_want: Vec<f64> = x_in.iter().map(|&v| if v < 0.0 { -99.0 } else { v }).collect();
     check_interp_and_cpu("vec_where", vec_where, vec![x_in, vec![0.0; 64]], &[(1, &w_want)]);
 }
+
+#[test]
+fn cpu_hoist_at_skips_constant_folded_scalars() {
+    use crate::build::Sc;
+
+    // A 2×8 tile load with `stride = [16, 1]` indexes the register buffer at
+    // constant offset `8` (`Index(reg, Const(8))`) while leaving `Const(8)`
+    // unlisted. A later `Scalar::Bin` (`k.block(1) + 8` when `grid[1] == 1`, so
+    // `block(1) = Const(0)`) constant-folds to `Const(8)` at emit time and
+    // hits `scalar_at`'s `self.hoist(u)` — without skipping `Op::Const` inside
+    // `hoist_at`, `Const(8)` is appended to level 0 after `Index(reg, Const(8))`
+    // and `UOp::listed_program` fails with `LinearForwardReference`.
+    let prog = Kernel::record("hoist_const_after_index", |k| {
+        k.grid([Sc::from(2), Sc::from(1), Sc::from(1)]);
+        k.warps(1);
+        let x = k.input::<F32>("x", 64);
+        let y = k.output::<F32>("y", 64);
+        let tile = Shape::new(2, 8);
+        let vx = k.view(x, 0, [16, 1], tile, [None, None]);
+        let r = k.load(vx);
+        let folded = k.block(1) + 8;
+        let vy = k.view(y, folded, [16, 1], tile, [None, None]);
+        k.store(vy, r);
+    });
+    let mut avx2 = synthetic_profile(CpuArchKind::X86_64, 32, 16, 4);
+    (avx2.isa.native_f16, avx2.isa.native_bf16, avx2.isa.dotprod_i8) = (false, false, false);
+    let planner = cpu_planner(&avx2);
+    let ir = render_standalone(prog, &Lowering::new(&planner.device), &planner.device.target);
+    assert!(!ir.is_empty());
+}

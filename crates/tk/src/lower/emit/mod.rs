@@ -581,7 +581,10 @@ impl<'a> Emit<'a> {
 
     /// [`Self::hoist`] at level `floor` or deeper.
     fn hoist_at(&mut self, u: Arc<UOp>, floor: usize) -> Arc<UOp> {
-        if self.levels.contains_key(&u.id) {
+        // Bare constants stay unlisted so `listed_program` places each one
+        // before its first user rather than creating a `LinearForwardReference`
+        // when a later expression folds to a constant already referenced above.
+        if matches!(u.op(), Op::Const(..) | Op::VConst(..)) || self.levels.contains_key(&u.id) {
             return u;
         }
         let mut level = floor;
