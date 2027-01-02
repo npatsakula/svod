@@ -8,11 +8,11 @@
 use std::fmt::Write;
 
 use smallvec::smallvec;
-use svod_cpu::isa::arm_sme;
+use svod_cpu::isa::{apple_amx, arm_sme};
 use svod_dtype::{DType, ScalarDType};
 use svod_ir::UOp;
 
-use crate::atoms::PanelPackKind;
+use crate::atoms::{AtomEmit, PanelPackKind};
 use crate::ir::{PackRole, Place, ScalarId, ValId};
 use crate::lower::{Result, UnsupportedSnafu};
 
@@ -34,21 +34,135 @@ impl Emit<'_> {
             return UnsupportedSnafu { what: "CopyMode::Pack from non-global source" }.fail();
         };
         let acc = if d.dtype == ScalarDType::Int8 { ScalarDType::Int32 } else { ScalarDType::Float32 };
-        let Some(kind) = self.low.device.target.panel_pack(self.low.core, d.dtype, acc) else {
+        let Some(atom) = self.low.device.target.mma_on(self.low.core, d.dtype, acc).cloned() else {
             return UnsupportedSnafu {
                 what: format!("CopyMode::Pack on {}", self.low.device.target.arch.target_name()),
             }
             .fail();
         };
-        match kind {
-            PanelPackKind::ArmSme { svl_bytes } => {
-                self.cpu_pack_arm_sme(&d, d_off, &s, bounds[0], rows.is_some(), svl_bytes as usize)
+        let Some(kind) = atom.emit.panel_pack(d.dtype) else {
+            return UnsupportedSnafu {
+                what: format!("CopyMode::Pack on {}", self.low.device.target.arch.target_name()),
             }
-            PanelPackKind::CpuSimd { .. } => match role {
+            .fail();
+        };
+        match (kind, atom.emit) {
+            (PanelPackKind::Outer { row_bytes, .. }, AtomEmit::CpuArmSme { .. }) => {
+                self.cpu_pack_arm_sme(&d, d_off, &s, bounds[0], rows.is_some(), row_bytes as usize)
+            }
+            (PanelPackKind::Outer { .. }, AtomEmit::CpuAppleAmx { .. }) => {
+                self.cpu_pack_apple_amx(&d, d_off, &s, bounds[0], rows.is_some())
+            }
+            (PanelPackKind::Vnni { .. }, _) => match role {
                 PackRole::A => self.cpu_pack_simd_a(&d, d_off, &s),
                 PackRole::B => self.cpu_pack_simd_b(&d, d_off, &s, s_off, s0, bounds[0]),
             },
+            _ => UnsupportedSnafu { what: format!("CopyMode::Pack on {}", self.low.device.target.arch.target_name()) }
+                .fail(),
         }
+    }
+
+    fn cpu_pack_apple_amx(
+        &mut self,
+        d: &View,
+        d_off: ScalarId,
+        s: &View,
+        row_bound: Option<ScalarId>,
+        has_rows: bool,
+    ) -> Result<()> {
+        let elem_bytes = d.dtype.bytes() as i64;
+        let tile = 16i64;
+        let col_chunk = 64 / elem_bytes;
+        let tpg = 4 / elem_bytes;
+        let z_stride = elem_bytes;
+        let (panel, cols) = (d.shape.rows as i64, d.shape.cols as i64);
+        snafu::ensure!(
+            panel % tile == 0 && cols % col_chunk == 0,
+            UnsupportedSnafu { what: format!("Apple AMX panel pack of {panel}×{cols}") }
+        );
+        let (n_tiles, k_blocks) = (panel / tile, cols / col_chunk);
+        let n_groups = (n_tiles + tpg - 1) / tpg;
+        let d_base = self.sc(d_off);
+        let scratch = (n_tiles % tpg != 0).then(|| self.matrix_pack_buf(0, 16));
+
+        let kb_range = (k_blocks > 1).then(|| self.open_range(c32(k_blocks)));
+        let (col_off, dst_kb_base) = match &kb_range {
+            Some(kb) => {
+                let col_off = self.hoist(mul(kb, &c32(col_chunk)));
+                let dst_off = add(&d_base, &mul(kb, &c32(col_chunk * panel)));
+                (col_off, self.hoist(dst_off))
+            }
+            None => (c32(0), d_base),
+        };
+
+        for g in 0..n_groups {
+            let group_tiles = (n_tiles - g * tpg).min(tpg);
+            if has_rows || row_bound.is_some() {
+                let tz = self.next_tag();
+                self.push(apple_amx::zero_z_all(tz));
+            }
+            for s_idx in 0..group_tiles {
+                let ti = g * tpg + s_idx;
+                let rows_end = if has_rows {
+                    c32(tile)
+                } else if let Some(b0) = row_bound {
+                    let b0_i32 = self.sc(b0).cast(DType::Int32);
+                    let rem = b0_i32.try_sub(&c32(ti * tile)).expect("rem").try_max(&c32(0)).expect("max0");
+                    self.hoist(minimum(&rem, &c32(tile)).expect("valid"))
+                } else {
+                    c32(tile)
+                };
+                let r = self.open_range(rows_end);
+                let row = self.hoist(self.widened(add(&c32(ti * tile), &r)));
+                let (src_off, gate) = self.address(s, &Coord::plain(row, col_off.clone()));
+                let gate = has_rows.then_some(gate).flatten();
+                let safe_off = match &gate {
+                    Some(g_cond) => self.hoist(
+                        UOp::try_where(g_cond.clone(), src_off.clone(), src_off.const_like(0)).expect("safe_off"),
+                    ),
+                    None => src_off,
+                };
+                let src_ptr = self.ro_ptr(&s.buf, &safe_off);
+                let z_row = mul(&add(&c32(s_idx * tile), &r), &c32(z_stride));
+                let t = self.next_tag();
+                let load = apple_amx::ldz(src_ptr, z_row, t);
+                match gate {
+                    Some(g_cond) => {
+                        let tag = self.next_tag();
+                        let if_ = self.push(UOp::if_(g_cond, smallvec![]).rtag(Some(smallvec![tag as usize])));
+                        self.push(load);
+                        self.push(UOp::endif(if_));
+                    }
+                    None => {
+                        self.push(load);
+                    }
+                }
+                self.close_range(r);
+            }
+
+            let c = self.open_range(c32(col_chunk));
+            let t_ex = self.next_tag();
+            self.push(apple_amx::extrv_col_to_y(elem_bytes, c.clone(), 0, t_ex));
+            let dst_off = add(&dst_kb_base, &add(&mul(&c, &c32(panel)), &c32(g * tpg * tile)));
+            let dst_ptr = self.access(&d.buf, &dst_off, 1);
+            if group_tiles == tpg {
+                let t_st = self.next_tag();
+                self.push(apple_amx::sty(dst_ptr, 0, t_st));
+            } else {
+                let sc_buf = scratch.as_ref().expect("partial group scratch");
+                let sc_ptr = self.access(sc_buf, &c32(0), 1);
+                let t_st = self.next_tag();
+                self.push(apple_amx::sty(sc_ptr.clone(), 0, t_st));
+                let t_cp = self.next_tag();
+                self.push(apple_amx::memcpy_row(dst_ptr, sc_ptr, (group_tiles * tile * elem_bytes) as usize, t_cp));
+            }
+            self.close_range(c);
+        }
+
+        if let Some(kb) = kb_range {
+            self.close_range(kb);
+        }
+        Ok(())
     }
 
     fn cpu_pack_arm_sme(

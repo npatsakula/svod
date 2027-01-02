@@ -590,8 +590,28 @@ pub fn render_uop(uop: &Arc<UOp>, ctx: &mut RenderContext, kernel: &mut Vec<Stri
             };
 
             let mut body_lines: Vec<String> = Vec::new();
+            let mut in_module = false;
+            let mut module_buf: Vec<String> = Vec::new();
             for line in rendered.lines() {
                 let trimmed = line.trim();
+                if trimmed == "; module_begin" {
+                    in_module = true;
+                    module_buf.clear();
+                    continue;
+                }
+                if trimmed == "; module_end" {
+                    in_module = false;
+                    let block = module_buf.join("\n");
+                    if !block.is_empty() && !ctx.module_prefix().iter().any(|l| l == &block) {
+                        ctx.push_module_prefix(block);
+                    }
+                    module_buf.clear();
+                    continue;
+                }
+                if in_module {
+                    module_buf.push(line.to_string());
+                    continue;
+                }
                 if trimmed.is_empty() {
                     continue;
                 }

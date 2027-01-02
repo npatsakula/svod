@@ -143,8 +143,8 @@ fn probe_macos_isa() -> CpuIsa {
             // Virtualized macOS guests and unrecognized families stay on `CpuMatrixIsa::None`.
             let family = sysctl_u64("hw.cpufamily").unwrap_or(0) as u32;
             match family {
-                0x573b_5eec => CpuMatrixIsa::AppleAmx { version: 1 }, // Apple M1 (Firestorm/Icestorm)
-                0xda33_d83d => CpuMatrixIsa::AppleAmx { version: 2 }, // Apple M2 (Avalanche/Blizzard)
+                0x1b58_8bb3 => CpuMatrixIsa::AppleAmx { version: 1 }, // Apple M1 (CPUFAMILY_ARM_FIRESTORM_ICESTORM)
+                0xda33_d83d => CpuMatrixIsa::AppleAmx { version: 2 }, // Apple M2 (CPUFAMILY_ARM_BLIZZARD_AVALANCHE)
                 0xfa33_415e | 0x5f4d_ea93 | 0x7201_5832 => CpuMatrixIsa::AppleAmx { version: 3 }, // Apple M3 family
                 _ => CpuMatrixIsa::None,
             }

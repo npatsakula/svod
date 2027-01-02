@@ -305,7 +305,12 @@ impl Emit<'_> {
         self.for_tile_chunks(
             ChunkMode::RowMajor(&l),
             w,
-            |this, row| (axis == Axis::Row).then(|| this.splat_vec(row.cast(dtype.clone()), w)),
+            |this, row| {
+                (axis == Axis::Row).then(|| {
+                    let s = if row.dtype() == dtype { row.clone() } else { this.push(row.cast(dtype.clone())) };
+                    if w > 1 { this.push(this.splat_vec(s, w)) } else { s }
+                })
+            },
             |this, chunk, row_val| {
                 let val = row_val.clone().unwrap_or_else(|| {
                     let col = &chunk.coord.as_ref().expect("coord").1;
