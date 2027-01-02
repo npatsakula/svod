@@ -71,6 +71,8 @@ pub struct AmdNode {
     pub device_id: u32,
     /// PCI vendor id (`vendor_id`); 0 when absent.
     pub vendor_id: u32,
+    /// Host NUMA proximity domain (`proximity_domain`); 0 when absent.
+    pub proximity_domain: u32,
     /// The node's cache instances (`caches/*/properties`), empty where KFD
     /// lists none: per-CU/WGP L1s and LDS, per-SE or per-XCD L2 slices, the
     /// memory-side Infinity Cache (LLC) — with which processors share each.
@@ -186,6 +188,7 @@ pub fn enumerate() -> Vec<AmdNode> {
             hive_id: map.get("hive_id").copied().unwrap_or(0),
             device_id: map.get("device_id").copied().unwrap_or(0) as u32,
             vendor_id: map.get("vendor_id").copied().unwrap_or(0) as u32,
+            proximity_domain: map.get("proximity_domain").copied().unwrap_or(0) as u32,
             caches: cache_instances(&node_dir),
         });
     }

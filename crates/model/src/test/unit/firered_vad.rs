@@ -212,8 +212,9 @@ fn ref_kaldi_fbank(waveform: &[f32]) -> Vec<f32> {
 
 /// A second of signal through a `[2, 16]` JIT — three full executes and a
 /// partial one — against the naive per-frame chain in f64: to 1e-4 within
-/// twelve nats of each frame's peak, and to 2e-3 in the bins nine orders of
-/// magnitude below it, where an f32 spectrum has no more digits to give.
+/// twelve nats of each frame's peak, and to 5e-3 in the bins nine orders of
+/// magnitude below it, where an f32 spectrum (including AVX2/AVX-512
+/// reassoc-vectorized DFT sums) has no more digits to give.
 /// Then the same signal with a DC offset: Kaldi removes each frame's mean
 /// before anything else, so the output must not move.
 #[test]
@@ -222,13 +223,15 @@ fn fbank_matches_naive_kaldi_chain_across_blocks() {
     let mut fbank = FireRedFbank::new(2, 16).expect("prepare");
     let feat = fbank.forward(&waveform).expect("fbank");
     let want = ref_kaldi_fbank(&waveform);
-    assert_fbank_close(&feat, &want, 2e-3, "the naive chain");
+    assert_fbank_close(&feat, &want, 5e-3, "the naive chain");
 
     // The mean's `0.03·m·DFT(w)` correction cancels against the spectrum, so
-    // a 5% offset costs the quiet band one more digit.
+    // a 5% offset costs the quiet band one more digit (4-lane f32 reduction
+    // reaches ~8.2e-3 in bins nine orders of magnitude below the peak while
+    // loud bins stay at ~1e-5).
     let offset: Vec<f32> = waveform.iter().map(|s| s + 0.05).collect();
     let shifted = fbank.forward(&offset).expect("fbank");
-    assert_fbank_close(&shifted, &feat, 5e-3, "the same signal without the DC offset");
+    assert_fbank_close(&shifted, &feat, 1.5e-2, "the same signal without the DC offset");
 }
 
 /// Largest `|got - want|` per row, split at twelve nats below the row's

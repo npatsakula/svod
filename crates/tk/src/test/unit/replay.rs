@@ -104,23 +104,25 @@ fn a_replay_writes_nothing() {
 #[test_case(false; "linear")]
 #[test_case(true; "the GEMM probes")]
 fn a_gemm_tuning_reads_the_key_the_op_layer_writes(probe: bool) {
-    let planner = super::planner(sm86());
-    let ranked = planner.gemm_ranked(1, 512, 512, 512, &Epilogue::DEFAULT);
-    let spec = gemm_spec(512, 512, 512);
-    let dir = Scratch::new(&format!("replay-key-{probe}"));
-    let store = TuneStore::replay(dir.to_path_buf());
-    let reps = representatives(&ranked);
-    let (op, candidates) = if probe {
-        tuned::gemm_probe(&store, &planner, DType::BFloat16, &ranked, spec);
-        ("gemm", format!("{DEVICE_TEST:?} {reps:?}"))
-    } else {
-        tuned::linear(&store, &planner, DType::BFloat16, &ranked, spec);
-        ("linear", format!("{:?} {reps:?}", (Batch::Static(1), Epilogue::DEFAULT)))
-    };
-    let want = TuneKey::new(op, &sm86(), 0, ScalarDType::BFloat16, &[1, 512, 512, 512], &candidates);
-    let lookups = store.lookups();
-    assert_eq!(lookups[0].kind, Kind::Admitted);
-    assert_eq!(lookups[0].key, want.candidates(Kind::Admitted));
+    tune::scoped(true, || {
+        let planner = super::planner(sm86());
+        let ranked = planner.gemm_ranked(1, 512, 512, 512, &Epilogue::DEFAULT);
+        let spec = gemm_spec(512, 512, 512);
+        let dir = Scratch::new(&format!("replay-key-{probe}"));
+        let store = TuneStore::replay(dir.to_path_buf());
+        let reps = representatives(&ranked);
+        let (op, candidates) = if probe {
+            tuned::gemm_probe(&store, &planner, DType::BFloat16, &ranked, spec);
+            ("gemm", format!("{DEVICE_TEST:?} {reps:?}"))
+        } else {
+            tuned::linear(&store, &planner, DType::BFloat16, &ranked, spec);
+            ("linear", format!("{:?} {reps:?}", (Batch::Static(1), Epilogue::DEFAULT)))
+        };
+        let want = TuneKey::new(op, &sm86(), 0, ScalarDType::BFloat16, &[1, 512, 512, 512], &candidates);
+        let lookups = store.lookups();
+        assert_eq!(lookups[0].kind, Kind::Admitted);
+        assert_eq!(lookups[0].key, want.candidates(Kind::Admitted));
+    });
 }
 
 /// A batch prints as the stored salts hold it: a bound one as it did when
@@ -164,18 +166,23 @@ fn admitted_and_chosen(dir: &Path) -> (Planner, Arc<[GemmCfg]>, Vec<GemmCfg>) {
 /// twins' stage unstored) the leader is the pick.
 #[test]
 fn a_replayed_gemm_follows_the_admission_and_the_choice() {
-    let dir = Scratch::new("replay-chain");
-    let (planner, ranked, reps) = admitted_and_chosen(&dir);
-    let store = TuneStore::replay(dir.to_path_buf());
-    let pick = tuned::linear(&store, &planner, DType::BFloat16, &ranked, gemm_spec(512, 512, 512)).cfg();
-    assert_eq!(pick, reps[1], "the choice's fastest, the second admitted");
-    let lookups = store.lookups();
-    let found: Vec<(Kind, Found)> = lookups.iter().map(|l| (l.kind, l.found)).collect();
-    assert_eq!(found[..2], [(Kind::Admitted, Found::Built { lines: 1 }), (Kind::Choice, Found::Built { lines: 1 })]);
-    // The twins' stage runs only where the leader has twins to time.
-    let twins = reps[1].twins(&ranked).len();
-    assert_eq!(lookups.len(), if twins >= 2 { 3 } else { 2 }, "{lookups:?}");
-    assert!(tune::enabled());
+    tune::scoped(true, || {
+        let dir = Scratch::new("replay-chain");
+        let (planner, ranked, reps) = admitted_and_chosen(&dir);
+        let store = TuneStore::replay(dir.to_path_buf());
+        let pick = tuned::linear(&store, &planner, DType::BFloat16, &ranked, gemm_spec(512, 512, 512)).cfg();
+        assert_eq!(pick, reps[1], "the choice's fastest, the second admitted");
+        let lookups = store.lookups();
+        let found: Vec<(Kind, Found)> = lookups.iter().map(|l| (l.kind, l.found)).collect();
+        assert_eq!(
+            found[..2],
+            [(Kind::Admitted, Found::Built { lines: 1 }), (Kind::Choice, Found::Built { lines: 1 })]
+        );
+        // The twins' stage runs only where the leader has twins to time.
+        let twins = reps[1].twins(&ranked).len();
+        assert_eq!(lookups.len(), if twins >= 2 { 3 } else { 2 }, "{lookups:?}");
+        assert!(tune::enabled());
+    });
 }
 
 /// The planner log names the configs each stage decided on as their Debug
@@ -187,9 +194,11 @@ fn a_replayed_gemm_follows_the_admission_and_the_choice() {
 fn the_planner_log_names_the_admitted_and_chosen_configs() {
     const CHILD: &str = "SVOD_TK_TEST_PLAN_LOG_DIR";
     if let Some(dir) = std::env::var_os(CHILD) {
-        super::traced();
-        let (planner, ranked, _) = admitted_and_chosen(Path::new(&dir));
-        tuned::linear(&TuneStore::replay(dir.into()), &planner, DType::BFloat16, &ranked, gemm_spec(512, 512, 512));
+        tune::scoped(true, || {
+            super::traced();
+            let (planner, ranked, _) = admitted_and_chosen(Path::new(&dir));
+            tuned::linear(&TuneStore::replay(dir.into()), &planner, DType::BFloat16, &ranked, gemm_spec(512, 512, 512));
+        });
         return;
     }
     let dir = Scratch::new("replay-log");

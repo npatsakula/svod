@@ -38,6 +38,12 @@ pub struct RenderContext {
     /// Byte offset of each LOCAL buffer (by slot) inside the kernel's one
     /// dynamic shared array; empty when LOCAL buffers are static globals.
     dynamic_locals: HashMap<usize, usize>,
+    /// Deduplicated LLVM function attributes hoisted from `Op::Custom`
+    /// `; fn_attr:` directives (e.g. `"no-builtins"`, `vscale_range(4,4)`).
+    fn_attrs: Vec<String>,
+    /// Deduplicated LLVM `"target-features"` tokens hoisted from `Op::Custom`
+    /// `; target_feature:` directives (e.g. `+foo,+bar`).
+    target_features: Vec<String>,
 }
 
 impl RenderContext {
@@ -53,6 +59,8 @@ impl RenderContext {
             rolled: HashSet::new(),
             loops: Vec::new(),
             dynamic_locals: HashMap::new(),
+            fn_attrs: Vec::new(),
+            target_features: Vec::new(),
         }
     }
 
@@ -126,6 +134,34 @@ impl RenderContext {
     /// Borrow the accumulated module-level prefix lines.
     pub fn module_prefix(&self) -> &[String] {
         &self.module_prefix
+    }
+
+    /// Record a function-level LLVM attribute (deduplicated, insertion-ordered).
+    pub fn push_fn_attr(&mut self, attr: impl Into<String>) {
+        let attr = attr.into();
+        if !attr.is_empty() && !self.fn_attrs.iter().any(|existing| existing == &attr) {
+            self.fn_attrs.push(attr);
+        }
+    }
+
+    /// Borrow accumulated function-level LLVM attributes.
+    pub fn fn_attrs(&self) -> &[String] {
+        &self.fn_attrs
+    }
+
+    /// Record one or more comma/whitespace-separated LLVM target-feature tokens
+    /// (deduplicated, insertion-ordered).
+    pub fn push_target_features(&mut self, features: &str) {
+        for tok in features.split([',', ' ', '\t']).map(str::trim).filter(|s| !s.is_empty()) {
+            if !self.target_features.iter().any(|existing| existing == tok) {
+                self.target_features.push(tok.to_string());
+            }
+        }
+    }
+
+    /// Borrow accumulated LLVM target-feature tokens.
+    pub fn target_features(&self) -> &[String] {
+        &self.target_features
     }
 
     /// Carve LOCAL buffers out of one dynamic shared array at these offsets.

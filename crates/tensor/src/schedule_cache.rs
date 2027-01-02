@@ -59,13 +59,15 @@ pub(crate) fn schedule_devices(normalized: &Arc<UOp>) -> Vec<svod_dtype::DeviceS
 
 /// Resolve the active companion compute device for graph-only accelerators.
 ///
-/// Uses `default_device()` when it has a SIMT `KernelBackend` (e.g. `METAL:0`
-/// or `CPU`), otherwise falls back to `CPU` (e.g. when `default_device()` is
-/// `ANE:0` or `DISK`).
-pub(crate) fn resolve_companion_device() -> svod_dtype::DeviceSpec {
+/// Uses `default_device()` when it has a SIMT `KernelBackend` (e.g. `Metal:0`
+/// or `CPU:0`), otherwise falls back to `target_device`'s PCIe-local host CPU
+/// (`host_affinity`, defaulting to `CPU:0`).
+pub(crate) fn resolve_companion_device(target_device: Option<svod_dtype::DeviceSpec>) -> svod_dtype::DeviceSpec {
     let default_dev = svod_dtype::default_device::default_device();
     if default_dev.is_disk() || !svod_device::has_kernel_backend(&default_dev) {
-        svod_dtype::DeviceSpec::cpu()
+        target_device
+            .map(|spec| svod_runtime::DEVICE_FACTORIES.host_affinity(&spec))
+            .unwrap_or_else(svod_dtype::DeviceSpec::cpu)
     } else {
         default_dev
     }
@@ -79,7 +81,7 @@ fn format_device_identity(spec: &svod_dtype::DeviceSpec, planner_id: Option<&str
     let with_kernel = if svod_device::has_kernel_backend(spec) {
         base
     } else {
-        format!("{base}#graph_only#companion={}", resolve_companion_device().canonical())
+        format!("{base}#graph_only#companion={}", resolve_companion_device(Some(*spec)).canonical())
     };
     match planner_id {
         Some(id) => format!("{with_kernel}#planner={id}"),
@@ -97,7 +99,7 @@ fn append_default_device_if_needed(identities: &mut Vec<String>, normalized: &Ar
         identities.push(format!(
             "@default={}#companion={}",
             default_dev.canonical(),
-            resolve_companion_device().canonical()
+            resolve_companion_device(Some(default_dev)).canonical()
         ));
     }
 }

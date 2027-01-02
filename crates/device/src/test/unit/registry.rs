@@ -37,7 +37,8 @@ fn test_max_buffers_webgpu() {
 #[test]
 fn device_spec_json_serde_round_trips_known_and_unknown_devices() {
     let specs = [
-        (DeviceSpec::cpu(), "\"CPU\""),
+        (DeviceSpec::cpu(), "\"CPU:0\""),
+        (DeviceSpec::cpu_node(2), "\"CPU:2\""),
         (DeviceSpec::cuda(0), "\"CUDA:0\""),
         (DeviceSpec::amd(2), "\"AMD:2\""),
         (DeviceSpec::metal(1), "\"Metal:1\""),

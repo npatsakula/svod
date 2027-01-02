@@ -269,7 +269,8 @@ fn image_shape(buffer: &Arc<UOp>) -> Option<Vec<usize>> {
         .then(|| shape.iter().map(|dim| dim.as_const()).collect::<Option<Vec<_>>>())?
 }
 
-fn foldable_buffer(buffer: &Arc<UOp>) -> bool {
+fn foldable_buffer(buffer: &Arc<UOp>, ctx: &Renderer) -> bool {
+    let cpu = ctx.has_threads && !ctx.has_local;
     matches!(
         buffer.dtype(),
         DType::Scalar(
@@ -281,7 +282,20 @@ fn foldable_buffer(buffer: &Arc<UOp>) -> bool {
                 | ScalarDType::FP8E4M3
                 | ScalarDType::FP8E5M2
         )
-    ) || image_shape(buffer).is_some()
+    ) || (cpu
+        && matches!(
+            buffer.dtype(),
+            DType::Scalar(
+                ScalarDType::Float64
+                    | ScalarDType::Int8
+                    | ScalarDType::UInt8
+                    | ScalarDType::Int16
+                    | ScalarDType::UInt16
+                    | ScalarDType::Int64
+                    | ScalarDType::UInt64
+            )
+        ))
+        || image_shape(buffer).is_some()
 }
 
 fn env_enabled(name: &str) -> bool {
@@ -360,16 +374,16 @@ pub fn memory_coalescing(sink: Arc<UOp>, ctx: &Renderer) -> Arc<UOp> {
         // Tinygrad's `must_divide=False` DSP arm (`coalesce.py:130`) has no
         // counterpart here: there is no DSP renderer to reach it.
         let mut lengths: Vec<usize> = Vec::new();
-        if !foldable_buffer(&buffer) || buffer.addrspace() == Some(AddrSpace::Reg) {
+        if !foldable_buffer(&buffer, ctx) || buffer.addrspace() == Some(AddrSpace::Reg) {
             // Scalar only.
         } else if image_shape(&buffer).is_some() {
             lengths.push(4usize);
         } else if ctx.supports_float4 {
-            // The widest fold is one 16-byte access where the target renders it as
-            // one instruction (`global_load_dwordx4` / `ld.global.v4` on the LLVM
-            // GPU targets: eight 16-bit lanes), and four lanes where it does not
-            // (MSL and C have no vector wider than four; f32 is four either way).
-            let widest = if ctx.access_bytes() >= 16 { 16 / buffer.dtype().base().bytes() } else { 4 };
+            // Fold up to one full machine vector (`access_bytes`): 16B on LLVM GPU /
+            // NEON, 32B on AVX2, 64B on AVX-512, and 4 lanes where `access_bytes < 16`.
+            let max_bytes = ctx.access_bytes();
+            let elem_bytes = buffer.dtype().base().bytes().max(1);
+            let widest = if max_bytes >= 16 { (max_bytes / elem_bytes).clamp(1, 64) } else { 4 };
             lengths.extend((1..=widest.trailing_zeros()).rev().map(|s| 1usize << s));
         }
         lengths.push(1);

@@ -140,7 +140,7 @@ pub(crate) fn c_object_flags() -> Vec<String> {
         "-c",
         "-x",
         "c",
-        "-O2",
+        "-O3",
         march,
         "-fPIC",
         "-ffreestanding",
@@ -171,11 +171,38 @@ pub(crate) fn jit_load(obj: &[u8], name: &str) -> Result<(*const (), memmap2::Mm
     let mut total_size: usize = 0;
 
     for section in elf.sections() {
-        if matches!(section.kind(), SectionKind::Text | SectionKind::Data | SectionKind::ReadOnlyData) {
-            let align = section.align().max(1) as usize;
-            total_size = (total_size + align - 1) & !(align - 1);
-            section_offsets.insert(section.index(), total_size);
-            total_size += section.size() as usize;
+        match section.kind() {
+            SectionKind::Text | SectionKind::ReadOnlyData => {
+                let align = usize::try_from(section.align().max(1)).map_err(|_| Error::JitCompilation {
+                    reason: format!("ELF section alignment overflow: {}", section.align()),
+                })?;
+                if !align.is_power_of_two() {
+                    return Err(Error::JitCompilation {
+                        reason: format!("ELF section alignment {align} is not a power of two"),
+                    });
+                }
+                let aligned = total_size
+                    .checked_add(align - 1)
+                    .map(|v| v & !(align - 1))
+                    .ok_or_else(|| Error::JitCompilation { reason: "ELF layout size overflow".to_string() })?;
+                let size = usize::try_from(section.size())
+                    .map_err(|_| Error::JitCompilation { reason: "ELF section size overflow".to_string() })?;
+                total_size = aligned
+                    .checked_add(size)
+                    .ok_or_else(|| Error::JitCompilation { reason: "ELF layout size overflow".to_string() })?;
+                section_offsets.insert(section.index(), aligned);
+            }
+            SectionKind::Data | SectionKind::UninitializedData if section.size() > 0 => {
+                let sec_name = section.name().unwrap_or("<unnamed>");
+                return Err(Error::JitCompilation {
+                    reason: format!(
+                        "Unsupported writable ELF section {sec_name:?} ({:?}, {} bytes); JIT kernels must be stateless",
+                        section.kind(),
+                        section.size()
+                    ),
+                });
+            }
+            _ => {}
         }
     }
 
@@ -193,8 +220,15 @@ pub(crate) fn jit_load(obj: &[u8], name: &str) -> Result<(*const (), memmap2::Mm
     let veneer_base = match arch {
         Architecture::Aarch64 | Architecture::X86_64 => {
             let n = count_external_branch_targets(&elf, &section_offsets, arch);
-            let base = total_size.next_multiple_of(VENEER_ALIGN);
-            total_size = base + n * VENEER_SIZE;
+            let base = total_size
+                .checked_next_multiple_of(VENEER_ALIGN)
+                .ok_or_else(|| Error::JitCompilation { reason: "ELF veneer alignment overflow".to_string() })?;
+            let veneer_bytes = n
+                .checked_mul(VENEER_SIZE)
+                .ok_or_else(|| Error::JitCompilation { reason: "ELF veneer pool size overflow".to_string() })?;
+            total_size = base
+                .checked_add(veneer_bytes)
+                .ok_or_else(|| Error::JitCompilation { reason: "ELF total size overflow".to_string() })?;
             base
         }
         _ => total_size,
@@ -206,7 +240,15 @@ pub(crate) fn jit_load(obj: &[u8], name: &str) -> Result<(*const (), memmap2::Mm
     for section in elf.sections() {
         if let Some(&offset) = section_offsets.get(&section.index()) {
             let data = section.data().jit("read ELF section")?;
-            mmap[offset..offset + data.len()].copy_from_slice(data);
+            let end =
+                offset.checked_add(data.len()).filter(|&e| e <= mmap.len()).ok_or_else(|| Error::JitCompilation {
+                    reason: format!(
+                        "ELF section data exceeds mapped size ({offset} + {} > {})",
+                        data.len(),
+                        mmap.len()
+                    ),
+                })?;
+            mmap[offset..end].copy_from_slice(data);
         }
     }
 
@@ -231,14 +273,20 @@ pub(crate) fn jit_load(obj: &[u8], name: &str) -> Result<(*const (), memmap2::Mm
     }
 
     for section in elf.sections() {
-        if !matches!(section.kind(), SectionKind::Text | SectionKind::Data | SectionKind::ReadOnlyData) {
+        if !matches!(section.kind(), SectionKind::Text | SectionKind::ReadOnlyData) {
             continue;
         }
         let Some(&sec_offset) = section_offsets.get(&section.index()) else { continue };
 
         for (reloc_offset, reloc) in section.relocations() {
-            let patch_mmap_offset = sec_offset + reloc_offset as usize;
-            let patch_addr = mmap_base + patch_mmap_offset as u64;
+            let reloc_off = usize::try_from(reloc_offset)
+                .map_err(|_| Error::JitCompilation { reason: format!("Relocation offset overflow: {reloc_offset}") })?;
+            let patch_mmap_offset = sec_offset.checked_add(reloc_off).ok_or_else(|| Error::JitCompilation {
+                reason: format!("Relocation mmap offset overflow: {sec_offset} + {reloc_off}"),
+            })?;
+            let patch_addr = mmap_base
+                .checked_add(patch_mmap_offset as u64)
+                .ok_or_else(|| Error::JitCompilation { reason: "Relocation patch address overflow".to_string() })?;
 
             let target_addr = match reloc.target() {
                 object::RelocationTarget::Symbol(sym_idx) => {
@@ -279,6 +327,25 @@ pub(crate) fn jit_load(obj: &[u8], name: &str) -> Result<(*const (), memmap2::Mm
                 arch,
                 &mut state,
             )?;
+        }
+    }
+
+    // Work around an upstream LLVM 23 AArch64 SME codegen bug where
+    // `AArch64InstrInfo::copyPhysReg` emits AdvSIMD `mov vD.8b, vS.8b`
+    // (`ORRv8i8`) for `DD` register-pair copies inside `aarch64_pstate_sm_body`
+    // functions, which traps with SIGILL under `SVCR.SM = 1` on CPUs without
+    // `FEAT_SME_FA64` (e.g. Apple M4). Rewriting those copies to `fmov dD, dS`
+    // is bit-for-bit identical in both streaming and non-streaming modes.
+    if arch == Architecture::Aarch64 {
+        for section in elf.sections() {
+            if section.kind() != SectionKind::Text {
+                continue;
+            }
+            let Some(&sec_offset) = section_offsets.get(&section.index()) else { continue };
+            let sec_len = usize::try_from(section.size()).unwrap_or(0);
+            if let Some(text) = mmap.get_mut(sec_offset..sec_offset + sec_len) {
+                sanitize_aarch64_streaming_copies(text, &elf, section.index());
+            }
         }
     }
 
@@ -355,20 +422,22 @@ impl VeneerPool {
     /// Reserve the next veneer slot for `target_addr`, or return the offset of
     /// an existing one. The flag is `true` when the slot is fresh and the
     /// caller still has to write the trampoline into it.
-    fn reserve(&mut self, mmap_len: usize, target_addr: u64) -> (usize, bool) {
+    fn reserve(&mut self, mmap_len: usize, target_addr: u64) -> Result<(usize, bool)> {
         if let Some(&off) = self.map.get(&target_addr) {
-            return (off, false);
+            return Ok((off, false));
         }
         let off = self.next;
-        self.next += VENEER_SIZE;
-        debug_assert!(self.next <= mmap_len, "veneer pool overflow");
+        let next = off.checked_add(VENEER_SIZE).filter(|&end| end <= mmap_len).ok_or_else(|| {
+            Error::JitCompilation { reason: format!("JIT veneer pool overflow at offset {off} (mmap len {mmap_len})") }
+        })?;
+        self.next = next;
         self.map.insert(target_addr, off);
-        (off, true)
+        Ok((off, true))
     }
 
     /// Get or create an aarch64 veneer for `target_addr`, returning its mmap offset.
-    fn get_or_create(&mut self, mmap: &mut [u8], target_addr: u64) -> usize {
-        let (off, fresh) = self.reserve(mmap.len(), target_addr);
+    fn get_or_create(&mut self, mmap: &mut [u8], target_addr: u64) -> Result<usize> {
+        let (off, fresh) = self.reserve(mmap.len(), target_addr)?;
         if fresh {
             // LDR X16, [PC, #8]  →  0x58000050
             mmap[off..off + 4].copy_from_slice(&0x5800_0050u32.to_le_bytes());
@@ -377,12 +446,12 @@ impl VeneerPool {
             // .quad target_addr
             mmap[off + 8..off + 16].copy_from_slice(&target_addr.to_le_bytes());
         }
-        off
+        Ok(off)
     }
 
     /// Get or create an x86-64 veneer for `target_addr`, returning its mmap offset.
-    fn get_or_create_x86_64(&mut self, mmap: &mut [u8], target_addr: u64) -> usize {
-        let (off, fresh) = self.reserve(mmap.len(), target_addr);
+    fn get_or_create_x86_64(&mut self, mmap: &mut [u8], target_addr: u64) -> Result<usize> {
+        let (off, fresh) = self.reserve(mmap.len(), target_addr)?;
         if fresh {
             // MOVABS $target_addr, %r11  →  49 BB <imm64>
             mmap[off..off + 2].copy_from_slice(&[0x49, 0xBB]);
@@ -390,7 +459,7 @@ impl VeneerPool {
             // JMP *%r11                  →  41 FF E3
             mmap[off + 10..off + 13].copy_from_slice(&[0x41, 0xFF, 0xE3]);
         }
-        off
+        Ok(off)
     }
 }
 
@@ -428,18 +497,20 @@ fn reloc_x86_64(
 ) -> Result<()> {
     use object::elf::*;
     match r_type {
-        // S + A - P, 32-bit PC-relative
-        R_X86_64_PC32 | R_X86_64_PLT32 | R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX => {
+        // S + A - P, 32-bit PC-relative (GOT-indirect relocations such as
+        // `R_X86_64_GOTPCRELX` / `R_X86_64_REX_GOTPCRELX` are intentionally
+        // rejected because this loader allocates no GOT slots).
+        R_X86_64_PC32 | R_X86_64_PLT32 => {
             let displacement = target as i64 + addend - patch as i64;
             let v = match i32::try_from(displacement) {
                 Ok(v) => v,
                 // Beyond ±2 GiB. A direct `call`/`jmp rel32` can still reach the
                 // symbol through a veneer emitted inside this mapping; anything
-                // else (RIP-relative data, GOT loads) has no such escape and
-                // must fail loudly rather than branch into truncated garbage.
+                // else (RIP-relative data) has no such escape and must fail
+                // loudly rather than branch into truncated garbage.
                 Err(_) => {
-                    let is_direct_branch = matches!(r_type, R_X86_64_PC32 | R_X86_64_PLT32)
-                        && matches!(off.checked_sub(1).map(|i| mmap[i]), Some(0xE8 | 0xE9));
+                    let is_direct_branch =
+                        matches!(off.checked_sub(1).and_then(|i| mmap.get(i).copied()), Some(0xE8 | 0xE9));
                     if !is_direct_branch {
                         return Err(out_of_range_reloc("x86_64", r_type, displacement));
                     }
@@ -447,29 +518,29 @@ fn reloc_x86_64(
                     // destination is `S + A + 4` and the veneer is reached with
                     // the same +4 correction folded back in.
                     let mmap_base = patch - off as u64;
-                    let veneer_off = state.veneers.get_or_create_x86_64(mmap, (target as i64 + addend + 4) as u64);
+                    let veneer_off = state.veneers.get_or_create_x86_64(mmap, (target as i64 + addend + 4) as u64)?;
                     let hop = mmap_base as i64 + veneer_off as i64 - 4 - patch as i64;
                     i32::try_from(hop).map_err(|_| out_of_range_reloc("x86_64", r_type, hop))?
                 }
             };
-            mmap[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            write_reloc_bytes(mmap, off, &v.to_le_bytes())?;
         }
         // S + A, signed 32-bit
         R_X86_64_32S => {
             let value = target as i64 + addend;
             let v = i32::try_from(value).map_err(|_| out_of_range_reloc("x86_64", r_type, value))?;
-            mmap[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            write_reloc_bytes(mmap, off, &v.to_le_bytes())?;
         }
         // S + A, unsigned 32-bit
         R_X86_64_32 => {
             let value = target as i64 + addend;
             let v = u32::try_from(value).map_err(|_| out_of_range_reloc("x86_64", r_type, value))?;
-            mmap[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            write_reloc_bytes(mmap, off, &v.to_le_bytes())?;
         }
         // S + A, 64-bit
         R_X86_64_64 => {
             let v = (target as i64 + addend) as u64;
-            mmap[off..off + 8].copy_from_slice(&v.to_le_bytes());
+            write_reloc_bytes(mmap, off, &v.to_le_bytes())?;
         }
         _ => return Err(unsupported_reloc("x86_64", r_type)),
     }
@@ -496,19 +567,19 @@ fn reloc_aarch64(
             let offset = dest.wrapping_sub(patch as i64);
             let final_offset = if !(-CALL26_MAX..=CALL26_MAX).contains(&offset) {
                 let mmap_base = patch - off as u64;
-                let veneer_off = state.veneers.get_or_create(mmap, dest as u64);
+                let veneer_off = state.veneers.get_or_create(mmap, dest as u64)?;
                 mmap_base as i64 + veneer_off as i64 - patch as i64
             } else {
                 offset
             };
             let imm26 = (final_offset >> 2) as u32 & 0x03FF_FFFF;
-            patch_insn(mmap, off, 0xFC00_0000, imm26);
+            patch_insn(mmap, off, 0xFC00_0000, imm26)?;
         }
         // ADRP page-relative: ((S+A) & ~0xFFF) - (P & ~0xFFF), split into immlo[30:29] immhi[23:5]
         R_AARCH64_ADR_PREL_PG_HI21 => {
             let page_delta = ((target as i64 + addend) & !0xFFF) - (patch as i64 & !0xFFF);
             let imm = (page_delta >> 12) as u32;
-            patch_insn(mmap, off, 0x9F00_001F, ((imm & 0x3) << 29) | (((imm >> 2) & 0x7FFFF) << 5));
+            patch_insn(mmap, off, 0x9F00_001F, ((imm & 0x3) << 29) | (((imm >> 2) & 0x7FFFF) << 5))?;
         }
         // Low 12-bit page offset for ADD/LDR/STR: (S+A) & 0xFFF, shifted by access size
         R_AARCH64_ADD_ABS_LO12_NC
@@ -525,7 +596,7 @@ fn reloc_aarch64(
                 _ => 0,
             };
             let imm12 = (((target as i64 + addend) as u32) & 0xFFF) >> shift;
-            patch_insn(mmap, off, 0xFFC0_03FF, imm12 << 10);
+            patch_insn(mmap, off, 0xFFC0_03FF, imm12 << 10)?;
         }
         _ => return Err(unsupported_reloc("aarch64", r_type)),
     }
@@ -561,14 +632,17 @@ fn reloc_riscv64(
             let v = target as i64 + addend - patch as i64;
             let hi = ((v + 0x800) >> 12) as u32;
             let lo = (v as u32) & 0xFFF;
-            patch_insn(mmap, off, RV_U_MASK, hi << 12);
-            patch_insn(mmap, off + 4, RV_I_MASK, lo << 20);
+            let off4 = off.checked_add(4).ok_or_else(|| Error::JitCompilation {
+                reason: format!("RISC-V CALL relocation offset overflow at {off}"),
+            })?;
+            patch_insn(mmap, off, RV_U_MASK, hi << 12)?;
+            patch_insn(mmap, off4, RV_I_MASK, lo << 20)?;
         }
         // PC-relative high 20 bits (auipc) — store full value for paired LO12
         R_RISCV_PCREL_HI20 => {
             let v = target as i64 + addend - patch as i64;
             let hi = ((v + 0x800) >> 12) as u32;
-            patch_insn(mmap, off, RV_U_MASK, hi << 12);
+            patch_insn(mmap, off, RV_U_MASK, hi << 12)?;
             state.pcrel_hi.insert(patch, v);
         }
         // PC-relative low 12 bits (I-type), paired with PCREL_HI20
@@ -576,7 +650,7 @@ fn reloc_riscv64(
             let full = *state.pcrel_hi.get(&target).ok_or_else(|| Error::JitCompilation {
                 reason: format!("PCREL_LO12_I: no paired HI20 at {target:#x}"),
             })?;
-            patch_insn(mmap, off, RV_I_MASK, ((full as u32) & 0xFFF) << 20);
+            patch_insn(mmap, off, RV_I_MASK, ((full as u32) & 0xFFF) << 20)?;
         }
         // PC-relative low 12 bits (S-type), paired with PCREL_HI20
         R_RISCV_PCREL_LO12_S => {
@@ -584,44 +658,44 @@ fn reloc_riscv64(
                 reason: format!("PCREL_LO12_S: no paired HI20 at {target:#x}"),
             })?;
             let lo = (full as u32) & 0xFFF;
-            patch_insn(mmap, off, RV_S_MASK, ((lo >> 5) << 25) | ((lo & 0x1F) << 7));
+            patch_insn(mmap, off, RV_S_MASK, ((lo >> 5) << 25) | ((lo & 0x1F) << 7))?;
         }
         // Absolute high 20 bits (lui)
         R_RISCV_HI20 => {
             let v = (target as i64 + addend) as u32;
-            patch_insn(mmap, off, RV_U_MASK, v.wrapping_add(0x800) & 0xFFFF_F000);
+            patch_insn(mmap, off, RV_U_MASK, v.wrapping_add(0x800) & 0xFFFF_F000)?;
         }
         // Absolute low 12 bits (I-type)
         R_RISCV_LO12_I => {
             let lo = ((target as i64 + addend) as u32) & 0xFFF;
-            patch_insn(mmap, off, RV_I_MASK, lo << 20);
+            patch_insn(mmap, off, RV_I_MASK, lo << 20)?;
         }
         // Absolute low 12 bits (S-type)
         R_RISCV_LO12_S => {
             let lo = ((target as i64 + addend) as u32) & 0xFFF;
-            patch_insn(mmap, off, RV_S_MASK, ((lo >> 5) << 25) | ((lo & 0x1F) << 7));
+            patch_insn(mmap, off, RV_S_MASK, ((lo >> 5) << 25) | ((lo & 0x1F) << 7))?;
         }
         // 12-bit PC-relative branch (B-type)
         R_RISCV_BRANCH => {
             let v = (target as i64 + addend - patch as i64) as u32;
             let bits = ((v >> 12) & 1) << 31 | ((v >> 5) & 0x3F) << 25 | ((v >> 1) & 0xF) << 8 | ((v >> 11) & 1) << 7;
-            patch_insn(mmap, off, RV_S_MASK, bits);
+            patch_insn(mmap, off, RV_S_MASK, bits)?;
         }
         // 20-bit PC-relative jump (J-type)
         R_RISCV_JAL => {
             let v = (target as i64 + addend - patch as i64) as u32;
             let bits =
                 ((v >> 20) & 1) << 31 | ((v >> 1) & 0x3FF) << 21 | ((v >> 11) & 1) << 20 | ((v >> 12) & 0xFF) << 12;
-            patch_insn(mmap, off, RV_U_MASK, bits);
+            patch_insn(mmap, off, RV_U_MASK, bits)?;
         }
         // Data relocations
         R_RISCV_64 => {
             let v = (target as i64 + addend) as u64;
-            mmap[off..off + 8].copy_from_slice(&v.to_le_bytes());
+            write_reloc_bytes(mmap, off, &v.to_le_bytes())?;
         }
         R_RISCV_32 => {
             let v = (target as i64 + addend) as u32;
-            mmap[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            write_reloc_bytes(mmap, off, &v.to_le_bytes())?;
         }
         // Linker relaxation hint — skip
         R_RISCV_RELAX => {}
@@ -650,26 +724,26 @@ fn reloc_loongarch64(
         // 26-bit PC-relative branch (B/BL)
         R_LARCH_B26 => {
             let offs = ((target as i64 + addend - patch as i64) >> 2) as u32;
-            patch_insn(mmap, off, 0xFC00_0000, ((offs & 0xFFFF) << 10) | ((offs >> 16) & 0x3FF));
+            patch_insn(mmap, off, 0xFC00_0000, ((offs & 0xFFFF) << 10) | ((offs >> 16) & 0x3FF))?;
         }
         // PC-aligned page high 20 bits (pcalau12i): si20 in [24:5]
         R_LARCH_PCALA_HI20 => {
             let page_delta = ((target as i64 + addend + 0x800) >> 12) - (patch as i64 >> 12);
-            patch_insn(mmap, off, 0xFE00_001F, ((page_delta as u32) & 0xF_FFFF) << 5);
+            patch_insn(mmap, off, 0xFE00_001F, ((page_delta as u32) & 0xF_FFFF) << 5)?;
         }
         // Low 12 bits (2RI12 format): si12 in [21:10]
         R_LARCH_PCALA_LO12 => {
             let lo12 = ((target as i64 + addend) as u32) & 0xFFF;
-            patch_insn(mmap, off, 0xFFC0_03FF, lo12 << 10);
+            patch_insn(mmap, off, 0xFFC0_03FF, lo12 << 10)?;
         }
         // Data relocations
         R_LARCH_64 => {
             let v = (target as i64 + addend) as u64;
-            mmap[off..off + 8].copy_from_slice(&v.to_le_bytes());
+            write_reloc_bytes(mmap, off, &v.to_le_bytes())?;
         }
         R_LARCH_32 => {
             let v = (target as i64 + addend) as u32;
-            mmap[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            write_reloc_bytes(mmap, off, &v.to_le_bytes())?;
         }
         // Linker relaxation hint — skip
         R_LARCH_RELAX => {}
@@ -699,40 +773,40 @@ fn reloc_ppc64(
         // 24-bit PC-relative branch (bl): LI in [25:2]
         R_PPC64_REL24 => {
             let li = ((target as i64 + addend - patch as i64) >> 2) as u32 & 0x00FF_FFFF;
-            patch_insn(mmap, off, 0xFC00_0003, li << 2);
+            patch_insn(mmap, off, 0xFC00_0003, li << 2)?;
         }
         // 16-bit TOC-relative, high adjusted: ha16(S + A - .TOC.)
         R_PPC64_TOC16_HA => {
             let toc = toc_base(state)?;
             let v = target as i64 + addend - toc as i64;
             let ha = (((v >> 16) as u32).wrapping_add((v as u32 >> 15) & 1)) & 0xFFFF;
-            patch_insn(mmap, off, 0xFFFF_0000, ha);
+            patch_insn(mmap, off, 0xFFFF_0000, ha)?;
         }
         // 16-bit TOC-relative, low: lo16(S + A - .TOC.)
         R_PPC64_TOC16_LO => {
             let toc = toc_base(state)?;
             let lo = ((target as i64 + addend - toc as i64) as u32) & 0xFFFF;
-            patch_insn(mmap, off, 0xFFFF_0000, lo);
+            patch_insn(mmap, off, 0xFFFF_0000, lo)?;
         }
         // 16-bit TOC-relative, low DS-form: lo16(S + A - .TOC.) with bits [1:0] preserved
         R_PPC64_TOC16_LO_DS => {
             let toc = toc_base(state)?;
             let lo = ((target as i64 + addend - toc as i64) as u32) & 0xFFFC;
-            patch_insn(mmap, off, 0xFFFF_0003, lo);
+            patch_insn(mmap, off, 0xFFFF_0003, lo)?;
         }
         // 32-bit PC-relative
         R_PPC64_REL32 => {
             let v = (target as i64 + addend - patch as i64) as i32;
-            mmap[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            write_reloc_bytes(mmap, off, &v.to_le_bytes())?;
         }
         // Data relocations
         R_PPC64_ADDR64 => {
             let v = (target as i64 + addend) as u64;
-            mmap[off..off + 8].copy_from_slice(&v.to_le_bytes());
+            write_reloc_bytes(mmap, off, &v.to_le_bytes())?;
         }
         R_PPC64_ADDR32 => {
             let v = (target as i64 + addend) as u32;
-            mmap[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            write_reloc_bytes(mmap, off, &v.to_le_bytes())?;
         }
         // TOC-relative 16-bit halves: low or high half of (target - TOC base).
         R_PPC64_TOC16 | R_PPC64_TOC16_HI => {
@@ -743,7 +817,7 @@ fn reloc_ppc64(
                 R_PPC64_TOC16_HI => ((v >> 16) as u32) & 0xFFFF,
                 _ => unreachable!(),
             };
-            patch_insn(mmap, off, 0xFFFF_0000, bits);
+            patch_insn(mmap, off, 0xFFFF_0000, bits)?;
         }
         _ => return Err(unsupported_reloc("ppc64", r_type)),
     }
@@ -758,10 +832,31 @@ fn toc_base(state: &RelocState) -> Result<u64> {
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
+/// Bounds-checked write of relocated bytes into the JIT mmap.
+fn write_reloc_bytes(mmap: &mut [u8], off: usize, bytes: &[u8]) -> Result<()> {
+    let end = off.checked_add(bytes.len()).filter(|&e| e <= mmap.len()).ok_or_else(|| Error::JitCompilation {
+        reason: format!(
+            "Relocation write out of bounds: offset {off}..{} exceeds mmap length {}",
+            off.saturating_add(bytes.len()),
+            mmap.len()
+        ),
+    })?;
+    mmap[off..end].copy_from_slice(bytes);
+    Ok(())
+}
+
 /// Read-modify-write a 32-bit LE instruction: `insn = (insn & mask) | bits`.
-fn patch_insn(mmap: &mut [u8], off: usize, mask: u32, bits: u32) {
-    let insn = u32::from_le_bytes(mmap[off..off + 4].try_into().unwrap());
-    mmap[off..off + 4].copy_from_slice(&((insn & mask) | bits).to_le_bytes());
+fn patch_insn(mmap: &mut [u8], off: usize, mask: u32, bits: u32) -> Result<()> {
+    let end = off.checked_add(4).filter(|&e| e <= mmap.len()).ok_or_else(|| Error::JitCompilation {
+        reason: format!(
+            "Instruction patch out of bounds: offset {off}..{} exceeds mmap length {}",
+            off.saturating_add(4),
+            mmap.len()
+        ),
+    })?;
+    let insn = u32::from_le_bytes(mmap[off..end].try_into().unwrap());
+    mmap[off..end].copy_from_slice(&((insn & mask) | bits).to_le_bytes());
+    Ok(())
 }
 
 fn unsupported_reloc(arch: &str, r_type: object::elf::RelocationType) -> Error {
@@ -807,7 +902,7 @@ fn count_external_branch_targets(
     use std::collections::HashSet;
     let mut external = HashSet::new();
     for section in elf.sections() {
-        if !matches!(section.kind(), SectionKind::Text | SectionKind::Data | SectionKind::ReadOnlyData) {
+        if !matches!(section.kind(), SectionKind::Text | SectionKind::ReadOnlyData) {
             continue;
         }
         for (_, reloc) in section.relocations() {
@@ -829,21 +924,296 @@ fn count_external_branch_targets(
                 && let Ok(sym) = elf.symbol_by_index(sym_idx)
                 && sym.section_index().and_then(|si| section_offsets.get(&si)).is_none()
             {
-                external.insert(sym_idx);
+                external.insert((sym_idx, reloc.addend()));
             }
         }
     }
     external.len()
 }
 
-/// Resolve an external symbol (e.g. `sqrtf`, `expf`) via dlsym at runtime.
+/// Resolve an external symbol (e.g. `sqrtf`, `expf`) via dlsym at runtime,
+/// falling back to built-in ARM AAPCS64 SME ABI runtime helpers when compiling
+/// SME kernels on platforms where `compiler-rt` / `libSystem` does not export
+/// them directly.
 fn resolve_symbol(name: &str) -> Result<u64> {
     let cname = std::ffi::CString::new(name).jit("symbol name has interior NUL")?;
     let ptr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, cname.as_ptr()) };
-    if ptr.is_null() {
-        return Err(Error::JitCompilation { reason: format!("Cannot resolve symbol: {name}") });
+    if !ptr.is_null() {
+        return Ok(ptr as u64);
     }
-    Ok(ptr as u64)
+    #[cfg(target_arch = "aarch64")]
+    if let Some(addr) = resolve_arm_sme_abi_symbol(name) {
+        return Ok(addr);
+    }
+    Err(Error::JitCompilation { reason: format!("Cannot resolve symbol: {name}") })
+}
+
+/// ARM AAPCS64 SME ABI runtime helpers (`__arm_get_current_vg`,
+/// `__arm_tpidr2_save`, `__arm_tpidr2_restore`, `__arm_za_disable`).
+///
+/// Emitted with raw `.inst` encodings so `svod-cpu` compiles on any AArch64
+/// host toolchain without requiring `-C target-feature=+sme`. Only invoked
+/// when an SME kernel executes on SME-capable silicon.
+#[cfg(target_arch = "aarch64")]
+fn resolve_arm_sme_abi_symbol(name: &str) -> Option<u64> {
+    // Strip an optional Mach-O leading underscore (`___arm_*` -> `__arm_*`).
+    let canonical = name.strip_prefix('_').filter(|s| s.starts_with("__")).unwrap_or(name);
+    match canonical {
+        "__arm_get_current_vg" => Some(svod_arm_get_current_vg as *const () as usize as u64),
+        "__arm_tpidr2_save" => Some(svod_arm_tpidr2_save as *const () as usize as u64),
+        "__arm_tpidr2_restore" => Some(svod_arm_tpidr2_restore as *const () as usize as u64),
+        "__arm_za_disable" => Some(svod_arm_za_disable as *const () as usize as u64),
+        "__arm_sc_memset" => Some(svod_arm_sc_memset as *const () as usize as u64),
+        "__arm_sc_memcpy" => Some(svod_arm_sc_memcpy as *const () as usize as u64),
+        "__arm_sc_memmove" => Some(svod_arm_sc_memmove as *const () as usize as u64),
+        _ => None,
+    }
+}
+
+/// Streaming-compatible scalar `memset` (uses only base AArch64 GPRs, zero NEON).
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn svod_arm_sc_memset(_dst: *mut u8, _val: i32, _len: usize) -> *mut u8 {
+    core::arch::naked_asm!(
+        "mov x3, x0",
+        "cbz x2, 2f",
+        "1:",
+        "strb w1, [x3], #1",
+        "subs x2, x2, #1",
+        "b.ne 1b",
+        "2:",
+        "ret",
+    );
+}
+
+/// Streaming-compatible scalar `memcpy` (uses only base AArch64 GPRs, zero NEON).
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn svod_arm_sc_memcpy(_dst: *mut u8, _src: *const u8, _len: usize) -> *mut u8 {
+    core::arch::naked_asm!(
+        "mov x3, x0",
+        "cbz x2, 2f",
+        "1:",
+        "ldrb w4, [x1], #1",
+        "strb w4, [x3], #1",
+        "subs x2, x2, #1",
+        "b.ne 1b",
+        "2:",
+        "ret",
+    );
+}
+
+/// Streaming-compatible scalar `memmove` (uses only base AArch64 GPRs, zero NEON).
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn svod_arm_sc_memmove(_dst: *mut u8, _src: *const u8, _len: usize) -> *mut u8 {
+    core::arch::naked_asm!(
+        "cbz x2, 3f",
+        "cmp x0, x1",
+        "b.lo 1f",
+        "add x3, x0, x2",
+        "add x4, x1, x2",
+        "0:",
+        "ldrb w5, [x4, #-1]!",
+        "strb w5, [x3, #-1]!",
+        "subs x2, x2, #1",
+        "b.ne 0b",
+        "ret",
+        "1:",
+        "mov x3, x0",
+        "2:",
+        "ldrb w5, [x1], #1",
+        "strb w5, [x3], #1",
+        "subs x2, x2, #1",
+        "b.ne 2b",
+        "3:",
+        "ret",
+    );
+}
+
+/// Return current vector length in 64-bit granules (`SVCR.SM ? SVL/8 : 0`).
+///
+/// Assumes no non-streaming SVE (matching Apple Silicon M4+, which implements
+/// SME/SME2 without non-streaming SVE, so non-streaming `VG == 0`). On Linux
+/// SVE+SME hosts, `resolve_symbol` looks up `compiler-rt` / `libgcc`'s
+/// `__arm_get_current_vg` via `dlsym` first before falling back here.
+/// Preserves all GPRs other than `x0` and all condition flags.
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn svod_arm_get_current_vg() -> u64 {
+    core::arch::naked_asm!(
+        ".inst 0xd53b4240", // mrs x0, SVCR
+        "tbz x0, #0, 1f",   // if SVCR.SM == 0 (non-streaming), VG = 0
+        ".inst 0x04bf5820", // rdsvl x0, #1
+        "lsr x0, x0, #3",   // x0 = SVL / 8
+        "ret",
+        "1:",
+        "mov x0, #0",
+        "ret",
+    );
+}
+
+/// Save lazy-saved ZA slices described by `TPIDR2_EL0` into its save buffer,
+/// preserving `x0..x15`, `x19..x29`, `v0..v31`, and `NZCV` per ARM SME ABI.
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn svod_arm_tpidr2_save() {
+    core::arch::naked_asm!(
+        ".inst 0xd53bd0b0", // mrs x16, TPIDR2_EL0
+        "cbz x16, 2f",
+        "stp x12, x13, [sp, #-32]!",
+        "stp x14, x15, [sp, #16]",
+        "mrs x14, nzcv",
+        "ldr x17, [x16]", // za_save_buffer
+        "cbz x17, 1f",
+        "ldrh w13, [x16, #8]", // num_za_save_slices
+        "cbz w13, 1f",
+        ".inst 0x04bf582f", // rdsvl x15, #1
+        "mov w12, #0",
+        "0:",
+        ".inst 0xe1200220", // str za[w12, 0], [x17]
+        "add x17, x17, x15",
+        "add w12, w12, #1",
+        "cmp w12, w13",
+        "b.lo 0b",
+        "1:",
+        ".inst 0xd51bd0bf", // msr TPIDR2_EL0, xzr
+        "msr nzcv, x14",
+        "ldp x14, x15, [sp, #16]",
+        "ldp x12, x13, [sp], #32",
+        "2:",
+        "ret",
+    );
+}
+
+/// Restore ZA slices from the TPIDR2 block pointed to by `x0`, preserving
+/// `x1..x15`, `x19..x29`, `v0..v31`, and `NZCV` per ARM SME ABI.
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn svod_arm_tpidr2_restore() {
+    core::arch::naked_asm!(
+        "cbz x0, 2f",
+        "stp x12, x13, [sp, #-32]!",
+        "stp x14, x15, [sp, #16]",
+        "mrs x14, nzcv",
+        "ldr x17, [x0]", // za_save_buffer
+        "cbz x17, 1f",
+        "ldrh w13, [x0, #8]", // num_za_save_slices
+        "cbz w13, 1f",
+        ".inst 0x04bf582f", // rdsvl x15, #1
+        "mov w12, #0",
+        "0:",
+        ".inst 0xe1000220", // ldr za[w12, 0], [x17]
+        "add x17, x17, x15",
+        "add w12, w12, #1",
+        "cmp w12, w13",
+        "b.lo 0b",
+        "1:",
+        "msr nzcv, x14",
+        "ldp x14, x15, [sp, #16]",
+        "ldp x12, x13, [sp], #32",
+        "2:",
+        "ret",
+    );
+}
+
+/// Commit any lazy ZA save and disable ZA (`smstop za`), preserving `x0..x15`
+/// and `NZCV` per ARM SME ABI.
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn svod_arm_za_disable() {
+    core::arch::naked_asm!(
+        ".inst 0xd53bd0b0", // mrs x16, TPIDR2_EL0
+        "cbz x16, 1f",
+        "stp x29, x30, [sp, #-16]!",
+        "bl {save}",
+        "ldp x29, x30, [sp], #16",
+        "1:",
+        ".inst 0xd503447f", // smstop za
+        "ret",
+        save = sym svod_arm_tpidr2_save,
+    );
+}
+
+/// Rewrite AdvSIMD `mov vD.8b, vS.8b` (`ORRv8i8` with `Rn == Rm`) to scalar
+/// `fmov dD, dS` in AArch64 `.text` sections that enter streaming SVE mode
+/// (`smstart sm` or `smstart`).
+///
+/// Both instructions copy bits `[63:0]` without FP exceptions and zero-extend
+/// bits `[SVL-1:64]`, so the rewrite is architecturally bit-for-bit identical
+/// in both streaming and non-streaming modes while avoiding `SIGILL` on SME
+/// CPUs without `FEAT_SME_FA64` (such as Apple M4) when LLVM 23 emits `ORRv8i8`
+/// for `DD` register-pair copies inside `aarch64_pstate_sm_body`.
+fn sanitize_aarch64_streaming_copies(text: &mut [u8], elf: &object::File<'_>, sec_idx: object::SectionIndex) {
+    // Collect AArch64 ELF mapping symbols (`$x` code / `$d` data) for this
+    // section so embedded literal pools or jump tables are never touched.
+    let mut markers: Vec<(usize, bool)> = elf
+        .symbols()
+        .filter(|sym| sym.section_index() == Some(sec_idx))
+        .filter_map(|sym| {
+            let name = sym.name().ok()?;
+            let is_code = if name == "$x" || name.starts_with("$x.") {
+                true
+            } else if name == "$d" || name.starts_with("$d.") {
+                false
+            } else {
+                return None;
+            };
+            Some((usize::try_from(sym.address()).ok()?, is_code))
+        })
+        .collect();
+    markers.sort_by_key(|&(off, _)| off);
+    markers.dedup_by_key(|m| m.0);
+
+    let code_ranges: Vec<(usize, usize)> = if markers.is_empty() {
+        vec![(0, text.len())]
+    } else {
+        let mut ranges = Vec::new();
+        for (i, &(start, is_code)) in markers.iter().enumerate() {
+            if !is_code {
+                continue;
+            }
+            let end = markers.get(i + 1).map_or(text.len(), |&(next, _)| next.min(text.len()));
+            if start < end {
+                ranges.push((start, end));
+            }
+        }
+        ranges
+    };
+    sanitize_aarch64_streaming_copies_in_ranges(text, &code_ranges);
+}
+
+fn sanitize_aarch64_streaming_copies_in_ranges(text: &mut [u8], code_ranges: &[(usize, usize)]) {
+    const SMSTART_SM: u32 = 0xd503_437f;
+    const SMSTART_BOTH: u32 = 0xd503_477f;
+    const ORR_V8I8_MASK: u32 = 0xffe0_fc00;
+    const ORR_V8I8_BITS: u32 = 0x0ea0_1c00;
+    const FMOV_D_BASE: u32 = 0x1e60_4000;
+
+    let has_smstart = code_ranges.iter().any(|&(start, end)| {
+        text[start..end].as_chunks::<4>().0.iter().any(|&chunk| {
+            let insn = u32::from_le_bytes(chunk);
+            insn == SMSTART_SM || insn == SMSTART_BOTH
+        })
+    });
+    if !has_smstart {
+        return;
+    }
+
+    for &(start, end) in code_ranges {
+        for chunk in text[start..end].as_chunks_mut::<4>().0 {
+            let insn = u32::from_le_bytes(*chunk);
+            if (insn & ORR_V8I8_MASK) == ORR_V8I8_BITS {
+                let rd = insn & 0x1f;
+                let rn = (insn >> 5) & 0x1f;
+                let rm = (insn >> 16) & 0x1f;
+                if rn == rm {
+                    let fmov = FMOV_D_BASE | (rn << 5) | rd;
+                    *chunk = fmov.to_le_bytes();
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

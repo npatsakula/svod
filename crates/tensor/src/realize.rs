@@ -687,7 +687,8 @@ fn resolve_graph_planners(normalized: &Arc<UOp>, config: &PrepareConfig) -> (Dev
     let devices = crate::schedule_cache::schedule_devices(normalized);
     let planners: Vec<(DeviceSpec, Arc<dyn svod_device::GraphPlanner>)> =
         devices.iter().filter_map(|spec| config.graph_planner(spec).map(|planner| (*spec, planner))).collect();
-    let companion_device = crate::schedule_cache::resolve_companion_device();
+    let graph_only_target = devices.iter().copied().find(|spec| !svod_device::has_kernel_backend(spec));
+    let companion_device = crate::schedule_cache::resolve_companion_device(graph_only_target);
     (planners, companion_device)
 }
 

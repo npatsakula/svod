@@ -359,8 +359,8 @@ fn addressed_everywhere(accesses: &[(Arc<UOp>, usize)], rng: &Arc<UOp>) -> bool 
 
 /// Widths a single memory access moves, in bytes. Anything else lowers to a
 /// run of narrow accesses whatever the axis looks like.
-fn is_vector_width(bytes: usize) -> bool {
-    matches!(bytes, 4 | 8 | 16)
+fn is_vector_width(bytes: usize, max_bytes: usize) -> bool {
+    bytes.is_power_of_two() && (4..=max_bytes.max(16)).contains(&bytes)
 }
 
 /// The widest element some buffer walks contiguously along `rng`, in bytes.
@@ -448,6 +448,7 @@ pub fn apply_image_upcasts(scheduler: &mut Scheduler) -> bool {
 pub fn apply_default_upcast(scheduler: &mut Scheduler) -> bool {
     use tracing::debug;
 
+    let is_cpu = !scheduler.renderer().has_local && scheduler.renderer().has_threads;
     if scheduler.upcasted() {
         debug!("apply_default_upcast: skipping (already upcasted or unrolled)");
         return false;
@@ -458,13 +459,38 @@ pub fn apply_default_upcast(scheduler: &mut Scheduler) -> bool {
     };
 
     let size = scheduler.full_shape()[axis_idx];
-    if size % DEFAULT_UPCAST_FACTOR as i64 != 0 {
-        debug!(axis_idx, size, factor = DEFAULT_UPCAST_FACTOR, "apply_default_upcast: skipping (size not divisible)");
-        return false;
-    }
+    let factor = if is_cpu {
+        let simd_bytes = scheduler.renderer().access_bytes().max(16);
+        let accesses = buffer_accesses(scheduler.bufs());
+        let rng = &scheduler.rngs()[axis_idx];
+        // Reductions accumulate in f32 (4 B/lane): cap lane density by accumulator
+        // width so f16/bf16 reductions don't over-upcast and spill NEON registers.
+        let min_bytes = if scheduler.reduceop().is_some() { 4 } else { 1 };
+        let elem_bytes = contiguous_element_bytes(&accesses, rng).unwrap_or(4).max(min_bytes);
+        let preferred = (simd_bytes / elem_bytes).clamp(DEFAULT_UPCAST_FACTOR, scheduler.renderer().upcast_max);
+        if size % preferred as i64 == 0 {
+            preferred
+        } else if size % DEFAULT_UPCAST_FACTOR as i64 == 0 {
+            DEFAULT_UPCAST_FACTOR
+        } else {
+            debug!(axis_idx, size, preferred, "apply_default_upcast: skipping (size not divisible)");
+            return false;
+        }
+    } else {
+        if size % DEFAULT_UPCAST_FACTOR as i64 != 0 {
+            debug!(
+                axis_idx,
+                size,
+                factor = DEFAULT_UPCAST_FACTOR,
+                "apply_default_upcast: skipping (size not divisible)"
+            );
+            return false;
+        }
+        DEFAULT_UPCAST_FACTOR
+    };
 
-    let result = apply_opt(scheduler, &Opt::upcast(axis_idx, DEFAULT_UPCAST_FACTOR), true);
-    debug!(?result, axis = axis_idx, factor = DEFAULT_UPCAST_FACTOR, "apply_default_upcast: apply_opt result");
+    let result = apply_opt(scheduler, &Opt::upcast(axis_idx, factor), true);
+    debug!(?result, axis = axis_idx, factor, "apply_default_upcast: apply_opt result");
     result.is_ok()
 }
 
@@ -853,7 +879,13 @@ fn axis_id_of(scheduler: &Scheduler, axis: usize) -> Option<AxisId> {
 pub fn apply_matvec_fast_path(scheduler: &mut Scheduler, config: &HeuristicsConfig) -> bool {
     use tracing::debug;
 
-    if !scheduler.renderer().has_local || !scheduler.renderer().has_shared || !config.matvec_enabled {
+    if !config.matvec_enabled {
+        return false;
+    }
+    if !scheduler.renderer().has_local && scheduler.renderer().has_threads {
+        return apply_cpu_matvec_fast_path(scheduler, config);
+    }
+    if !scheduler.renderer().has_local || !scheduler.renderer().has_shared {
         return false;
     }
     let Some(reduceop) = scheduler.reduceop() else {
@@ -1004,11 +1036,149 @@ pub fn apply_matvec_fast_path(scheduler: &mut Scheduler, config: &HeuristicsConf
     false
 }
 
+/// CPU matvec fast path for skinny GEMV / Linear projections (`[1..4, K] @ [K, N]`
+/// or `[1..4, K] @ [N, K]^T`).
+///
+/// Chooses vector width and unroll factors from the CPU node's `access_bytes`
+/// (SIMD width) and dispatches rows across `config.thread_count` P-cores:
+/// - Contiguous-K weights (`w[N, K]`): upcast rows by 4 for input reuse + unroll K
+///   to SIMD width (vectorized by LLVM via selective `f32`/`f64` `reassoc`).
+/// - Contiguous-N weights (`w[K, N]`): wide N upcast (`min(4 * simd_lanes, 16)`) to
+///   maximize cache-line utilization per K step + unroll K by 4.
+fn apply_cpu_matvec_fast_path(scheduler: &mut Scheduler, config: &HeuristicsConfig) -> bool {
+    use tracing::debug;
+
+    let Some(reduceop) = scheduler.reduceop() else {
+        return false;
+    };
+    let Some((left, right)) = matmul_operands(&reduceop) else {
+        return false;
+    };
+    let (left, right) = (left.unwrap_cast(), right.unwrap_cast());
+    let (idx0_src, idx1_src) = match (left.op(), right.op()) {
+        (Op::Index(ops::Index { indices: i0, .. }), Op::Index(ops::Index { indices: i1, .. })) => {
+            match (i0.first(), i1.first()) {
+                (Some(i0), Some(i1)) => (i0.get_idx(), i1.get_idx()),
+                _ => return false,
+            }
+        }
+        _ => return false,
+    };
+
+    let reduce_ranges = scheduler.ranges_of(&[AxisType::Reduce]);
+    if reduce_ranges.len() != 1 {
+        return false;
+    }
+    let reduce_rng = &reduce_ranges[0];
+    let Some(k_extent) = const_extent(reduce_rng) else {
+        return false;
+    };
+    if k_extent < 128 {
+        return false;
+    }
+
+    let upcastable = scheduler.upcastable_dims();
+    if upcastable.is_empty() {
+        return false;
+    }
+    // Find the single large output row axis and verify any remaining output axes
+    // are tiny (batch <= 4), distinguishing matvec from general GEMM.
+    let mut row_axis = None;
+    let mut other_prod: usize = 1;
+    let rngs = scheduler.rngs();
+    for &axis in &upcastable {
+        let Some(sz) = rngs.get(axis).and_then(const_extent) else { return false };
+        if sz >= 64 && row_axis.is_none() {
+            row_axis = Some((axis, sz));
+        } else {
+            other_prod = other_prod.saturating_mul(sz);
+        }
+    }
+    let Some((row_axis, row_extent)) = row_axis else {
+        return false;
+    };
+    if other_prod > 4 {
+        return false;
+    }
+
+    let idx0_terms = idx0_src.split_uop(BinaryOp::Add);
+    let idx1_terms = idx1_src.split_uop(BinaryOp::Add);
+    let k_contiguous_both =
+        idx0_terms.iter().any(|t| Arc::ptr_eq(t, reduce_rng)) && idx1_terms.iter().any(|t| Arc::ptr_eq(t, reduce_rng));
+    let row_rng = &rngs[row_axis];
+    let n_contiguous =
+        idx0_terms.iter().any(|t| Arc::ptr_eq(t, row_rng)) || idx1_terms.iter().any(|t| Arc::ptr_eq(t, row_rng));
+    if !k_contiguous_both && !n_contiguous {
+        return false;
+    }
+
+    let elem_bytes = left.dtype().bytes().max(1);
+    let simd_bytes = scheduler.renderer().access_bytes().max(16);
+    let upcast_max = scheduler.renderer().upcast_max;
+    let simd_lanes = (simd_bytes / elem_bytes).clamp(4, upcast_max);
+
+    let mut trial = scheduler.clone();
+    let get_axis_id = |s: &Scheduler, ax: usize| -> Option<AxisId> {
+        match s.rngs().get(ax)?.op() {
+            Op::Range(ops::Range { axis_id, .. }) => Some(axis_id.clone()),
+            _ => None,
+        }
+    };
+    let row_id = get_axis_id(&trial, row_axis);
+    let k_id = get_axis_id(&trial, scheduler.axes_of(&[AxisType::Reduce])[0]);
+
+    if k_contiguous_both {
+        // Contiguous K (`w[N, K]`): upcast N by 4 (reuse x[k] across 4 rows),
+        // unroll K by 2*simd_lanes (or simd_lanes) for independent SIMD FMA chains.
+        let n_upcast = [4usize, 2].into_iter().find(|&f| row_extent.is_multiple_of(f));
+        if let Some(f) = n_upcast
+            && let Some(ax) = row_id.clone().and_then(|id| find_axis_by_axis_id(&trial, id))
+        {
+            let _ = apply_opt(&mut trial, &Opt::upcast(ax, f), true);
+        }
+        let k_unroll =
+            [(simd_lanes * 2).min(16), simd_lanes, 4].into_iter().find(|&f| f > 1 && k_extent.is_multiple_of(f));
+        if let Some(f) = k_unroll
+            && let Some(k_ax) = k_id.clone().and_then(|id| find_axis_by_axis_id(&trial, id))
+            && let Some(logical) = trial.unrollable_dims().iter().position(|&a| a == k_ax)
+        {
+            let _ = apply_opt(&mut trial, &Opt::unroll(logical, f), true);
+        }
+    } else {
+        // Contiguous N (`w[K, N]`): wide N upcast up to 16 (4 NEON / 2 AVX2 / 1 AVX-512
+        // vectors = 64B cache line) so each K-step amortizes strided column fetches.
+        let target_n = (simd_lanes * 4).min(upcast_max).min(16);
+        let n_upcast = [target_n, simd_lanes * 2, simd_lanes, 4]
+            .into_iter()
+            .find(|&f| f >= 4 && f <= upcast_max && row_extent.is_multiple_of(f));
+        if let Some(f) = n_upcast
+            && let Some(ax) = row_id.clone().and_then(|id| find_axis_by_axis_id(&trial, id))
+        {
+            let _ = apply_opt(&mut trial, &Opt::upcast(ax, f), true);
+        }
+        if k_extent.is_multiple_of(4)
+            && let Some(k_ax) = k_id.clone().and_then(|id| find_axis_by_axis_id(&trial, id))
+            && let Some(logical) = trial.unrollable_dims().iter().position(|&a| a == k_ax)
+        {
+            let _ = apply_opt(&mut trial, &Opt::unroll(logical, 4), true);
+        }
+    }
+
+    let _ = apply_threading(&mut trial, config.thread_count);
+    if trial.applied_opts.len() == scheduler.applied_opts.len() {
+        return false;
+    }
+    debug!(row_axis, row_extent, k_extent, k_contiguous_both, "apply_cpu_matvec_fast_path: applied");
+    *scheduler = trial;
+    true
+}
+
 /// CPU threading for parallelizable loop axes.
 ///
-/// 1. Descending thread list: [32, 16, 12, 8, 6, 5, 4, 3, 2]
-/// 2. Minimum work check: skip if `prod(full_shape) / 131072 < threads`
-/// 3. Only LOOP axes (matmul output dims are Loop from rangeify)
+/// 1. Dynamic descending thread counts from `max_threads` (covering all core counts
+///    including 10/14/18/20/24/48/64 as well as powers of two).
+/// 2. Minimum work check: skip if `prod(full_shape) / 16384 < threads`
+/// 3. Only WEAK/LOOP axes (matmul output dims are Weak from rangeify)
 pub fn apply_threading(scheduler: &mut Scheduler, max_threads: usize) -> bool {
     use tracing::debug;
 
@@ -1016,19 +1186,34 @@ pub fn apply_threading(scheduler: &mut Scheduler, max_threads: usize) -> bool {
         return false;
     }
 
-    // Minimum work check: prod(full_shape) // (128 << 10) < threads → skip.
-    // Use conservative upper-bound extents for symbolic range ends (vmax/const_factor)
-    // so dynamic kernels don't underestimate work and collapse to tiny thread counts.
+    // Minimum work check: require at least 16K elements per thread (~64 KiB of f32)
+    // to amortize thread-pool fork/join while letting medium kernels (e.g. 256×1536
+    // softmax/RMSNorm) utilize all P-cores.
+    const MIN_ELEMS_PER_THREAD: i64 = 16384;
     let total_elements = estimate_total_elements(scheduler);
 
-    const THREAD_LIST: [usize; 9] = [32, 16, 12, 8, 6, 5, 4, 3, 2];
-    let counts =
-        THREAD_LIST.into_iter().filter(|&threads| threads <= max_threads && total_elements / 131072 >= threads as i64);
+    let mut candidates: SmallVec<[usize; 20]> = SmallVec::new();
+    candidates.push(max_threads);
+    if max_threads / 2 >= 2 {
+        candidates.push(max_threads / 2);
+    }
+    for t in [64usize, 48, 32, 24, 20, 18, 16, 14, 12, 10, 8, 6, 5, 4, 3, 2] {
+        if t <= max_threads {
+            candidates.push(t);
+        }
+    }
+    candidates.sort_unstable_by(|a, b| b.cmp(a));
+    candidates.dedup();
 
-    for threads in counts.clone() {
-        // Only thread LOOP axes.
+    let counts: SmallVec<[usize; 20]> =
+        candidates.into_iter().filter(|&threads| total_elements / MIN_ELEMS_PER_THREAD >= threads as i64).collect();
+
+    for &threads in &counts {
+        // Only thread LOOP axes. Try an exact divisor first, then cheap
+        // `PADTO + THREAD` (within `padded_extent`) at the same thread count
+        // before stepping down to fewer threads so power-of-2 extents on
+        // non-power-of-2 core counts (e.g. 1024 on 10 cores) use all P-cores.
         let loop_axes = scheduler.axes_of(&[AxisType::Weak]);
-        let mut thread_applied = false;
         for &axis_idx in &loop_axes {
             let rngs = scheduler.rngs();
             if axis_idx >= rngs.len() {
@@ -1036,22 +1221,14 @@ pub fn apply_threading(scheduler: &mut Scheduler, max_threads: usize) -> bool {
             }
             if matches!(rngs[axis_idx].op(), Op::Range(ops::Range { end, .. }) if end.divides(threads as i64).is_some())
             {
-                thread_applied = apply_opt(scheduler, &Opt::thread(axis_idx, threads), true).is_ok();
-                if thread_applied {
+                if apply_opt(scheduler, &Opt::thread(axis_idx, threads), true).is_ok() {
                     debug!(axis = axis_idx, threads, "apply_threading: applied THREAD");
+                    return true;
                 }
                 break;
             }
         }
-        if thread_applied {
-            return true;
-        }
-    }
 
-    // No count divides any loop axis (a prime extent would run single-threaded):
-    // pad the first axis whose padding stays cheap to the largest count.
-    for threads in counts {
-        let loop_axes = scheduler.axes_of(&[AxisType::Weak]);
         for &axis_idx in &loop_axes {
             let Some(size) = scheduler.rngs().get(axis_idx).and_then(const_extent) else { continue };
             let mut trial = scheduler.clone();
@@ -1109,10 +1286,10 @@ pub fn apply_heuristic_upcasts(scheduler: &mut Scheduler) -> bool {
 
     let mut applied = false;
     let mut upcasted_axes: Vec<usize> = Vec::new();
-    // Only a lane-parallel backend cares which width lands in one access: a CPU
-    // kernel's UPCAST becomes a loop the vectorizer re-widths anyway, and
-    // changing it there would move code generation for no measured reason.
-    let prefer_vector_width = scheduler.renderer().has_local;
+    let is_cpu = !scheduler.renderer().has_local && scheduler.renderer().has_threads;
+    let prefer_vector_width = scheduler.renderer().has_local || is_cpu;
+    let max_access_bytes = scheduler.renderer().access_bytes().max(16);
+    let upcast_max = scheduler.renderer().upcast_max;
 
     loop {
         // While prod(output_shape[upcastable_dims]) >= 1024 and upcast_size() < 32:
@@ -1194,21 +1371,55 @@ pub fn apply_heuristic_upcasts(scheduler: &mut Scheduler) -> bool {
             } else {
                 continue;
             };
-            let amounts: SmallVec<[usize; 2]> =
-                [3, 4].into_iter().filter(|&amount| size % amount as i64 == 0).collect();
+            let (num_strides, sum_strides) =
+                strides_of(&indices, rng, |idx| reach.get(idx).iter().any(|target| target.id == rng.id));
+            let vectorizable = contiguous_element_bytes(&accesses, rng).filter(|_| prefer_vector_width);
+
+            let mut amounts: SmallVec<[usize; 4]> = SmallVec::new();
+            let min_lane_bytes = if scheduler.reduceop().is_some() { 4 } else { 1 };
+            if is_cpu {
+                if let Some(elem_bytes) = vectorizable {
+                    let lane_bytes = elem_bytes.max(min_lane_bytes);
+                    let simd_lanes = (max_access_bytes / lane_bytes).clamp(4, upcast_max);
+                    if size % simd_lanes as i64 == 0 {
+                        amounts.push(simd_lanes);
+                    }
+                }
+                for amount in [4usize, 3] {
+                    if size % amount as i64 == 0 && !amounts.contains(&amount) {
+                        amounts.push(amount);
+                    }
+                }
+            } else {
+                for amount in [3usize, 4] {
+                    if size % amount as i64 == 0 {
+                        amounts.push(amount);
+                    }
+                }
+            }
             if amounts.is_empty() {
                 continue;
             }
 
-            let (num_strides, sum_strides) =
-                strides_of(&indices, rng, |idx| reach.get(idx).iter().any(|target| target.id == rng.id));
-            let vectorizable = contiguous_element_bytes(&accesses, rng).filter(|_| prefer_vector_width);
             choices.extend(amounts.into_iter().map(|amount| {
                 // A width that fills a machine vector on a contiguous axis wins
                 // its axis: the upcast then lowers to one wide access instead
-                // of `amount` narrow ones. Everything else keeps the ascending
-                // order, so a non-contiguous axis is unaffected.
-                let rank = usize::from(!vectorizable.is_some_and(|bytes| is_vector_width(amount * bytes)));
+                // of `amount` narrow ones. On CPU, reductions size by accumulator
+                // width (4 B for f32) to avoid register spilling on f16/bf16.
+                let rank = if let Some(bytes) = vectorizable {
+                    let access = amount * if is_cpu { bytes.max(min_lane_bytes) } else { bytes };
+                    if is_cpu && access == max_access_bytes {
+                        0
+                    } else if is_vector_width(access, max_access_bytes) {
+                        if is_cpu { 1 } else { 0 }
+                    } else {
+                        2
+                    }
+                } else if is_cpu {
+                    usize::from(amount != 4)
+                } else {
+                    1
+                };
                 (num_strides, sum_strides, axis_idx, rank, amount)
             }));
         }

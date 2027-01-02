@@ -24,11 +24,12 @@ struct DeviceIdData {
     instance: Option<&'static str>,
     /// Parsed numeric device index for indexed devices (`None` for singletons and `DISK`).
     device_id: Option<usize>,
-    /// Canonical display string (`"CPU"`, `"CUDA:0"`, `"Metal:0"`, `"WebGPU"`, `"DISK:/path"`).
+    /// Canonical display string (`"CPU:0"`, `"CUDA:0"`, `"Metal:0"`, `"WebGPU"`, `"DISK:/path"`).
     canonical: &'static str,
 }
 
-static CPU_DATA: DeviceIdData = DeviceIdData { kind: "CPU", instance: None, device_id: None, canonical: "CPU" };
+static CPU0_DATA: DeviceIdData =
+    DeviceIdData { kind: "CPU", instance: Some("0"), device_id: Some(0), canonical: "CPU:0" };
 static WEBGPU_DATA: DeviceIdData =
     DeviceIdData { kind: "WEBGPU", instance: None, device_id: None, canonical: "WebGPU" };
 static CUDA0_DATA: DeviceIdData =
@@ -40,7 +41,7 @@ static METAL0_DATA: DeviceIdData =
 
 static INTERNER: LazyLock<RwLock<HashMap<&'static str, &'static DeviceIdData>>> = LazyLock::new(|| {
     let mut map = HashMap::new();
-    for entry in [&CPU_DATA, &WEBGPU_DATA, &CUDA0_DATA, &AMD0_DATA, &METAL0_DATA] {
+    for entry in [&CPU0_DATA, &WEBGPU_DATA, &CUDA0_DATA, &AMD0_DATA, &METAL0_DATA] {
         map.insert(entry.canonical, entry);
     }
     RwLock::new(map)
@@ -128,7 +129,7 @@ fn intern(kind: &str, instance: Option<&str>, device_id: Option<usize>) -> Devic
 
     // Lock-free fast paths for common built-ins.
     match (kind_upper.as_str(), instance) {
-        ("CPU", None) => return DeviceId(&CPU_DATA),
+        ("CPU", None | Some("0")) => return DeviceId(&CPU0_DATA),
         ("WEBGPU", None) => return DeviceId(&WEBGPU_DATA),
         ("CUDA", Some("0")) => return DeviceId(&CUDA0_DATA),
         ("AMD", Some("0")) => return DeviceId(&AMD0_DATA),
@@ -162,10 +163,16 @@ fn intern(kind: &str, instance: Option<&str>, device_id: Option<usize>) -> Devic
 }
 
 impl DeviceId {
-    /// CPU device (host execution).
+    /// Default host CPU device (`CPU:0`).
     #[inline]
     pub const fn cpu() -> Self {
-        DeviceId(&CPU_DATA)
+        DeviceId(&CPU0_DATA)
+    }
+
+    /// Host CPU NUMA domain / socket `node_id` (`CPU:N`).
+    #[inline]
+    pub fn cpu_node(node_id: usize) -> Self {
+        if node_id == 0 { DeviceId(&CPU0_DATA) } else { Self::indexed("CPU", node_id) }
     }
 
     /// WebGPU device.
@@ -198,7 +205,7 @@ impl DeviceId {
         intern("DISK", Some(&lossy), None)
     }
 
-    /// Construct a singleton device (no instance suffix), e.g. `DeviceId::singleton("CPU")`.
+    /// Construct a singleton device (no instance suffix), e.g. `DeviceId::singleton("WEBGPU")`.
     pub fn singleton(kind: &str) -> Self {
         intern(kind, None, None)
     }
@@ -225,7 +232,13 @@ impl DeviceId {
             return None;
         }
         match s.split_once(':') {
-            None => Some(Self::singleton(s)),
+            None => {
+                if s.eq_ignore_ascii_case("CPU") {
+                    Some(Self::cpu())
+                } else {
+                    Some(Self::singleton(s))
+                }
+            }
             Some((kind, instance)) => {
                 if kind.is_empty() {
                     return None;
@@ -241,7 +254,7 @@ impl DeviceId {
         }
     }
 
-    /// Canonical string slice (e.g. `"CPU"`, `"CUDA:0"`, `"Metal:0"`, `"WebGPU"`, `"DISK:/path"`).
+    /// Canonical string slice (e.g. `"CPU:0"`, `"CUDA:0"`, `"Metal:0"`, `"WebGPU"`, `"DISK:/path"`).
     #[inline]
     pub const fn canonical(&self) -> &'static str {
         self.0.canonical
@@ -254,7 +267,8 @@ impl DeviceId {
     /// ```
     /// use svod_dtype::DeviceSpec;
     ///
-    /// assert_eq!(DeviceSpec::cpu().canonicalize(), "CPU");
+    /// assert_eq!(DeviceSpec::cpu().canonicalize(), "CPU:0");
+    /// assert_eq!(DeviceSpec::cpu_node(1).canonicalize(), "CPU:1");
     /// assert_eq!(DeviceSpec::cuda(0).canonicalize(), "CUDA:0");
     /// assert_eq!(DeviceSpec::cuda(1).canonicalize(), "CUDA:1");
     /// ```
@@ -285,7 +299,7 @@ impl DeviceId {
         self.0.instance
     }
 
-    /// Numeric device index for indexed devices (`Some(0)` for `CUDA:0`, `None` for `CPU` or `DISK`).
+    /// Numeric device index for indexed devices (`Some(0)` for `CPU:0`/`CUDA:0`, `None` for `WebGPU` or `DISK`).
     #[inline]
     pub const fn device_id(&self) -> Option<usize> {
         self.0.device_id

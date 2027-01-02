@@ -171,9 +171,12 @@ fn test_x86_64_out_of_range_non_branch_reloc_is_an_error() {
     let patch = buf.as_ptr() as u64 + off as u64;
     let mut state = RelocState { veneers: VeneerPool::new(veneer_base), ..Default::default() };
 
-    for r_type in [object::elf::R_X86_64_PC32, object::elf::R_X86_64_REX_GOTPCRELX] {
-        let err = reloc_x86_64(&mut buf, off, patch, patch + (3 << 30), -4, r_type, &mut state).unwrap_err();
-        assert!(err.to_string().contains("out of range"), "{err}");
+    let err =
+        reloc_x86_64(&mut buf, off, patch, patch + (3 << 30), -4, object::elf::R_X86_64_PC32, &mut state).unwrap_err();
+    assert!(err.to_string().contains("out of range"), "{err}");
+    for r_type in [object::elf::R_X86_64_GOTPCRELX, object::elf::R_X86_64_REX_GOTPCRELX] {
+        let err = reloc_x86_64(&mut buf, off, patch, patch + 0x100, -4, r_type, &mut state).unwrap_err();
+        assert!(err.to_string().contains("Unsupported"), "{err}");
     }
     assert_eq!(state.veneers.next, veneer_base);
 }
@@ -226,4 +229,65 @@ fn test_x86_64_veneer_executes_a_call_beyond_two_gib() {
         unsafe { libc::munmap(region.cast(), LEN) };
     }
     assert_eq!(answer, 42);
+}
+
+#[test]
+fn veneer_pool_overflow_and_oob_reloc_return_err() {
+    let mut pool = VeneerPool::new(16);
+    let mut buf = vec![0u8; 24]; // only 8 bytes left after base=16, < VENEER_SIZE (16)
+    let err = pool.reserve(buf.len(), 0x1234_5678).expect_err("veneer overflow must return Err");
+    assert!(err.to_string().contains("veneer pool overflow"), "{err}");
+
+    let err_write = write_reloc_bytes(&mut buf, 22, &[1, 2, 3, 4]).expect_err("oob write must return Err");
+    assert!(err_write.to_string().contains("out of bounds"), "{err_write}");
+
+    let err_patch = patch_insn(&mut buf, 22, 0, 0).expect_err("oob patch must return Err");
+    assert!(err_patch.to_string().contains("out of bounds"), "{err_patch}");
+}
+
+#[test]
+fn jit_loader_rejects_writable_data_section() {
+    let src = "static int counter = 42;\nvoid stateful(int* out) { counter += 1; out[0] = counter; }\n";
+    let err = JitKernel::compile_with_abi(src, "stateful", vec![], &abi(1, &[]))
+        .err()
+        .expect("mutable .data section must be rejected");
+    assert!(err.to_string().contains("Unsupported writable ELF section"), "{err}");
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn jit_loader_resolves_arm_sme_abi_helpers() {
+    for sym in [
+        "__arm_get_current_vg",
+        "__arm_tpidr2_save",
+        "__arm_tpidr2_restore",
+        "__arm_za_disable",
+        "__arm_sc_memset",
+        "__arm_sc_memcpy",
+        "__arm_sc_memmove",
+    ] {
+        let addr = resolve_symbol(sym).unwrap_or_else(|e| panic!("failed to resolve {sym}: {e}"));
+        assert_ne!(addr, 0, "{sym} resolved to null");
+    }
+}
+
+#[test]
+fn sanitize_aarch64_streaming_copies_rewrites_orr_v8i8_only_in_streaming_text() {
+    // Streaming text: `smstart sm`, `mov v28.8b, v26.8b` (copy), `orr v28.8b, v26.8b, v27.8b` (non-copy),
+    // `mov v0.8b, v16.8b`, plus a trailing `$d` data word that must remain untouched.
+    let mut streaming: Vec<u8> = [0xd503_437fu32, 0x0eba_1f5c, 0x0ebb_1f5c, 0x0eb0_1e00, 0x0eba_1f5c]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    sanitize_aarch64_streaming_copies_in_ranges(&mut streaming, &[(0, 16)]);
+    let words: Vec<u32> = streaming.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect();
+    assert_eq!(words, vec![0xd503_437f, 0x1e60_435c, 0x0ebb_1f5c, 0x1e60_4200, 0x0eba_1f5c]);
+
+    // Non-streaming text: untouched.
+    let orig = [0xd503_201fu32, 0x0eba_1f5c];
+    let mut non_streaming: Vec<u8> = orig.into_iter().flat_map(u32::to_le_bytes).collect();
+    let len = non_streaming.len();
+    sanitize_aarch64_streaming_copies_in_ranges(&mut non_streaming, &[(0, len)]);
+    let words_ns: Vec<u32> = non_streaming.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect();
+    assert_eq!(words_ns, orig);
 }

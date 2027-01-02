@@ -43,6 +43,16 @@ pub fn create_amd_device(registry: &DeviceRegistry, device_id: usize, arch: AmdA
     // device's kernarg ring), so no compute queue or arena is pre-built here.
     let amd_alloc = AmdAllocator::new(device_id)?;
     let device_handle = Arc::clone(&amd_alloc.dev);
+    let proximity = device_handle.core().node.proximity_domain;
+    let host_affinity = if proximity == 0 {
+        DeviceSpec::cpu()
+    } else if svod_device::CpuNodeProfile::online_numa_nodes().contains(&proximity)
+        && svod_device::CpuNodeProfile::probe(proximity as usize).is_ok()
+    {
+        DeviceSpec::cpu_node(proximity as usize)
+    } else {
+        DeviceSpec::cpu()
+    };
     // Signal-pool sizing: per-op AQL dispatch needs only a few slots, but a
     // captured DAG graph reserves one slot per kernel (low hundreds) for its
     // lifetime, across several concurrent owners; the pool rounds up to whole
@@ -109,7 +119,7 @@ pub fn create_amd_device(registry: &DeviceRegistry, device_id: usize, arch: AmdA
         AmdGraph::capture(&alloc, kernels)
     });
 
-    Ok(Device::new(spec, allocator, renderer, compiler, runtime).with_graph(graph))
+    Ok(Device::new(spec, allocator, renderer, compiler, runtime).with_host_affinity(host_affinity).with_graph(graph))
 }
 
 #[cfg(not(unix))]

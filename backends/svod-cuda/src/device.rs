@@ -235,6 +235,7 @@ impl Drop for Lane {
 pub struct CudaDevice {
     api: &'static Api,
     device_id: usize,
+    host_numa_node: usize,
     name: String,
     arch: CudaArch,
     limits: CudaLimits,
@@ -360,6 +361,11 @@ impl CudaDevice {
             multicast: attribute(attribute::MULTICAST_SUPPORTED)? == 1,
         };
 
+        let pci_domain = attribute(attribute::PCI_DOMAIN_ID).unwrap_or(0);
+        let pci_bus = attribute(attribute::PCI_BUS_ID).unwrap_or(0);
+        let pci_device = attribute(attribute::PCI_DEVICE_ID).unwrap_or(0);
+        let host_numa_node = pci_numa_node(pci_domain, pci_bus, pci_device);
+
         let copy = Lane::create(api, raw)?;
         let dispatch = Lane::create(api, raw)?;
         let mut base_event = CUevent::NULL;
@@ -385,6 +391,7 @@ impl CudaDevice {
         Ok(Self {
             api,
             device_id,
+            host_numa_node,
             name,
             arch,
             limits,
@@ -413,6 +420,11 @@ impl CudaDevice {
 
     pub fn limits(&self) -> &CudaLimits {
         &self.limits
+    }
+
+    /// Host CPU NUMA device sharing this GPU's PCIe root complex.
+    pub fn host_affinity(&self) -> svod_dtype::DeviceSpec {
+        svod_dtype::DeviceSpec::cpu_node(self.host_numa_node)
     }
 
     pub(crate) fn api(&self) -> &'static Api {
@@ -992,4 +1004,22 @@ impl std::fmt::Debug for CudaEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "CudaEvent({:p})", self.raw.0)
     }
+}
+
+/// Resolve the host NUMA node for a PCIe device from Linux sysfs
+/// (`/sys/bus/pci/devices/{domain:04x}:{bus:02x}:{device:02x}.0/numa_node`).
+/// Returns `0` when sysfs is unavailable or reports `-1` (single-node host).
+fn pci_numa_node(domain: u32, bus: u32, device: u32) -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        let path = format!("/sys/bus/pci/devices/{domain:04x}:{bus:02x}:{device:02x}.0/numa_node");
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(node) = text.trim().parse::<i32>()
+            && node >= 0
+        {
+            return node as usize;
+        }
+    }
+    let _ = (domain, bus, device);
+    0
 }

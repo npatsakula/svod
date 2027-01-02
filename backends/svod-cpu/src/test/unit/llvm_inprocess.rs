@@ -119,7 +119,11 @@ fn in_process_reports_bad_ir_and_recovers() {
 fn in_process_and_clang_objects_agree() {
     let Some(library) = host_library() else { return };
     let toolchain = svod_runtime::clang::ClangToolchain::discover(None).expect("clang toolchain");
-    let clang = LlvmObjectProducer::Clang { toolchain, flags: llvm_object_flags() };
+    let clang = LlvmObjectProducer::Clang(crate::llvm::ClangBackend {
+        toolchain,
+        flags: llvm_object_flags(),
+        base_features: String::new(),
+    });
 
     let in_process = run_axpy(&library.compile_ir_to_object(AXPY_SQRT_IR).unwrap());
     let subprocess = run_axpy(&clang.compile(AXPY_SQRT_IR).unwrap());
@@ -276,4 +280,18 @@ fn runtime_soname_of_host_library_loads() {
         .map(|name| directory.map_or_else(|| PathBuf::from(&name), |directory| directory.join(&name)))
         .find(|path| LlvmLibrary::discover(Some(path.clone().into_os_string())).is_ok());
     assert!(loaded.is_some(), "no versioned name of LLVM {major} loads beside {}", library.path.display());
+}
+
+#[test]
+fn resolve_node_target_multi_numa_empty_features_does_not_inherit_global() {
+    let Some(library) = host_library() else { return };
+    let mut profile = svod_device::CpuNodeProfile::synthetic_default();
+    profile.total_numa_nodes = 2;
+    profile.isa.llvm_cpu = String::new();
+    profile.isa.llvm_features = String::new();
+
+    let (cpu, features) = library.resolve_node_target(&profile);
+    assert_eq!(cpu, "generic");
+    let expected = platform_target_features().join(",");
+    assert_eq!(features, expected, "multi-NUMA empty llvm_features must not inherit global host features");
 }

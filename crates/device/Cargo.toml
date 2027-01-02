@@ -27,6 +27,9 @@ memmap2.workspace = true
 object = { workspace = true, features = ["elf", "read"] }
 libloading.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 svod-dtype = { workspace = true, features = ["proptest"] }
 proptest.workspace = true

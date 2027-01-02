@@ -80,8 +80,10 @@ fn compiled_spec_requires_complete_descriptor_abi() {
 #[test]
 fn device_spec_parses_aliases_and_round_trips_through_canonicalize() {
     let cases = [
-        ("CPU", DeviceSpec::cpu(), "CPU"),
-        ("cpu", DeviceSpec::cpu(), "CPU"),
+        ("CPU", DeviceSpec::cpu(), "CPU:0"),
+        ("cpu", DeviceSpec::cpu(), "CPU:0"),
+        ("CPU:0", DeviceSpec::cpu(), "CPU:0"),
+        ("CPU:2", DeviceSpec::cpu_node(2), "CPU:2"),
         ("webgpu", DeviceSpec::webgpu(), "WebGPU"),
     ];
     for (text, spec, canonical) in cases {

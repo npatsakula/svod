@@ -11,7 +11,8 @@ fn parse_simple_variants() {
     assert_eq!(parse_simple("CPU"), Some(DeviceSpec::cpu()));
     assert_eq!(parse_simple("cpu"), Some(DeviceSpec::cpu()));
     assert_eq!(parse_simple("CPU:0"), Some(DeviceSpec::cpu()));
-    assert_eq!(parse_simple("CPU:1"), None);
+    assert_eq!(parse_simple("CPU:1"), Some(DeviceSpec::cpu_node(1)));
+    assert_eq!(parse_simple("CPU:x"), None);
     assert_eq!(parse_simple("AMD"), Some(DeviceSpec::amd(0)));
     assert_eq!(parse_simple("amd:2"), Some(DeviceSpec::amd(2)));
     assert_eq!(parse_simple("HIP"), Some(DeviceSpec::amd(0)));

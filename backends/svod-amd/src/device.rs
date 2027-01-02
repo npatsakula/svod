@@ -328,6 +328,7 @@ impl AmdDevice {
             hive_id: 0,
             device_id: 0,
             vendor_id: 0,
+            proximity_domain: 0,
             caches: vec![],
         };
         let core = Arc::new(AmdDeviceCore {

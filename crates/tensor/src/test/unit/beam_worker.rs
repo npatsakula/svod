@@ -172,7 +172,8 @@ fn cpu_worker_init() -> Option<WorkerInit> {
     let mut found = None;
     for backend in [svod_cpu::CpuBackend::Clang, svod_cpu::CpuBackend::Llvm] {
         let Ok((renderer, compiler)) = svod_cpu::create_cpu_codegen(backend) else { continue };
-        let profile = svod_schedule::OptimizerRenderer::cpu().with_codegen_renderer(renderer.as_ref());
+        let spec = renderer.optimizer_spec()?;
+        let profile = svod_schedule::OptimizerRenderer::from_spec(spec).with_codegen_renderer(renderer.as_ref());
         found = Some(WorkerInit {
             protocol_version: BEAM_WORKER_PROTOCOL_VERSION,
             graph: svod_ir::OptimizerWireGraph::from_root(&svod_ir::UOp::sink(vec![])).ok()?,

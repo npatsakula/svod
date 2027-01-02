@@ -31,6 +31,7 @@
 
 pub mod allocator;
 pub mod buffer;
+pub mod cpu_profile;
 pub mod device;
 pub mod error;
 pub mod graph_offload;
@@ -45,6 +46,7 @@ pub mod sync;
 pub mod testing;
 
 pub use buffer::{Buffer, BufferId, HostWrite, StorageWeak};
+pub use cpu_profile::{CpuArchKind, CpuIsa, CpuMatrixIsa, CpuNodeProfile};
 pub use device::{
     CopyEndpoint, Graph, GraphFactory, GraphKernel, KernelBackend, NativeReplayDecline, NativeReplayOutcome,
     OptimizerProfile, OptimizerSpec, PlanCall, PlanContext, Program, SwizzleAxis, TcOpt, TcTilePolicy, TensorCoreSpec,
@@ -62,7 +64,9 @@ pub use sync::{CompletionToken, CpuTimelineSignal, DispatchTimestamps, TimelineS
 mod test;
 
 // Re-export commonly used types
-pub use allocator::{AllocSpec, Allocator, BufferSpec, CpuAllocator, CpuStorage, HostMapped, MmapStorage, Storage};
+pub use allocator::{
+    AllocSpec, Allocator, BufferSpec, CpuAllocator, CpuStorage, HostMapped, MmapStorage, NumaCpuAllocator, Storage,
+};
 pub use registry::{
     AllocatorFactory, DeviceClass, DeviceSpec, DeviceSpecExt, InstanceParser, PreferredComputeDTypeHook,
     StorageDTypesHook, cpu, device_class, get_device, has_kernel_backend, preferred_compute_dtype, register_allocator,

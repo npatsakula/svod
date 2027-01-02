@@ -364,7 +364,7 @@ fn renderers_emit_the_sparse_abi_verbatim() {
     let llvm = crate::llvm::text::render(&linear, Some("sparse_abi")).expect("sparse LLVM ABI");
     assert!(
         llvm.code.contains(
-            "define void @sparse_abi(ptr noalias align 32 %data0, i32 %data2, i32 %data3, ptr noalias align 32 %data5)"
+            "define void @sparse_abi(ptr noalias align 64 %data0, i32 %data2, i32 %data3, ptr noalias align 64 %data5)"
         ),
         "{}",
         llvm.code

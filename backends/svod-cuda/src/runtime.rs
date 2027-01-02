@@ -50,10 +50,11 @@ pub fn create_cuda_device(registry: &DeviceRegistry, device_id: usize, arch: Cud
             ),
         });
     }
+    let host_affinity = dev.host_affinity();
     let runtime_dev = Arc::clone(&dev);
     let runtime: RuntimeFactory = Arc::new(move |compiled: &CompiledSpec| create_cuda_program(&runtime_dev, compiled));
     let graph: GraphFactory = Arc::new(move |kernels| CudaGraph::capture(Arc::clone(&dev), kernels));
-    Ok(Device::new(spec, allocator, renderer, compiler, runtime).with_graph(graph))
+    Ok(Device::new(spec, allocator, renderer, compiler, runtime).with_host_affinity(host_affinity).with_graph(graph))
 }
 
 /// Load a compiled kernel (a cubin or PTX text in `compiled.bytes`) into a
