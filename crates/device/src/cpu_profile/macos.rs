@@ -152,38 +152,6 @@ fn probe_macos_isa() -> CpuIsa {
             CpuMatrixIsa::None
         };
 
-        let mut feats = Vec::new();
-        if native_f16 {
-            feats.push("+fullfp16");
-        }
-        if native_bf16 {
-            feats.push("+bf16");
-        }
-        if dotprod_i8 {
-            feats.push("+dotprod");
-        }
-        if i8mm {
-            feats.push("+i8mm");
-        }
-        if let CpuMatrixIsa::ArmSme { sme2, f16f16, b16b16, f64f64, .. } = &matrix {
-            feats.push("+sme");
-            if *sme2 {
-                feats.push("+sme2");
-            }
-            if *f64f64 {
-                feats.push("+sme-f64f64");
-            }
-            if sysctl_bool("hw.optional.arm.FEAT_SME_I16I64") {
-                feats.push("+sme-i16i64");
-            }
-            if *f16f16 {
-                feats.push("+sme-f16f16");
-            }
-            if *b16b16 {
-                feats.push("+sme-b16b16");
-            }
-        }
-
         CpuIsa {
             arch: CpuArchKind::AArch64,
             simd_bytes: 16,
@@ -193,8 +161,6 @@ fn probe_macos_isa() -> CpuIsa {
             dotprod_i8,
             i8mm,
             matrix,
-            llvm_cpu: String::new(),
-            llvm_features: feats.join(","),
         }
     }
 

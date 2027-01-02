@@ -779,7 +779,7 @@ impl<'a> Probes<'a> {
         lowering: Lowering,
         build: impl Fn(bool) -> Program,
     ) -> Probe {
-        let candidates = [false, true].map(|on| vec![tune::CandidateStep::Tk(build(on), lowering.clone())]).into();
+        let candidates = [false, true].map(|on| vec![(build(on), lowering.clone())]).into();
         let scale = if per_sm { self.sms as f64 } else { 1.0 };
         Probe { op, dtype, candidates, units, scale, signal: Signal::Dominant }
     }

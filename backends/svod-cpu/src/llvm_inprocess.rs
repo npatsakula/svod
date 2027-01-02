@@ -7,9 +7,7 @@
 //! contexts compile concurrently. This replaces the ~18 ms per-kernel `clang`
 //! process floor on the LLVM CPU backend.
 
-#[cfg(test)]
-use std::cell::OnceCell;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::ffi::{CStr, CString, OsString, c_char, c_int, c_uint, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
@@ -273,54 +271,19 @@ impl LlvmLibrary {
     }
 
     fn create_target_machine(&self) -> TargetMachineRef {
-        self.create_target_machine_for(&self.cpu, &self.features)
-    }
-
-    fn create_target_machine_for(&self, cpu: &CStr, features: &CStr) -> TargetMachineRef {
         // SAFETY: `target` came from the registry for `triple`; the strings
         // are NUL-terminated and outlive the call (LLVM copies them).
         unsafe {
             (self.api.LLVMCreateTargetMachine)(
                 self.target,
                 self.triple.as_ptr(),
-                cpu.as_ptr(),
-                features.as_ptr(),
+                self.cpu.as_ptr(),
+                self.features.as_ptr(),
                 LLVM_CODE_GEN_LEVEL_AGGRESSIVE,
                 LLVM_RELOC_PIC,
                 LLVM_CODE_MODEL_DEFAULT,
             )
         }
-    }
-
-    /// Resolve effective `(cpu, features)` strings for a specific CPU node profile.
-    pub(crate) fn resolve_node_target(&self, profile: &svod_device::CpuNodeProfile) -> (String, String) {
-        let cpu = if !profile.isa.llvm_cpu.is_empty() {
-            profile.isa.llvm_cpu.clone()
-        } else if profile.total_numa_nodes > 1 {
-            "generic".to_string()
-        } else {
-            self.cpu.to_string_lossy().into_owned()
-        };
-
-        let features = if profile.total_numa_nodes > 1 {
-            let mut parts: Vec<&str> = platform_target_features().to_vec();
-            for f in profile.isa.llvm_features.split(',').filter(|s| !s.is_empty()) {
-                if !parts.contains(&f) {
-                    parts.push(f);
-                }
-            }
-            parts.join(",")
-        } else {
-            let base = self.features.to_string_lossy().into_owned();
-            let mut parts: Vec<String> = base.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
-            for f in profile.isa.llvm_features.split(',').filter(|s| !s.is_empty()) {
-                if !parts.iter().any(|existing| existing == f) {
-                    parts.push(f.to_string());
-                }
-            }
-            parts.join(",")
-        };
-        (cpu, features)
     }
 
     pub(crate) fn version(&self) -> [u32; 3] {
@@ -337,9 +300,14 @@ impl LlvmLibrary {
         format!("library={};version={}", self.path.display(), self.version_string())
     }
 
-    /// Persisted target identity for a specific CPU node profile.
-    pub(crate) fn target_identity_for(&self, cpu: &str, features: &str) -> String {
-        format!("triple={};cpu={cpu};features={features}", self.triple.to_string_lossy())
+    /// Persisted host target identity.
+    pub(crate) fn target_identity(&self) -> String {
+        format!(
+            "triple={};cpu={};features={}",
+            self.triple.to_string_lossy(),
+            self.cpu.to_string_lossy(),
+            self.features.to_string_lossy()
+        )
     }
 
     /// Persisted pipeline description, the analogue of clang's flag list.
@@ -357,34 +325,11 @@ impl LlvmLibrary {
     }
 
     /// Compile one IR module to a relocatable object on this thread's session.
-    #[cfg(test)]
     pub(crate) fn compile_ir_to_object(&'static self, ir: &str) -> Result<Vec<u8>> {
         thread_local! {
             static SESSION: OnceCell<Session> = const { OnceCell::new() };
         }
-        let merged = crate::llvm::merge_ir_target_features(ir, &self.features.to_string_lossy());
-        SESSION.with(|session| session.get_or_init(|| Session::new(self)).compile(&merged))
-    }
-
-    /// Compile one IR module targeting a specific `(cpu, features)` node pair.
-    pub(crate) fn compile_ir_to_object_for(&'static self, cpu: &str, features: &str, ir: &str) -> Result<Vec<u8>> {
-        thread_local! {
-            static SESSIONS: RefCell<std::collections::HashMap<(String, String), Session>> =
-                RefCell::new(std::collections::HashMap::new());
-        }
-        let merged = crate::llvm::merge_ir_target_features(ir, features);
-        SESSIONS.with(|map| {
-            let mut map = map.borrow_mut();
-            let key = (cpu.to_string(), features.to_string());
-            if !map.contains_key(&key) {
-                let c_cpu = CString::new(cpu).map_err(|_| Error::LlvmError { reason: "invalid CPU name".into() })?;
-                let c_feat =
-                    CString::new(features).map_err(|_| Error::LlvmError { reason: "invalid features".into() })?;
-                let session = Session::new_for(self, &c_cpu, &c_feat)?;
-                map.insert(key.clone(), session);
-            }
-            map.get(&key).expect("session just inserted").compile(&merged)
-        })
+        SESSION.with(|session| session.get_or_init(|| Session::new(self)).compile(ir))
     }
 }
 
@@ -498,24 +443,9 @@ struct Session {
 }
 
 impl Session {
-    #[cfg(test)]
     fn new(library: &'static LlvmLibrary) -> Self {
         let target_machine = library.create_target_machine();
         assert!(!target_machine.is_null(), "target machine creation was proven possible when libLLVM was bound");
-        Self::from_target_machine(library, target_machine)
-    }
-
-    fn new_for(library: &'static LlvmLibrary, cpu: &CStr, features: &CStr) -> Result<Self> {
-        let target_machine = library.create_target_machine_for(cpu, features);
-        if target_machine.is_null() {
-            return Err(Error::LlvmError {
-                reason: format!("LLVM cannot build target machine for cpu={}", cpu.to_string_lossy()),
-            });
-        }
-        Ok(Self::from_target_machine(library, target_machine))
-    }
-
-    fn from_target_machine(library: &'static LlvmLibrary, target_machine: TargetMachineRef) -> Self {
         let api = &library.api;
         let diagnostics = Box::new(Diagnostics { api, errors: RefCell::new(Vec::new()) });
         // SAFETY: plain constructors; the handler pointer stays valid because

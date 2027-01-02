@@ -127,21 +127,17 @@ fn compile_ir_to_object(ir: &str) -> Result<Vec<u8>> {
 pub(crate) struct ClangBackend {
     pub(crate) toolchain: ClangToolchain,
     pub(crate) flags: Vec<String>,
-    pub(crate) base_features: String,
 }
 
 impl ClangBackend {
     fn compile(&self, ir: &str) -> Result<Vec<u8>> {
-        let merged = merge_ir_target_features(ir, &self.base_features);
-        compile_ir_to_object_with(&self.toolchain, &merged, &self.flags)
+        compile_ir_to_object_with(&self.toolchain, ir, &self.flags)
     }
 }
 
 pub(crate) enum LlvmObjectProducer {
     InProcess {
         library: &'static crate::llvm_inprocess::LlvmLibrary,
-        cpu: String,
-        features: String,
         /// Subprocess clang fallback for AArch64 streaming-SVE (`aarch64_pstate_sm_body`)
         /// modules when in-process `libLLVM` is affected by upstream LLVM 23
         /// streaming-SVE codegen bugs (`v8bf16` ISel crash / `copyPhysReg` trap).
@@ -153,90 +149,23 @@ pub(crate) enum LlvmObjectProducer {
 impl LlvmObjectProducer {
     pub(crate) fn compile(&self, ir: &str) -> Result<Vec<u8>> {
         match self {
-            Self::InProcess { library, cpu, features, sme_fallback } => {
+            Self::InProcess { library, sme_fallback } => {
                 if let Some(clang) = sme_fallback
                     && ir.contains("aarch64_pstate_sm_body")
                 {
                     return clang.compile(ir);
                 }
-                library.compile_ir_to_object_for(cpu, features, ir).map_err(Into::into)
+                library.compile_ir_to_object(ir).map_err(Into::into)
             }
             Self::Clang(clang) => clang.compile(ir),
         }
     }
 }
 
-fn push_feature_unique<'a>(list: &mut Vec<&'a str>, tok: &'a str) {
-    let tok = tok.trim();
-    if tok.is_empty() {
-        return;
-    }
-    let bare = tok.trim_start_matches(['+', '-']);
-    list.retain(|existing| existing.trim_start_matches(['+', '-']) != bare);
-    list.push(tok);
-}
-
-/// Merge resolved node/host `base_features` and `platform_target_features()`
-/// into any function-level `"target-features"="..."` attribute in `ir`.
-///
-/// LLVM treats a function's `"target-features"` attribute as a replacement for
-/// `TargetMachine`'s `TargetFS` rather than an additive overlay. Without
-/// merging, kernels carrying `; target_feature: +amx-tile` or `+sme` would
-/// strip host features (`+avx512f`, `+avx2`, `+fma`, `+dotprod`, `+reserve-x18`, etc.).
-pub(crate) fn merge_ir_target_features<'a>(ir: &'a str, base_features: &str) -> std::borrow::Cow<'a, str> {
-    const PREFIX: &str = "\"target-features\"=\"";
-    if !ir.contains(PREFIX) {
-        return std::borrow::Cow::Borrowed(ir);
-    }
-
-    let mut base: Vec<&str> = Vec::new();
-    for tok in base_features.split(',') {
-        push_feature_unique(&mut base, tok);
-    }
-    for &tok in crate::llvm_inprocess::platform_target_features() {
-        push_feature_unique(&mut base, tok);
-    }
-
-    let mut out = String::with_capacity(ir.len() + base_features.len() + 64);
-    let mut rest = ir;
-    while let Some(pos) = rest.find(PREFIX) {
-        let val_start = pos + PREFIX.len();
-        out.push_str(&rest[..val_start]);
-        let after_prefix = &rest[val_start..];
-        let Some(end_rel) = after_prefix.find('"') else {
-            out.push_str(after_prefix);
-            return std::borrow::Cow::Owned(out);
-        };
-        let extra = &after_prefix[..end_rel];
-        let mut merged: Vec<&str> = base.clone();
-        for tok in extra.split(',') {
-            push_feature_unique(&mut merged, tok);
-        }
-        for &tok in crate::llvm_inprocess::platform_target_features() {
-            push_feature_unique(&mut merged, tok);
-        }
-        out.push_str(&merged.join(","));
-        out.push('"');
-        rest = &after_prefix[end_rel + 1..];
-    }
-    out.push_str(rest);
-    std::borrow::Cow::Owned(out)
-}
-
 /// Pick the object producer and its persisted identity: libLLVM in process
 /// when it loads (and `SVOD_LLVM_INPROCESS` is not `0`), else the clang
 /// subprocess. The identities differ so cached objects never cross producers.
 pub(crate) fn llvm_object_producer(cache: Option<&ObjectCache>) -> Result<(LlvmObjectProducer, CompilerIdentity)> {
-    let profile =
-        svod_device::CpuNodeProfile::probe(0).unwrap_or_else(|_| svod_device::CpuNodeProfile::synthetic_default());
-    llvm_object_producer_for_profile(cache, &profile)
-}
-
-/// Pick the object producer and persisted identity tuned for a specific CPU node profile.
-pub(crate) fn llvm_object_producer_for_profile(
-    cache: Option<&ObjectCache>,
-    profile: &svod_device::CpuNodeProfile,
-) -> Result<(LlvmObjectProducer, CompilerIdentity)> {
     use crate::llvm_inprocess::LlvmLibrary;
 
     let abi = format!(
@@ -257,16 +186,8 @@ pub(crate) fn llvm_object_producer_for_profile(
     match crate::llvm_inprocess::library() {
         Ok(library) => {
             debug!(version = %library.version_string(), "LLVM backend compiles in process through libLLVM");
-            let (cpu, features) = library.resolve_node_target(profile);
-            let target_id = library.target_identity_for(&cpu, &features);
-            // Upstream LLVM 23 (bundled in rustc 1.100+) hits `v8bf16` ISel
-            // crashes and `AArch64InstrInfo::copyPhysReg` bugs inside
-            // `aarch64_pstate_sm_body` streaming-SVE functions. Route those
-            // modules through the host `clang` subprocess when available so
-            // non-SME kernels keep fast in-process compilation while SME
-            // kernels stay crash-free.
             let sme_fallback = if cfg!(target_arch = "aarch64") && library.version()[0] >= 23 {
-                discover_clang_backend(cache, profile).ok().map(|(backend, _)| Box::new(backend))
+                discover_clang_backend(cache).ok().map(|(backend, _)| Box::new(backend))
             } else {
                 None
             };
@@ -274,92 +195,46 @@ pub(crate) fn llvm_object_producer_for_profile(
                 Some(fb) => format!("{};sme-fallback={}", library.toolchain_identity(), fb.toolchain.identity()),
                 None => library.toolchain_identity(),
             };
-            let identity = identity("cpu-llvm-inprocess", target_id, toolchain, LlvmLibrary::pipeline_flags());
-            Ok((LlvmObjectProducer::InProcess { library, cpu, features, sme_fallback }, identity))
+            let identity =
+                identity("cpu-llvm-inprocess", library.target_identity(), toolchain, LlvmLibrary::pipeline_flags());
+            Ok((LlvmObjectProducer::InProcess { library, sme_fallback }, identity))
         }
         Err(error) if crate::llvm_inprocess::disabled_by_env() => {
             debug!(%error, "LLVM backend compiles through the clang subprocess");
-            clang_producer(cache, profile, identity)
+            clang_producer(cache, identity)
         }
         Err(error) => {
             tracing::warn!(%error, "LLVM backend falls back to the clang subprocess");
-            clang_producer(cache, profile, identity)
+            clang_producer(cache, identity)
         }
     }
 }
 
-fn discover_clang_backend(
-    cache: Option<&ObjectCache>,
-    profile: &svod_device::CpuNodeProfile,
-) -> Result<(ClangBackend, String)> {
+fn discover_clang_backend(cache: Option<&ObjectCache>) -> Result<(ClangBackend, String)> {
     let toolchain = ClangToolchain::discover(cache)?;
-    let flags = llvm_object_flags_for_profile(profile);
+    let flags = llvm_object_flags();
     let target_architecture = toolchain.target_identity(cache, &flags)?;
-    let base_features = clang_base_features(&target_architecture, profile);
-    Ok((ClangBackend { toolchain, flags, base_features }, target_architecture))
+    Ok((ClangBackend { toolchain, flags }, target_architecture))
 }
 
 fn clang_producer(
     cache: Option<&ObjectCache>,
-    profile: &svod_device::CpuNodeProfile,
     identity: impl FnOnce(&str, String, String, Vec<String>) -> CompilerIdentity,
 ) -> Result<(LlvmObjectProducer, CompilerIdentity)> {
-    let (backend, target_architecture) = discover_clang_backend(cache, profile)?;
+    let (backend, target_architecture) = discover_clang_backend(cache)?;
     let identity =
         identity("cpu-llvm-clang", target_architecture, backend.toolchain.identity().into(), backend.flags.clone());
     Ok((LlvmObjectProducer::Clang(backend), identity))
 }
 
-/// Extract the resolved comma-separated LLVM target features from `clang -###`
-/// output, falling back to `profile.isa.llvm_features` + platform features.
-pub(crate) fn clang_base_features(target_identity: &str, profile: &svod_device::CpuNodeProfile) -> String {
-    let mut feats: Vec<&str> = Vec::new();
-
-    // Parse `"-target-feature" "<feat>"` pairs from `clang -###` output.
-    const FLAG: &str = "\"-target-feature\" \"";
-    let mut rest = target_identity;
-    while let Some(pos) = rest.find(FLAG) {
-        let after = &rest[pos + FLAG.len()..];
-        let Some(end) = after.find('"') else { break };
-        push_feature_unique(&mut feats, &after[..end]);
-        rest = &after[end + 1..];
-    }
-
-    for tok in profile.isa.llvm_features.split(',') {
-        push_feature_unique(&mut feats, tok);
-    }
-    for &tok in crate::llvm_inprocess::platform_target_features() {
-        push_feature_unique(&mut feats, tok);
-    }
-    feats.join(",")
-}
-
-#[cfg(test)]
 pub(crate) fn llvm_object_flags() -> Vec<String> {
-    llvm_object_flags_for_profile(&svod_device::CpuNodeProfile::synthetic_default())
-}
-
-pub(crate) fn llvm_object_flags_for_profile(profile: &svod_device::CpuNodeProfile) -> Vec<String> {
-    let cpu_flag = if !profile.isa.llvm_cpu.is_empty() {
-        if cfg!(target_arch = "aarch64") {
-            format!("-mcpu={}", profile.isa.llvm_cpu)
-        } else {
-            format!("-march={}", profile.isa.llvm_cpu)
-        }
-    } else if profile.total_numa_nodes > 1 {
-        if cfg!(target_arch = "x86_64") { "-march=x86-64".to_string() } else { "-mcpu=generic".to_string() }
-    } else if cfg!(target_arch = "aarch64") {
-        "-mcpu=native".to_string()
-    } else {
-        "-march=native".to_string()
-    };
-
+    let cpu_flag = if cfg!(target_arch = "aarch64") { "-mcpu=native" } else { "-march=native" };
     let mut args = vec![
         "-x".to_string(),
         "ir".to_string(),
         "-c".to_string(),
         "-O3".to_string(),
-        cpu_flag,
+        cpu_flag.to_string(),
         "-fPIC".to_string(),
         "-fno-math-errno".to_string(),
         "-fno-stack-protector".to_string(),
@@ -367,12 +242,6 @@ pub(crate) fn llvm_object_flags_for_profile(profile: &svod_device::CpuNodeProfil
         "-fvectorize".to_string(),
         "-fslp-vectorize".to_string(),
     ];
-    for feat in profile.isa.llvm_features.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        args.push("-Xclang".to_string());
-        args.push("-target-feature".to_string());
-        args.push("-Xclang".to_string());
-        args.push(feat.to_string());
-    }
     args.push(crate::jit_loader::elf_target_triple());
     args.extend(crate::jit_loader::platform_clang_flags().iter().map(|flag| (*flag).to_string()));
     args.extend(["-", "-o", "-"].map(str::to_string));

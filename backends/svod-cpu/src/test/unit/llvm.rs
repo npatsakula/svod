@@ -73,44 +73,7 @@ define void @spill(ptr noalias %p0, ptr noalias %p1, ptr noalias %p2, ptr noalia
 }
 
 #[test]
-fn merge_ir_target_features_preserves_host_and_overrides_extra() {
-    let plain = "attributes #0 = { nounwind }\n";
-    assert!(matches!(merge_ir_target_features(plain, "+avx2,+fma"), std::borrow::Cow::Borrowed(_)));
-
-    let ir =
-        "define void @k() #0 { ret void }\nattributes #0 = { nounwind \"target-features\"=\"+amx-tile,+amx-bf16\" }\n";
-    let merged = merge_ir_target_features(ir, "+avx2,+fma,+avx512f,-amx-tile");
-    assert!(merged.contains("+avx2"), "{merged}");
-    assert!(merged.contains("+fma"), "{merged}");
-    assert!(merged.contains("+avx512f"), "{merged}");
-    assert!(merged.contains("+amx-tile"), "{merged}");
-    assert!(merged.contains("+amx-bf16"), "{merged}");
-    assert!(!merged.contains("-amx-tile"), "extra +amx-tile must replace base -amx-tile: {merged}");
-    for &pf in crate::llvm_inprocess::platform_target_features() {
-        assert!(merged.contains(pf), "platform feature {pf} must be preserved: {merged}");
-    }
-}
-
-#[test]
-fn llvm_object_flags_honor_profile_cpu_and_features() {
-    let mut profile = svod_device::CpuNodeProfile::synthetic_default();
-    profile.total_numa_nodes = 2;
-    profile.isa.llvm_cpu = String::new();
-    profile.isa.llvm_features = "+avx2,+fma".to_string();
-
-    let flags = llvm_object_flags_for_profile(&profile);
-    assert!(
-        flags.iter().any(|f| f == "-mcpu=generic" || f == "-march=x86-64"),
-        "multi-NUMA without explicit cpu must use generic target, got {flags:?}"
-    );
-    assert!(!flags.iter().any(|f| f.ends_with("=native")), "multi-NUMA must not use native: {flags:?}");
-    assert!(flags.windows(4).any(|w| w == ["-Xclang", "-target-feature", "-Xclang", "+avx2"]), "{flags:?}");
-    assert!(flags.windows(4).any(|w| w == ["-Xclang", "-target-feature", "-Xclang", "+fma"]), "{flags:?}");
-
-    profile.isa.llvm_cpu = "neoverse-v2".to_string();
-    let explicit_flags = llvm_object_flags_for_profile(&profile);
-    assert!(
-        explicit_flags.iter().any(|f| f == "-mcpu=neoverse-v2" || f == "-march=neoverse-v2"),
-        "explicit llvm_cpu must be honored: {explicit_flags:?}"
-    );
+fn llvm_object_flags_use_native_host_cpu() {
+    let flags = llvm_object_flags();
+    assert!(flags.iter().any(|f| f == "-mcpu=native" || f == "-march=native"), "expected native flag: {flags:?}");
 }

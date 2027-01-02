@@ -976,6 +976,23 @@ impl<'k> Kernel<'k> {
         self.let_(shape, TileOp::Splat(value))
     }
 
+    /// Broadcast a `[1, 1]` scalar register tile to `shape`.
+    pub fn splat_reg<T: Elem>(&mut self, scalar: Regs<'k, T>, shape: Shape) -> Regs<'k, T> {
+        let zero = self.zeros::<T>(shape);
+        self.binary(scalar, zero, BinaryOp::Add)
+    }
+
+    /// Row-wise minimum `(score, tie-broken min index)` across a `1×W` float tile.
+    pub fn argmin_lane(&mut self, scores: Regs<'k, F32>, indices: Regs<'k, F32>) -> [Regs<'k, F32>; 2] {
+        let shape = self.shape(scores);
+        let low = self.reduce(scores, Axis::Row, ReduceOp::Min);
+        let at_low = self.compare(scores, low, CmpOp::Eq);
+        let inf = self.fill::<F32>(shape, Const::Float(f64::INFINITY));
+        let cand = self.where_(at_low, indices, inf);
+        let best_i = self.reduce(cand, Axis::Row, ReduceOp::Min);
+        [low, best_i]
+    }
+
     pub fn coord(&mut self, shape: Shape, axis: Axis) -> Regs<'k, I32> {
         self.let_(shape, TileOp::Coord(axis))
     }
@@ -1177,6 +1194,20 @@ impl<'k> Kernel<'k> {
         Global<A>: Readable,
     {
         self.copy(dst.0, src.0, mode);
+    }
+
+    /// Pack a global tile into a pre-packed global panel view
+    /// ([`CopyMode::Pack`]) for operand `role`.
+    pub fn pack<T: Elem, AD: Access, AS: Access>(&mut self, dst: Gmem<'k, T, AD>, src: Gmem<'k, T, AS>, role: PackRole)
+    where
+        Global<AD>: Writable,
+        Global<AS>: Readable,
+    {
+        assert!(
+            matches!(self.prog.value(dst.0).place, Place::Global { packed: true, .. }),
+            "pack destination must be a view_packed view"
+        );
+        self.copy(dst.0, src.0, CopyMode::Pack(role));
     }
 
     /// Shared or global → a fresh register tile.

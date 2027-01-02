@@ -69,7 +69,7 @@ impl ClangToolchain {
     pub fn target_identity(&self, cache: Option<&ObjectCache>, flags: &[String]) -> Result<String> {
         let probe_input = probe_key(&self.executable_digest, flags, host_cpu_fingerprint());
         let create = || {
-            let mut command = Command::new(&self.executable);
+            let mut command = self.command();
             command.args(flags).arg("-###").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
             let output = command.output().jit("probe clang target architecture")?;
             if !output.status.success() {
@@ -96,7 +96,12 @@ impl ClangToolchain {
     }
 
     pub fn command(&self) -> Command {
-        Command::new(&self.executable)
+        let mut command = Command::new(&self.executable);
+        // Nix's cc-wrapper strips `-march=native` / `-mcpu=native` when
+        // `NIX_ENFORCE_NO_NATIVE=1` is inherited from a Nix shell or sandbox.
+        // Runtime JIT compiles target the live host CPU, never a portable build.
+        command.env("NIX_ENFORCE_NO_NATIVE", "0");
+        command
     }
 
     /// Does this clang advertise `target` (an LLVM target name such as

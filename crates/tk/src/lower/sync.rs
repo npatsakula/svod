@@ -125,7 +125,7 @@ fn walk(prog: &Program, block: Block, mut state: State, scope: Scope, divergent:
                 if let Some(a) = wr {
                     match mode {
                         CopyMode::Async | CopyMode::Bulk { .. } => state.pending.insert(a),
-                        CopyMode::Sync | CopyMode::Staged => state.dirty.insert(a),
+                        CopyMode::Sync | CopyMode::Staged | CopyMode::Pack(_) => state.dirty.insert(a),
                     };
                 }
                 state.read.extend(rd);

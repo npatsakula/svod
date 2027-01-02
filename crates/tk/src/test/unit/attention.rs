@@ -816,7 +816,7 @@ fn device_attention(planner: &Planner, spec: &AttnSpec) -> (Vec<FaCfg>, FaCfg) {
     let AttnSpec { t, tk, heads, d, mask, .. } = *spec;
     let tiles = spec.batch.capacity() * heads;
     let ranked = planner.attention_ranked(tiles, t, tk, d, mask.causal, mask.bias.is_some());
-    let build = |cfg: FaCfg| vec![(flash_attention(&assumed(spec.clone(), cfg)), cfg.lowering(&planner.device)).into()];
+    let build = |cfg: FaCfg| vec![(flash_attention(&assumed(spec.clone(), cfg)), cfg.lowering(&planner.device))];
     let shape = [spec.batch.capacity(), t, tk, heads, d];
     let mut tuner =
         crate::ops::Tuner::new(crate::tune::TuneStore::global(), &planner.device, DType::BFloat16, &shape, mask, build);

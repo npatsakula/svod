@@ -12,7 +12,6 @@ pub(crate) mod heads;
 pub(crate) mod linear;
 pub(crate) mod nearest;
 pub(crate) mod norm;
-pub(crate) mod pack;
 pub(crate) mod scatter;
 pub mod shape;
 

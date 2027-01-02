@@ -369,8 +369,7 @@ proptest! {
         // Also test single-key call with `alt_k` alone (including rescaled / non-multiple cases).
         let single = crate::ops::attention::programs(&adm, &[alt_k], &DType::BFloat16, &planner);
         prop_assert_eq!(single.len(), 1 + usize::from(splits > 1));
-        for step in progs.iter().chain(single.iter()) {
-            let (prog, _) = step.as_tk().expect("tk");
+        for (prog, _) in progs.iter().chain(single.iter()) {
             let mut names = HashSet::new();
             for v in &prog.vars {
                 prop_assert!(v.min <= v.max, "empty var range: {v:?}");
@@ -379,8 +378,8 @@ proptest! {
         }
         // When `splits > 1` and a single rescaled key is passed, combine's `live_t` matches `fa`'s `live_t`.
         if splits > 1 {
-            let (fa_prog, _) = single[0].as_tk().expect("tk");
-            let (comb_prog, _) = single[1].as_tk().expect("tk");
+            let (fa_prog, _) = &single[0];
+            let (comb_prog, _) = &single[1];
             for cv in &comb_prog.vars {
                 if let Some(fv) = fa_prog.vars.iter().find(|v| v.name == cv.name) {
                     prop_assert_eq!(cv, fv, "combine var {:?} disagrees with fa var {:?}", cv, fv);

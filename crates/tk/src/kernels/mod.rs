@@ -12,9 +12,9 @@ pub mod scatter;
 
 use std::f64::consts::{FRAC_1_SQRT_2, LOG2_E};
 use std::fmt;
-use std::marker::PhantomData;
 use std::ops::Deref;
 
+use crate::atoms::Device;
 use crate::build::*;
 use crate::ir::*;
 use crate::ops::config::{Family, Planner, Rejected};
@@ -68,11 +68,17 @@ use crate::ops::config::{Family, Planner, Rejected};
 ///     Admitted::assume(spec, cfg)
 /// }
 /// ```
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct Admitted<'t, S: Spec> {
     spec: S,
     cfg: S::Cfg,
-    planner: PhantomData<&'t ()>,
+    device: Option<&'t Device>,
+}
+
+impl<S: Spec + PartialEq> PartialEq for Admitted<'_, S> {
+    fn eq(&self, other: &Self) -> bool {
+        self.spec == other.spec && self.cfg == other.cfg
+    }
 }
 
 /// A kernel's description: its shapes and options, everything but the
@@ -89,7 +95,7 @@ pub(crate) trait Admits: Spec + Sized {
 
     /// `cfg` admitted for this spec on `planner`, or why it is not.
     fn admit(self, planner: &Planner, cfg: Self::Cfg) -> Result<Admitted<'_, Self>, Rejected> {
-        planner.claim_of(&self.problem(), &cfg).map(|_| Admitted::mint(self, cfg))
+        planner.claim_of(&self.problem(), &cfg).map(|_| Admitted::mint(self, cfg, Some(&planner.device)))
     }
 
     /// `cfg`, which `planner` ranked for this spec or the tuner derived from
@@ -104,8 +110,8 @@ pub(crate) trait Admits: Spec + Sized {
 }
 
 impl<'t, S: Spec> Admitted<'t, S> {
-    fn mint(spec: S, cfg: S::Cfg) -> Self {
-        Self { spec, cfg, planner: PhantomData }
+    fn mint(spec: S, cfg: S::Cfg, device: Option<&'t Device>) -> Self {
+        Self { spec, cfg, device }
     }
 
     /// `spec` with `cfg` taken as admitted: for a kernel built outside the
@@ -118,12 +124,17 @@ impl<'t, S: Spec> Admitted<'t, S> {
     /// claim does not fit the spec's shape, the kernel may read or write
     /// past its operands or compute the wrong values.
     pub unsafe fn assume(spec: S, cfg: S::Cfg) -> Self {
-        Self::mint(spec, cfg)
+        Self::mint(spec, cfg, None)
     }
 
     /// The admitted config.
     pub fn cfg(&self) -> S::Cfg {
         self.cfg
+    }
+
+    /// The device whose planner admitted this spec.
+    pub fn device(&self) -> &'t Device {
+        self.device.expect("admitted spec carries its planner's device")
     }
 
     /// The spec, its admission dropped.
@@ -139,7 +150,7 @@ impl<'t, S: Spec> Admitted<'t, S> {
     where
         S: Clone,
     {
-        Admitted::mint(f(self.spec.clone()), self.cfg)
+        Admitted::mint(f(self.spec.clone()), self.cfg, self.device)
     }
 }
 

@@ -16,11 +16,13 @@ use super::{
     fmt_shape, kernel_buffer, output_shaped, typed, window_into,
 };
 use crate::ir::Schedule;
-use crate::kernels::gemm::{Epilogue, GemmCfg, GemmSpec, Rope, Scale, Store, TailSpec, gemm, gemm_packed, gemm_tail};
+use crate::kernels::gemm::{
+    Epilogue, GemmCfg, GemmSpec, Rope, Scale, Store, TailSpec, gemm, gemm_packed, gemm_tail, pack_pair,
+};
 use crate::kernels::{Admits, Admitted, Batch, FlatRows, LiveRows, PerBatch, Windows};
 use crate::launch;
 use crate::lower::Lowering;
-use crate::tune::{Candidate, CandidateStep, TuneStore};
+use crate::tune::{Candidate, TuneStore};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Linear<'a> {
@@ -218,13 +220,14 @@ pub fn linear(x: &Tensor, w: &Tensor, opts: Linear) -> Result<Tensor> {
     let (residual, rw) = (residual.as_ref().map(|(r, _)| r), residual.as_ref().and_then(|(_, w)| *w));
     let can_pack = xw.is_none() && cw.is_none() && epilogue.rope.is_none();
     let x_scalar = x.dtype().base();
+    let acc_scalar = if x_scalar == svod_dtype::ScalarDType::Int8 {
+        svod_dtype::ScalarDType::Int32
+    } else {
+        svod_dtype::ScalarDType::Float32
+    };
     let cfgs: Vec<GemmCfg> = cfgs
         .into_iter()
-        .filter(|c| {
-            !c.packed
-                || (can_pack
-                    && planner.device.target.panel_pack(c.core, x_scalar, svod_dtype::ScalarDType::Float32).is_some())
-        })
+        .filter(|c| !c.packed || (can_pack && planner.device.target.panel_pack(c.core, x_scalar, acc_scalar).is_some()))
         .collect();
     let windows = Windows { a: xw, residual: rw, c: cw };
     let spec_full = GemmSpec { m, n, k, batch: Batch::Static(1), live, epilogue, windows };
@@ -245,22 +248,19 @@ pub fn linear(x: &Tensor, w: &Tensor, opts: Linear) -> Result<Tensor> {
     let (cos, sin, norm) = (turn.map(|r| r.cos), turn.map(|r| r.sin), turn.and_then(|r| r.norm).map(|(w, _)| w));
     let ranges = Ranges { x: channels(xw, k), residual: channels(rw, n), y: channels(cw, n) };
     if spec.cfg().packed {
-        let (a_pack, b_pack) = super::pack::pack_dense_pair(
-            spec.cfg().core,
-            &x,
-            w,
-            m,
-            n,
-            k,
-            spec.cfg().tile[0],
-            spec.cfg().tile[1],
-            if spec.epilogue.gated { 2 } else { 1 },
-            spec.live.as_ref(),
-            &planner.device,
-        )
-        .context(GraphSnafu { op: OP })?;
-        let prog = typed!(&x.dtype(), gemm_packed, &spec, f32);
+        let [bm, bn, _] = spec.cfg().tile;
+        let halves = if spec.epilogue.gated { 2 } else { 1 };
+        let a_pack =
+            kernel_buffer(&[SInt::Const(m.div_ceil(bm) * bm * k)], x.dtype()).context(GraphSnafu { op: OP })?;
+        let b_pack = kernel_buffer(&[SInt::Const(halves * n.div_ceil(bn) * bn * k)], x.dtype())
+            .context(GraphSnafu { op: OP })?;
         let lowering = spec.cfg().lowering(&planner.device);
+        let mut packed =
+            launch::graph_launch_all(typed!(&x.dtype(), pack_pair, &spec, f32), &lowering, &[&x, w, &a_pack, &b_pack])
+                .context(LaunchSnafu { op: OP })?;
+        let b_pack = packed.pop().expect("b_pack");
+        let a_pack = packed.pop().expect("a_pack");
+        let prog = typed!(&x.dtype(), gemm_packed, &spec, f32);
         let Ranges { residual: rc, y: yc, .. } = ranges;
         let ins = [Some(&a_pack), Some(&b_pack), opts.bias, residual, Some(&y)];
         return launched(prog, &lowering, &ins, [None, None, None, rc, yc]);
@@ -269,9 +269,7 @@ pub fn linear(x: &Tensor, w: &Tensor, opts: Linear) -> Result<Tensor> {
     match tail(&spec, &planner) {
         Some(tail) => launched_tail(programs, &tail, [&x, w], opts.bias, residual, &y, &ranges),
         None => {
-            let CandidateStep::Tk(prog, lowering) = programs.remove(0) else {
-                unreachable!("unpacked GEMM candidate starts with a TK program");
-            };
+            let (prog, lowering) = programs.remove(0);
             let Ranges { x: xc, residual: rc, y: yc } = ranges;
             let ins = [Some(&x), Some(w), opts.bias, residual, cos, sin, norm, Some(&y)];
             launched(prog, &lowering, &ins, [xc, None, None, rc, None, None, None, yc])
@@ -366,10 +364,7 @@ pub(crate) fn launched_tail(
 ) -> Result<Tensor> {
     let Ranges { x: xc, residual: rc, y: yc } = ranges;
     let mut programs = programs.into_iter();
-    let mut next = |what| match programs.next().expect(what) {
-        CandidateStep::Tk(p, l) => (p, l),
-        CandidateStep::Raw(_) => unreachable!("tail split programs are TK programs"),
-    };
+    let mut next = |what| programs.next().expect(what);
     let y = match tail.plan.waves {
         Some(_) => {
             let (prog, lowering) = next("the waves");
@@ -391,16 +386,17 @@ pub(crate) fn launched_tail(
 pub fn programs(spec: &Admitted<GemmSpec>, dtype: &DType, planner: &Planner) -> Candidate {
     let lowering = spec.cfg().lowering(&planner.device);
     if spec.cfg().packed {
-        let pack = super::pack::pack_dense_pair_raw(spec, dtype.base(), &planner.device)
-            .expect("an admitted packed GEMM has a panel packer");
-        return vec![CandidateStep::Raw(pack), CandidateStep::Tk(typed!(dtype, gemm_packed, spec, f32), lowering)];
+        return vec![
+            (typed!(dtype, pack_pair, spec, f32), lowering.clone()),
+            (typed!(dtype, gemm_packed, spec, f32), lowering),
+        ];
     }
     let Some(tail) = tail(spec, planner) else {
-        return vec![CandidateStep::Tk(typed!(dtype, gemm, spec, f32), lowering)];
+        return vec![(typed!(dtype, gemm, spec, f32), lowering)];
     };
-    let mut programs: Vec<_> =
-        typed!(dtype, gemm_tail, &tail, f32).into_iter().map(|p| CandidateStep::Tk(p, lowering.clone())).collect();
-    if let Some(CandidateStep::Tk(_, l)) = programs.last_mut() {
+    let mut programs: Candidate =
+        typed!(dtype, gemm_tail, &tail, f32).into_iter().map(|p| (p, lowering.clone())).collect();
+    if let Some((_, l)) = programs.last_mut() {
         *l = Lowering::new(&planner.device);
     }
     programs

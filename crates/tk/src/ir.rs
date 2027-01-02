@@ -512,6 +512,13 @@ impl<P: Phase> TileOp<P> {
     }
 }
 
+/// Which operand of a packed GEMM a panel-packing copy prepares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PackRole {
+    A,
+    B,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CopyMode {
     /// Complete before the next statement; the sync pass fences it.
@@ -527,6 +534,9 @@ pub enum CopyMode {
     /// One thread's bulk copy of the whole tile, global → shared, completing
     /// on `bar`, which the schedule template arrives at and waits for.
     Bulk { bar: SlotBar },
+    /// Pack a global tile into a pre-packed global panel view
+    /// (`Place::Global { packed: true }`) for operand `PackRole::A` or `B`.
+    Pack(PackRole),
 }
 
 /// A loop-carried register: `phi` holds `init` on entry, is assigned `next`

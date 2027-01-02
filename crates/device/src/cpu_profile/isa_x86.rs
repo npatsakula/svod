@@ -11,8 +11,6 @@ pub(super) fn probe_x86_64_isa_current_cpu() -> CpuIsa {
     let leaf1 = unsafe { __cpuid(1) };
     let osxsave = (leaf1.ecx & (1 << 27)) != 0;
     let avx_hw = (leaf1.ecx & (1 << 28)) != 0;
-    let fma_hw = (leaf1.ecx & (1 << 12)) != 0;
-    let f16c_hw = (leaf1.ecx & (1 << 29)) != 0;
 
     let xcr0 = if osxsave { unsafe { _xgetbv(0) } } else { 0 };
     let os_avx = (xcr0 & 0x6) == 0x6;
@@ -29,12 +27,7 @@ pub(super) fn probe_x86_64_isa_current_cpu() -> CpuIsa {
     };
 
     let avx2 = os_avx && avx_hw && (leaf7_0.ebx & (1 << 5)) != 0;
-    let fma = os_avx && fma_hw;
-    let f16c = os_avx && f16c_hw;
     let avx512f = os_avx512 && (leaf7_0.ebx & (1 << 16)) != 0;
-    let avx512dq = avx512f && (leaf7_0.ebx & (1 << 17)) != 0;
-    let avx512bw = avx512f && (leaf7_0.ebx & (1 << 30)) != 0;
-    let avx512vl = avx512f && (leaf7_0.ebx & (1 << 31)) != 0;
     let avx512vnni = avx512f && (leaf7_0.ecx & (1 << 11)) != 0;
     let avx512fp16 = avx512f && (leaf7_0.edx & (1 << 23)) != 0;
     let avx512bf16 = avx512f && (leaf7_1.eax & (1 << 5)) != 0;
@@ -63,56 +56,6 @@ pub(super) fn probe_x86_64_isa_current_cpu() -> CpuIsa {
         (16, 16)
     };
 
-    let mut feats = Vec::new();
-    if avx2 {
-        feats.push("+avx2");
-    }
-    if fma {
-        feats.push("+fma");
-    }
-    if f16c {
-        feats.push("+f16c");
-    }
-    if avxvnni {
-        feats.push("+avxvnni");
-    }
-    if avxvnniint8 {
-        feats.push("+avxvnniint8");
-    }
-    if avx512f {
-        feats.push("+avx512f");
-    }
-    if avx512dq {
-        feats.push("+avx512dq");
-    }
-    if avx512bw {
-        feats.push("+avx512bw");
-    }
-    if avx512vl {
-        feats.push("+avx512vl");
-    }
-    if avx512vnni {
-        feats.push("+avx512vnni");
-    }
-    if avx512bf16 {
-        feats.push("+avx512bf16");
-    }
-    if avx512fp16 {
-        feats.push("+avx512fp16");
-    }
-    if let CpuMatrixIsa::IntelAmx { bf16, fp16, int8 } = &matrix {
-        feats.push("+amx-tile");
-        if *bf16 {
-            feats.push("+amx-bf16");
-        }
-        if *fp16 {
-            feats.push("+amx-fp16");
-        }
-        if *int8 {
-            feats.push("+amx-int8");
-        }
-    }
-
     CpuIsa {
         arch: CpuArchKind::X86_64,
         simd_bytes,
@@ -122,8 +65,6 @@ pub(super) fn probe_x86_64_isa_current_cpu() -> CpuIsa {
         dotprod_i8: avx512vnni || avxvnni || avxvnniint8,
         i8mm: false,
         matrix,
-        llvm_cpu: String::new(),
-        llvm_features: feats.join(","),
     }
 }
 

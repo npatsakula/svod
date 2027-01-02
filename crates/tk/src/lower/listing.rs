@@ -132,6 +132,7 @@ fn describe<'p, P: Phase>(prog: &'p Program<P>, stmt: &Stmt<P>, origin: &mut Has
                         CopyMode::Async => " async",
                         CopyMode::Staged => " staged",
                         CopyMode::Bulk { .. } => " bulk",
+                        CopyMode::Pack(_) => " pack",
                     };
                     format!("fill {sn} -> {dn}{mode}")
                 }
@@ -151,7 +152,10 @@ fn describe<'p, P: Phase>(prog: &'p Program<P>, stmt: &Stmt<P>, origin: &mut Has
                 (Tier::Reg, Tier::Global) => format!("store {dn}"),
                 (Tier::Smem, Tier::Global) => format!("store {dn} from {sn}"),
                 (Tier::Smem, Tier::Smem) => format!("lds copy {sn} -> {dn}"),
-                (Tier::Global, Tier::Global) => format!("copy {sn} -> {dn}"),
+                (Tier::Global, Tier::Global) => match mode {
+                    CopyMode::Pack(role) => format!("pack {role:?} {sn} -> {dn}"),
+                    _ => format!("copy {sn} -> {dn}"),
+                },
                 (Tier::Reg, Tier::Reg) => {
                     if let Some(from) = origin.get(src).copied() {
                         origin.insert(*dst, from);

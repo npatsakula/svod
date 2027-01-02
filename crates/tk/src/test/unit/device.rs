@@ -397,7 +397,7 @@ fn turning_gemms_match_the_interpreter(normed: bool) {
     let epilogue = Epilogue { rope: Some(rope), ..Epilogue::DEFAULT };
     let spec = GemmSpec { epilogue, ..gemm_spec(m, n, k) };
     let ranked: Vec<GemmCfg> = planner.gemm_ranked(1, m, n, k, &epilogue).to_vec();
-    let build = |cfg| vec![(gemm::<BF16>(&assumed(spec.clone(), cfg)), cfg.lowering(&planner.device)).into()];
+    let build = |cfg| vec![(gemm::<BF16>(&assumed(spec.clone(), cfg)), cfg.lowering(&planner.device))];
     let shape = [1, m, n, k];
     let (mut cfgs, _) = super::tuned_on_device(
         &planner,
@@ -465,9 +465,8 @@ fn a_tail_split_matches_the_interpreter(wave: usize) {
     let tensor = |v: &[f64]| Tensor::from_slice(v.iter().map(|&x| x as f32).collect::<Vec<_>>()).cast(DType::BFloat16);
     let (a, b, bias, residual) = (tensor(&a), tensor(&b), tensor(&bias), tensor(&residual));
     let lowering = cfg.lowering(&planner.device);
-    let mut programs: Vec<_> =
-        gemm_tail::<BF16>(&tail).into_iter().map(|p| crate::tune::CandidateStep::Tk(p, lowering.clone())).collect();
-    if let Some(crate::tune::CandidateStep::Tk(_, l)) = programs.last_mut() {
+    let mut programs: Vec<_> = gemm_tail::<BF16>(&tail).into_iter().map(|p| (p, lowering.clone())).collect();
+    if let Some((_, l)) = programs.last_mut() {
         *l = Lowering::new(&planner.device);
     }
     let y = Tensor::empty(&[m * n], DType::BFloat16);
@@ -544,14 +543,12 @@ fn gemm_tail_probe() {
         );
         let lowering = cfg.lowering(&planner.device);
         let build = |plan: &Option<TailPlan>| match plan {
-            None => vec![crate::tune::CandidateStep::Tk(gemm::<BF16>(&spec), lowering.clone())],
+            None => vec![(gemm::<BF16>(&spec), lowering.clone())],
             Some(plan) => {
                 let tail = TailSpec { gemm: spec.clone(), plan: *plan };
-                let mut programs: Vec<_> = gemm_tail::<BF16>(&tail)
-                    .into_iter()
-                    .map(|p| crate::tune::CandidateStep::Tk(p, lowering.clone()))
-                    .collect();
-                if let Some(crate::tune::CandidateStep::Tk(_, l)) = programs.last_mut() {
+                let mut programs: Vec<_> =
+                    gemm_tail::<BF16>(&tail).into_iter().map(|p| (p, lowering.clone())).collect();
+                if let Some((_, l)) = programs.last_mut() {
                     *l = Lowering::new(&planner.device);
                 }
                 programs

@@ -1,6 +1,8 @@
 //! The op layer's decisions on the host: which plan each shape, dtype and
 //! target gets, and which requests are errors rather than fallbacks.
 
+mod cpu;
+
 use std::sync::Arc;
 
 use svod_dtype::{AmdArch, DType, DeviceSpec, GpuArch, MetalFamily};
@@ -2916,8 +2918,7 @@ fn gemm_norm_attn_lower_with_scaled_live_dims() {
     // keep matching variable bounds for both Q and K so lowering never panics.
     let timed = crate::ops::attention::programs(&a_adm, &[64, 32], &DType::BFloat16, &planner);
     assert_eq!(timed.len(), 2);
-    for step in timed {
-        let crate::tune::CandidateStep::Tk(prog, low) = step else { unreachable!("tk") };
+    for (prog, low) in timed {
         assert!(standalone(prog, &low).is_ok());
     }
 }

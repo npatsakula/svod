@@ -13,26 +13,25 @@ use super::*;
 
 impl Emit<'_> {
     pub(super) fn let_(&mut self, dst: ValId, op: &TileOp<Laid>) -> Result<()> {
+        if let TileOp::Cast { src, to, .. } = *op
+            && self.value(src).dtype == to
+        {
+            let (r_src, r_dst) = (self.root(src), self.root(dst));
+            if !self.phis.contains(&r_src) && !self.phis.contains(&r_dst) {
+                let buf = self.reg_buf(src);
+                self.regs.insert(r_dst, buf);
+                return Ok(());
+            }
+        }
         if self.try_emit_cpu_let(dst, op)? {
             return Ok(());
         }
         let dtype = DType::Scalar(self.value(dst).dtype);
         let regs = self.layout(dst).regs();
         match *op {
-            TileOp::Fill(c) => {
-                let v = match c {
-                    Const::Int(i) => UOp::const_(dtype, ConstValue::Int(i)),
-                    Const::Float(f) => UOp::const_(dtype, ConstValue::Float(f)),
-                };
-                for j in 0..regs {
-                    self.reg_store(dst, j, vec![v.clone()]);
-                }
-            }
-            TileOp::Splat(id) => {
-                let v = self.sc(id).cast(dtype);
-                for j in 0..regs {
-                    self.reg_store(dst, j, vec![v.clone()]);
-                }
+            TileOp::Fill(_) | TileOp::Splat(_) => {
+                let v = self.fill_scalar_val(op, dtype);
+                self.emit_scalar(dst, [], regs, |_, []| v.clone());
             }
             TileOp::Coord(axis) => {
                 let l = self.layout(dst).clone();
@@ -43,79 +42,20 @@ impl Emit<'_> {
                 }
             }
             TileOp::Unary { src, f } => {
-                for j in 0..regs {
-                    let x = self.reg_load(src, j);
-                    let y = match f {
-                        UnaryOp::Neg => x.neg(),
-                        UnaryOp::Exp2 => self.exp2(&x),
-                        UnaryOp::Log2 => x.try_log2().expect("log2"),
-                        UnaryOp::Recip => UOp::try_reciprocal(&x).expect("recip"),
-                        UnaryOp::Sqrt => x.try_sqrt().expect("sqrt"),
-                        UnaryOp::Rsqrt => x.try_rsqrt().expect("rsqrt"),
-                        UnaryOp::Abs => x.abs(),
-                        UnaryOp::Not => x.not(),
-                    };
-                    self.reg_store(dst, j, vec![y]);
-                }
+                self.emit_scalar(dst, [src], regs, |this, [x]| this.emit_unary_val(x, f, 1));
             }
             TileOp::Binary { a, b, f: BinaryOp::Scale } => self.scale(dst, a, b),
             TileOp::Binary { a, b, f } => {
-                let (ja, jb) = (self.operand_regs(dst, a), self.operand_regs(dst, b));
-                for j in 0..regs {
-                    let (x, y) = (self.reg_load(a, ja[j as usize]), self.reg_load(b, jb[j as usize]));
-                    let z = match f {
-                        BinaryOp::Add => x.try_add(&y),
-                        BinaryOp::Sub => x.try_sub(&y),
-                        BinaryOp::Mul | BinaryOp::Scale => x.try_mul(&y),
-                        BinaryOp::Div if x.dtype().is_float() => Ok(self.quotient(&x, &y)),
-                        BinaryOp::Div => x.try_cdiv(&y),
-                        BinaryOp::Max => x.try_max(&y),
-                        BinaryOp::Min => minimum(&x, &y),
-                        BinaryOp::Lt => x.try_cmplt(&y),
-                        BinaryOp::Le => x.try_cmple(&y),
-                        BinaryOp::Eq => x.try_cmpeq(&y),
-                        BinaryOp::Ne => x.try_cmpne(&y),
-                        BinaryOp::And => x.try_and_op(&y),
-                        BinaryOp::Or => x.try_or_op(&y),
-                    }
-                    .expect("elementwise");
-                    self.reg_store(dst, j, vec![z]);
-                }
+                self.emit_scalar(dst, [a, b], regs, |this, [x, y]| this.emit_binary_val(x, y, f, 1));
             }
             TileOp::Cast { src, to, round } => {
-                if self.value(src).dtype == to {
-                    let (r_src, r_dst) = (self.root(src), self.root(dst));
-                    if !self.phis.contains(&r_src) && !self.phis.contains(&r_dst) {
-                        let buf = self.reg_buf(src);
-                        self.regs.insert(r_dst, buf);
-                        return Ok(());
-                    }
-                }
-                for j in 0..regs {
-                    let x = self.reg_load(src, j);
-                    let y = match round {
-                        Round::Nearest => x.cast(DType::Scalar(to)),
-                        // The upper half of the f32's bits.
-                        Round::Zero => shr(&x.bitcast(DType::Int32), 16).cast(DType::Int16).bitcast(DType::Scalar(to)),
-                    };
-                    self.reg_store(dst, j, vec![y]);
-                }
+                self.emit_scalar(dst, [src], regs, |this, [x]| this.emit_cast_val(x, to, round, 1));
             }
             TileOp::Where { pred, a, b } => {
-                let (jp, ja, jb) = (self.operand_regs(dst, pred), self.operand_regs(dst, a), self.operand_regs(dst, b));
-                for j in 0..regs {
-                    let p = self.reg_load(pred, jp[j as usize]);
-                    let (x, y) = (self.reg_load(a, ja[j as usize]), self.reg_load(b, jb[j as usize]));
-                    self.reg_store(dst, j, vec![UOp::try_where(p, x, y).expect("where")]);
-                }
+                self.emit_scalar(dst, [pred, a, b], regs, |_, [p, x, y]| UOp::try_where(p, x, y).expect("where"));
             }
             TileOp::MulAdd { a, b, c } => {
-                let (ja, jb, jc) = (self.operand_regs(dst, a), self.operand_regs(dst, b), self.operand_regs(dst, c));
-                for j in 0..regs {
-                    let (x, y) = (self.reg_load(a, ja[j as usize]), self.reg_load(b, jb[j as usize]));
-                    let z = self.reg_load(c, jc[j as usize]);
-                    self.reg_store(dst, j, vec![UOp::try_mulacc(x, y, z).expect("mul-add")]);
-                }
+                self.emit_scalar(dst, [a, b, c], regs, |_, [x, y, z]| UOp::try_mulacc(x, y, z).expect("mul-add"));
             }
             TileOp::Mma { .. } if self.low.core == Core::Group => self.group_mma(dst, op)?,
             TileOp::Mma { .. } => self.mma(dst, op)?,
@@ -125,14 +65,98 @@ impl Emit<'_> {
             TileOp::Flip { src, axis, mask } => self.flip(dst, src, axis, mask)?,
             TileOp::Deal { src, j, col, .. } => self.deal(dst, src, j, col)?,
             TileOp::Relayout { src } => self.relayout(dst, src)?,
-            TileOp::Move { src } => {
-                for j in 0..regs {
-                    let x = self.reg_load(src, j);
-                    self.reg_store(dst, j, vec![x]);
-                }
-            }
+            TileOp::Move { src } => self.emit_scalar(dst, [src], regs, |_, [x]| x),
         }
         Ok(())
+    }
+
+    fn emit_scalar<const N: usize>(
+        &mut self,
+        dst: ValId,
+        srcs: [ValId; N],
+        regs: u32,
+        mut f: impl FnMut(&mut Self, [Arc<UOp>; N]) -> Arc<UOp>,
+    ) {
+        let ds = self.value(dst).shape;
+        let maps: [Option<Vec<u32>>; N] = srcs.map(|v| {
+            if self.value(v).shape == ds {
+                debug_assert_eq!(self.layout(dst), self.layout(v), "elementwise operand layout matches result");
+                None
+            } else {
+                Some(self.operand_regs(dst, v))
+            }
+        });
+        for j in 0..regs {
+            let args = std::array::from_fn(|i| {
+                let reg = maps[i].as_ref().map_or(j, |m| m[j as usize]);
+                self.reg_load(srcs[i], reg)
+            });
+            let out = f(self, args);
+            self.reg_store(dst, j, vec![out]);
+        }
+    }
+
+    pub(super) fn fill_scalar_val(&mut self, op: &TileOp<Laid>, dtype: DType) -> Arc<UOp> {
+        match *op {
+            TileOp::Fill(Const::Int(i)) => UOp::const_(dtype, ConstValue::Int(i)),
+            TileOp::Fill(Const::Float(f)) => UOp::const_(dtype, ConstValue::Float(f)),
+            TileOp::Splat(id) => self.sc(id).cast(dtype),
+            _ => unreachable!("expected Fill or Splat"),
+        }
+    }
+
+    /// Evaluate a unary op on a scalar (`w == 1`) or `w`-wide vector value.
+    pub(super) fn emit_unary_val(&mut self, x: Arc<UOp>, f: UnaryOp, w: u32) -> Arc<UOp> {
+        match f {
+            UnaryOp::Neg => self.vec_neg(&x, x.dtype().base(), w),
+            UnaryOp::Exp2 => self.exp2_wide(&x, w as usize),
+            UnaryOp::Log2 => x.try_log2().expect("log2"),
+            UnaryOp::Recip => UOp::try_reciprocal(&x).expect("recip"),
+            UnaryOp::Sqrt => x.try_sqrt().expect("sqrt"),
+            UnaryOp::Rsqrt => x.try_rsqrt().expect("rsqrt"),
+            UnaryOp::Abs => x.abs(),
+            UnaryOp::Not => x.not(),
+        }
+    }
+
+    /// Evaluate a binary op on scalar (`w == 1`) or `w`-wide vector values.
+    pub(super) fn emit_binary_val(&mut self, x: Arc<UOp>, y: Arc<UOp>, f: BinaryOp, w: u32) -> Arc<UOp> {
+        let dt = x.dtype().base();
+        match f {
+            BinaryOp::Add => x.try_add(&y).expect("binary add"),
+            BinaryOp::Sub => self.vec_sub(&x, &y, dt, w),
+            BinaryOp::Mul | BinaryOp::Scale => x.try_mul(&y).expect("binary mul"),
+            BinaryOp::Div if x.dtype().is_float() => self.quotient(&x, &y),
+            BinaryOp::Div => x.try_cdiv(&y).expect("binary div"),
+            BinaryOp::Max => x.try_max(&y).expect("binary max"),
+            BinaryOp::Min if self.low.device.target.is_cpu() || w > 1 => self.vec_min(&x, &y, dt, w),
+            BinaryOp::Min => minimum(&x, &y).expect("binary min"),
+            BinaryOp::Lt => x.try_cmplt(&y).expect("binary lt"),
+            BinaryOp::Le => x.try_cmple(&y).expect("binary le"),
+            BinaryOp::Eq => x.try_cmpeq(&y).expect("binary eq"),
+            BinaryOp::Ne => x.try_cmpne(&y).expect("binary ne"),
+            BinaryOp::And => x.try_and_op(&y).expect("binary and"),
+            BinaryOp::Or => x.try_or_op(&y).expect("binary or"),
+        }
+    }
+
+    /// Evaluate a cast on a scalar (`w == 1`) or `w`-wide vector value.
+    pub(super) fn emit_cast_val(&mut self, x: Arc<UOp>, to: ScalarDType, round: Round, w: u32) -> Arc<UOp> {
+        match round {
+            Round::Nearest => x.cast(DType::Scalar(to)),
+            // The upper half of the f32's bits.
+            Round::Zero if !self.low.device.target.is_cpu() && w == 1 => {
+                shr(&x.bitcast(DType::Int32), 16).cast(DType::Int16).bitcast(DType::Scalar(to))
+            }
+            Round::Zero => {
+                let shift16 = self.splat_const(ScalarDType::UInt32, ConstValue::UInt(16), w);
+                x.bitcast(DType::UInt32)
+                    .try_shr_op(&shift16)
+                    .expect("shr")
+                    .cast(DType::UInt16)
+                    .bitcast(DType::Scalar(to))
+            }
+        }
     }
 
     /// `dst = srcᵀ` by moving registers within each thread: the inference
@@ -315,10 +339,6 @@ impl Emit<'_> {
     /// `ex2.approx.ftz.f32`), without the range reduction LLVM wraps
     /// `llvm.exp2` in to keep results below 2^-126 denormal: those flush to
     /// zero, which no kernel tells apart.
-    pub(super) fn exp2(&mut self, x: &Arc<UOp>) -> Arc<UOp> {
-        self.exp2_wide(x, 1)
-    }
-
     pub(super) fn exp2_wide(&mut self, x: &Arc<UOp>, w: usize) -> Arc<UOp> {
         let target = &self.low.device.target;
         match target.arch {

@@ -227,27 +227,6 @@ impl Renderer for LlvmTextRenderer {
                 attrs.push_str(attr);
             }
         }
-        if !ctx.target_features().is_empty() {
-            let joined = ctx.target_features().join(",");
-            if let Some(pos) = attrs.find("\"target-features\"=\"") {
-                let start = pos + "\"target-features\"=\"".len();
-                if let Some(end_rel) = attrs[start..].find('"') {
-                    let existing = attrs[start..start + end_rel].to_string();
-                    let mut merged: Vec<&str> = existing.split(',').filter(|s| !s.is_empty()).collect();
-                    for feat in ctx.target_features() {
-                        if !merged.contains(&feat.as_str()) {
-                            merged.push(feat.as_str());
-                        }
-                    }
-                    attrs.replace_range(start..start + end_rel, &merged.join(","));
-                }
-            } else {
-                if !attrs.is_empty() {
-                    attrs.push(' ');
-                }
-                attrs.push_str(&format!("\"target-features\"=\"{joined}\""));
-            }
-        }
 
         // Module-level prefix:
         //   1. generic + target intrinsic declarations

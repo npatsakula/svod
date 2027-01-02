@@ -12,7 +12,9 @@
 //! The host-neutral `"CPU"` allocator class lives in `svod-device`.
 
 pub mod clang;
+pub mod codegen;
 pub mod dispatch;
+pub mod isa;
 pub mod jit_loader;
 pub mod llvm;
 pub mod llvm_inprocess;
@@ -26,6 +28,7 @@ use std::sync::{Arc, Once};
 use svod_device::Error;
 
 pub use clang::ClangKernel;
+pub use codegen::{CpuTargetHooks, cpu_renderer, render_cpu_llvm};
 pub use jit_loader::JitKernel;
 pub use llvm::LlvmKernel;
 pub use runtime::{

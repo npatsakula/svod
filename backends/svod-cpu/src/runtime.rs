@@ -431,7 +431,7 @@ struct LlvmRendererWrapper {
 
 impl Renderer for LlvmRendererWrapper {
     fn render(&self, ast: &Arc<UOp>, name: Option<&str>) -> Result<ProgramSpec> {
-        let rendered = svod_codegen::llvm::text::render(ast, name.or(Some("kernel")))
+        let rendered = crate::codegen::render_cpu_llvm(ast, name.or(Some("kernel")))
             .map_err(|e| svod_device::Error::Runtime { message: format!("LLVM rendering failed: {}", e) })?;
 
         Ok(svod_runtime::devices::program_spec(&rendered, &self.device, ast))
@@ -594,7 +594,7 @@ fn create_cpu_codegen_with_profile(
         CpuBackend::Llvm => {
             let cache = ObjectCache::from_env().map_err(runtime_as_device)?.map(Arc::new);
             let (producer, identity) =
-                crate::llvm::llvm_object_producer_for_profile(cache.as_deref(), &profile).map_err(runtime_as_device)?;
+                crate::llvm::llvm_object_producer(cache.as_deref()).map_err(runtime_as_device)?;
             let cache_key = identity.cache_key();
             Ok((
                 Arc::new(LlvmRendererWrapper { device: device_spec, profile }),

@@ -23,7 +23,5 @@ pub(super) fn probe_linux_riscv64_isa_current_cpu() -> CpuIsa {
         dotprod_i8: false,
         i8mm: false,
         matrix: CpuMatrixIsa::None,
-        llvm_cpu: String::new(),
-        llvm_features: if has_v { "+v".into() } else { String::new() },
     }
 }

@@ -462,7 +462,7 @@ fn device_candidates(planner: &Planner, g: &ConvGeom, epilogue: Epilogue) -> (Ve
             ConvSpec { batch: Batch::Static(1), geom: *g, epilogue, split: c.split, windows: Default::default() },
             c.gemm,
         );
-        spec.programs::<F16>(&planner.device).into_iter().map(Into::into).collect()
+        spec.programs::<F16>(&planner.device)
     };
     let shape = [g.cin, g.cout, g.h, g.w, g.stride[0]];
     let ranked = planner.conv_ranked(1, ho * wo, g, &epilogue);

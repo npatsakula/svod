@@ -142,6 +142,7 @@
             commonArgs
             // {
               inherit cargoArtifacts;
+              NIX_ENFORCE_NO_NATIVE = 0;
               SVOD_TK_TUNE = "0";
               preCheck = ''
                 export SVOD_TK_TUNE_DIR="$TMPDIR/svod-tk-tune"
@@ -158,6 +159,7 @@
             commonArgs
             // {
               inherit cargoArtifacts;
+              NIX_ENFORCE_NO_NATIVE = 0;
               cargoNextestExtraArgs = "-p svod-cpu --features dlopen-fallback";
             }
           );

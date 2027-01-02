@@ -1,6 +1,8 @@
 //! The emitted instruction list: the values the lowering computes and where
 //! it lists them.
 
+mod cpu;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 

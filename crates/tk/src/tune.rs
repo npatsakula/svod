@@ -204,72 +204,9 @@ pub(crate) fn compiler(spec: &DeviceSpec) -> u64 {
     })
 }
 
-/// A pre-built raw `UOp` kernel step timed inside a [`Candidate`] (for example
-/// a target's hardware panel pre-packer paired with a packed contraction).
-#[derive(Clone, Debug)]
-pub struct RawProgram {
-    pub name: String,
-    pub body: Arc<UOp>,
-    /// Buffer parameters in `custom_kernel_with` placeholder order (`[out0, ..., in0, ...]`).
-    pub params: Vec<Param>,
-    /// Runtime scalar variables to bind at capacity during scratch benchmarking.
-    pub vars: Vec<crate::ir::Var>,
-    /// Whether this kernel executes on a single-lane CPU target.
-    pub single_lane: bool,
-}
-
-impl RawProgram {
-    /// Stable structural digest of this raw program's identity and IR.
-    pub(crate) fn digest(&self) -> u64 {
-        let params: Vec<(&str, ScalarDType, usize)> =
-            self.params.iter().map(|p| (p.name.as_str(), p.dtype, p.elems)).collect();
-        digest(&(&self.name, &self.body, params, &self.vars))
-    }
-}
-
-/// One kernel step in a [`Candidate`]: either a TK tile [`Program`] lowered
-/// under [`Lowering`], or a pre-built [`RawProgram`] timed directly on scratch
-/// buffers.
-#[derive(Clone, Debug)]
-#[allow(clippy::large_enum_variant)]
-pub enum CandidateStep {
-    Tk(Program, Lowering),
-    Raw(RawProgram),
-}
-
-impl CandidateStep {
-    pub(crate) fn params(&self) -> &[Param] {
-        match self {
-            Self::Tk(p, _) => &p.params,
-            Self::Raw(r) => &r.params,
-        }
-    }
-
-    pub(crate) fn is_single_lane(&self) -> bool {
-        match self {
-            Self::Tk(_, l) => l.device.target.is_single_lane(),
-            Self::Raw(r) => r.single_lane,
-        }
-    }
-
-    /// Borrow the TK `(Program, Lowering)` pair when this step is [`Self::Tk`].
-    pub fn as_tk(&self) -> Option<(&Program, &Lowering)> {
-        match self {
-            Self::Tk(p, l) => Some((p, l)),
-            Self::Raw(_) => None,
-        }
-    }
-}
-
-impl From<(Program, Lowering)> for CandidateStep {
-    fn from((prog, lowering): (Program, Lowering)) -> Self {
-        Self::Tk(prog, lowering)
-    }
-}
-
 /// A candidate's programs, launched in order (a kernel and the merge of
 /// its partial results, or a panel pre-packer and its packed contraction).
-pub type Candidate = Vec<CandidateStep>;
+pub type Candidate = Vec<(Program, Lowering)>;
 
 /// The fingerprint of candidates' programs: the kernels they emit
 /// ([`emitted`]), so a field of the target or the costs no instruction
@@ -572,35 +509,15 @@ impl TuneStore {
     /// candidates sharing one emit the same kernel ([`emitted_key`]).
     pub(crate) fn fingerprint_keeping(&self, candidates: &[Candidate], keep: Option<&Lowerings>) -> (u64, Vec<u64>) {
         use rayon::prelude::*;
-        enum StepKey {
-            Tk(u64),
-            Raw(u64),
-        }
-        let step_keys: Vec<Vec<StepKey>> = candidates
-            .iter()
-            .map(|c| {
-                c.iter()
-                    .map(|step| match step {
-                        CandidateStep::Tk(p, l) => StepKey::Tk(made_of(p, l)),
-                        CandidateStep::Raw(r) => StepKey::Raw(r.digest()),
-                    })
-                    .collect()
-            })
-            .collect();
+        let keys: Vec<Vec<u64>> = candidates.iter().map(|c| c.iter().map(|(p, l)| made_of(p, l)).collect()).collect();
         let memo = self.emitted_memo();
         let missing: Vec<(u64, (&Program, &Lowering))> = {
             let known = memo.lock().expect("emitted memo");
             let mut seen = std::collections::HashSet::new();
-            step_keys
-                .iter()
+            keys.iter()
                 .flatten()
                 .zip(candidates.iter().flatten())
-                .filter_map(|(key, step)| match (key, step) {
-                    (StepKey::Tk(m), CandidateStep::Tk(p, l)) if !known.contains_key(m) && seen.insert(*m) => {
-                        Some((*m, (p, l)))
-                    }
-                    _ => None,
-                })
+                .filter_map(|(&m, (p, l))| (!known.contains_key(&m) && seen.insert(m)).then_some((m, (p, l))))
                 .collect()
         };
         let found: Vec<(u64, u64)> = tune_pool().install(|| {
@@ -620,17 +537,7 @@ impl TuneStore {
         });
         self.record_emitted(&found);
         let known = memo.lock().expect("emitted memo");
-        let emitted: Vec<Vec<u64>> = step_keys
-            .iter()
-            .map(|c| {
-                c.iter()
-                    .map(|k| match k {
-                        StepKey::Tk(m) => known[m],
-                        StepKey::Raw(d) => *d,
-                    })
-                    .collect()
-            })
-            .collect();
+        let emitted: Vec<Vec<u64>> = keys.iter().map(|c| c.iter().map(|m| known[m]).collect()).collect();
         (digest(&emitted), emitted.iter().map(digest).collect())
     }
 
@@ -656,13 +563,8 @@ impl TuneStore {
     /// (the same emitted kernel) sharing it.
     pub(crate) fn emitted_key(&self, programs: &Candidate) -> Option<u64> {
         let memo = self.emitted_memo().lock().expect("emitted memo");
-        let emitted: Vec<u64> = programs
-            .iter()
-            .map(|step| match step {
-                CandidateStep::Tk(p, l) => memo.get(&made_of(p, l)).copied(),
-                CandidateStep::Raw(r) => Some(r.digest()),
-            })
-            .collect::<Option<_>>()?;
+        let emitted: Vec<u64> =
+            programs.iter().map(|(p, l)| memo.get(&made_of(p, l)).copied()).collect::<Option<_>>()?;
         Some(digest(&emitted))
     }
 
@@ -1210,14 +1112,14 @@ impl<C: Copy + PartialEq + Eq + std::hash::Hash + std::fmt::Debug + Send> Bench<
         // Their scratch buffers filled now: a fill is a kernel, which would
         // run beside the ones timed.
         for (_, candidate) in &missing {
-            for step in candidate {
-                self.pool.buffers(step.params());
+            for (prog, _) in candidate {
+                self.pool.buffers(&prog.params);
             }
         }
         // On CPU targets, finish compiling all missing candidates before timing
         // so background LLVM compilation threads never contend with benchmarked
         // P-cores.
-        let cpu = missing.iter().any(|(_, cand)| cand.iter().any(CandidateStep::is_single_lane));
+        let cpu = missing.iter().any(|(_, cand)| cand.iter().any(|(_, l)| l.device.target.is_single_lane()));
         let ns = if cpu {
             let done = self.compiling(store, threads(), |stream| {
                 missing.into_iter().for_each(|job| stream.push(job));
@@ -1341,19 +1243,13 @@ fn compile_one(
     let mut emitted: Vec<u64> = vec![];
     let plans: Option<Vec<Scratch>> = programs
         .into_iter()
-        .map(|step| match step {
-            CandidateStep::Tk(p, l) => match lowered {
-                Some((store, keep)) => {
-                    let (digest, body) = store.lowered(&p, &l, keep)?;
-                    emitted.push(digest);
-                    scratch_plan_of(p, &l, pool, Some(body)).ok()
-                }
-                None => scratch_plan(p, &l, pool).ok(),
-            },
-            CandidateStep::Raw(raw) => {
-                emitted.push(raw.digest());
-                scratch_plan_raw(&raw, pool).ok()
+        .map(|(p, l)| match lowered {
+            Some((store, keep)) => {
+                let (digest, body) = store.lowered(&p, &l, keep)?;
+                emitted.push(digest);
+                scratch_plan_of(p, &l, pool, Some(body)).ok()
             }
+            None => scratch_plan(p, &l, pool).ok(),
         })
         .collect();
     let key = plans.as_ref().filter(|_| !emitted.is_empty()).map(|_| digest(&emitted));
@@ -1376,13 +1272,8 @@ pub fn measure(candidates: Vec<Candidate>) -> Vec<(Compiled, Option<u64>)> {
 /// a [`Sink::Disk`] goes to `<dir>/p<program>`, a thread trace a program.
 pub fn profile(candidate: Candidate, opts: &ProfileOptions) -> Result<Vec<RunProfile>, Error> {
     let pool = ScratchPool::default();
-    let plans: Vec<Scratch> = candidate
-        .into_iter()
-        .map(|step| match step {
-            CandidateStep::Tk(p, l) => scratch_plan(p, &l, &pool),
-            CandidateStep::Raw(raw) => scratch_plan_raw(&raw, &pool),
-        })
-        .collect::<Result<_, _>>()?;
+    let plans: Vec<Scratch> =
+        candidate.into_iter().map(|(p, l)| scratch_plan(p, &l, &pool)).collect::<Result<_, _>>()?;
     let _device = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
     let profiled = plans.into_iter().enumerate().map(|(program, (mut plan, vars))| {
         let vars: Vec<(&str, i64)> = vars.iter().map(|(n, v)| (n.as_str(), *v)).collect();
@@ -1402,35 +1293,28 @@ pub fn profile(candidate: Candidate, opts: &ProfileOptions) -> Result<Vec<RunPro
 pub fn trace(candidate: Candidate, runs: usize) -> Result<Vec<(Candidate, Report)>, Error> {
     let pool = ScratchPool::default();
     let _device = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
-    let traced = candidate.into_iter().enumerate().filter_map(|(program, step)| {
-        let CandidateStep::Tk(prog, lowering) = step else { return None };
-        let res = (|| {
-            let name = prog.name.clone();
-            let lowered = crate::trace::traced(prog, &lowering);
-            let t = lowered
-                .map_err(|source| launch::Error::Lower { name, source: Box::new(source) })
-                .context(LaunchSnafu)?;
-            let words = pool.buffers(&t.prog.params).pop().expect("the trace parameter");
-            let (mut plan, vars) = scratch_plan(t.prog.clone(), &t.lowering, &pool)?;
-            tracing::debug!(target: crate::ops::PLAN, program, resources = ?resources(&plan), "traced");
-            let vars: Vec<(&str, i64)> = vars.iter().map(|(n, v)| (n.as_str(), *v)).collect();
-            let elems = t.prog.params.last().expect("the trace parameter").elems;
-            let (mut buffer, mut bytes, zeros) =
-                (words.buffer().expect("a realized buffer"), vec![0u8; 8 * elems], vec![0u8; 8 * elems]);
-            let mut sums = vec![(0.0, 0.0); elems];
-            for _ in 0..runs {
-                plan.execute_with_vars(&vars).context(RunSnafu { program })?;
-                let read = buffer.copyout(&mut bytes).and_then(|()| buffer.copyin(&zeros));
-                read.map_err(svod_runtime::Error::from).context(RunSnafu { program })?;
-                let words: Vec<i64> =
-                    bytes.chunks(8).map(|b| i64::from_le_bytes(b.try_into().expect("a word"))).collect();
-                crate::trace::tally(&mut sums, &words);
-            }
-            let report =
-                Report::decode(&t.listing, t.prog.warps as usize, &sums).context(UnstampedSnafu { program })?;
-            Ok((vec![CandidateStep::Tk(t.prog, t.lowering)], report))
-        })();
-        Some(res)
+    let traced = candidate.into_iter().enumerate().map(|(program, (prog, lowering))| {
+        let name = prog.name.clone();
+        let lowered = crate::trace::traced(prog, &lowering);
+        let t =
+            lowered.map_err(|source| launch::Error::Lower { name, source: Box::new(source) }).context(LaunchSnafu)?;
+        let words = pool.buffers(&t.prog.params).pop().expect("the trace parameter");
+        let (mut plan, vars) = scratch_plan(t.prog.clone(), &t.lowering, &pool)?;
+        tracing::debug!(target: crate::ops::PLAN, program, resources = ?resources(&plan), "traced");
+        let vars: Vec<(&str, i64)> = vars.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+        let elems = t.prog.params.last().expect("the trace parameter").elems;
+        let (mut buffer, mut bytes, zeros) =
+            (words.buffer().expect("a realized buffer"), vec![0u8; 8 * elems], vec![0u8; 8 * elems]);
+        let mut sums = vec![(0.0, 0.0); elems];
+        for _ in 0..runs {
+            plan.execute_with_vars(&vars).context(RunSnafu { program })?;
+            let read = buffer.copyout(&mut bytes).and_then(|()| buffer.copyin(&zeros));
+            read.map_err(svod_runtime::Error::from).context(RunSnafu { program })?;
+            let words: Vec<i64> = bytes.chunks(8).map(|b| i64::from_le_bytes(b.try_into().expect("a word"))).collect();
+            crate::trace::tally(&mut sums, &words);
+        }
+        let report = Report::decode(&t.listing, t.prog.warps as usize, &sums).context(UnstampedSnafu { program })?;
+        Ok((vec![(t.prog, t.lowering)], report))
     });
     traced.collect()
 }
@@ -1767,32 +1651,6 @@ fn scratch_plan_of(
     let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| out.prepare_with(&config)));
     let plan = prepared
         .map_err(|_| tracing::warn!(kernel = name, "a candidate's graph failed to schedule"))
-        .ok()
-        .context(ScheduleSnafu { name: &name })?;
-    Ok((plan.context(PrepareSnafu { name })?, vars))
-}
-
-/// [`scratch_plan`] of a pre-built [`RawProgram`].
-fn scratch_plan_raw(raw: &RawProgram, pool: &ScratchPool) -> Result<Scratch, Error> {
-    let vars: Vec<(String, i64)> = raw.vars.iter().map(|v| (v.name.clone(), v.max)).collect();
-    let name = raw.name.clone();
-    let buffers = pool.buffers(&raw.params);
-    let tensors: Vec<&Tensor> = buffers.iter().collect();
-    let info = svod_ir::CallInfo { name: Some(name.clone()), ..Default::default() };
-    let body = raw.body.without_origins();
-    let out = tensors[0]
-        .custom_kernel_with(&tensors[1..], info, |_ph| body)
-        .map_err(|source| launch::Error::Graph { name: name.clone(), source })
-        .context(LaunchSnafu)?
-        .into_iter()
-        .next()
-        .expect("raw program writes an output");
-    let mut config = PrepareConfig::from_env();
-    config.ephemeral = true;
-    config.threads = 1;
-    let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| out.prepare_with(&config)));
-    let plan = prepared
-        .map_err(|_| tracing::warn!(kernel = name, "a raw candidate's graph failed to schedule"))
         .ok()
         .context(ScheduleSnafu { name: &name })?;
     Ok((plan.context(PrepareSnafu { name })?, vars))
