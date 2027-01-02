@@ -1143,6 +1143,10 @@ impl Target {
                 let b16 = frag::col_major_regs(k16, tile);
                 let c16 = frag::row_major_regs(tile, tile);
                 mma.push(simd_atom(ScalarDType::Float32, ScalarDType::Float32));
+                // Push hardware AMX 16-bit atoms before any SIMD fallback so
+                // `geometry_on(Core::Warp)` always resolves to the AMX atom
+                // when either BF16 or FP16 is supported.
+                let mut fallback_16 = Vec::new();
                 for (dtype_in, supported) in [(ScalarDType::BFloat16, bf16), (ScalarDType::Float16, fp16)] {
                     if supported {
                         mma.push(MmaAtom {
@@ -1157,9 +1161,10 @@ impl Target {
                             emit: AtomEmit::CpuIntelAmx,
                         });
                     } else {
-                        mma.push(simd_atom(dtype_in, ScalarDType::Float32));
+                        fallback_16.push(simd_atom(dtype_in, ScalarDType::Float32));
                     }
                 }
+                mma.extend(fallback_16);
                 if int8 {
                     let k8 = 64u32;
                     mma.push(MmaAtom {

@@ -27,6 +27,7 @@ fn assert_hoisted(ir: &str, tag: &str, pro: &str, epi: &str) {
 
 fn assert_intel_amx_asm(asm: &str, tag: &str, tdp: &str) {
     assert!(asm.contains(tdp), "{tag}: asm missing {tdp}");
+    assert_eq!(asm.matches("ldtilecfg").count(), 1, "{tag}: expected exactly 1 ldtilecfg from X86TileConfig");
     assert!(asm.rfind("ldtilecfg").unwrap() < asm.find(tdp).unwrap(), "{tag}: ldtilecfg not hoisted");
     assert!(asm.find("tilerelease").unwrap() > asm.rfind("tilestored").unwrap(), "{tag}: tilerelease not hoisted");
 }
@@ -199,7 +200,11 @@ fn cpu_matrix_intel_amx_registers_and_lowers() {
         assert_eq!(target.mma(in_dt, out_dt).unwrap().emit, want);
     }
 
-    let (ld, rel) = ("call void @llvm.x86.ldtilecfg(", "call void @llvm.x86.tilerelease()");
+    // FP16-only Intel AMX still exposes CpuIntelAmx as `geometry_on(Core::Warp)`.
+    let fp16_only =
+        matrix_profile(CpuArchKind::X86_64, 64, 16, CpuMatrixIsa::IntelAmx { bf16: false, fp16: true, int8: false });
+    assert_eq!(Target::for_cpu(&fp16_only).geometry_on(Core::Warp).unwrap().emit, AtomEmit::CpuIntelAmx);
+
     let spec = admit_gemm(&planner, 64, 64, 64);
     let i8s = admit_nearest(&planner, nearest_spec(64, 128, 64, ScalarDType::Int8, Metric::NegDot, 1), |c| {
         c.core == Core::Warp
@@ -211,12 +216,12 @@ fn cpu_matrix_intel_amx_registers_and_lowers() {
         ("intel_amx_i8", nearest_kernel::<I8>(&i8s), &ilow, "+amx-int8", "tdpbssd"),
     ] {
         let ir = render_standalone(prog, low, target);
-        for s in
-            ["ldtilecfg", "tileloadd64.internal", "tilestored64.internal", "tilerelease", &format!("{tdp}.internal")]
-        {
+        for s in ["tileloadd64.internal", "tilestored64.internal", &format!("{tdp}.internal")] {
             assert!(ir.contains(&format!("@llvm.x86.{s}")), "{tag}: missing {s}");
         }
-        assert_hoisted(&ir, tag, ld, rel);
+        // LLVM's X86TileConfig pass synthesizes ldtilecfg/tilerelease automatically.
+        assert!(!ir.contains("@llvm.x86.ldtilecfg("), "{tag}: redundant manual ldtilecfg in IR");
+        assert!(!ir.contains("@llvm.x86.tilerelease("), "{tag}: redundant manual tilerelease in IR");
         let feats = ["+amx-tile", feat];
         clang_check(X86, &feats, "-c", "-O2", &ir, tag);
         if let Some(asm) = clang_check(X86, &feats, "-S", "-O2", &ir, tag) {
@@ -229,35 +234,113 @@ fn cpu_matrix_intel_amx_registers_and_lowers() {
     let c2 = r2.iter().copied().find(|c| c.core == Core::Warp && c.tile[0] == 32 && c.tile[1] == 32).unwrap();
     let s2 = gemm_spec(128, 128, 64).admitted(&planner, c2).unwrap();
     let ir2 = render_standalone(gemm::<BF16>(&s2), &c2.lowering(dev), target);
-    assert_hoisted(&ir2, "intel_amx_2x2", ld, rel);
     if let Some(asm) = clang_check(X86, &["+amx-tile", "+amx-bf16"], "-S", "-O2", &ir2, "intel_amx_bf16_2x2") {
         assert_contains_all(&asm, &["%tmm0", "%tmm1", "%tmm2", "%tmm3", "%tmm4", "%tmm5", "%tmm6"], "intel_amx_2x2");
         assert_intel_amx_asm(&asm, "intel_amx_2x2", "tdpbf16ps");
     }
 
-    // Intel AMX bf16 attention + explicit `b_is_reg` (`Place::Reg` B operand, both `b_t`).
+    // Intel AMX bf16 attention + explicit `b_is_reg` (`Place::Reg` B operand, 32×32×64, both `b_t`).
+    // All Intel AMX CPUs include AVX-512F (`vrndscaleps` for `floor` in inline `exp2`, avoiding libm calls).
     let fa = admit_attn(&planner, (64, 64, 4, 4, 64), AttnMask::default(), true);
     let fa_ir = render_ir(fa_kernel::<BF16>(&fa), &fa.cfg().lowering(dev));
     assert!(fa_ir.contains("@llvm.x86.tdpbf16ps.internal("));
-    assert_hoisted(&fa_ir, "intel_amx_attn", ld, rel);
-    clang_check(X86, &["+amx-tile", "+amx-bf16"], "-c", "-O2", &fa_ir, "intel_amx_attn");
+    let fa_feats = ["+avx512f", "+amx-tile", "+amx-bf16"];
+    clang_check(X86, &fa_feats, "-c", "-O2", &fa_ir, "intel_amx_attn");
+    if let Some(asm) = clang_check(X86, &fa_feats, "-S", "-O2", &fa_ir, "intel_amx_attn") {
+        assert_intel_amx_asm(&asm, "intel_amx_attn", "tdpbf16ps");
+    }
 
     for b_t in [true, false] {
         let prog = Kernel::record("intel_amx_b_reg", |k| {
             k.warps(1);
-            let (a, b, c) = (k.input::<BF16>("a", 512), k.input::<BF16>("b", 512), k.output::<F32>("c", 256));
-            let (bs, bsh) = if b_t { ([32, 1], Shape::new(16, 32)) } else { ([16, 1], Shape::new(32, 16)) };
+            let (a, b, c) =
+                (k.input::<BF16>("a", 32 * 64), k.input::<BF16>("b", 32 * 64), k.output::<F32>("c", 32 * 32));
+            let (bs, bsh) = if b_t { ([64, 1], Shape::new(32, 64)) } else { ([32, 1], Shape::new(64, 32)) };
             let (va, vb) =
-                (k.view(a, 0, [32, 1], Shape::new(16, 32), [None, None]), k.view(b, 0, bs, bsh, [None, None]));
-            let (ra, rb, acc) = (k.load(va), k.load(vb), k.zeros::<F32>(Shape::new(16, 16)));
+                (k.view(a, 0, [64, 1], Shape::new(32, 64), [None, None]), k.view(b, 0, bs, bsh, [None, None]));
+            let (ra, rb, acc) = (k.load(va), k.load(vb), k.zeros::<F32>(Shape::new(32, 32)));
             let (out, vc) =
-                (k.mma::<BF16, _, _>(acc, ra, false, rb, b_t), k.view(c, 0, [16, 1], Shape::new(16, 16), [None, None]));
+                (k.mma::<BF16, _, _>(acc, ra, false, rb, b_t), k.view(c, 0, [32, 1], Shape::new(32, 32), [None, None]));
             k.store(vc, *out);
         });
         let ir = render_standalone(prog, &Lowering::new(dev), target);
         assert!(ir.contains("@llvm.x86.tdpbf16ps.internal("));
         clang_check(X86, &["+amx-tile", "+amx-bf16"], "-c", "-O2", &ir, &format!("intel_amx_b_reg_bt_{b_t}"));
     }
+}
+
+#[test]
+fn live_cpu_intel_amx_b_reg_and_dtypes_parity() {
+    let Ok(profile) = CpuNodeProfile::probe(0) else { return };
+    let CpuMatrixIsa::IntelAmx { bf16, fp16, int8 } = profile.isa.matrix else { return };
+    with_cpu_untuned(|| {
+        let dev = &crate::ops::planner(&DeviceSpec::cpu()).unwrap().device;
+        let low = Lowering::new(dev);
+        for b_t in [true, false] {
+            if bf16 {
+                let (m, n, k_dim) = (32, 32, 64);
+                let prog = Kernel::record(format!("live_amx_bf16_breg_{b_t}"), |k| {
+                    k.warps(1);
+                    let (a, b, c) =
+                        (k.input::<BF16>("a", m * k_dim), k.input::<BF16>("b", n * k_dim), k.output::<F32>("c", m * n));
+                    let (bs, bsh) =
+                        if b_t { ([k_dim, 1], Shape::new(n, k_dim)) } else { ([n, 1], Shape::new(k_dim, n)) };
+                    let (va, vb) = (
+                        k.view(a, 0, [k_dim, 1], Shape::new(m, k_dim), [None, None]),
+                        k.view(b, 0, bs, bsh, [None, None]),
+                    );
+                    let (ra, rb, acc) = (k.load(va), k.load(vb), k.zeros::<F32>(Shape::new(m, n)));
+                    let (out, vc) = (
+                        k.mma::<BF16, _, _>(acc, ra, false, rb, b_t),
+                        k.view(c, 0, [n, 1], Shape::new(m, n), [None, None]),
+                    );
+                    k.store(vc, *out);
+                });
+                let a_in: Vec<f64> = det_f32(m * k_dim, 11, 0.25).into_iter().map(f64::from).collect();
+                let b_in: Vec<f64> = det_f32(n * k_dim, 29, 0.25).into_iter().map(f64::from).collect();
+                let params = vec![a_in, b_in, vec![0.0; m * n]];
+                let want = interp::run(&prog, params.clone(), &[]).unwrap();
+                let got = targets::on_device(prog, &low, &params);
+                assert_abs_close(&format!("amx bf16 b_reg b_t={b_t}"), got[2].as_ref().unwrap(), &want[2], 5e-2);
+            }
+            if fp16 {
+                let (m, n, k_dim) = (32, 32, 64);
+                let prog = Kernel::record(format!("live_amx_f16_breg_{b_t}"), |k| {
+                    k.warps(1);
+                    let (a, b, c) =
+                        (k.input::<F16>("a", m * k_dim), k.input::<F16>("b", n * k_dim), k.output::<F32>("c", m * n));
+                    let (bs, bsh) =
+                        if b_t { ([k_dim, 1], Shape::new(n, k_dim)) } else { ([n, 1], Shape::new(k_dim, n)) };
+                    let (va, vb) = (
+                        k.view(a, 0, [k_dim, 1], Shape::new(m, k_dim), [None, None]),
+                        k.view(b, 0, bs, bsh, [None, None]),
+                    );
+                    let (ra, rb, acc) = (k.load(va), k.load(vb), k.zeros::<F32>(Shape::new(m, n)));
+                    let (out, vc) = (
+                        k.mma::<F16, _, _>(acc, ra, false, rb, b_t),
+                        k.view(c, 0, [n, 1], Shape::new(m, n), [None, None]),
+                    );
+                    k.store(vc, *out);
+                });
+                let a_in: Vec<f64> = det_f32(m * k_dim, 13, 0.25).into_iter().map(f64::from).collect();
+                let b_in: Vec<f64> = det_f32(n * k_dim, 31, 0.25).into_iter().map(f64::from).collect();
+                let params = vec![a_in, b_in, vec![0.0; m * n]];
+                let want = interp::run(&prog, params.clone(), &[]).unwrap();
+                let got = targets::on_device(prog, &low, &params);
+                assert_abs_close(&format!("amx f16 b_reg b_t={b_t}"), got[2].as_ref().unwrap(), &want[2], 1e-2);
+            }
+            if int8 {
+                let (m, n, k_dim) = (32, 32, 128);
+                let prog = make_i8_gemm_prog(format!("live_amx_i8_breg_{b_t}"), m, n, k_dim, b_t);
+                let a_in: Vec<f64> = (0..m * k_dim).map(|i| (((i * 37 + 13) % 251) as i32 - 125) as f64).collect();
+                let b_in: Vec<f64> = (0..n * k_dim).map(|i| (((i * 53 + 7) % 251) as i32 - 125) as f64).collect();
+                let params = vec![a_in, b_in, vec![0.0; m * n]];
+                let want = interp::run(&prog, params.clone(), &[]).unwrap();
+                let got = targets::on_device(prog, &low, &params);
+                assert_abs_close(&format!("amx i8 b_reg b_t={b_t}"), got[2].as_ref().unwrap(), &want[2], 0.0);
+            }
+        }
+    });
 }
 
 #[test]

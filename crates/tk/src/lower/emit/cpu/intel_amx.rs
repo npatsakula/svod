@@ -15,20 +15,6 @@ use crate::lower::{Result, UnsupportedSnafu};
 use super::super::*;
 
 impl Emit<'_> {
-    /// Emit Intel AMX palette-1 tile configuration and `ldtilecfg` once at kernel entry.
-    pub(super) fn emit_intel_amx_prologue(&mut self) {
-        let cfg_buf = self.matrix_pack_buf(2, 16);
-        let cfg_ptr = self.access(&cfg_buf, &c32(0), 1);
-        let t = self.next_tag();
-        self.push(intel_amx::prologue_ldtilecfg(cfg_ptr, t));
-    }
-
-    /// Emit `tilerelease` once at kernel exit.
-    pub(super) fn emit_intel_amx_epilogue(&mut self) {
-        let t = self.next_tag();
-        self.push(intel_amx::epilogue_tilerelease(t));
-    }
-
     /// Emit an Intel AMX contraction over arbitrary `rm × rn` `16×16` tiles
     /// (`tdpbf16ps` / `tdpfp16ps` / `tdpbssd`) using `2×2` register-resident
     /// accumulator tiling (`tmm0..tmm3` for C, `tmm4..tmm5` for A, `tmm6..tmm7` for B).
@@ -71,7 +57,7 @@ impl Emit<'_> {
         let (b_buf, b_off) = self.matrix_operand_buf(b);
         let b_pack = self.matrix_pack_buf(1, (k_blocks * rn as i64 * tile * tile) as usize);
         if b_is_reg {
-            self.intel_amx_pack_b_vnni_reg(&b_buf, va_dtype, &b_pack, rn as i64, k_blocks, vnni, b_t);
+            self.intel_amx_pack_b_vnni_reg(&b_buf, &b_pack, rn as i64, k_blocks, vnni, b_t);
         } else if b_t {
             self.intel_amx_pack_b_vnni(&b_buf, &b_off, va_dtype, &b_pack, rn as i64, k_blocks, bk, vnni);
         } else {
@@ -213,7 +199,6 @@ impl Emit<'_> {
     fn intel_amx_pack_b_vnni_reg(
         &mut self,
         b_buf: &Arc<UOp>,
-        dtype: ScalarDType,
         b_pack: &Arc<UOp>,
         rn: i64,
         k_blocks: i64,
@@ -225,36 +210,19 @@ impl Emit<'_> {
         let kb = self.open_range(c32(k_blocks));
         let kb_rn = self.hoist(mul(&kb, &c32(rn)));
         for j in 0..rn {
-            let tile_base = mul(&add(&c32(j * k_blocks), &kb), &c32(tile * k_tile));
+            // TK's B fragment (`col_major_regs(k_tile, 16)`) is always
+            // K-contiguous (`col * k_tile + k`) regardless of `b_t`; only the
+            // outer tile grid swaps between `[rn, rk]` (`b_t`) and `[rk, rn]` (`!b_t`).
+            let tile_idx = if b_t { add(&c32(j * k_blocks), &kb) } else { add(&kb_rn, &c32(j)) };
+            let tile_base = mul(&tile_idx, &c32(tile * k_tile));
             let kr = self.open_range(c32(tile));
             let col = self.open_range(c32(tile));
             let dst_word = add(&mul(&add(&kb_rn, &c32(j)), &c32(tile * tile)), &add(&mul(&kr, &c32(tile)), &col));
-            if b_t {
-                let src_elem = add(&tile_base, &add(&mul(&col, &c32(k_tile)), &mul(&kr, &c32(vnni))));
-                let src_ptr = self.access(b_buf, &src_elem, 1);
-                let t = self.next_tag();
-                let word = self.push(svod_cpu::isa::simd_dot::load_k_word(src_ptr, 1, t));
-                self.mem_store_wide(b_pack, &dst_word, 1, word);
-            } else {
-                let k_base = mul(&kr, &c32(vnni));
-                let dst_ptr = self.access(b_pack, &dst_word, 1);
-                let t = self.next_tag();
-                if dtype.bytes() == 2 {
-                    let p0 = self.access(b_buf, &add(&tile_base, &add(&mul(&k_base, &c32(tile)), &col)), 1);
-                    let p1 =
-                        self.access(b_buf, &add(&tile_base, &add(&mul(&add(&k_base, &c32(1)), &c32(tile)), &col)), 1);
-                    self.push(pack_16b_pair_to_u32(p0, p1, dst_ptr, t));
-                } else {
-                    let p0 = self.access(b_buf, &add(&tile_base, &add(&mul(&k_base, &c32(tile)), &col)), 1);
-                    let p1 =
-                        self.access(b_buf, &add(&tile_base, &add(&mul(&add(&k_base, &c32(1)), &c32(tile)), &col)), 1);
-                    let p2 =
-                        self.access(b_buf, &add(&tile_base, &add(&mul(&add(&k_base, &c32(2)), &c32(tile)), &col)), 1);
-                    let p3 =
-                        self.access(b_buf, &add(&tile_base, &add(&mul(&add(&k_base, &c32(3)), &c32(tile)), &col)), 1);
-                    self.push(intel_amx::pack_i8_quad_to_u32(p0, p1, p2, p3, dst_ptr, t));
-                }
-            }
+            let src_elem = add(&tile_base, &add(&mul(&col, &c32(k_tile)), &mul(&kr, &c32(vnni))));
+            let src_ptr = self.access(b_buf, &src_elem, 1);
+            let t = self.next_tag();
+            let word = self.push(svod_cpu::isa::simd_dot::load_k_word(src_ptr, 1, t));
+            self.mem_store_wide(b_pack, &dst_word, 1, word);
             self.close_range(col);
             self.close_range(kr);
         }

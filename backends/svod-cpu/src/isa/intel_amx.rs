@@ -1,4 +1,8 @@
 //! Intel AMX (`x86_amx` `.internal` tile intrinsics) typed UOp builders.
+//!
+//! LLVM's `X86TileConfig` pass automatically synthesizes `ldtilecfg` and
+//! `tilerelease` around `.internal` tile intrinsics, so no manual prologue or
+//! epilogue tile-config calls are emitted.
 
 use std::fmt::Write;
 use std::sync::Arc;
@@ -7,9 +11,6 @@ use smallvec::{SmallVec, smallvec};
 use svod_dtype::{DType, ScalarDType};
 use svod_ir::UOp;
 
-const DECL_MEMSET: &str = "declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)\n";
-const DECL_LDTILECFG: &str = "declare void @llvm.x86.ldtilecfg(ptr)\n";
-const DECL_TILERELEASE: &str = "declare void @llvm.x86.tilerelease()\n";
 const DECL_TILELOAD: &str = "declare x86_amx @llvm.x86.tileloadd64.internal(i16, i16, ptr, i64)\n";
 const DECL_TILESTORE: &str = "declare void @llvm.x86.tilestored64.internal(i16, i16, ptr, i64, x86_amx)\n";
 
@@ -37,27 +38,6 @@ pub const fn ops_for(dtype: ScalarDType) -> Option<IntelAmxOps> {
         }),
         _ => None,
     }
-}
-
-/// Configure palette-1 (all 8 tiles `tmm0..tmm7` = 16 rows × 64 bytes) via `ldtilecfg`.
-pub fn prologue_ldtilecfg(cfg_ptr: Arc<UOp>, tag: u64) -> Arc<UOp> {
-    let code = format!(
-        "{DECL_MEMSET}{DECL_LDTILECFG}\
-         call void @llvm.memset.p0.i64(ptr align 64 {{0}}, i8 0, i64 64, i1 false)\n\
-         store i8 1, ptr {{0}}, align 64\n\
-         %c16_{tag} = getelementptr inbounds i8, ptr {{0}}, i64 16\n\
-         store <8 x i16> <i16 64, i16 64, i16 64, i16 64, i16 64, i16 64, i16 64, i16 64>, ptr %c16_{tag}, align 16\n\
-         %r48_{tag} = getelementptr inbounds i8, ptr {{0}}, i64 48\n\
-         store <8 x i8> <i8 16, i8 16, i8 16, i8 16, i8 16, i8 16, i8 16, i8 16>, ptr %r48_{tag}, align 16\n\
-         call void @llvm.x86.ldtilecfg(ptr {{0}})"
-    );
-    UOp::custom(smallvec![cfg_ptr], code, DType::Void).rtag(Some(smallvec![tag as usize]))
-}
-
-/// Release Intel AMX tile state at kernel exit (`tilerelease`).
-pub fn epilogue_tilerelease(tag: u64) -> Arc<UOp> {
-    UOp::custom(smallvec![], format!("{DECL_TILERELEASE}call void @llvm.x86.tilerelease()"), DType::Void)
-        .rtag(Some(smallvec![tag as usize]))
 }
 
 /// Emit a register-resident `rm_cur × rn_cur` (`≤ 2×2`) Intel AMX tile MMA block

@@ -48,12 +48,8 @@ impl Emit<'_> {
     /// stay at level 0.
     pub(super) fn cpu_grid_body(&mut self) -> Result<()> {
         let apple_amx = self.uses_cpu_mma_matching(|e| matches!(e, AtomEmit::CpuAppleAmx { .. }));
-        let intel_amx = self.uses_cpu_mma_matching(|e| matches!(e, AtomEmit::CpuIntelAmx));
         if apple_amx {
             self.emit_apple_amx_prologue();
-        }
-        if intel_amx {
-            self.emit_intel_amx_prologue();
         }
         let ends: [Arc<UOp>; 3] = [
             self.sc(self.prog.grid[0]).cast(DType::Int32),
@@ -134,9 +130,6 @@ impl Emit<'_> {
             self.blocks = [Some(bx), Some(by), Some(bz)];
             self.block(&self.prog.body)?;
             self.close_range(range);
-        }
-        if intel_amx {
-            self.emit_intel_amx_epilogue();
         }
         if apple_amx {
             self.emit_apple_amx_epilogue();
