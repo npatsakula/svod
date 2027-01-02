@@ -47,7 +47,20 @@ impl Emit<'_> {
     /// `self.blocks[0..3]` inside the outer tile loop while `alloca` buffers
     /// stay at level 0.
     pub(super) fn cpu_grid_body(&mut self) -> Result<()> {
-        let apple_amx = self.uses_cpu_mma_matching(|e| matches!(e, AtomEmit::CpuAppleAmx { .. }));
+        let apple_amx = self.uses_cpu_mma_matching(|e| matches!(e, AtomEmit::CpuAppleAmx { .. }))
+            || self.prog.walk().any(|(_, s)| {
+                if let Stmt::Copy { src, mode: CopyMode::Pack(_), .. } = s {
+                    let dt = self.value(*src).dtype;
+                    let acc = if dt == ScalarDType::Int8 { ScalarDType::Int32 } else { ScalarDType::Float32 };
+                    self.low
+                        .device
+                        .target
+                        .mma_on(self.low.core, dt, acc)
+                        .is_some_and(|a| matches!(a.emit, AtomEmit::CpuAppleAmx { .. }))
+                } else {
+                    false
+                }
+            });
         if apple_amx {
             self.emit_apple_amx_prologue();
         }
@@ -58,16 +71,16 @@ impl Emit<'_> {
         ]
         .map(|e| self.hoist_value(e));
         let is_one = |u: &Arc<UOp>| matches!(u.op(), Op::Const(c) if c.0 == ConstValue::Int(1));
-        let sme_pack = self.prog.walk().any(|(_, s)| {
+        let outer_pack = self.prog.walk().any(|(_, s)| {
             if let Stmt::Copy { src, mode: CopyMode::Pack(_), .. } = s {
                 let dt = self.value(*src).dtype;
                 let acc = if dt == ScalarDType::Int8 { ScalarDType::Int32 } else { ScalarDType::Float32 };
-                matches!(self.low.device.target.panel_pack(self.low.core, dt, acc), Some(PanelPackKind::ArmSme { .. }))
+                matches!(self.low.device.target.panel_pack(self.low.core, dt, acc), Some(PanelPackKind::Outer { .. }))
             } else {
                 false
             }
         });
-        let threads = if sme_pack {
+        let threads = if outer_pack {
             self.low.device.target.cpu_info().map_or_else(
                 || self.low.device.target.sms.unwrap_or(1).max(1) as i64,
                 |i| i.matrix_concurrency() as i64,
@@ -137,12 +150,37 @@ impl Emit<'_> {
         Ok(())
     }
 
+    /// Whether this program is a hybrid vector+SME kernel (e.g. FlashAttention
+    /// with online `Exp2` softmax alongside unpacked `ArmSme` contractions) that
+    /// should keep its outer function in non-streaming 128-bit NEON and outline
+    /// only the SME contractions into `noinline` streaming helpers.
+    pub(super) fn uses_outlined_sme(&self) -> bool {
+        let has_unpacked_sme = self.prog.walk().any(|(_, s)| {
+            if let Stmt::Let { dst, op: TileOp::Mma { a, b, .. } } = s {
+                let packed = matches!(self.value(*a).place, Place::Global { packed: true, .. })
+                    && matches!(self.value(*b).place, Place::Global { packed: true, .. });
+                !packed
+                    && self
+                        .low
+                        .device
+                        .target
+                        .mma_on(self.low.core, self.value(*a).dtype, self.value(*dst).dtype)
+                        .is_some_and(|atom| matches!(atom.emit, AtomEmit::CpuArmSme { .. }))
+            } else {
+                false
+            }
+        });
+        has_unpacked_sme
+            && self.prog.walk().any(|(_, s)| matches!(s, Stmt::Let { op: TileOp::Unary { f: UnaryOp::Exp2, .. }, .. }))
+    }
+
     /// Effective SIMD vector width in bytes for this program on CPU: uses the
-    /// streaming vector width when the program contains a streaming-vector MMA,
+    /// streaming vector width when the program runs whole-function streaming SME,
     /// else the node's architectural SIMD width.
     pub(super) fn cpu_vec_bytes(&self) -> u32 {
         let target = &self.low.device.target;
         if self.has_mma
+            && !self.uses_outlined_sme()
             && let Some(bytes) = target.cpu_streaming_vec_bytes_on(self.low.core)
         {
             return bytes;
@@ -383,7 +421,8 @@ impl Emit<'_> {
                 _ => None,
             };
             if let Some((c_dst, step)) = fused
-                && self.try_cpu_arm_sme_mma_to_global(c_dst, *acc, *a, *b, *a_t, *b_t, *orient, *mma_dst)?
+                && (self.try_cpu_arm_sme_mma_to_global(c_dst, *acc, *a, *b, *a_t, *b_t, *orient, *mma_dst)?
+                    || self.try_cpu_apple_amx_mma_to_global(c_dst, *acc, *a, *b, *a_t, *b_t, *orient, *mma_dst)?)
             {
                 self.advance(c_dst);
                 self.list.within(&self.prog.name)?;

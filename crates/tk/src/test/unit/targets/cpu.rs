@@ -225,12 +225,40 @@ fn cpu_matrix_apple_amx_registers_and_lowers() {
         clang_check(ARM, &[], "-c", "-O2", &ir, tag);
     }
 
+    // Packed full-K Apple AMX panels (`PanelPackKind::Outer { tile: 16, row_bytes: 64, k_step: 1 }`)
+    // across f32, f16, bf16 (v2 & M1 v1), and i8 -> i32.
+    let pcfg = gemm_lattice(target)
+        .into_iter()
+        .find(|c| c.packed && c.core == Core::Warp && c.tile[0] == 32 && c.tile[1] == 32)
+        .unwrap();
+    let pspec = gemm_spec(64, 64, 64).admitted(&planner, pcfg).unwrap();
+    let plow = pcfg.lowering(dev);
+    for (tag, pack_p, gemm_p, op_word) in [
+        ("apple_amx_packed_f32", pack_pair::<F32>(&pspec), gemm_packed::<F32>(&pspec), "0x00201180"),
+        ("apple_amx_packed_f16", pack_pair::<F16>(&pspec), gemm_packed::<F16>(&pspec), "0x002012a0"),
+        ("apple_amx_packed_bf16_v2", pack_pair::<BF16>(&pspec), gemm_packed::<BF16>(&pspec), "0x002012a0"),
+    ] {
+        let pk_ir = render_ir(pack_p, &plow);
+        assert_hoisted(&pk_ir, &format!("{tag}_pack"), "0x00201220", "0x00201221");
+        assert_contains_all(&pk_ir, &["0x00201080", "0x00201120", "0x00201060"], &format!("{tag}_pack"));
+        clang_check(ARM, &[], "-c", "-O2", &pk_ir, &format!("{tag}_pack"));
+
+        let gm_ir = render_ir(gemm_p, &plow);
+        assert_hoisted(&gm_ir, tag, "0x00201220", "0x00201221");
+        assert_contains_all(&gm_ir, &["0x00201020", "0x00201000", op_word], tag);
+        clang_check(ARM, &[], "-c", "-O2", &gm_ir, tag);
+    }
+
     // M1 (version 1) bf16 falls back to f32-cast + fma32 rather than emitting M2-only bf16 matfp.
     let m1 = cpu_planner(&matrix_profile(CpuArchKind::AArch64, 16, 8, CpuMatrixIsa::AppleAmx { version: 1 }));
     let m1_spec = admit_gemm(&m1, 64, 64, 64);
     let m1_bf16 = render_standalone(gemm::<BF16>(&m1_spec), &m1_spec.cfg().lowering(&m1.device), &m1.device.target);
     assert!(m1_bf16.contains("0x00201180") && !m1_bf16.contains("0x002012a0"), "M1 bf16 must use fma32");
     clang_check(ARM, &[], "-c", "-O2", &m1_bf16, "apple_amx_bf16_v1");
+    let m1_pspec = gemm_spec(64, 64, 64).admitted(&m1, pcfg).unwrap();
+    let m1_p_ir = render_ir(gemm_packed::<BF16>(&m1_pspec), &pcfg.lowering(&m1.device));
+    assert!(m1_p_ir.contains("0x00201180") && !m1_p_ir.contains("0x002012a0"), "M1 packed bf16 must use fma32");
+    clang_check(ARM, &[], "-c", "-O2", &m1_p_ir, "apple_amx_packed_bf16_v1");
 
     // Attention across f32, f16, bf16 (tests both b_t=true Q@K^T and direct-ldx b_t=false P@V).
     let fa = admit_attn(&planner, (64, 64, 4, 4, 64), AttnMask::default(), true);
@@ -419,6 +447,120 @@ fn live_cpu_apple_amx_native_matfp_matint_extrv_parity() {
         let w_nf16 = interp::run(&p_narrow_f16, p_nf16.clone(), &[]).unwrap();
         let g_nf16 = targets::on_device(p_narrow_f16, &dev_v2, &p_nf16);
         assert_abs_close("apple_amx narrow smem f16", g_nf16[2].as_ref().unwrap(), &w_nf16[2], 1e-2);
+
+        // 4. Full-K pre-packed Apple AMX (`pack_pair` + `gemm_packed`):
+        //    [32, 32] & narrow [16, 32], aligned & ragged, across f32, f16, bf16 (v2 & M1 v1), and exact i8 -> i32.
+        let run_amx_packed =
+            |p: &Planner, tile: [usize; 2], m: usize, n: usize, k: usize, dt: ScalarDType, tol: f64| {
+                let cfg = gemm_lattice(&p.device.target)
+                    .into_iter()
+                    .find(|c| c.packed && c.core == Core::Warp && c.tile[0] == tile[0] && c.tile[1] == tile[1])
+                    .unwrap();
+                let ep = if dt == ScalarDType::Int8 {
+                    Epilogue { out_f32: true, ..Epilogue::DEFAULT }
+                } else {
+                    Epilogue::DEFAULT
+                };
+                let spec = GemmSpec { epilogue: ep, ..gemm_spec(m, n, k) }.admitted(p, cfg).unwrap();
+                let low = cfg.lowering(&p.device);
+                let (bm, bn) = (cfg.tile[0], cfg.tile[1]);
+                let (pack_prog, gemm_prog) = match dt {
+                    ScalarDType::Float32 => (pack_pair::<F32>(&spec), gemm_packed::<F32>(&spec)),
+                    ScalarDType::Float16 => (pack_pair::<F16>(&spec), gemm_packed::<F16>(&spec)),
+                    ScalarDType::BFloat16 => (pack_pair::<BF16>(&spec), gemm_packed::<BF16>(&spec)),
+                    ScalarDType::Int8 => (pack_pair::<I8>(&spec), gemm_packed::<I8>(&spec)),
+                    _ => unreachable!(),
+                };
+                let (a_in, b_in): (Vec<f64>, Vec<f64>) = if dt == ScalarDType::Int8 {
+                    (
+                        (0..m * k).map(|i| (((i * 37 + 13) % 251) as i32 - 125) as f64).collect(),
+                        (0..n * k).map(|i| (((i * 53 + 7) % 251) as i32 - 125) as f64).collect(),
+                    )
+                } else {
+                    let mut sd = 701u64 + m as u64;
+                    (rounded(dt, m * k, &mut sd, |x| x * 0.25), rounded(dt, n * k, &mut sd, |x| x * 0.25))
+                };
+                let ap_len = m.div_ceil(bm) * bm * k;
+                let bp_len = n.div_ceil(bn) * bn * k;
+                let pk_params = vec![a_in.clone(), b_in.clone(), vec![0.0; ap_len], vec![0.0; bp_len]];
+                let pk_out = targets::on_device(pack_prog, &low, &pk_params);
+                let gm_params =
+                    vec![pk_out[2].as_ref().unwrap().clone(), pk_out[3].as_ref().unwrap().clone(), vec![0.0; m * n]];
+                let got = targets::on_device(gemm_prog, &low, &gm_params);
+                let mut want = vec![0.0f64; m * n];
+                for i in 0..m {
+                    for j in 0..n {
+                        want[i * n + j] = (0..k).map(|kk| a_in[i * k + kk] * b_in[j * k + kk]).sum();
+                    }
+                }
+                assert_abs_close(
+                    &format!("apple_amx packed {dt:?} tile={tile:?} {m}x{n}x{k}"),
+                    got[2].as_ref().unwrap(),
+                    &want,
+                    tol,
+                );
+            };
+        for (dt, tol) in [(ScalarDType::Float32, 1e-4), (ScalarDType::Float16, 2e-2), (ScalarDType::BFloat16, 5e-2)] {
+            run_amx_packed(&v2, [32, 32], 64, 64, 64, dt, tol);
+            run_amx_packed(&v2, [16, 32], 50, 44, 64, dt, tol);
+        }
+        run_amx_packed(&v1, [32, 32], 50, 44, 64, ScalarDType::BFloat16, 5e-2);
+        // Packed Apple AMX i8 -> i32 via Tensor + graph_launch (targets::on_device only decodes float/i32 outputs).
+        {
+            let (m, n, k) = (50usize, 44usize, 128usize);
+            let cfg = gemm_lattice(&v2.device.target)
+                .into_iter()
+                .find(|c| c.packed && c.core == Core::Warp && c.tile[0] == 32 && c.tile[1] == 32)
+                .unwrap();
+            let ep = Epilogue { out_f32: true, ..Epilogue::DEFAULT };
+            let spec = GemmSpec { epilogue: ep, ..gemm_spec(m, n, k) }.admitted(&v2, cfg).unwrap();
+            let low = cfg.lowering(&v2.device);
+            let xv: Vec<i8> = (0..m * k).map(|i| (((i * 37 + 13) % 251) as i32 - 125) as i8).collect();
+            let wv: Vec<i8> = (0..n * k).map(|i| (((i * 53 + 7) % 251) as i32 - 125) as i8).collect();
+            let x = Tensor::from_slice(&xv).try_reshape([m, k]).unwrap();
+            let w = Tensor::from_slice(&wv).try_reshape([n, k]).unwrap();
+            let ap_buf = Tensor::empty(&[m.div_ceil(32) * 32 * k], DType::Int8);
+            let bp_buf = Tensor::empty(&[n.div_ceil(32) * 32 * k], DType::Int8);
+            let mut pk =
+                crate::launch::graph_launch_all(pack_pair::<I8>(&spec), &low, &[&x, &w, &ap_buf, &bp_buf]).unwrap();
+            let bp = pk.pop().unwrap();
+            let ap = pk.pop().unwrap();
+            let y = Tensor::empty(&[m, n], DType::Float32);
+            let out = crate::launch::graph_launch_ranged(
+                gemm_packed::<I8>(&spec),
+                &low,
+                &[&ap, &bp, &y],
+                &[None, None, None],
+            )
+            .unwrap();
+            out.prepare().unwrap().execute().unwrap();
+            let got: Vec<f64> = out.to_vec::<f32>().unwrap().into_iter().map(f64::from).collect();
+            let mut want = vec![0.0f64; m * n];
+            for i in 0..m {
+                for j in 0..n {
+                    want[i * n + j] =
+                        (0..k).map(|kk| i32::from(xv[i * k + kk]) * i32::from(wv[j * k + kk])).sum::<i32>() as f64;
+                }
+            }
+            assert_abs_close("apple_amx packed i8 50x44x128", &got, &want, 0.0);
+        }
+
+        // 5. On M4+ ArmSme hosts, verify outlined SME2 causal FlashAttention parity (non-streaming NEON + SME helper).
+        if matches!(host.isa.matrix, CpuMatrixIsa::ArmSme { .. }) {
+            let sme = cpu_planner(&host);
+            let fa_sme = admit_attn(&sme, (64, 64, 2, 2, 64), AttnMask { causal: true, ..AttnMask::default() }, true);
+            let fa_sme_low = fa_sme.cfg().lowering(&sme.device);
+            for (tag, prog, tol) in [
+                ("sme_outlined_attn_f32", fa_kernel::<F32>(&fa_sme), 2e-4),
+                ("sme_outlined_attn_f16", fa_kernel::<F16>(&fa_sme), 1e-2),
+                ("sme_outlined_attn_bf16", fa_kernel::<BF16>(&fa_sme), 5e-2),
+            ] {
+                let params = vec![q_in.clone(), k_in.clone(), v_in.clone(), vec![0.0; qkv_n]];
+                let want = interp::run(&prog, params.clone(), &[]).unwrap();
+                let got = targets::on_device(prog, &fa_sme_low, &params);
+                assert_abs_close(tag, got[3].as_ref().unwrap(), &want[3], tol);
+            }
+        }
     });
 }
 
@@ -592,7 +734,16 @@ fn cpu_tk_attention_lowers_across_simd_sme_and_amx() {
             ("bf16", fa_kernel::<BF16>(&spec), "@llvm.aarch64.sve.zip1.nxv8bf16("),
         ] {
             let ir = render_ir(prog, &low);
-            assert_contains_all(&ir, &[needle, "vscale_range(4,4)"], &format!("SME {tag} d={d}"));
+            assert_contains_all(
+                &ir,
+                &[needle, "define internal void @__svod_sme_mma_", "vscale_range(4,4)", "<4 x float>"],
+                &format!("SME {tag} d={d}"),
+            );
+            let attrs_line = ir.lines().find(|l| l.starts_with("attributes #0")).unwrap();
+            assert!(
+                !attrs_line.contains("aarch64_pstate_sm_body"),
+                "SME {tag} d={d}: outer FlashAttention kernel must stay non-streaming NEON: {attrs_line}"
+            );
             assert!(!ir.contains("@llvm.exp2."));
         }
     }

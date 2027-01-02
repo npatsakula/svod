@@ -632,6 +632,28 @@ fn custom_hoists_declares_and_fn_attrs() {
     assert!(rendered.code.contains("\"no-builtins\""), "{}", rendered.code);
     assert!(rendered.code.contains("vscale_range(4,4)"), "{}", rendered.code);
     assert!(!rendered.code.contains("; fn_attr:"), "{}", rendered.code);
+
+    let at2 = UOp::index()
+        .buffer(UOp::param(0, 4, DType::Int32, None))
+        .indices(vec![UOp::const_(DType::Int32, ConstValue::Int(0))])
+        .call()
+        .unwrap();
+    let helper = concat!(
+        "; module_begin\n",
+        "define internal void @svod.helper(ptr %p) noinline nounwind {{\n",
+        "entry:\n",
+        "  ret void\n",
+        "}}\n",
+        "; module_end\n",
+        "call void @svod.helper(ptr {0})",
+    );
+    let m1 = UOp::custom(smallvec::smallvec![at2.clone()], helper.to_string(), DType::Void)
+        .rtag(Some(smallvec::smallvec![1]));
+    let m2 = UOp::custom(smallvec::smallvec![at2], helper.to_string(), DType::Void).rtag(Some(smallvec::smallvec![2]));
+    let rendered_m = render_linearized(UOp::sink(vec![m1, m2]), "custom_module_hoist");
+    assert_eq!(rendered_m.code.matches("define internal void @svod.helper(").count(), 1, "{}", rendered_m.code);
+    assert_eq!(rendered_m.code.matches("call void @svod.helper(").count(), 2, "{}", rendered_m.code);
+    assert!(!rendered_m.code.contains("; module_begin") && !rendered_m.code.contains("; module_end"));
 }
 
 #[test]

@@ -561,8 +561,8 @@ fn build_pack_pair<'k, T: MmaIn>(k: &mut Kernel<'k>, spec: &Admitted<GemmSpec>) 
     let gn = n.div_ceil(bn);
     let sms = target.sms.unwrap_or(1).max(1) as usize;
     let threads = match kind {
-        PanelPackKind::ArmSme { .. } => target.cpu_info().map_or(sms, |i| i.matrix_concurrency().max(1)),
-        PanelPackKind::CpuSimd { .. } => sms,
+        PanelPackKind::Outer { .. } => target.cpu_info().map_or(sms, |i| i.matrix_concurrency().max(1)),
+        PanelPackKind::Vnni { .. } => sms,
     };
 
     let a = k.input::<T>("a", m * kk);
@@ -606,29 +606,26 @@ fn build_pack_pair<'k, T: MmaIn>(k: &mut Kernel<'k>, spec: &Admitted<GemmSpec>) 
     };
 
     match kind {
-        PanelPackKind::ArmSme { svl_bytes } => {
-            let tile = (svl_bytes / 4) as usize;
-            let k_per_step = 4 / T::DTYPE.bytes();
-            let k_steps = kk / k_per_step;
-            let k_blocks = k_steps / tile;
-            let col_chunk = tile * k_per_step;
+        PanelPackKind::Outer { row_bytes, .. } => {
+            let col_chunk = row_bytes as usize / T::DTYPE.bytes();
+            let k_blocks = kk / col_chunk;
             partition_loop::<T>(k, &tid, gm * k_blocks, threads, |k, task| {
                 let (pb, kb) =
                     if k_blocks > 1 { (task.clone() / k_blocks, task % k_blocks) } else { (task, Sc::from(0)) };
                 let src = a_src(k, pb.clone() * bm, kb.clone() * col_chunk, col_chunk);
-                let dst_off = (pb * k_steps + kb * tile) * (bm * k_per_step);
+                let dst_off = (pb * kk + kb * col_chunk) * bm;
                 let dst = k.view_packed(a_pack, dst_off, Shape::new(bm, col_chunk));
                 k.pack(dst, src, PackRole::A);
             });
             partition_loop::<T>(k, &tid, Sc::from(halves * gn * k_blocks), threads, |k, task| {
                 let (half, pb, kb, panel_idx) = split_b(task, k_blocks);
                 let src = b_src(k, half, pb * bn, kb.clone() * col_chunk, col_chunk);
-                let dst_off = (panel_idx * k_steps + kb * tile) * (bn * k_per_step);
+                let dst_off = (panel_idx * kk + kb * col_chunk) * bn;
                 let dst = k.view_packed(b_pack, dst_off, Shape::new(bn, col_chunk));
                 k.pack(dst, src, PackRole::B);
             });
         }
-        PanelPackKind::CpuSimd { .. } => {
+        PanelPackKind::Vnni { .. } => {
             let k_step = simd_pack_k_step(target, T::DTYPE);
             let k_steps = kk / k_step;
             let ub = k_step * T::DTYPE.bytes();

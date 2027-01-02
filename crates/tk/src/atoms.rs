@@ -192,29 +192,33 @@ impl AtomEmit {
     }
 
     /// Pre-packed panel contraction strategy preferred by this atom for dense
-    /// matrix multiplications, if any.
-    pub const fn panel_pack(&self) -> Option<PanelPackKind> {
+    /// matrix multiplications of input `dtype_in`, if any.
+    pub const fn panel_pack(&self, dtype_in: ScalarDType) -> Option<PanelPackKind> {
         match *self {
-            Self::CpuArmSme { svl_bytes, .. } => Some(PanelPackKind::ArmSme { svl_bytes }),
-            Self::CpuSimd { vec_lanes } if vec_lanes >= 4 => Some(PanelPackKind::CpuSimd { vec_lanes }),
+            Self::CpuArmSme { svl_bytes, .. } => {
+                let k_step = (4 / dtype_in.bytes()) as u32;
+                Some(PanelPackKind::Outer { tile: svl_bytes / 4, row_bytes: svl_bytes, k_step })
+            }
+            Self::CpuAppleAmx { .. } => Some(PanelPackKind::Outer { tile: 16, row_bytes: 64, k_step: 1 }),
+            Self::CpuSimd { vec_lanes } if vec_lanes >= 4 => Some(PanelPackKind::Vnni { vec_lanes }),
             _ => None,
         }
     }
 }
 
-/// Pre-packed tile-panel layout strategy for dense linear contractions.
-///
-/// Targets whose matrix units achieve higher throughput from pre-transposed or
-/// pre-interleaved `(A, B)` panel buffers return `Some(PanelPackKind)` from
-/// [`Target::panel_pack`], keeping `ops::linear` target-agnostic.
+/// Pre-packed tile-panel layout strategy for dense linear contractions,
+/// parameterized strictly by panel geometry rather than vendor ISA.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PanelPackKind {
-    /// Hardware ZA-transposed `[k_steps, tile, k_per_step]` panels for ARM SME.
-    ArmSme { svl_bytes: u32 },
-    /// Linear BLIS/VNNI panel layout for portable CPU SIMD (`CpuSimd`):
+    /// Symmetric transposed `[K / k_step, panel, k_step]` panels with
+    /// `row_bytes`-wide hardware tile chunks for outer-product matrix engines
+    /// (ARM SME/SME2, Apple AMX, IBM Power MMA, RISC-V AME).
+    Outer { tile: u32, row_bytes: u32, k_step: u32 },
+    /// Asymmetric BLIS/VNNI panel layout for portable CPU SIMD and row-major ×
+    /// VNNI matrix units (Intel AMX):
     /// - `A_pack`: `[M.div_ceil(bm), bm, K]` row-major contiguous panels (padded rows zeroed)
     /// - `B_pack`: `[halves * N.div_ceil(bn), K / k_step, bn, k_step]` linear VNNI/SIMD panels
-    CpuSimd { vec_lanes: u32 },
+    Vnni { vec_lanes: u32 },
 }
 
 /// Which matrix instruction a config's products issue on.
@@ -297,6 +301,26 @@ impl MmaAtom {
                 let rm = c_shape.rows / tile;
                 let rn = c_shape.cols / tile;
                 rm * rn <= 4
+            }
+            AtomEmit::CpuAppleAmx { .. } => {
+                let tile = 16usize;
+                let col_chunk = 64 / self.dtype_in.bytes();
+                if self.m as usize != tile || self.n as usize != tile {
+                    return false;
+                }
+                if !c_shape.rows.is_multiple_of(tile)
+                    || !c_shape.cols.is_multiple_of(tile)
+                    || !k.is_multiple_of(col_chunk)
+                {
+                    return false;
+                }
+                let (rm, rn) = (c_shape.rows / tile, c_shape.cols / tile);
+                match self.dtype_in {
+                    ScalarDType::Float32 => rm * rn <= 4,
+                    ScalarDType::Float16 | ScalarDType::BFloat16 => rm <= 2 && rn <= 2,
+                    ScalarDType::Int8 => rm <= 2 && rn <= 4,
+                    _ => false,
+                }
             }
             AtomEmit::CpuSimd { vec_lanes } if vec_lanes >= 4 => {
                 let (am, an, ak) = (self.m as usize, self.n as usize, self.k as usize);
@@ -885,13 +909,13 @@ impl Target {
     /// Whether this target's `core` atom prefers pre-packed panel buffers for
     /// dense linear contractions of `dtype_in → dtype_out`.
     pub fn panel_pack(&self, core: Core, dtype_in: ScalarDType, dtype_out: ScalarDType) -> Option<PanelPackKind> {
-        self.mma_on(core, dtype_in, dtype_out).and_then(|a| a.emit.panel_pack())
+        self.mma_on(core, dtype_in, dtype_out).and_then(|a| a.emit.panel_pack(dtype_in))
     }
 
     /// Whether `core`'s geometry atom supports panel pre-packing
     /// (used by the target-level GEMM lattice and feasibility checks).
     pub fn has_panel_pack(&self, core: Core) -> bool {
-        self.geometry_on(core).is_some_and(|a| a.emit.panel_pack().is_some())
+        self.geometry_on(core).is_some_and(|a| a.emit.panel_pack(a.dtype_in).is_some())
     }
 
     /// Worst-case element size in bytes used to size GEMM scratch/L1d buffers.

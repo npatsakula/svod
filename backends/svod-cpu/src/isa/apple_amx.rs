@@ -146,16 +146,34 @@ pub fn fma32_zero(cblock: u32, tag: u64) -> Arc<UOp> {
 /// Setting `zero_z = true` uses X-enable mode 0, value 3 (`3 << 32`) to zero all
 /// 64 Z-rows in a single instruction.
 pub fn matfp_16_f32(bf16: bool, zero_z: bool, tag: u64) -> Arc<UOp> {
+    matfp_16_f32_regs(bf16, 0, 0, zero_z, tag)
+}
+
+/// [`matfp_16_f32`] targeting explicit `Y[y_reg]` and `X[x_reg]` registers
+/// (each `0..8`) for unrolled K-loops.
+pub fn matfp_16_f32_regs(bf16: bool, y_reg: u64, x_reg: u64, zero_z: bool, tag: u64) -> Arc<UOp> {
     let lane_mode = if bf16 { 1u64 } else { 3u64 };
     let z_zero = if zero_z { 3u64 << 32 } else { 0 };
-    imm_op("0x002012a0", (lane_mode << 42) | z_zero, tag)
+    let regs = ((y_reg & 7) * 64) | (((x_reg & 7) * 64) << 10);
+    imm_op("0x002012a0", (lane_mode << 42) | z_zero | regs, tag)
+}
+
+/// Zero all 64 AMX Z-rows in a single instruction (valid on M1+ via `matfp`
+/// `f16` X-enable mode 0, value 3).
+pub fn zero_z_all(tag: u64) -> Arc<UOp> {
+    matfp_16_f32(false, true, tag)
 }
 
 /// Emit native signed `i8 × i8 → i32` `matint` (`0x00201280`, ALU mode `8`,
 /// lane mode `10`, signed X & Y, X & Y shuffle `S2`) computing a `16×64` `i32`
-/// outer product (`Z[4*r + s][q] += Y[y_off_bytes + r] * X[s*16 + q]`).
+/// outer product (`Z[4*r + s][q] += Y[y_off_bytes + r] * X[x_reg*64 + s*16 + q]`).
 /// Setting `zero_z = true` zeroes all 64 Z-rows in a single instruction.
 pub fn matint_i8_i32(y_off_bytes: u64, zero_z: bool, tag: u64) -> Arc<UOp> {
+    matint_i8_i32_regs(y_off_bytes, 0, zero_z, tag)
+}
+
+/// [`matint_i8_i32`] targeting explicit `X[x_reg]` (`0..8`) and byte offset `y_off_bytes` (`0..512`).
+pub fn matint_i8_i32_regs(y_off_bytes: u64, x_reg: u64, zero_z: bool, tag: u64) -> Arc<UOp> {
     let base: u64 = (1u64 << 63) // X signed
         | (8u64 << 47)           // ALU mode 8 (8-bit widening MAC)
         | (10u64 << 42)          // lane mode 10 (i8 x i8 -> i32, all 64 Z rows)
@@ -163,7 +181,8 @@ pub fn matint_i8_i32(y_off_bytes: u64, zero_z: bool, tag: u64) -> Arc<UOp> {
         | (2u64 << 27)           // Y shuffle S2: 16 contiguous rows -> every 4th Y lane
         | (1u64 << 26); // Y signed
     let z_zero = if zero_z { 3u64 << 32 } else { 0 };
-    imm_op("0x00201280", base | z_zero | (y_off_bytes & 0x1ff), tag)
+    let x_off = ((x_reg & 7) * 64) << 10;
+    imm_op("0x00201280", base | z_zero | x_off | (y_off_bytes & 0x1ff), tag)
 }
 
 /// Copy `bytes` from `src_ptr` into 64-byte-aligned `dst_ptr` (used when

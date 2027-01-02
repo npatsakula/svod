@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use svod_cpu::isa::{
-    arm_sme::{self, SmeBLoad},
+    arm_sme::{self, SmeBLoad, SmeOutlinedB, SmeOutlinedSpec},
     pack_16b_pair_to_u32,
 };
 use svod_dtype::ScalarDType;
@@ -88,6 +88,54 @@ impl Emit<'_> {
         let (b_buf, b_off) = self.matrix_operand_buf(b);
         let a_pack = self.matrix_pack_buf(0, (rm as i64 * tile * k_steps) as usize);
 
+        let b_direct_f32 = !b_t && !b_is_reg && k_per_step == 1;
+        let b_direct_zip = !b_t && !b_is_reg && k_per_step == 2 && rn.is_multiple_of(2);
+
+        if self.uses_outlined_sme() {
+            let b_mode = if b_direct_f32 {
+                SmeOutlinedB::DirectF32 { bn }
+            } else if b_direct_zip {
+                SmeOutlinedB::DirectZip16 { bn }
+            } else if b_t {
+                if b_is_reg { SmeOutlinedB::RegTransposed { fk: atom.k as i64 } } else { SmeOutlinedB::SmemTransposed }
+            } else {
+                snafu::ensure!(
+                    !b_is_reg && k_per_step == 2,
+                    UnsupportedSnafu { what: "ARM SME untransposed non-16-bit B operand" }
+                );
+                SmeOutlinedB::PackUntransposed16 { bn }
+            };
+            let b_pack = (!b_direct_f32 && !b_direct_zip)
+                .then(|| self.matrix_pack_buf(1, (rn as i64 * tile * k_steps) as usize));
+            let has_acc = !self.zero_tiles.contains(&acc);
+            let dst_buf = self.reg_buf(dst);
+            let acc_ptr = if has_acc {
+                let acc_buf = self.reg_buf(acc);
+                self.access(&acc_buf, &c32(0), 1)
+            } else {
+                self.access(&dst_buf, &c32(0), 1)
+            };
+            let dst_ptr = self.access(&dst_buf, &c32(0), 1);
+            let a_ptr = self.access(&a_buf, &a_off, 1);
+            let b_ptr = self.access(&b_buf, &b_off, 1);
+            let ap_ptr = self.access(&a_pack, &c32(0), 1);
+            let bp_ptr = b_pack.as_ref().map_or_else(|| ap_ptr.clone(), |bp| self.access(bp, &c32(0), 1));
+            let spec = SmeOutlinedSpec {
+                dtype: va_dtype,
+                svl_bytes,
+                rm,
+                rn,
+                bk,
+                a_reg_fk: a_is_reg.then_some(atom.k as i64),
+                b_mode,
+                has_acc,
+            };
+            let tag = self.next_tag();
+            self.push(arm_sme::outlined_mma(&spec, a_ptr, b_ptr, acc_ptr, dst_ptr, ap_ptr, bp_ptr, tag));
+            self.slots.retain(|&(id, _), _| id != dst_buf.id);
+            return Ok(());
+        }
+
         if a_is_reg {
             let fk = atom.k as i64;
             self.sme_pack_operand_reg(&a_buf, &a_pack, rm as i64, tile, bk / fk, fk, k_per_step, &header);
@@ -95,8 +143,6 @@ impl Emit<'_> {
             self.sme_pack_operand(&a_buf, &a_off, &a_pack, rm as i64, tile, k_blocks, bk, k_per_step, &header);
         }
 
-        let b_direct_f32 = !b_t && !b_is_reg && k_per_step == 1;
-        let b_direct_zip = !b_t && !b_is_reg && k_per_step == 2 && rn.is_multiple_of(2);
         let b_pack = if !b_direct_f32 && !b_direct_zip {
             let buf = self.matrix_pack_buf(1, (rn as i64 * tile * k_steps) as usize);
             if b_t {
