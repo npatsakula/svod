@@ -41,9 +41,10 @@ fn every_layer_family_reaches_a_kernel(scale: YoloScale) {
     assert!(convs > 0 && gemms > 0 && attention > 0, "conv {convs}, gemm {gemms}, attention {attention}");
 }
 
-/// The residual reaches the block's output whichever path the conv takes: at
-/// f32 there is no kernel, so this is the graph's epilogue, and it has to equal
-/// the two convs plus the input exactly.
+/// The residual reaches the block's output whichever path the conv takes: when
+/// `ops::conv2d` takes the graph epilogue it matches bit-for-bit, and when a
+/// fused f32 TK kernel handles `cv2` its FMA-contracted residual epilogue agrees
+/// to float rounding (~1–2 ULP).
 #[test]
 fn the_residual_rides_the_second_conv() {
     let block = YoloBottleneck::empty(8, 8, true);
@@ -51,7 +52,10 @@ fn the_residual_rides_the_second_conv() {
     let want = block.cv2.forward(&block.cv1.forward(&x).unwrap()).unwrap().try_add(&x).unwrap();
     let got = block.forward(&x).unwrap();
     assert_eq!(got.dtype(), DType::Float32);
-    assert_eq!(got.to_vec::<f32>().unwrap(), want.to_vec::<f32>().unwrap());
+    let (got_v, want_v) = (got.to_vec::<f32>().unwrap(), want.to_vec::<f32>().unwrap());
+    assert_eq!(got_v.len(), want_v.len());
+    let max_diff = got_v.iter().zip(&want_v).map(|(g, w)| (g - w).abs()).fold(0.0f32, f32::max);
+    assert!(max_diff <= 1e-5, "fused residual drifted from conv2 + x: max_diff={max_diff}");
 }
 
 /// A block is channels-last on both sides at every kernel size and stride,
