@@ -63,6 +63,14 @@ macro_rules! half {
 }
 half!(BF16, F16);
 
+impl MmaIn for F32 {
+    type Acc = F32;
+
+    fn widened<'k>(_: &mut Kernel<'k>, acc: Acc<'k, F32>) -> Regs<'k, F32> {
+        *acc
+    }
+}
+
 impl MmaIn for I8 {
     type Acc = I32;
 
@@ -648,7 +656,30 @@ impl<'k> Kernel<'k> {
         let offset = self.intern(offset);
         let stride = stride.map(|s| self.intern(s));
         let bounds = bounds.map(|b| b.map(|s| self.intern(s)));
-        let place = Place::Global { param: param.0, offset, stride, bounds, rows: None, period: None };
+        let place = Place::Global { param: param.0, offset, stride, bounds, rows: None, period: None, packed: false };
+        Tile::new(self.value(T::DTYPE, shape, place))
+    }
+
+    /// A pre-packed panel view at `offset` elements into `param` for hardware
+    /// matrix atoms that consume pre-packed global panels directly (see
+    /// [`crate::atoms::MmaAtom::reads_packed_global`]).
+    pub fn view_packed<T: Elem, A: Access>(
+        &mut self,
+        param: ParamRef<'k, T, A>,
+        offset: impl Into<Sc<'k>>,
+        shape: Shape,
+    ) -> Gmem<'k, T, A> {
+        let offset = self.intern(offset);
+        let one = self.intern(1);
+        let place = Place::Global {
+            param: param.0,
+            offset,
+            stride: [one, one],
+            bounds: [None, None],
+            rows: None,
+            period: None,
+            packed: true,
+        };
         Tile::new(self.value(T::DTYPE, shape, place))
     }
 
@@ -672,7 +703,7 @@ impl<'k> Kernel<'k> {
         Tile::new(self.value(
             T::DTYPE,
             shape,
-            Place::Global { param: param.0, offset, stride, bounds, rows: Some(rows), period: None },
+            Place::Global { param: param.0, offset, stride, bounds, rows: Some(rows), period: None, packed: false },
         ))
     }
 
@@ -727,12 +758,12 @@ impl<'k> Kernel<'k> {
         Global<A>: Readable,
     {
         let Value { dtype, shape, place } = self.prog.value(view.0).clone();
-        let Place::Global { param, offset, stride, bounds, rows, period: None } = place else {
+        let Place::Global { param, offset, stride, bounds, rows, period: None, packed: false } = place else {
             unreachable!("a global view of one period")
         };
         let unit = matches!(self.prog.scalar(stride[1]), Scalar::Const(1));
         assert!(period > 0 && unit && bounds[1].is_none(), "a periodic view has unbounded contiguous columns");
-        let place = Place::Global { param, offset, stride, bounds, rows, period: Some(period) };
+        let place = Place::Global { param, offset, stride, bounds, rows, period: Some(period), packed: false };
         Tile::new(self.value(dtype, shape, place))
     }
 
@@ -751,15 +782,20 @@ impl<'k> Kernel<'k> {
     ) -> Tile<'k, P, T> {
         let (rows, cols) = (rows.into(), cols.into());
         let Value { dtype, shape, place } = self.prog.value(view.0).clone();
-        let Place::Global { param, offset, stride, bounds, rows: map, period } = place else {
+        let Place::Global { param, offset, stride, bounds, rows: map, period, packed } = place else {
             unreachable!("global tier")
         };
+        assert!(!packed, "a pre-packed view cannot be shifted by row/col strides");
         assert!(map.is_none() || rows == Sc::from(0), "a gathered view moves along its columns only");
         assert!(period.is_none() || cols == Sc::from(0), "a periodic view moves along its rows only");
         let moved = Sc::id(offset) + rows.clone() * Sc::id(stride[0]) + cols.clone() * Sc::id(stride[1]);
         let offset = self.intern(moved);
         let bounds = [(bounds[0], rows), (bounds[1], cols)].map(|(b, by)| b.map(|b| self.intern(Sc::id(b) - by)));
-        Tile::new(self.value(dtype, shape, Place::Global { param, offset, stride, bounds, rows: map, period }))
+        Tile::new(self.value(
+            dtype,
+            shape,
+            Place::Global { param, offset, stride, bounds, rows: map, period, packed: false },
+        ))
     }
 
     /// The first `shape` rows and columns of `view`.

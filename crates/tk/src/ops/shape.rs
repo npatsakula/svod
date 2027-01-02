@@ -232,14 +232,32 @@ pub(crate) fn shape_of(t: &Tensor) -> svod_tensor::error::Result<Vec<SInt>> {
     Ok(t.shape()?.to_vec())
 }
 
-/// The planner when its target has kernels and every operand shares a 16-bit
-/// type it has a matrix core for (f32 keeps the graph by policy).
+/// The planner when its target runs the nearest family and every operand
+/// shares a float type it has a matrix core for.
 fn gate<'a>(planner: Option<&'a Planner>, dtypes: &[DType]) -> Result<&'a Planner, Fallback> {
+    let planner = planner
+        .filter(|p| p.device.target.supports_nearest() && config::has_kernels(&p.device.target))
+        .ok_or(Fallback::Target)?;
+    let first = dtypes[0].scalar().ok_or(Fallback::Dtype)?;
+    let typed = planner.device.target.supports_mma_dtype(first) && dtypes.iter().all(|d| d.scalar() == Some(first));
+    typed.then_some(planner).ok_or(Fallback::Dtype)
+}
+
+/// Gate for matrix-core ops ([`linear`], [`conv2d`], [`attention`]): admits
+/// every dtype the target supports via [`Target::supports_mma_dtype`].
+fn gate_mma<'a>(planner: Option<&'a Planner>, dtypes: &[DType]) -> Result<&'a Planner, Fallback> {
     let planner = planner.filter(|p| config::has_kernels(&p.device.target)).ok_or(Fallback::Target)?;
     let first = dtypes[0].scalar().ok_or(Fallback::Dtype)?;
-    let typed = matches!(first, ScalarDType::BFloat16 | ScalarDType::Float16)
-        && planner.device.target.mma(first, ScalarDType::Float32).is_some()
-        && dtypes.iter().all(|d| d.scalar() == Some(first));
+    let typed = planner.device.target.supports_mma_dtype(first) && dtypes.iter().all(|d| d.scalar() == Some(first));
+    typed.then_some(planner).ok_or(Fallback::Dtype)
+}
+
+/// Gate for row-wise ops ([`norm`], [`heads`]): admits every dtype the target
+/// supports via [`Target::supports_row_dtype`].
+fn gate_row<'a>(planner: Option<&'a Planner>, dtypes: &[DType]) -> Result<&'a Planner, Fallback> {
+    let planner = planner.filter(|p| config::has_kernels(&p.device.target)).ok_or(Fallback::Target)?;
+    let first = dtypes[0].scalar().ok_or(Fallback::Dtype)?;
+    let typed = planner.device.target.supports_row_dtype(first) && dtypes.iter().all(|d| d.scalar() == Some(first));
     typed.then_some(planner).ok_or(Fallback::Dtype)
 }
 
@@ -381,7 +399,7 @@ pub fn linear(
     epilogue: &Epilogue,
 ) -> Plan<GemmCfg> {
     plan(|| {
-        let (planner, x) = (gate(planner, dtypes)?, x.ok_or(Fallback::Symbolic)?);
+        let (planner, x) = (gate_mma(planner, dtypes)?, x.ok_or(Fallback::Symbolic)?);
         let (rows, k, _) = flat_partition(x)?;
         // Columns are stored in vector runs: a run never straddles `n`.
         if !n.is_multiple_of(8) || rows == 0 {
@@ -411,7 +429,7 @@ pub fn conv2d(
     epilogue: &Epilogue,
 ) -> Plan<ConvCfg> {
     plan(|| {
-        let (planner, x) = (gate(planner, dtypes)?, x.ok_or(Fallback::Symbolic)?);
+        let (planner, x) = (gate_mma(planner, dtypes)?, x.ok_or(Fallback::Symbolic)?);
         if x.has_non_leading_var() {
             return Err(Fallback::Symbolic);
         }
@@ -451,7 +469,7 @@ pub fn attention(
     bias: bool,
 ) -> Plan<FaCfg> {
     plan(|| {
-        let planner = gate(planner, dtypes)?;
+        let planner = gate_mma(planner, dtypes)?;
         let (q, k) = (q.ok_or(Fallback::Symbolic)?, k.ok_or(Fallback::Symbolic)?);
         if q.dims.len() != 4 || k.dims.len() != 4 {
             return Err(Fallback::Shape);
@@ -470,7 +488,7 @@ pub fn attention(
 /// `qkv [b, t, slots·d]` into heads of width `d`.
 pub fn heads(planner: Option<&Planner>, dtypes: &[DType], x: Option<&Extent>, d: usize) -> Plan<NormCfg> {
     plan(|| {
-        gate(planner, dtypes)?;
+        let planner = gate_row(planner, dtypes)?;
         let x = x.ok_or(Fallback::Symbolic)?;
         if x.dims.len() != 3 || x.dims.contains(&0) {
             return Err(Fallback::Shape);
@@ -478,20 +496,20 @@ pub fn heads(planner: Option<&Planner>, dtypes: &[DType], x: Option<&Extent>, d:
         if x.has_var_at(2) {
             return Err(Fallback::Symbolic);
         }
-        candidates(config::heads_candidates(d).into(), Fallback::Shape)
+        candidates(config::heads_candidates_for(&planner.device.target, d).into(), Fallback::Shape)
     })
 }
 
 /// A norm over the last dim of `x`.
 pub fn norm(planner: Option<&Planner>, dtypes: &[DType], x: Option<&Extent>) -> Plan<NormCfg> {
     plan(|| {
-        gate(planner, dtypes)?;
+        let planner = gate_row(planner, dtypes)?;
         let x = x.ok_or(Fallback::Symbolic)?;
         let (batches, rows, d, _) = row_partition(x)?;
         if batches * rows * d == 0 || x.dims.contains(&0) {
             return Err(Fallback::Shape);
         }
-        candidates(config::norm_candidates(d).into(), Fallback::Shape)
+        candidates(config::norm_candidates_for(&planner.device.target, d).into(), Fallback::Shape)
     })
 }
 
@@ -517,7 +535,7 @@ pub fn nearest(
         let int8 = dtypes.iter().all(|d| d.scalar() == Some(ScalarDType::Int8));
         let planner = match int8 {
             true => planner
-                .filter(|p| config::has_kernels(&p.device.target))
+                .filter(|p| p.device.target.supports_nearest() && config::has_kernels(&p.device.target))
                 .ok_or(Fallback::Target)?
                 .device
                 .target

@@ -6,6 +6,7 @@ use svod_cuda::nvptx::smem::{cp_async_16, cp_async_16_zfill};
 use svod_dtype::GpuArch;
 use svod_ir::ConstValue;
 
+use crate::atoms::TargetArch;
 use crate::layout as frag;
 use crate::layouts::{Move, Pick, Relayout};
 use crate::lower::DivergentBarrierSnafu;
@@ -63,6 +64,9 @@ impl Emit<'_> {
             UnsupportedSnafu { what: "a fill from a column-strided view" }
         );
         let bounds = *bounds;
+        if self.try_cpu_fill_chunks(&d, &s, cols, bounds, threads) {
+            return Ok(());
+        }
         let cpr = cols / chunk;
         for t in 0..chunks / threads {
             let c = add(&tid, &c32(t * threads));
@@ -245,7 +249,21 @@ impl Emit<'_> {
         }
         let gathered = matches!(s.place, Some(Place::Global { rows: Some(_), .. }));
         let l2_only = mode == CopyMode::Staged && self.low.device.target.fill == Fill::CpAsync;
-        for (j, w) in self.runs(&l, &s) {
+        if self.try_cpu_load_regs(dst, &s, &l, l2_only) {
+            return Ok(());
+        }
+        let ragged = |w: u32| match &s.place {
+            Some(Place::Global { bounds: [_, Some(b)], .. }) => {
+                self.along(&s).0 == Axis::Col && !multiple_of(self.prog, *b, i64::from(w))
+            }
+            _ => false,
+        };
+        let runs: Vec<(u32, u32)> = self
+            .runs(&l, &s)
+            .into_iter()
+            .flat_map(|(j, w)| if w > 1 && ragged(w) { (j..j + w).map(|e| (e, 1)).collect() } else { vec![(j, w)] })
+            .collect();
+        for (j, w) in runs {
             let c = self.coord(&l, j);
             let (off, gate) = self.address(&s, &c);
             if l2_only && w as usize * s.dtype.bytes() == 16 {
@@ -291,6 +309,9 @@ impl Emit<'_> {
     pub(super) fn store_regs(&mut self, dst: ValId, src: ValId) -> Result<()> {
         let l = self.layout(src).clone();
         let d = self.view(dst);
+        if self.try_cpu_store_regs(&d, src, &l) {
+            return Ok(());
+        }
         let ragged = |w: u32| match &d.place {
             Some(Place::Global { bounds: [_, Some(b)], .. }) => {
                 self.along(&d).0 == Axis::Col && !multiple_of(self.prog, *b, i64::from(w))
@@ -328,12 +349,12 @@ impl Emit<'_> {
     fn atomic_add_regs(&mut self, dst: ValId, src: ValId, scope: Scope) -> Result<()> {
         let target = &self.low.device.target;
         let ordering = match target.arch {
-            GpuArch::Cuda(_) if target.atomic_add => "syncscope(\"device\") monotonic",
+            TargetArch::Gpu(GpuArch::Cuda(_)) if target.atomic_add => "syncscope(\"device\") monotonic",
             // At AMD's agent scope `monotonic` is a plain `global_atomic`, on
             // every die of a part; the metadata (its braces escaped for the
             // template) states the memory is the device's own, which lets the
             // backend issue the instruction rather than a compare-and-swap loop.
-            GpuArch::Amd(_) if target.atomic_add => {
+            TargetArch::Gpu(GpuArch::Amd(_)) if target.atomic_add => {
                 "syncscope(\"agent\") monotonic, !amdgpu.no.fine.grained.memory !{{}}"
             }
             _ => return UnsupportedSnafu { what: format!("an atomic add on {}", target.arch.target_name()) }.fail(),
@@ -376,15 +397,23 @@ impl Emit<'_> {
         let pin = !pinned && self.low.device.pins_exchanges(self.value(src).dtype);
         match ls.relayout(&ld, self.grid_warps(), self.low.device.target.wave, &self.low.device.costs, pin) {
             Relayout::Identity => {
-                let buf = self.reg_buf(src);
-                let root = self.root(dst);
-                self.regs.insert(root, buf);
+                let (r_src, r_dst) = (self.root(src), self.root(dst));
+                if !self.phis.contains(&r_src) && !self.phis.contains(&r_dst) {
+                    let buf = self.reg_buf(src);
+                    self.regs.insert(r_dst, buf);
+                } else {
+                    self.let_(dst, &TileOp::Move { src })?;
+                }
                 Ok(())
             }
             Relayout::RegPermute(perm) => {
-                for (jd, js) in perm.into_iter().enumerate() {
-                    let v = self.reg_load(src, js);
-                    self.reg_store(dst, jd as u32, vec![v]);
+                if self.low.device.target.is_single_lane() {
+                    self.cpu_reg_permute(dst, src, &perm);
+                } else {
+                    for (jd, &js) in perm.iter().enumerate() {
+                        let v = self.reg_load(src, js);
+                        self.reg_store(dst, jd as u32, vec![v]);
+                    }
                 }
                 Ok(())
             }
@@ -421,6 +450,9 @@ impl Emit<'_> {
         let moves = self
             .moves_of(dst, src, Move::Flip(axis, mask))
             .context(UnsupportedSnafu { what: "a flip whose partners are in another warp" })?;
+        if self.try_cpu_moved_permute(dst, src, &moves) {
+            return Ok(());
+        }
         self.moved(dst, moves, None, false, |e, reg| e.reg_load(src, reg));
         Ok(())
     }
@@ -433,6 +465,9 @@ impl Emit<'_> {
         let moves = self
             .moves_of(dst, src, Move::Deal(j))
             .context(UnsupportedSnafu { what: "a deal of columns another warp holds" })?;
+        if !col && self.try_cpu_moved_permute(dst, src, &moves) {
+            return Ok(());
+        }
         match col {
             false => self.moved(dst, moves, None, false, |e, reg| e.reg_load(src, reg)),
             true => self.moved(dst, moves, None, true, |e, reg| {

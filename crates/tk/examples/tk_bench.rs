@@ -619,6 +619,7 @@ fn pinned(code: &str) -> Result<GemmCfg> {
             (false, true) => Store::Staged,
             (false, false) => Store::Direct,
         },
+        packed: flag("packed"),
     })
 }
 

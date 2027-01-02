@@ -348,9 +348,10 @@ fn main() -> Result<()> {
     let ir = svod_tk::lower::standalone(prog, &lowering)?.text(&target)?;
     write(&out, "kernel.ll", ir.as_bytes())?;
     let (asm, name) = match target.arch {
-        GpuArch::Cuda(arch) => (cuda(&out, &ir, arch)?, "SASS"),
-        GpuArch::Amd(arch) => (amd(&out, &ir, arch)?, "AMDGCN"),
-        GpuArch::Metal(_) => return Err("Metal renders no LLVM text".into()),
+        svod_tk::atoms::TargetArch::Gpu(GpuArch::Cuda(arch)) => (cuda(&out, &ir, arch)?, "SASS"),
+        svod_tk::atoms::TargetArch::Gpu(GpuArch::Amd(arch)) => (amd(&out, &ir, arch)?, "AMDGCN"),
+        svod_tk::atoms::TargetArch::Cpu(_) => return Ok(()),
+        svod_tk::atoms::TargetArch::Gpu(GpuArch::Metal(_)) => return Err("Metal renders no LLVM text".into()),
     };
     let ours = asm.and_then(|asm| histogram(&asm, name));
     if let Some(path) = opt("--compare") {
@@ -557,7 +558,7 @@ fn reference(path: &Path, fun: Option<&str>, target: &Target, out: &Path) -> Res
             run(Command::new(nvdisasm).arg("-c").arg(path))?
         }
         "co" | "hsaco" | "o" | "elf" => {
-            let GpuArch::Amd(arch) = target.arch else {
+            let svod_tk::atoms::TargetArch::Gpu(GpuArch::Amd(arch)) = target.arch else {
                 return Err(format!("{}: an AMD code object compares with an AMD target", path.display()).into());
             };
             let objdump = rocm_tool("llvm-objdump").ok_or("an AMD code object is read by llvm-objdump")?;

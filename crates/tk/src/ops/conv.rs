@@ -13,7 +13,7 @@ use super::{
     Act, DtypeSnafu, GraphSnafu, LaunchSnafu, Linear, Result, ShapeSnafu, Tuner, assigned, batch_of, bound, channels,
     fmt_shape, kernel_buffer, output, window_into,
 };
-use crate::build::{BF16, F16};
+use crate::build::{BF16, F16, F32};
 use crate::kernels::conv::{ConvCfg, ConvGeom, ConvSpec};
 use crate::kernels::gemm::{Epilogue, Scale};
 use crate::kernels::{Admits, Admitted, Batch, Windows};
@@ -169,7 +169,9 @@ pub fn conv2d(x: &Tensor, w: &Tensor, opts: Conv) -> Result<Tensor> {
         Some((into, _)) => into.clone(),
         None => output(&[images, ho, wo, geom.cout], &var, out_dtype).context(GraphSnafu { op: OP })?,
     };
-    let (prog, lowering) = programs.next().expect("the convolution");
+    let crate::tune::CandidateStep::Tk(prog, lowering) = programs.next().expect("the convolution") else {
+        unreachable!("convolution programs are TK programs");
+    };
     let (xc, outs) = (channels(xw, cin), [channels(rw, geom.cout), channels(cw, geom.cout)]);
     let launch = |prog, lowering: &_, ins: [Option<&Tensor>; 5], ranges: [Option<Range<usize>>; 5]| {
         let (ins, ranges): (Vec<&Tensor>, Vec<_>) =
@@ -177,7 +179,7 @@ pub fn conv2d(x: &Tensor, w: &Tensor, opts: Conv) -> Result<Tensor> {
         launch::graph_launch_ranged(prog, lowering, &ins, &ranges).context(LaunchSnafu { op: OP })
     };
     let [rc, yc] = outs;
-    let Some((merge, merge_lowering)) = programs.next() else {
+    let Some(crate::tune::CandidateStep::Tk(merge, merge_lowering)) = programs.next() else {
         let ins = [Some(&x), Some(w), opts.bias, residual, Some(&y)];
         return launch(prog, &lowering, ins, [xc, None, None, rc, yc]);
     };
@@ -190,11 +192,13 @@ pub fn conv2d(x: &Tensor, w: &Tensor, opts: Conv) -> Result<Tensor> {
 }
 
 pub fn programs(spec: &Admitted<ConvSpec>, dtype: &DType, planner: &Planner) -> crate::tune::Candidate {
-    match dtype.scalar() {
+    let progs = match dtype.scalar() {
         Some(ScalarDType::BFloat16) => spec.programs::<BF16>(&planner.device),
         Some(ScalarDType::Float16) => spec.programs::<F16>(&planner.device),
+        Some(ScalarDType::Float32) => spec.programs::<F32>(&planner.device),
         other => unreachable!("{other:?} has no kernel"),
-    }
+    };
+    progs.into_iter().map(crate::tune::CandidateStep::from).collect()
 }
 
 /// `spec` under the config and split [`conv2d`] launches for its geometry,

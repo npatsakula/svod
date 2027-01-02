@@ -15,7 +15,7 @@ use crate::ops::config::{GemmProblem, Planner, gemm_cfg};
 
 fn planner(card: &str) -> (Planner, Cu) {
     let target = Target::card(card).expect("a listed card");
-    let GpuArch::Amd(arch) = target.arch else { panic!("{card}: not AMD") };
+    let crate::atoms::TargetArch::Gpu(GpuArch::Amd(arch)) = target.arch else { panic!("{card}: not AMD") };
     let planner = Planner::new(Device { target, costs: crate::test::unit::gfx1201_costs() }).expect("an SM count");
     (planner, Cu::rdna(arch).expect("RDNA"))
 }

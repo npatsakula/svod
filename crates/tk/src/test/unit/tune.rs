@@ -72,8 +72,8 @@ mod fields {
         let order = (1..=TileOrder::MOST_ROWS).prop_map(|rows| TileOrder::grouped(rows).expect("a group of rows"));
         let tail = proptest::option::of((2usize..).prop_map(|split| TailSplit::new(split).expect("a split")));
         let store = prop_oneof![Just(Store::Direct), Just(Store::Staged), Just(Store::Bulk)];
-        (core(), any::<[usize; 3]>(), any::<[u32; 2]>(), schedule(), order, tail, store).prop_map(
-            |(core, tile, warps, schedule, order, tail, store)| GemmCfg {
+        (core(), any::<[usize; 3]>(), any::<[u32; 2]>(), schedule(), order, tail, store, any::<bool>()).prop_map(
+            |(core, tile, warps, schedule, order, tail, store, packed)| GemmCfg {
                 tile,
                 warps,
                 core,
@@ -81,6 +81,7 @@ mod fields {
                 order,
                 tail,
                 store,
+                packed,
             },
         )
     }
@@ -111,13 +112,14 @@ mod fields {
     pub(super) fn nearest() -> impl Strategy<Value = NearestCfg> {
         let select = (any::<u32>(), any::<usize>(), any::<bool>())
             .prop_map(|(warps, queue, filter)| Way::Matrix(SelectCfg { warps, queue, filter }));
-        let list = prop_oneof![Just(Way::Registers), pow2().prop_map(Way::Queued), select];
+        let list = prop_oneof![Just(Way::Registers), pow2().prop_map(Way::Queued), select, Just(Way::Gemv)];
         let lanes =
             (pow2(), pow2(), any::<bool>()).prop_map(|(width, depth, passes)| LaneQueue { width, depth, passes });
         let blocks =
             (any::<usize>(), any::<usize>(), any::<usize>(), proptest::option::of(any::<usize>()), any::<usize>());
-        (blocks, schedule(), list, proptest::option::of(lanes)).prop_map(
-            |((bq, bkv, warp_rows, bk, splits), schedule, list, lanes)| NearestCfg {
+        let core = prop_oneof![Just(Core::Warp), Just(Core::Wide)];
+        (blocks, schedule(), list, proptest::option::of(lanes), core).prop_map(
+            |((bq, bkv, warp_rows, bk, splits), schedule, list, lanes, core)| NearestCfg {
                 bq,
                 bkv,
                 schedule,
@@ -126,6 +128,7 @@ mod fields {
                 splits,
                 list,
                 lanes,
+                core,
             },
         )
     }
@@ -400,7 +403,7 @@ fn concurrent_writers_of_one_file_lose_no_line() {
 /// A plain bf16 GEMM's programs under `cfg` on sm_86.
 fn gemm_programs(cfg: crate::kernels::gemm::GemmCfg) -> tune::Candidate {
     let spec = assumed(gemm_spec(128, 128, 128), cfg);
-    vec![(gemm::<BF16>(&spec), cfg.lowering(&Device { target: sm86(), costs: super::costs() }))]
+    vec![(gemm::<BF16>(&spec), cfg.lowering(&Device { target: sm86(), costs: super::costs() })).into()]
 }
 
 /// A choice keys by the candidates' programs, each built once: a store
@@ -528,7 +531,7 @@ fn keys_are_stable(shape: &[usize], candidates: &[usize], compiler: u64, same: b
 fn a_cards_model_keeps_its_store_apart() {
     let (h100, h200) = (Target::card("h100-sxm").unwrap(), Target::card("h200-sxm").unwrap());
     assert_eq!((h100.arch, h100.sms), (h200.arch, h200.sms));
-    let bare = Target::offline(h200.arch, h200.sms.unwrap(), 1);
+    let bare = Target::offline(h200.arch.as_gpu().unwrap(), h200.sms.unwrap(), 1);
     let device = |t: &Target| tune::device(t);
     assert_eq!(
         [device(&h100), device(&h200), device(&bare)],
@@ -707,7 +710,7 @@ fn a_gemm_tunes_on_the_device() {
     let batch = Batch::var("b", 1, 1);
     let build = |cfg: GemmCfg| {
         let spec = assumed(GemmSpec { batch: batch.clone(), ..gemm_spec(m, n, k) }, cfg);
-        vec![(gemm::<BF16>(&spec), cfg.lowering(device))]
+        vec![(gemm::<BF16>(&spec), cfg.lowering(device)).into()]
     };
     let key = TuneKey::new("gemm", &device.target, tune::compiler(&spec), ScalarDType::BFloat16, &[1, m, n, k], &cfgs);
     let dir = Scratch::new("tune-device");
@@ -955,7 +958,7 @@ fn a_float_scratch_buffer_is_random_and_an_integer_one_is_zero() {
 fn gemm_candidate(target: crate::atoms::Target, costs: crate::atoms::Costs) -> tune::Candidate {
     let cfg = crate::ops::config::gemm_cfg([128, 128, 32], 2, [2, 4], true);
     let spec = assumed(gemm_spec(4096, 4096, 4096), cfg);
-    vec![(gemm::<BF16>(&spec), cfg.lowering(&Device { target, costs }))]
+    vec![(gemm::<BF16>(&spec), cfg.lowering(&Device { target, costs })).into()]
 }
 
 /// The fingerprint keys the emitted kernel: a target field (the waves a
@@ -999,8 +1002,9 @@ fn built(dir: &std::path::Path, build: u64) -> TuneStore {
 
 /// The digest of what a candidate's one program is made of, as the memo keys it.
 fn made_of(candidate: &tune::Candidate) -> u64 {
+    let (prog, lowering) = candidate[0].as_tk().expect("tk");
     let mut hasher = std::hash::DefaultHasher::new();
-    std::hash::Hash::hash(&format!("{:?}{:?}", candidate[0].0, candidate[0].1), &mut hasher);
+    std::hash::Hash::hash(&format!("{prog:?}{lowering:?}"), &mut hasher);
     std::hash::Hasher::finish(&hasher)
 }
 
@@ -1066,7 +1070,7 @@ fn a_build_unused_for_long_loses_its_memo() {
 #[test]
 fn a_tuning_lowers_each_program_once() {
     let candidate = gemm_candidate(sm86(), super::costs());
-    let [(prog, lowering)] = &candidate[..] else { unreachable!("one program") };
+    let [tune::CandidateStep::Tk(prog, lowering)] = &candidate[..] else { unreachable!("one program") };
     let alone = crate::lower::standalone(prog.clone(), lowering).expect("lowers").program;
     let (store, keep) = (TuneStore::at(None), tune::Lowerings::default());
     let fingerprinted = store.fingerprint_keeping(std::slice::from_ref(&candidate), Some(&keep));
@@ -1085,11 +1089,11 @@ fn a_tuning_lowers_each_program_once() {
 #[test]
 fn a_program_that_does_not_lower_is_lowered_once() {
     let candidate = gemm_candidate(sm86(), super::costs());
-    let [(prog, lowering)] = &candidate[..] else { unreachable!("one program") };
+    let [tune::CandidateStep::Tk(prog, lowering)] = &candidate[..] else { unreachable!("one program") };
     // Half the warps of the grid: the lowering refuses it.
     let prog = &crate::ir::Program { warp_grid: crate::layouts::WarpGrid { rows: 1, cols: 4 }, ..prog.clone() };
     assert!(matches!(crate::lower::standalone(prog.clone(), lowering), Err(crate::lower::Error::Grid { .. })));
-    let candidate = vec![(prog.clone(), lowering.clone())];
+    let candidate = vec![tune::CandidateStep::Tk(prog.clone(), lowering.clone())];
     let (store, keep) = (TuneStore::at(None), tune::Lowerings::default());
     store.fingerprint_keeping(std::slice::from_ref(&candidate), Some(&keep));
     let m = tune::made_of(prog, lowering);

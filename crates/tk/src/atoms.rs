@@ -2,6 +2,7 @@
 //! names one; the lowering picks atoms from the [`Target`] and the inference
 //! propagates their layouts to the values around them.
 
+use svod_device::cpu_profile::{CpuArchKind, CpuMatrixIsa, CpuNodeProfile};
 use svod_dtype::{AmdArch, CudaArch, DType, GpuArch, MetalFamily, ScalarDType};
 use svod_ir::{AxisId, RendererDevice, WmmaMetadata, WmmaUpcastAxes};
 use svod_schedule::optimizer::{Renderer, TensorCore};
@@ -9,6 +10,202 @@ use svod_schedule::optimizer::{Renderer, TensorCore};
 use crate::ir::Orient;
 use crate::layout::{self as frag, Layout};
 use crate::layouts::{Issue, WarpGrid};
+
+/// Factual, OS-probed capabilities of a single CPU NUMA node (`CPU:k`), copied
+/// from [`CpuNodeProfile`] so [`TargetArch`] stays compact and `Copy`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CpuTargetInfo {
+    pub numa_node: u32,
+    pub arch: CpuArchKind,
+    /// Native SIMD vector width in bytes (e.g. 16, 32, 64).
+    pub simd_bytes: u16,
+    /// Architectural SIMD vector register count (e.g. 16, 32).
+    pub simd_regs: u16,
+    pub l1d_bytes: u32,
+    pub l2_bytes: u32,
+    pub l2_shared_by: u16,
+    pub l3_bytes: u32,
+    pub p_cores: u16,
+    pub clusters: u16,
+    pub matrix_concurrency: usize,
+    pub native_f16: bool,
+    pub native_bf16: bool,
+    pub dotprod_i8: bool,
+    pub i8mm: bool,
+    pub matrix: CpuMatrixIsa,
+}
+
+impl CpuTargetInfo {
+    /// Extract factual capability descriptors from a probed [`CpuNodeProfile`].
+    pub fn from_profile(profile: &CpuNodeProfile) -> Self {
+        Self {
+            numa_node: profile.numa_node,
+            arch: profile.isa.arch,
+            simd_bytes: profile.isa.simd_bytes.clamp(4, u16::MAX as usize) as u16,
+            simd_regs: profile.isa.simd_regs.clamp(4, u16::MAX as usize) as u16,
+            l1d_bytes: profile.l1d_bytes.min(u32::MAX as usize) as u32,
+            l2_bytes: profile.l2_bytes.min(u32::MAX as usize) as u32,
+            l2_shared_by: profile.l2_shared_by.min(u16::MAX as usize) as u16,
+            l3_bytes: profile.l3_bytes.min(u32::MAX as usize) as u32,
+            p_cores: profile.p_cores.len().clamp(1, u16::MAX as usize) as u16,
+            clusters: profile.clusters.len().clamp(1, u16::MAX as usize) as u16,
+            matrix_concurrency: profile.matrix_concurrency().max(1),
+            native_f16: profile.isa.native_f16,
+            native_bf16: profile.isa.native_bf16,
+            dotprod_i8: profile.isa.dotprod_i8,
+            i8mm: profile.isa.i8mm,
+            matrix: profile.isa.matrix,
+        }
+    }
+
+    /// Effective concurrency for matrix-tile kernels (`>= 1`).
+    pub fn matrix_concurrency(&self) -> usize {
+        self.matrix_concurrency.max(1)
+    }
+
+    /// Power-of-two f32 lanes fitting in one native SIMD vector register.
+    pub const fn vec_lanes(self) -> u32 {
+        let raw = (self.simd_bytes as u32) / 4;
+        if raw == 0 { 1 } else { 1u32 << raw.ilog2() }
+    }
+
+    /// Whether this node has a 2D hardware matrix coprocessor / tile unit.
+    pub const fn has_matrix(self) -> bool {
+        !matches!(self.matrix, CpuMatrixIsa::None)
+    }
+
+    /// Whether this node's matrix unit supports 8-bit integer contractions.
+    pub const fn has_i8_matrix(self) -> bool {
+        matches!(self.matrix, CpuMatrixIsa::ArmSme { i8i32: true, .. } | CpuMatrixIsa::IntelAmx { int8: true, .. })
+    }
+
+    /// Whether this node's matrix unit executes in streaming vector mode
+    /// (ARM SME `pstate.sm`), where regular SIMD ops contend on the shared
+    /// streaming vector unit. Apple AMX and Intel AMX do not use streaming mode.
+    pub const fn uses_streaming_vec(self) -> bool {
+        matches!(self.matrix, CpuMatrixIsa::ArmSme { .. })
+    }
+}
+
+/// Architecture identity of a [`Target`]: either a GPU architecture or a
+/// per-node CPU target whose capabilities were probed from the host OS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TargetArch {
+    Gpu(GpuArch),
+    Cpu(CpuTargetInfo),
+}
+
+impl From<GpuArch> for TargetArch {
+    fn from(arch: GpuArch) -> Self {
+        Self::Gpu(arch)
+    }
+}
+
+impl TargetArch {
+    /// Stable human- and cache-key-friendly identifier for this target.
+    pub fn target_name(self) -> String {
+        match self {
+            Self::Gpu(g) => g.target_name(),
+            Self::Cpu(c) => {
+                format!("cpu-{}-n{}-v{}x{}", c.arch.as_str(), c.numa_node, c.simd_bytes * 8, c.simd_regs)
+            }
+        }
+    }
+
+    pub const fn as_gpu(self) -> Option<GpuArch> {
+        match self {
+            Self::Gpu(g) => Some(g),
+            Self::Cpu(_) => None,
+        }
+    }
+
+    pub const fn as_cpu(self) -> Option<CpuTargetInfo> {
+        match self {
+            Self::Cpu(c) => Some(c),
+            Self::Gpu(_) => None,
+        }
+    }
+
+    pub const fn is_cpu(self) -> bool {
+        matches!(self, Self::Cpu(_))
+    }
+}
+
+/// How the lowering emits one [`MmaAtom`] contraction step.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AtomEmit {
+    /// GPU warp-level `Op::Wmma` carrying its renderer metadata.
+    Wmma(Box<WmmaMetadata>),
+    /// Portable CPU SIMD outer-product contraction using `vec_lanes`-wide f32
+    /// Svod vector UOps (`UOp::try_mulacc`).
+    CpuSimd { vec_lanes: u32 },
+    /// ARM Scalable Matrix Extension (`fmopa` / `bfmopa`) over `svl_bytes`-wide
+    /// ZA tiles (e.g. four `16×16` f32 tiles at SVL = 64 B).
+    CpuArmSme { sme2: bool, svl_bytes: u32 },
+    /// Apple Silicon legacy AMX coprocessor (M1–M3, `AMX_SET`..`fma`..`AMX_CLR`).
+    CpuAppleAmx { version: u8 },
+    /// Intel AMX (`tdpbf16ps` / `tdpfp16ps` / `tdpbssd` via `x86_amx` tile intrinsics).
+    CpuIntelAmx,
+}
+
+impl AtomEmit {
+    /// Whether this CPU hardware matrix atom consumes operands directly from
+    /// L1d (`Place::Smem`) rather than materializing them into `Place::Reg`.
+    pub const fn reads_smem(&self) -> bool {
+        matches!(self, Self::CpuArmSme { .. } | Self::CpuAppleAmx { .. } | Self::CpuIntelAmx)
+    }
+
+    /// Whether this atom executes in streaming vector mode (ARM SME `pstate.sm`),
+    /// sharing streaming vector throughput across cores in a cluster.
+    pub const fn uses_streaming_vec(&self) -> bool {
+        matches!(self, Self::CpuArmSme { .. })
+    }
+
+    /// Streaming vector width in bytes when this atom runs in streaming vector
+    /// mode (`None` for non-streaming atoms).
+    pub const fn streaming_vec_bytes(&self) -> Option<u32> {
+        match *self {
+            Self::CpuArmSme { svl_bytes, .. } => Some(svl_bytes),
+            _ => None,
+        }
+    }
+
+    /// Preferred contiguous memory access width in bytes for this CPU matrix
+    /// atom (`None` to fall back to the node's native SIMD width).
+    pub const fn access_bytes(&self) -> Option<u32> {
+        match *self {
+            Self::CpuArmSme { svl_bytes, .. } => Some(if svl_bytes < 16 {
+                16
+            } else if svl_bytes > 64 {
+                64
+            } else {
+                svl_bytes
+            }),
+            Self::CpuAppleAmx { .. } | Self::CpuIntelAmx => Some(64),
+            _ => None,
+        }
+    }
+
+    /// Pre-packed panel contraction strategy preferred by this atom for dense
+    /// matrix multiplications, if any.
+    pub const fn panel_pack(&self) -> Option<PanelPackKind> {
+        match *self {
+            Self::CpuArmSme { svl_bytes, .. } => Some(PanelPackKind::ArmSme { svl_bytes }),
+            _ => None,
+        }
+    }
+}
+
+/// Pre-packed tile-panel layout strategy for dense linear contractions.
+///
+/// Targets whose matrix units achieve higher throughput from pre-transposed or
+/// pre-interleaved `(A, B)` panel buffers return `Some(PanelPackKind)` from
+/// [`Target::panel_pack`], keeping `ops::linear` target-agnostic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PanelPackKind {
+    /// Hardware ZA-transposed `[k_steps, tile, k_per_step]` panels for ARM SME.
+    ArmSme { svl_bytes: u32 },
+}
 
 /// Which matrix instruction a config's products issue on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -39,14 +236,64 @@ pub struct MmaAtom {
     pub c: Layout,
     pub dtype_in: ScalarDType,
     pub dtype_out: ScalarDType,
-    pub meta: WmmaMetadata,
+    pub emit: AtomEmit,
 }
 
 impl MmaAtom {
+    /// The GPU `WmmaMetadata`, when this atom lowers through `Op::Wmma`.
+    pub fn wmma_meta(&self) -> Option<&WmmaMetadata> {
+        match &self.emit {
+            AtomEmit::Wmma(meta) => Some(meta),
+            AtomEmit::CpuSimd { .. }
+            | AtomEmit::CpuArmSme { .. }
+            | AtomEmit::CpuAppleAmx { .. }
+            | AtomEmit::CpuIntelAmx => None,
+        }
+    }
+
+    /// Whether this atom reads its operands directly from `Place::Smem` (CPU
+    /// 2D matrix units: ARM SME, Apple AMX, Intel AMX).
+    pub const fn reads_smem(&self) -> bool {
+        self.emit.reads_smem()
+    }
+
+    /// Whether this atom can directly consume pre-packed `Place::Global { packed: true, .. }`
+    /// panel operands for a contraction of `c_shape` over reduction depth `k`
+    /// without materializing them into `Place::Smem` or `Place::Reg`.
+    pub fn reads_packed_global(
+        &self,
+        grid: WarpGrid,
+        c_shape: crate::ir::Shape,
+        k: usize,
+        a_t: bool,
+        b_t: bool,
+    ) -> bool {
+        let AtomEmit::CpuArmSme { svl_bytes, .. } = self.emit else {
+            return false;
+        };
+        if a_t || !b_t || grid.count() != 1 {
+            return false;
+        }
+        let tile = (svl_bytes / 4) as usize;
+        let k_per_step = 4 / self.dtype_in.bytes();
+        if tile == 0 || self.m as usize != tile || self.n as usize != tile {
+            return false;
+        }
+        if !c_shape.rows.is_multiple_of(tile)
+            || !c_shape.cols.is_multiple_of(tile)
+            || !k.is_multiple_of(tile * k_per_step)
+        {
+            return false;
+        }
+        let rm = c_shape.rows / tile;
+        let rn = c_shape.cols / tile;
+        rm * rn <= 4
+    }
+
     /// Whether the atom can issue [`crate::ir::Orient::Swapped`]: a square
-    /// atom, whose `m` and `n` extents are interchangeable.
+    /// GPU warp atom, whose `m` and `n` extents are interchangeable.
     pub fn swappable(&self) -> bool {
-        self.m == self.n
+        self.m == self.n && matches!(self.emit, AtomEmit::Wmma(_))
     }
 
     /// The `[m, n]` product over `grid` ([`Self::issue`]) issued the way
@@ -186,7 +433,7 @@ pub struct CacheSwizzle {
 /// What a target offers the lowering.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Target {
-    pub arch: GpuArch,
+    pub arch: TargetArch,
     pub wave: u32,
     pub mma: Vec<MmaAtom>,
     /// A warp-level core wider and shallower than [`Self::mma`]'s, over the
@@ -268,15 +515,19 @@ pub enum Fill {
     /// the chunks take registers, and a rolled ring recomputes its slot
     /// offsets every trip.
     Staged,
+    /// Synchronous direct global → local copy into L1d (CPU targets): single
+    /// stage, no register double-buffering and no GPU async copy queue.
+    Direct,
 }
 
 impl Fill {
-    /// The ring depth this fill runs for `stages` asked: any, or one or two
-    /// slots through registers.
+    /// The ring depth this fill runs for `stages` asked: any, one or two
+    /// slots through registers, or one direct local slot on CPU.
     pub fn stages(self, stages: usize) -> usize {
         match self {
             Fill::CpAsync => stages,
             Fill::Staged => stages.clamp(1, 2),
+            Fill::Direct => 1,
         }
     }
 
@@ -288,11 +539,12 @@ impl Fill {
     }
 
     /// Whether this fill runs `schedule`: a ring it builds ([`Self::ring`])
-    /// that is never [`crate::ir::Schedule::Bulk`] on [`Self::Staged`], whose
-    /// copies pass through registers, or two crews, whose one slot any fill
-    /// stages.
+    /// that is never [`crate::ir::Schedule::Bulk`] unless `CpAsync`, or two
+    /// crews, whose one slot any fill stages.
     pub fn runs(self, schedule: crate::ir::Schedule) -> bool {
-        schedule.as_ring().is_none_or(|(depth, _, bulk)| self.stages(depth) == depth && !(bulk && self == Fill::Staged))
+        schedule
+            .as_ring()
+            .is_none_or(|(depth, _, bulk)| self.stages(depth) == depth && !(bulk && self != Fill::CpAsync))
     }
 }
 
@@ -326,6 +578,8 @@ pub struct SyncCaps {
 /// How a lane reads the register of lane `lane ^ mask`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaneMove {
+    /// Single-lane target (`wave == 1`, e.g. CPU): no cross-lane shuffles exist.
+    None,
     /// `shfl.sync.bfly` (CUDA).
     Shuffle,
     /// `simd_shuffle_xor` (Metal).
@@ -556,9 +810,209 @@ impl Target {
     /// such programs.
     pub fn most_instructions(&self) -> usize {
         match self.arch {
-            GpuArch::Amd(_) => 1 << 18,
-            GpuArch::Cuda(_) | GpuArch::Metal(_) => 1 << 19,
+            TargetArch::Gpu(GpuArch::Amd(_)) => 1 << 18,
+            TargetArch::Gpu(GpuArch::Cuda(_) | GpuArch::Metal(_)) | TargetArch::Cpu(_) => 1 << 19,
         }
+    }
+
+    /// Whether this target describes a host CPU node.
+    pub fn is_cpu(&self) -> bool {
+        self.arch.is_cpu()
+    }
+
+    /// Whether this target executes a single thread/lane per block (`wave == 1`,
+    /// no SIMT warp shuffles, no shared-memory bank swizzle, one row per block
+    /// for row kernels).
+    pub const fn is_single_lane(&self) -> bool {
+        self.wave == 1
+    }
+
+    /// Whether the target admits `dtype` on matrix-core ops (`linear`, `conv2d`,
+    /// `attention`): 16-bit floats everywhere an atom exists, plus `f32` on
+    /// single-lane targets that register an `f32 → f32` atom.
+    pub fn supports_mma_dtype(&self, dtype: ScalarDType) -> bool {
+        let allowed = matches!(dtype, ScalarDType::BFloat16 | ScalarDType::Float16)
+            || (self.is_single_lane() && dtype == ScalarDType::Float32);
+        allowed && self.mma(dtype, ScalarDType::Float32).is_some()
+    }
+
+    /// Whether the target admits `dtype` on row-wise ops (`norm`, `heads`).
+    pub fn supports_row_dtype(&self, dtype: ScalarDType) -> bool {
+        if self.is_single_lane() {
+            matches!(dtype, ScalarDType::BFloat16 | ScalarDType::Float16 | ScalarDType::Float32)
+        } else {
+            matches!(dtype, ScalarDType::BFloat16 | ScalarDType::Float16)
+                && self.mma(dtype, ScalarDType::Float32).is_some()
+        }
+    }
+
+    /// Whether the target runs the nearest-neighbour kernel family.
+    pub fn supports_nearest(&self) -> bool {
+        !self.mma.is_empty()
+    }
+
+    /// Whether multi-block K-splits (tail-split GEMM and split-K conv) apply.
+    pub const fn supports_split_k(&self) -> bool {
+        !self.is_single_lane()
+    }
+
+    /// Whether shared-memory bank-conflict XOR swizzling is used on this target.
+    pub const fn uses_smem_swizzle(&self) -> bool {
+        !self.is_single_lane()
+    }
+
+    /// Whether this target's `core` atom prefers pre-packed panel buffers for
+    /// dense linear contractions of `dtype_in → dtype_out`.
+    pub fn panel_pack(&self, core: Core, dtype_in: ScalarDType, dtype_out: ScalarDType) -> Option<PanelPackKind> {
+        self.mma_on(core, dtype_in, dtype_out).and_then(|a| a.emit.panel_pack())
+    }
+
+    /// Whether any atom registered on `core` supports panel pre-packing
+    /// (used by the target-level GEMM lattice and feasibility checks).
+    pub fn has_panel_pack(&self, core: Core) -> bool {
+        self.atoms(core).iter().any(|a| a.emit.panel_pack().is_some())
+    }
+
+    /// Worst-case element size in bytes used to size GEMM scratch/L1d buffers.
+    pub const fn gemm_smem_elem_bytes(&self) -> usize {
+        if self.is_single_lane() { 4 } else { 2 }
+    }
+
+    /// Whether the accumulator file is physically separate from the per-lane
+    /// vector register budget (e.g. hardware matrix tile registers on CPUs).
+    pub const fn separate_acc_budget(&self) -> bool {
+        self.is_single_lane() && self.occupancy.acc_file > 0
+    }
+
+    /// Live operand registers held concurrently during a GEMM contraction on
+    /// `core`, returning `None` to fall back to standard SIMT fragment counting.
+    pub fn single_lane_operand_regs(&self, core: Core, issue: &Issue, halves: u32) -> Option<u32> {
+        if !self.is_single_lane() {
+            return None;
+        }
+        let atom = self.geometry_on(core)?;
+        if atom.reads_smem() {
+            let vec_lanes = self.cpu_vec_lanes_on(core).unwrap_or(16);
+            Some((issue.c.reps[0] + issue.c.reps[1] * halves) * vec_lanes)
+        } else {
+            let vec_lanes = self.cpu_vec_lanes_on(core).unwrap_or(4);
+            let k_width = atom.k.min(vec_lanes);
+            let b_regs = (issue.b.shape().cols as u32 * halves) * k_width;
+            Some(b_regs.max(vec_lanes))
+        }
+    }
+
+    /// Single-lane GEMM tile lattice `(core, [bm, bn, bk])`, returning `None`
+    /// on SIMT targets that enumerate multi-warp GPU grids.
+    pub fn single_lane_gemm_tiles(&self) -> Option<Vec<(Core, [usize; 3])>> {
+        if !self.is_single_lane() {
+            return None;
+        }
+        let mut out = vec![];
+        for core in [Core::Warp, Core::Wide] {
+            let Some(atom) = self.geometry_on(core) else { continue };
+            let (am, an) = (atom.m as usize, atom.n as usize);
+            let (max_reps, depths): (usize, &[usize]) =
+                if atom.reads_smem() { (2, &[16, 32, 64, 128]) } else { (4, &[8, 16]) };
+            for rm in 1..=max_reps {
+                for rn in 1..=max_reps {
+                    let (bm, bn) = (rm * am, rn * an);
+                    for &bk in depths {
+                        if self.issue(core, WarpGrid { rows: 1, cols: 1 }, bm, bn, bk).is_some() {
+                            out.push((core, [bm, bn, bk]));
+                        }
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Single-lane attention tile lattice `(core, bq, bkv)`, returning `None`
+    /// on SIMT targets that enumerate multi-warp GPU grids.
+    pub fn single_lane_attention_tiles(&self) -> Option<Vec<(Core, usize, usize)>> {
+        if !self.is_single_lane() {
+            return None;
+        }
+        let mut out = vec![];
+        for core in [Core::Warp, Core::Wide] {
+            let Some(atom) = self.geometry_on(core) else { continue };
+            let (q_blocks, kv_blocks): (&[usize], &[usize]) =
+                if atom.reads_smem() { (&[16, 32], &[16, 32, 64]) } else { (&[8, 16], &[16, 32]) };
+            for &bq in q_blocks {
+                for &bkv in kv_blocks {
+                    out.push((core, bq, bkv));
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Working-set bytes required in L1d/shared memory for an attention tile
+    /// `(bq, bkv, d)` given the base 16-bit ring size `smem_bytes`.
+    pub const fn attention_smem_need(&self, smem_bytes: usize, bq: usize, bkv: usize, d: usize) -> usize {
+        if self.is_single_lane() {
+            // Worst-case f32 L1d footprint: K/V (and optional bias) ring slots
+            // plus resident Q, O, S, P stack tiles.
+            smem_bytes * 2 + (bq * d * 2 + bq * bkv * 2) * 4
+        } else {
+            smem_bytes
+        }
+    }
+
+    /// Vector-unit contention multiplier for streaming softmax/elementwise ops
+    /// on `core`, derived empirically from measured `costs.step / costs.step_lone`
+    /// when `core` executes in streaming vector mode (ARM SME `pstate.sm`);
+    /// `1.0` for Apple AMX, Intel AMX, private per-core SIMD, or GPUs.
+    pub fn streaming_vec_contention(&self, core: Core, costs: &Costs) -> f64 {
+        if self.atoms(core).iter().any(|a| a.emit.uses_streaming_vec()) {
+            if costs.step_lone > 0.0 && costs.step > costs.step_lone { costs.step / costs.step_lone } else { 1.0 }
+        } else {
+            1.0
+        }
+    }
+
+    /// Factual CPU node capabilities when this is a CPU target.
+    pub fn cpu_info(&self) -> Option<CpuTargetInfo> {
+        self.arch.as_cpu()
+    }
+
+    /// Streaming vector width in bytes for `core`, when `core` executes in
+    /// streaming vector mode (`None` otherwise).
+    pub fn cpu_streaming_vec_bytes_on(&self, core: Core) -> Option<u32> {
+        self.atoms(core).iter().find_map(|a| a.emit.streaming_vec_bytes())
+    }
+
+    /// Native f32 vector lane count on a CPU target for `core` (uses streaming
+    /// SVL on streaming-vector atoms and architectural SIMD width otherwise).
+    pub fn cpu_vec_lanes_on(&self, core: Core) -> Option<u32> {
+        if let Some(svl_bytes) = self.cpu_streaming_vec_bytes_on(core) {
+            return Some((svl_bytes / 4).max(1));
+        }
+        self.cpu_info().map(CpuTargetInfo::vec_lanes)
+    }
+
+    /// Native f32 vector lane count on a CPU target (default `Core::Warp`).
+    pub fn cpu_vec_lanes(&self) -> Option<u32> {
+        self.cpu_vec_lanes_on(Core::Warp)
+    }
+
+    /// Preferred contiguous memory vector width in bytes on a CPU target for `core`.
+    pub fn cpu_access_bytes_on(&self, core: Core) -> Option<u32> {
+        if let Some(bytes) = self.atoms(core).iter().find_map(|a| a.emit.access_bytes()) {
+            return Some(bytes);
+        }
+        self.cpu_info().map(|c| u32::from(c.simd_bytes).clamp(4, 64))
+    }
+
+    /// Preferred contiguous memory vector width in bytes on a CPU target.
+    pub fn cpu_access_bytes(&self) -> Option<u32> {
+        self.cpu_access_bytes_on(Core::Warp)
+    }
+
+    /// Whether this CPU target has any 2D hardware matrix atom registered.
+    pub fn has_cpu_matrix(&self) -> bool {
+        self.is_cpu() && self.mma.iter().any(MmaAtom::reads_smem)
     }
 
     pub fn for_arch(arch: GpuArch) -> Self {
@@ -566,6 +1020,195 @@ impl Target {
             GpuArch::Cuda(c) => cuda(c),
             GpuArch::Amd(a) => amd(a),
             GpuArch::Metal(f) => metal(f),
+        }
+    }
+
+    /// Construct a CPU [`Target`] directly from a probed [`CpuNodeProfile`],
+    /// unconditionally registering all OS-detected capabilities (`Core::Warp`
+    /// hardware matrix atoms plus `Core::Wide` portable SIMD, or `Core::Warp`
+    /// portable SIMD when `profile.isa.matrix == CpuMatrixIsa::None`).
+    pub fn for_cpu(profile: &CpuNodeProfile) -> Self {
+        let info = CpuTargetInfo::from_profile(profile);
+        let vec_lanes = info.vec_lanes();
+        let simd_atom = |dtype_in: ScalarDType, dtype_out: ScalarDType| {
+            let m = if info.simd_regs >= 8 { 4 } else { 1 };
+            let n = vec_lanes;
+            let k = 4u32;
+            MmaAtom {
+                m,
+                n,
+                k,
+                a: frag::row_major_regs(m, k),
+                b: frag::col_major_regs(k, n),
+                c: frag::row_major_regs(m, n),
+                dtype_in,
+                dtype_out,
+                emit: AtomEmit::CpuSimd { vec_lanes },
+            }
+        };
+
+        let mut mma = Vec::new();
+        let mut acc_file = 0u32;
+        let mut vector_lanes = vec_lanes;
+        let mut used_matrix = false;
+
+        match info.matrix {
+            CpuMatrixIsa::ArmSme { sme2, svl_bytes, f32f32, f16f32, b16f32, i8i32, .. }
+                if svl_bytes >= 16 && svl_bytes.is_power_of_two() && (f32f32 || f16f32 || b16f32 || i8i32) =>
+            {
+                let tile = (svl_bytes / 4) as u32;
+                let c = frag::row_major_regs(tile, tile);
+                let emit = AtomEmit::CpuArmSme { sme2, svl_bytes: svl_bytes as u32 };
+                for (dtype_in, dtype_out, supported) in [
+                    (ScalarDType::Float32, ScalarDType::Float32, f32f32),
+                    (ScalarDType::Float16, ScalarDType::Float32, f16f32),
+                    (ScalarDType::BFloat16, ScalarDType::Float32, b16f32),
+                    (ScalarDType::Int8, ScalarDType::Int32, i8i32),
+                ] {
+                    if supported {
+                        // One ZA transpose block holds 16 32-bit words per
+                        // row: k = 16 for f32 (matches C's 16×16 tile with
+                        // zero relayout in attention), k = 32 for 16-bit,
+                        // and k = 64 for 8-bit integer outer products.
+                        let k = tile * (4 / dtype_in.bytes() as u32);
+                        mma.push(MmaAtom {
+                            m: tile,
+                            n: tile,
+                            k,
+                            a: frag::row_major_regs(tile, k),
+                            b: frag::col_major_regs(k, tile),
+                            c: c.clone(),
+                            dtype_in,
+                            dtype_out,
+                            emit: emit.clone(),
+                        });
+                    } else {
+                        mma.push(simd_atom(dtype_in, dtype_out));
+                    }
+                }
+                acc_file = 4 * tile * tile;
+                vector_lanes = tile;
+                used_matrix = true;
+            }
+            CpuMatrixIsa::AppleAmx { version } => {
+                let tile = 16u32;
+                let k = 16u32;
+                let a = frag::row_major_regs(tile, k);
+                let b = frag::col_major_regs(k, tile);
+                let c = frag::row_major_regs(tile, tile);
+                let emit = AtomEmit::CpuAppleAmx { version };
+                for (dtype_in, supported) in
+                    [(ScalarDType::Float32, true), (ScalarDType::Float16, true), (ScalarDType::BFloat16, version >= 2)]
+                {
+                    if supported {
+                        mma.push(MmaAtom {
+                            m: tile,
+                            n: tile,
+                            k,
+                            a: a.clone(),
+                            b: b.clone(),
+                            c: c.clone(),
+                            dtype_in,
+                            dtype_out: ScalarDType::Float32,
+                            emit: emit.clone(),
+                        });
+                    } else {
+                        mma.push(simd_atom(dtype_in, ScalarDType::Float32));
+                    }
+                }
+                mma.push(simd_atom(ScalarDType::Int8, ScalarDType::Int32));
+                acc_file = 4 * tile * tile;
+                used_matrix = true;
+            }
+            CpuMatrixIsa::IntelAmx { bf16, fp16, int8 } if bf16 || fp16 || int8 => {
+                let tile = 16u32;
+                let k16 = 32u32;
+                let a16 = frag::row_major_regs(tile, k16);
+                let b16 = frag::col_major_regs(k16, tile);
+                let c16 = frag::row_major_regs(tile, tile);
+                mma.push(simd_atom(ScalarDType::Float32, ScalarDType::Float32));
+                for (dtype_in, supported) in [(ScalarDType::BFloat16, bf16), (ScalarDType::Float16, fp16)] {
+                    if supported {
+                        mma.push(MmaAtom {
+                            m: tile,
+                            n: tile,
+                            k: k16,
+                            a: a16.clone(),
+                            b: b16.clone(),
+                            c: c16.clone(),
+                            dtype_in,
+                            dtype_out: ScalarDType::Float32,
+                            emit: AtomEmit::CpuIntelAmx,
+                        });
+                    } else {
+                        mma.push(simd_atom(dtype_in, ScalarDType::Float32));
+                    }
+                }
+                if int8 {
+                    let k8 = 64u32;
+                    mma.push(MmaAtom {
+                        m: tile,
+                        n: tile,
+                        k: k8,
+                        a: frag::row_major_regs(tile, k8),
+                        b: frag::col_major_regs(k8, tile),
+                        c: c16,
+                        dtype_in: ScalarDType::Int8,
+                        dtype_out: ScalarDType::Int32,
+                        emit: AtomEmit::CpuIntelAmx,
+                    });
+                } else {
+                    mma.push(simd_atom(ScalarDType::Int8, ScalarDType::Int32));
+                }
+                acc_file = 4 * tile * tile;
+                used_matrix = true;
+            }
+            _ => {}
+        }
+
+        let simd_all = || {
+            [
+                (ScalarDType::Float32, ScalarDType::Float32),
+                (ScalarDType::Float16, ScalarDType::Float32),
+                (ScalarDType::BFloat16, ScalarDType::Float32),
+                (ScalarDType::Int8, ScalarDType::Int32),
+            ]
+            .into_iter()
+            .map(|(di, do_)| simd_atom(di, do_))
+            .collect()
+        };
+        let wide_mma = if used_matrix { simd_all() } else { vec![] };
+        if mma.is_empty() {
+            mma = simd_all();
+        }
+
+        let scalar_regs = u32::from(info.simd_regs).saturating_mul(vector_lanes);
+        let threads = profile.effective_threads();
+        let model = Some(info.matrix.cache_tag());
+        Target {
+            arch: TargetArch::Cpu(info),
+            wave: 1,
+            mma,
+            wide_mma,
+            group_mma: vec![],
+            fill: Fill::Direct,
+            ldmatrix: false,
+            tr_load: false,
+            dot2_bf16: false,
+            atomic_add: false,
+            smem_bytes: (info.l1d_bytes as usize).max(16 << 10),
+            sms: Some(threads.max(1) as u32),
+            memory_bytes: None,
+            model,
+            crews: 1,
+            xcds: 1,
+            shared_banks: None,
+            cache_swizzle: None,
+            occupancy: Occupancy { simds: 1, file: scalar_regs, waves: 1, registers: scalar_regs, acc_file, blocks: 1 },
+            sync: SyncCaps::default(),
+            lane_move: LaneMove::None,
+            hardware_exp2: false,
+            approx_div: false,
         }
     }
 
@@ -584,6 +1227,15 @@ impl Target {
 
     /// The target behind a device, when the backend reports its architecture.
     pub fn for_device(spec: &svod_dtype::DeviceSpec) -> Option<Self> {
+        if spec.is_cpu() {
+            let node = spec.device_id().unwrap_or(0);
+            let profile = svod_runtime::DEVICE_FACTORIES
+                .device(spec, svod_device::registry::registry())
+                .ok()
+                .and_then(|d| d.cpu_profile().cloned())
+                .or_else(|| CpuNodeProfile::probe(node).ok().map(std::sync::Arc::new))?;
+            return Some(Self::for_cpu(&profile));
+        }
         let mut limits = None;
         let arch = match (spec.base_type(), spec.device_id()) {
             ("CUDA", Some(device_id)) => {
@@ -643,7 +1295,7 @@ impl Target {
     pub fn blocks_per_sm(&self, waves: usize) -> usize {
         let o = self.occupancy;
         match self.arch {
-            GpuArch::Amd(_) if waves <= 1 => (o.simds * o.waves) as usize,
+            TargetArch::Gpu(GpuArch::Amd(_)) if waves <= 1 => (o.simds * o.waves) as usize,
             _ => o.blocks as usize,
         }
     }
@@ -695,7 +1347,12 @@ impl Target {
     /// for a 16-bit float, i32 for an 8-bit integer): an 8-bit atom is as
     /// deep as its bytes allow (`k` 32 on NVIDIA and CDNA, 16 on RDNA).
     pub fn geometry_of(&self, dtype_in: ScalarDType) -> Option<&MmaAtom> {
-        self.mma.iter().find(|a| a.dtype_in == dtype_in)
+        self.geometry_on_dtype(Core::Warp, dtype_in)
+    }
+
+    /// [`Self::geometry_of`] on `core`.
+    pub fn geometry_on_dtype(&self, core: Core, dtype_in: ScalarDType) -> Option<&MmaAtom> {
+        self.atoms(core).iter().find(|a| a.dtype_in == dtype_in)
     }
 
     /// The `[m, n] += [m, k] · [k, n]` product over `grid` on `core`'s
@@ -730,7 +1387,7 @@ fn cuda(c: CudaArch) -> Target {
     let bytes = [frag::mma_sync_a8(), frag::mma_sync_b8(), frag::mma_sync_c()];
     mma.extend(int8_atom(renderer.tensor_cores.iter(), renderer.device, (8, 16, 32), bytes));
     Target {
-        arch: GpuArch::Cuda(c),
+        arch: TargetArch::Gpu(GpuArch::Cuda(c)),
         wave: c.wave_size(),
         mma,
         wide_mma: vec![],
@@ -815,7 +1472,7 @@ fn amd(a: AmdArch) -> Target {
         Occupancy { simds: 2, file: 1536, waves: 16, registers: 256, acc_file: 0, blocks: AMD_BARRIERS }
     };
     Target {
-        arch: GpuArch::Amd(a),
+        arch: TargetArch::Gpu(GpuArch::Amd(a)),
         wave: a.wave_size(),
         mma,
         wide_mma,
@@ -855,7 +1512,7 @@ fn amd(a: AmdArch) -> Target {
 fn metal(f: MetalFamily) -> Target {
     let s = frag::simdgroup_8x8();
     Target {
-        arch: GpuArch::Metal(f),
+        arch: TargetArch::Gpu(GpuArch::Metal(f)),
         wave: 32,
         mma: mma_atoms(&Renderer::for_metal_family(f), (8, 8, 8), [s.transpose(), s.clone(), s]),
         wide_mma: vec![],
@@ -960,7 +1617,7 @@ fn atom(tc: &TensorCore, device: RendererDevice, [a, b, c]: [Layout; 3]) -> MmaA
         c,
         dtype_in: scalar(&tc.dtype_in),
         dtype_out: scalar(&tc.dtype_out),
-        meta: metadata(tc, device),
+        emit: AtomEmit::Wmma(Box::new(metadata(tc, device))),
     }
 }
 

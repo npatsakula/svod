@@ -5,7 +5,8 @@
 
 use std::collections::HashSet;
 
-use svod_dtype::{AmdArch, GpuArch};
+use svod_device::cpu_profile::{CpuArchKind, CpuIsa, CpuMatrixIsa, CpuNodeProfile};
+use svod_dtype::{AmdArch, DeviceSpec, GpuArch};
 use test_case::test_case;
 
 use super::targets::{amd, hopper, lowered, render, run};
@@ -19,6 +20,72 @@ fn gfx1151() -> Target {
     amd(AmdArch::Gfx1151, 40)
 }
 
+fn cpu_target(arch: CpuArchKind, simd_bytes: usize, simd_regs: usize, cores: usize, matrix: CpuMatrixIsa) -> Target {
+    let p_cores: Vec<u32> = (0..cores as u32).collect();
+    let profile = CpuNodeProfile {
+        numa_node: 0,
+        socket_id: 0,
+        total_numa_nodes: 1,
+        clusters: vec![p_cores.clone()],
+        p_cores,
+        e_cores: vec![],
+        cache_line_bytes: 64,
+        l1d_bytes: 128 << 10,
+        l2_bytes: 16 << 20,
+        l2_shared_by: cores.max(1),
+        l3_bytes: 0,
+        isa: CpuIsa {
+            arch,
+            simd_bytes,
+            simd_regs,
+            native_f16: true,
+            native_bf16: true,
+            dotprod_i8: true,
+            i8mm: false,
+            matrix,
+            llvm_cpu: String::new(),
+            llvm_features: String::new(),
+        },
+    };
+    Target::for_cpu(&profile)
+}
+
+fn cpu_sme2() -> Target {
+    cpu_target(
+        CpuArchKind::AArch64,
+        16,
+        32,
+        10,
+        CpuMatrixIsa::ArmSme {
+            sme2: true,
+            svl_bytes: 64,
+            f32f32: true,
+            f16f32: true,
+            b16f32: true,
+            f16f16: false,
+            b16b16: false,
+            i8i32: true,
+            f64f64: true,
+        },
+    )
+}
+
+fn cpu_apple_amx() -> Target {
+    cpu_target(CpuArchKind::AArch64, 16, 32, 8, CpuMatrixIsa::AppleAmx { version: 2 })
+}
+
+fn cpu_intel_amx() -> Target {
+    cpu_target(CpuArchKind::X86_64, 64, 32, 16, CpuMatrixIsa::IntelAmx { bf16: true, fp16: true, int8: true })
+}
+
+fn cpu_simd_neon() -> Target {
+    cpu_target(CpuArchKind::AArch64, 16, 32, 10, CpuMatrixIsa::None)
+}
+
+fn cpu_simd_avx512() -> Target {
+    cpu_target(CpuArchKind::X86_64, 64, 32, 16, CpuMatrixIsa::None)
+}
+
 fn probes(target: &Target) -> Vec<Probe> {
     probe::probes(target).expect("a target with an SM count")
 }
@@ -30,7 +97,7 @@ fn find<'a>(probes: &'a [Probe], field: &str) -> &'a Probe {
 /// `(baseline, probe)` programs of a pair.
 fn pair(p: &Probe) -> (&Program, &Program) {
     assert_eq!(p.candidates.len(), 2, "{}: a baseline and a probe", p.op);
-    (&p.candidates[0][0].0, &p.candidates[1][0].0)
+    (p.candidates[0][0].as_tk().expect("tk").0, p.candidates[1][0].as_tk().expect("tk").0)
 }
 
 fn constant(prog: &Program, id: ScalarId) -> usize {
@@ -222,6 +289,11 @@ fn a_cache_probe_sweeps_every_tile(target: Target, sms: u32) {
 #[test_case(hopper(); "sm90")]
 #[test_case(gfx1151(); "gfx1151")]
 #[test_case(amd(AmdArch::Gfx942, 304); "gfx942")]
+#[test_case(cpu_sme2(); "cpu_sme2")]
+#[test_case(cpu_apple_amx(); "cpu_apple_amx")]
+#[test_case(cpu_intel_amx(); "cpu_intel_amx")]
+#[test_case(cpu_simd_neon(); "cpu_simd_neon")]
+#[test_case(cpu_simd_avx512(); "cpu_simd_avx512")]
 fn every_probe_renders(target: Target) {
     let probes = probes(&target);
     let ops: Vec<String> = Costs::default().fields().map(|(f, _)| format!("probe:{f}")).into();
@@ -229,7 +301,8 @@ fn every_probe_renders(target: Target) {
     let cached = crate::probe::cache_probes(&target).unwrap();
     assert!(cached.windows(2).all(|w| w[0].0 < w[1].0), "footprints grow");
     for p in probes.iter().chain(cached.iter().map(|(_, p)| p)) {
-        for (prog, lowering) in p.candidates.iter().flatten() {
+        for step in p.candidates.iter().flatten() {
+            let (prog, lowering) = step.as_tk().expect("probe step is tk");
             let decides = ["probe:lane_move", "probe:smem_trip"].contains(&p.op);
             assert!(decides || lowering.device.costs == Costs::default(), "{}: only a relayout's kind is costed", p.op);
             assert!(!render(prog.clone(), lowering).is_empty(), "{}", p.op);
@@ -277,7 +350,7 @@ fn units_count_the_primitive(target: Target) {
     // Each candidate's ring: unrolled or not, `None` without one.
     let unroll = |p: &Probe| -> Vec<Option<bool>> {
         let ring = |c: &crate::tune::Candidate| {
-            c[0].0.walk().find_map(|(_, s)| match s {
+            c[0].as_tk().expect("tk").0.walk().find_map(|(_, s)| match s {
                 Stmt::Pipeline(p) => {
                     assert_eq!(p.schedule.crews(), 1, "a probe runs every warp alike");
                     Some(p.schedule.unroll())
@@ -388,7 +461,7 @@ fn probes_issue_their_primitive(target: Target, field: &str, needle: &str) {
     let probes = probes(&target);
     let p = find(&probes, field);
     let [base, with] = [0, 1].map(|i| {
-        let (prog, lowering) = &p.candidates[i][0];
+        let (prog, lowering) = p.candidates[i][0].as_tk().expect("tk");
         render(prog.clone(), lowering)
     });
     assert!(in_loop(&with).contains(needle), "{field}: no {needle} in the loop");
@@ -401,7 +474,7 @@ fn probes_issue_their_primitive(target: Target, field: &str, needle: &str) {
 #[test_case(gfx1151(), "@llvm.amdgcn.s.barrier"; "gfx1151")]
 fn shared_reads_are_unfenced(target: Target, barrier: &str) {
     let probes = probes(&target);
-    let (prog, lowering) = &find(&probes, "smem_byte").candidates[1][0];
+    let (prog, lowering) = find(&probes, "smem_byte").candidates[1][0].as_tk().expect("tk");
     let ir = render(prog.clone(), lowering);
     assert!(ir.contains(barrier) && !in_loop(&ir).contains(barrier), "a barrier before the loop only");
 }
@@ -409,7 +482,7 @@ fn shared_reads_are_unfenced(target: Target, barrier: &str) {
 /// The relayouts a re-holding probe's programs make once laid: none in the
 /// baseline, and the probe's per loop trip.
 fn relayouts(target: &Target, p: &Probe, i: usize) -> Vec<Relayout> {
-    let (prog, lowering) = &p.candidates[i][0];
+    let (prog, lowering) = p.candidates[i][0].as_tk().expect("tk");
     let Lowered { tile, .. } = lowered(prog.clone(), lowering).unwrap_or_else(|e| panic!("{}: {e}", prog.name));
     let lay = |v: ValId| tile.layouts[v.index()].clone().expect("laid");
     tile.walk()
@@ -611,7 +684,7 @@ fn trip_baselines_load_as_the_fill_loads(target: Target, l2_only: bool) {
         let tile = (4 * target.wave / 8 * 32) as usize;
         assert_eq!(src(base), target.sms.unwrap() as usize * 16 * tile, "{field}: sixteen tiles per SM");
         assert_eq!(src(base), src(probe), "{field}: one source");
-        let (_, lowering) = &p.candidates[0][0];
+        let (_, lowering) = p.candidates[0][0].as_tk().expect("tk");
         let code = render(base.clone(), lowering);
         assert_eq!(code.contains("ld.global.cg.v4.u32"), l2_only, "{field}: the baseline's load policy");
     }
@@ -629,11 +702,11 @@ fn trip_pairs_load_inside_their_loops(target: Target) {
         eprintln!("skipped: clang has no AMDGPU target");
         return;
     }
-    let GpuArch::Amd(arch) = target.arch else { unreachable!() };
+    let crate::atoms::TargetArch::Gpu(GpuArch::Amd(arch)) = target.arch else { unreachable!() };
     let probes = probes(&target);
     for field in ["trip", "trip_rolled", "trip_one"] {
         let p = find(&probes, field);
-        let (_, lowering) = &p.candidates[0][0];
+        let (_, lowering) = p.candidates[0][0].as_tk().expect("tk");
         let (base, probe) = pair(p);
         for (side, prog) in [("baseline", base), ("probe", probe)] {
             let mut clang = std::process::Command::new("clang");
@@ -645,6 +718,130 @@ fn trip_pairs_load_inside_their_loops(target: Target) {
             assert!(looped.contains("global_load"), "{field} {side}: every global load left the loop");
         }
     }
+}
+
+#[test_case(cpu_sme2(); "cpu_sme2")]
+#[test_case(cpu_apple_amx(); "cpu_apple_amx")]
+#[test_case(cpu_intel_amx(); "cpu_intel_amx")]
+#[test_case(cpu_simd_neon(); "cpu_simd_neon")]
+#[test_case(cpu_simd_avx512(); "cpu_simd_avx512")]
+fn cpu_probes_count_their_primitives_and_skip_gpu_only_fields(target: Target) {
+    let probes = probes(&target);
+    let gpu_only = [
+        "step_group",
+        "step_lone_group",
+        "trip",
+        "trip_rolled",
+        "trip_one",
+        "trip_lone",
+        "trip_one_lone",
+        "lane_move",
+        "smem_trip",
+        "latency",
+        "latency_one",
+    ];
+    for p in &probes {
+        let field = p.op.strip_prefix("probe:").expect("a probe op");
+        if gpu_only.contains(&field) || (field == "step_wide" && target.wide_mma.is_empty()) {
+            assert!(p.candidates.is_empty(), "{}: expected empty on CPU target", p.op);
+            continue;
+        }
+        assert_eq!(p.candidates.len(), 2, "{}: expected baseline + probe on CPU target", p.op);
+        let (_, probe) = pair(p);
+        assert_eq!(probe.warps, 1, "{}: single-lane CPU probes must use 1 warp", p.op);
+        assert_eq!(p.units, counted(&target, &probes, field), "{}", p.op);
+        if matches!(field, "step_lone" | "step_lone_i8") {
+            assert_eq!(work(probe).0, 1, "{}: lone step runs on 1 core", p.op);
+        }
+    }
+    let cached = crate::probe::cache_probes(&target).unwrap();
+    assert!(!cached.is_empty() && cached.len() <= crate::atoms::LADDER);
+    assert!(cached.windows(2).all(|w| w[0].0 < w[1].0));
+}
+
+/// `tune::device` keys matrix-capable and pure-SIMD CPU profiles distinctly
+/// so cached probes and tuned choices never collide across CPU ISA tiers.
+#[test]
+fn cpu_device_keys_distinguish_matrix_and_simd_modes() {
+    let Ok(profile) = CpuNodeProfile::probe(0) else { return };
+    let auto = Target::for_cpu(&profile);
+    let mut simd_profile = profile.clone();
+    simd_profile.isa.matrix = CpuMatrixIsa::None;
+    let simd = Target::for_cpu(&simd_profile);
+    assert!(crate::tune::device(&simd).ends_with("-none"), "simd key: {}", crate::tune::device(&simd));
+    if auto.has_cpu_matrix() {
+        assert_ne!(
+            crate::tune::device(&auto),
+            crate::tune::device(&simd),
+            "matrix and simd CPU profiles must have distinct TuneStore device keys"
+        );
+    }
+}
+
+/// On the host CPU, real empirical micro-benchmark probing measures every
+/// applicable primitive cleanly (empty `unmeasured`), produces physically
+/// ordered costs, and replays from the TuneStore cache on subsequent calls.
+#[test]
+fn cpu_device_costs_are_physical() {
+    super::traced();
+    svod_cpu::register();
+    let Ok(profile) = CpuNodeProfile::probe(0) else { return };
+    let target = Target::for_cpu(&profile);
+    svod_dtype::default_device::with_default_device(DeviceSpec::cpu(), || {
+        let t0 = std::time::Instant::now();
+        let probe::Measured { costs: c, unmeasured } = probe::costs(&target).expect("cpu probe::costs");
+        let cold = t0.elapsed();
+        let t1 = std::time::Instant::now();
+        let cached = probe::costs(&target).expect("cpu probe::costs cached");
+        let warm = t1.elapsed();
+        eprintln!(
+            "{} (cold {:?}, warm {:?}): unmeasured={:?}\n{:#?}",
+            crate::tune::device(&target),
+            cold,
+            warm,
+            unmeasured,
+            c
+        );
+        assert_eq!(cached.costs, c, "cached replay must match measured costs");
+        if let Some(root) = crate::tune::TuneStore::global().root() {
+            let replayed = probe::stored(root, &target).expect("probe::stored replays CPU costs");
+            assert!(replayed.unmeasured.is_empty(), "replayed unmeasured: {:?}", replayed.unmeasured);
+            assert!(
+                replayed.costs.smem_byte > 0.0 && replayed.costs.smem_byte < replayed.costs.global_byte,
+                "replayed costs not physical: {:?}",
+                replayed.costs
+            );
+            assert!(replayed.costs.step > 0.0 && replayed.costs.step_lone > 0.0, "{:?}", replayed.costs);
+            assert_eq!(
+                replayed.costs.step_wide > 0.0,
+                !target.wide_mma.is_empty(),
+                "replayed step_wide: {:?}",
+                replayed.costs
+            );
+        }
+        assert!(unmeasured.is_empty(), "unmeasured CPU probes: {unmeasured:?}");
+        let mut fields = c;
+        for (field, v) in fields.fields() {
+            assert!(v.is_finite() && *v >= 0.0, "{field}: {c:?}");
+        }
+        assert!(c.smem_byte > 0.0 && c.smem_byte < c.global_byte, "smem_byte < global_byte: {c:?}");
+        assert!(c.global_byte > 0.0, "{c:?}");
+        assert!(c.l2_byte > 0.0 && c.l2_byte <= c.global_byte, "l2_byte <= global_byte: {c:?}");
+        assert!(c.l2_bytes > 0.0, "l2_bytes > 0: {c:?}");
+        assert!(c.scatter > 0.0, "{c:?}");
+        assert!(c.step > 0.0 && c.step_lone > 0.0, "{c:?}");
+        assert!(c.step_i8 > 0.0 && c.step_lone_i8 > 0.0, "{c:?}");
+        assert!(c.score > 0.0, "{c:?}");
+        assert_eq!(c.step_wide > 0.0, !target.wide_mma.is_empty(), "{c:?}");
+        if target.has_cpu_matrix() {
+            assert!(
+                c.step < c.step_wide,
+                "hardware matrix unit ({}) should be faster per step than SIMD fallback ({})",
+                c.step,
+                c.step_wide
+            );
+        }
+    });
 }
 
 /// A pair's timings resolve to the median difference, the spread of the

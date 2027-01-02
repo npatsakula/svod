@@ -16,13 +16,14 @@ use super::{
 use crate::ir::Var;
 pub use crate::kernels::nearest::Metric;
 use crate::kernels::nearest::{
-    Floors, Live, NearestCfg, NearestMergeSpec, NearestSpec, RescoreSpec, SelectSpec, nearest as kernel, nearest_merge,
-    nearest_rescore, nearest_select, scratch, select_blocks, share_stride,
+    Floors, LIST_WARPS, Live, NearestCfg, NearestMergeSpec, NearestSpec, RESCORE_WARPS, RescoreSpec, SelectCfg,
+    SelectSpec, nearest as kernel, nearest_gemv_for, nearest_merge_for, nearest_rescore_for, nearest_select_for,
+    scratch, select_blocks, share_stride,
 };
 use crate::kernels::{Admits, Admitted};
 use crate::launch;
 use crate::lower::Lowering;
-use crate::tune::TuneStore;
+use crate::tune::{CandidateStep, TuneStore};
 
 const OP: &str = "nearest";
 
@@ -100,6 +101,11 @@ pub struct Quantized {
     pub rows: Tensor,
     /// `[N]` f32.
     pub scale: Tensor,
+    /// Optional `[N]` f32 squared L2 norms of the original float rows,
+    /// populated by [`Quantized::new`] so repeated L2 searches over a
+    /// pre-quantized corpus reuse realized norms without re-scanning the float
+    /// corpus.
+    pub sq_norm: Option<Tensor>,
     /// How `rows` were scaled; [`Quantized::new`] sets [`QuantScheme::Row`].
     pub scheme: QuantScheme,
 }
@@ -128,9 +134,18 @@ impl Quantized {
             let scale = Tensor::const_(1.0f32, DType::Float32).where_(&zero, &scale)?;
             let q = x.try_div(&scale.try_unsqueeze(1)?)?.round();
             let rows = q.clamp().min(-127.0f32).max(127.0f32).call()?.cast(DType::Int8);
-            Ok(Self { rows, scale, scheme: QuantScheme::Row })
+            let sq_norm = Some(x.square().sum(1isize)?);
+            Ok(Self { rows, scale, sq_norm, scheme: QuantScheme::Row })
         };
         quantized().context(GraphSnafu { op: OP })
+    }
+
+    /// Realize `rows`, `scale`, and cached `sq_norm` (when present) together so
+    /// repeated searches over a pre-quantized corpus reuse realized buffers
+    /// without re-reading the float corpus.
+    pub fn realize(&self) -> Result<()> {
+        Tensor::realize_batch([Some(&self.rows), Some(&self.scale), self.sq_norm.as_ref()].into_iter().flatten())
+            .context(GraphSnafu { op: OP })
     }
 }
 
@@ -206,6 +221,12 @@ pub fn k_nearest_reranked(
         let got = shape(&q.rows)?;
         let shape_err = ShapeSnafu { op: OP, operand, got: fmt_shape(&got), expected: fmt_shape(rows) };
         ensure!(got == *rows, shape_err);
+        if let Some(sq) = &q.sq_norm {
+            let got = shape(sq)?;
+            let want = std::slice::from_ref(&rows[0]);
+            let shape_err = ShapeSnafu { op: OP, operand, got: fmt_shape(&got), expected: fmt_shape(want) };
+            ensure!(got == want, shape_err);
+        }
     }
     // The whole op on the graph: no planner for the device, a shape the
     // kernels do not take, or candidates no count names.
@@ -248,8 +269,18 @@ pub fn k_nearest_reranked(
         ScalarDType::Int8 => {
             let (x8, c8) = (x8()?, c8()?);
             let squared = |t: &Tensor| t.square().sum(1isize);
-            let x_sq = opts.metric.row_norms().then(|| squared(&xf)).transpose().context(graph_err())?;
-            let c_sq = opts.metric.col_norms().then(|| squared(&cf)).transpose().context(graph_err())?;
+            let x_sq = opts
+                .metric
+                .row_norms()
+                .then(|| x8.sq_norm.clone().map_or_else(|| squared(&xf), Ok))
+                .transpose()
+                .context(graph_err())?;
+            let c_sq = opts
+                .metric
+                .col_norms()
+                .then(|| c8.sq_norm.clone().map_or_else(|| squared(&cf), Ok))
+                .transpose()
+                .context(graph_err())?;
             let scaled = match (x8.scheme, c8.scheme) {
                 (QuantScheme::Row, QuantScheme::Row) => {
                     Scaled { x_scale: x8.scale.clone(), c_scale: c8.scale.clone(), x_sq, c_sq }
@@ -283,6 +314,11 @@ fn searched(
     let dtypes = [DType::Scalar(dtype), DType::Scalar(dtype)];
     let plan = shape::nearest(Some(planner), &dtypes, x_ext.as_ref(), c_ext.as_ref(), metric, floors, groups, coarse);
     let cfgs = super::kernel(OP, plan)?;
+    let cfgs: Vec<NearestCfg> =
+        if x_var.is_some() { cfgs.iter().copied().filter(|c| !c.is_gemv()).collect() } else { cfgs.to_vec() };
+    if cfgs.is_empty() {
+        return None;
+    }
     let ([n, d], m) = (x_ext?.dims[..].try_into().ok()?, c_ext?.dims[0]);
     let live = Live { rows: live_rows(&x_var), k: None };
     let d = planner.nearest_depth(d, dtype)?;
@@ -320,7 +356,8 @@ pub(crate) fn rescored(
     let floors = [opts.row_floor.map(f32), opts.col_floor.map(f32)];
     let scores = output(&[n, cols], x_var, DType::Float32).context(graph_err())?;
     let ins: Vec<&Tensor> = [x, c, index].into_iter().chain(floors.iter().flatten()).chain([&scores]).collect();
-    let scores = launch::graph_launch(nearest_rescore(&spec), &Lowering::new(&planner.device), &ins)
+    let warps = if planner.device.target.is_single_lane() { 1 } else { RESCORE_WARPS };
+    let scores = launch::graph_launch(nearest_rescore_for(&spec, warps), &Lowering::new(&planner.device), &ins)
         .context(LaunchSnafu { op: OP })?;
     listed(planner, &scores, index, top, k_var, x_var)
 }
@@ -343,7 +380,8 @@ pub(crate) fn listed(
     let (Some(n), Some(cols)) = (x_var.as_ref().unwrap_or(&shape[0]).vmax(), shape[1].as_const()) else {
         unreachable!("a bound row count and a constant list")
     };
-    let cfg = SelectCfg { warps: 4, queue: select_runs(top), filter: false };
+    let warps = if planner.device.target.is_single_lane() { 1 } else { 4 };
+    let cfg = SelectCfg { warps, queue: select_runs(top), filter: false };
     let live = Live { rows: live_rows(x_var), k: k_var.clone().filter(|_| top > 1) };
     let wide = cfg.wide(planner.device.target.wave);
     let spec =
@@ -354,8 +392,10 @@ pub(crate) fn listed(
     let [score_t, at_t] = outs.map(|t| t.context(graph_err()));
     let (score_t, at_t) = (score_t?, at_t?);
     let ins = [&scores.contiguous(), &chunk, &score_t, &at_t];
-    let mut outs = launch::graph_launch_all(nearest_select(&spec), &Lowering::new(&planner.device), &ins)
-        .context(LaunchSnafu { op: OP })?;
+    let single_lane = planner.device.target.is_single_lane();
+    let mut outs =
+        launch::graph_launch_all(nearest_select_for(&spec, single_lane), &Lowering::new(&planner.device), &ins)
+            .context(LaunchSnafu { op: OP })?;
     let (at, score) = (outs.pop().expect("the columns"), outs.pop().expect("the scores"));
     let candidates = || -> svod_tensor::error::Result<Tensor> {
         let found = index.gather(1, &at.maximum(0i32)?)?;
@@ -517,7 +557,7 @@ fn launched(
             return Ok((score, index));
         }
         let cut = |t: Tensor| {
-            let t = if top == 1 { t.try_unsqueeze(1)? } else { t };
+            let t = if t.ndim()? == 1 { t.try_unsqueeze(1)? } else { t };
             t.try_shrink([None, Some((SInt::Const(0), k.clone()))])
         };
         Ok((cut(score).context(GraphSnafu { op: OP })?, cut(index).context(GraphSnafu { op: OP })?))
@@ -527,36 +567,24 @@ fn launched(
     let x_var = xs.first().cloned().filter(|d| !d.is_const());
     let planner = super::planner(&x.device());
     let (metric, floors, groups) = (opts.metric, opts.floors(), opts.groups.is_some());
+    let graph_err = GraphSnafu { op: OP };
+    let squared = |t: &Tensor| t.cast(DType::Float32).square().sum(1isize);
+    let given = |t: Option<&Tensor>| t.cloned().map(Ok);
+    let f32 = |t: &Tensor| t.cast(DType::Float32);
+
     let dtypes = [x.dtype(), c.dtype()];
     let plan = shape::nearest(planner.as_deref(), &dtypes, x_ext.as_ref(), c_ext.as_ref(), metric, floors, groups, top);
     let Some(cfgs) = super::kernel(OP, plan) else {
         let graph = if top == 1 { graph(x, c, opts) } else { graph_k(x, c, top, opts) };
         return live_k(graph.context(GraphSnafu { op: OP })?);
     };
+    let cfgs: Vec<NearestCfg> =
+        if x_var.is_some() { cfgs.iter().copied().filter(|c| !c.is_gemv()).collect() } else { cfgs.to_vec() };
     let planner = planner.expect("planned");
     let ([n, d], m) = (x_ext.expect("planned").dims[..].try_into().expect("rank 2"), c_ext.expect("planned").dims[0]);
-    let depth = planner.nearest_depth(d, x.dtype().scalar().expect("planned")).expect("planned");
-    let graph_err = GraphSnafu { op: OP };
-    let padded = |t: &Tensor| if depth == d { Ok(t.clone()) } else { t.try_pad(&[(0, 0), (0, (depth - d) as isize)]) };
-    let squared = |t: &Tensor| t.cast(DType::Float32).square().sum(1isize);
-    let (xp, cp) = (padded(x).context(graph_err)?, padded(c).context(graph_err)?);
-    let int8 = x.dtype().scalar() == Some(ScalarDType::Int8);
-    let given = |t: Option<&Tensor>| t.cloned().map(Ok);
-    let c_sq = metric.col_norms().then(|| given(scaled.and_then(|s| s.c_sq.as_ref())).unwrap_or_else(|| squared(c)));
-    let x_sq = metric.row_norms().then(|| given(scaled.and_then(|s| s.x_sq.as_ref())).unwrap_or_else(|| squared(x)));
-    let (c_sq, x_sq) = (c_sq.transpose().context(graph_err)?, x_sq.transpose().context(graph_err)?);
-    // 8-bit rows' scales: given, else each 1.
-    let unit = |rows: usize| Tensor::full(&[rows], 1.0f32, DType::Float32);
-    let (x_scale, c_scale) = match (int8, scaled) {
-        (false, _) => (None, None),
-        (true, Some(s)) => (Some(s.x_scale.clone()), Some(s.c_scale.clone())),
-        (true, None) => (Some(unit(n)), Some(unit(m))),
-    };
-    let f32 = |t: &Tensor| t.cast(DType::Float32);
-    let (row_floor, col_floor) = (opts.row_floor.map(f32), opts.col_floor.map(f32));
-    let (row_group, col_group) = opts.groups.map(|(r, c)| (r.cast(DType::Int32), c.cast(DType::Int32))).unzip();
-    let live = Live { rows: live_rows(&x_var), k: k_var.clone().filter(|_| top > 1) };
     let dtype = x.dtype().scalar().expect("planned");
+    let depth = planner.nearest_depth(d, dtype).expect("planned");
+    let live = Live { rows: live_rows(&x_var), k: k_var.clone().filter(|_| top > 1) };
     let spec = NearestSpec { n, m, d: depth, dtype, metric, floors, groups, k: top, live };
     let p = spec.problem();
     let spec = spec.admit_ranked(&planner, cfgs[0]);
@@ -570,10 +598,94 @@ fn launched(
     }
     let spec = pick(&planner, &cfgs, spec);
     super::ran(OP, "nearest", spec.cfg());
+    let int8 = dtype == ScalarDType::Int8;
+    let unit = |rows: usize| Tensor::full(&[rows], 1.0f32, DType::Float32);
+    let (x_scale, c_scale) = match (int8, scaled) {
+        (false, _) => (None, None),
+        (true, Some(s)) => (Some(s.x_scale.clone()), Some(s.c_scale.clone())),
+        (true, None) => (Some(unit(n)), Some(unit(m))),
+    };
+    let (row_floor, col_floor) = (opts.row_floor.map(f32), opts.col_floor.map(f32));
+    let (row_group, col_group) = opts.groups.map(|(r, c)| (r.cast(DType::Int32), c.cast(DType::Int32))).unzip();
+    let x_sq = metric
+        .row_norms()
+        .then(|| given(scaled.and_then(|s| s.x_sq.as_ref())).unwrap_or_else(|| squared(x)))
+        .transpose()
+        .context(graph_err)?;
+    if spec.cfg().is_gemv() {
+        let given_c_sq = scaled.and_then(|s| s.c_sq.as_ref());
+        let inline_c_sq = metric.col_norms() && given_c_sq.is_none();
+        let c_sq = (!inline_c_sq && metric.col_norms()).then(|| given_c_sq.cloned()).flatten();
+        let gemv_spec = NearestSpec { n, m, d, dtype, metric, floors, groups, k: top, live: Live::default() };
+        let scores_out = output(&[n * m], &None, DType::Float32).context(graph_err)?;
+        let order = [
+            Some(x),
+            Some(c),
+            x_scale.as_ref(),
+            c_scale.as_ref(),
+            c_sq.as_ref(),
+            x_sq.as_ref(),
+            row_floor.as_ref(),
+            col_floor.as_ref(),
+            row_group.as_ref(),
+            col_group.as_ref(),
+            Some(&scores_out),
+        ];
+        let ins: Vec<&Tensor> = order.into_iter().flatten().collect();
+        let lowering = Lowering::new(&planner.device);
+        let gemv_prog = match dtype {
+            ScalarDType::Int8 => nearest_gemv_for::<crate::build::I8>(&gemv_spec, inline_c_sq),
+            ScalarDType::Float32 => nearest_gemv_for::<crate::build::F32>(&gemv_spec, inline_c_sq),
+            ScalarDType::BFloat16 => nearest_gemv_for::<crate::build::BF16>(&gemv_spec, inline_c_sq),
+            ScalarDType::Float16 => nearest_gemv_for::<crate::build::F16>(&gemv_spec, inline_c_sq),
+            other => unreachable!("{other:?} has no nearest_gemv kernel"),
+        };
+        let scores = launch::graph_launch(gemv_prog, &lowering, &ins).context(LaunchSnafu { op: OP })?;
+        let sel_cfg = SelectCfg { warps: 1, queue: 1, filter: false };
+        let sel_spec = SelectSpec {
+            n,
+            cols: m,
+            k: top,
+            metric,
+            first: true,
+            cfg: sel_cfg,
+            live: Live { rows: None, k: k_var.clone().filter(|_| top > 1) },
+            wide: sel_cfg.wide(planner.device.target.wave),
+            filter: None,
+            shares: 1,
+        };
+        let chunk = Tensor::from_slice([0i32, 1]);
+        let score_t = output(&[n, top], &None, DType::Float32).context(graph_err)?;
+        let index_t = output(&[n, top], &None, DType::Int32).context(graph_err)?;
+        let mut outs = launch::graph_launch_all(
+            nearest_select_for(&sel_spec, true),
+            &lowering,
+            &[&scores, &chunk, &score_t, &index_t],
+        )
+        .context(LaunchSnafu { op: OP })?;
+        let (index, score) = (outs.pop().expect("the index"), outs.pop().expect("the score"));
+        if top == 1 && k_var.is_none() {
+            let squeeze = |t: Tensor| t.try_squeeze(Some(1)).context(graph_err);
+            return Ok((squeeze(score)?, squeeze(index)?));
+        }
+        return live_k((score, index));
+    }
+    let padded = |t: &Tensor| if depth == d { Ok(t.clone()) } else { t.try_pad(&[(0, 0), (0, (depth - d) as isize)]) };
+    let (xp, cp) = (padded(x).context(graph_err)?, padded(c).context(graph_err)?);
+    let c_sq = metric
+        .col_norms()
+        .then(|| given(scaled.and_then(|s| s.c_sq.as_ref())).unwrap_or_else(|| squared(c)))
+        .transpose()
+        .context(graph_err)?;
     let rows_in = [Some(&xp), x_scale.as_ref(), x_sq.as_ref(), row_floor.as_ref(), row_group.as_ref()];
     let cols_in = [Some(&cp), c_scale.as_ref(), c_sq.as_ref(), col_floor.as_ref(), col_group.as_ref()];
     if spec.cfg().select().is_some() {
-        return live_k(matrix(&planner, x.dtype(), &spec, rows_in, cols_in, &x_var)?);
+        let (score, index) = matrix(&planner, x.dtype(), &spec, rows_in, cols_in, &x_var)?;
+        if top == 1 && k_var.is_none() {
+            let squeeze = |t: Tensor| t.try_squeeze(Some(1)).context(graph_err);
+            return Ok((squeeze(score)?, squeeze(index)?));
+        }
+        return live_k((score, index));
     }
     let splits = spec.cfg().splits;
     // Whole, a row's `k` scores; split, every share's runs of `n` rows.
@@ -590,19 +702,23 @@ fn launched(
         .chain([Some(&score_t), Some(&index_t)])
         .flatten()
         .collect();
-    let mut outs =
-        launch::graph_launch_all(typed!(x.dtype(), kernel, &spec, int8), &Lowering::new(&planner.device), &ins)
-            .context(LaunchSnafu { op: OP })?;
+    let mut outs = launch::graph_launch_all(
+        typed!(x.dtype(), kernel, &spec, f32_int8),
+        &spec.cfg().lowering(&planner.device),
+        &ins,
+    )
+    .context(LaunchSnafu { op: OP })?;
     let (index, score) = (outs.pop().expect("the index"), outs.pop().expect("the score"));
     if splits == 1 {
         return live_k((score, index));
     }
     let merge = merge_of(&spec);
+    let merge_warps = if planner.device.target.is_single_lane() { 1 } else { LIST_WARPS };
     let rows: &[usize] = if top == 1 { &[n] } else { &[n, top] };
     let score_t = output(rows, &x_var, DType::Float32).context(graph_err)?;
     let index_t = output(rows, &x_var, DType::Int32).context(graph_err)?;
     let mut outs = launch::graph_launch_all(
-        nearest_merge(&merge),
+        nearest_merge_for(&merge, merge_warps),
         &Lowering::new(&planner.device),
         &[&score, &index, &score_t, &index_t],
     )
@@ -715,6 +831,8 @@ fn matrix(
         Ok(out)
     };
     let lowering = Lowering::new(&planner.device);
+    let score_lowering = cfg.lowering(&planner.device);
+    let single_lane = planner.device.target.is_single_lane();
     let mut lists: Vec<Vec<Tensor>> = vec![];
     let mut r = [None, None, None, None, None];
     for Block { r0, c0, scores: a, bound, list: b } in launches(spec, planner) {
@@ -736,7 +854,7 @@ fn matrix(
         // The kernel's order: x, c, the scales, c_sq, x_sq, the floors, the groups.
         let order = [&r[0], &c[0], &r[1], &c[1], &c[2], &r[2], &r[3], &c[3], &r[4], &c[4]];
         let ins: Vec<&Tensor> = order.into_iter().flatten().chain(&outs).collect();
-        let mut outs = launch::graph_launch_all(typed!(dtype, kernel, &a, int8), &lowering, &ins)
+        let mut outs = launch::graph_launch_all(typed!(dtype, kernel, &a, f32_int8), &score_lowering, &ins)
             .context(LaunchSnafu { op: OP })?;
         let mins = groups.map(|_| outs.pop().expect("the minima"));
         let scores = outs.pop().expect("the scores");
@@ -753,7 +871,7 @@ fn matrix(
                 // The leasts listed in the units compared.
                 let (unit, outs) = (Tensor::from_slice([0i32, 0]), lists_out()?);
                 let ins: Vec<&Tensor> = [&mins, &unit].into_iter().chain(&outs).collect();
-                let mut outs = launch::graph_launch_all(nearest_select(&bound), &lowering, &ins)
+                let mut outs = launch::graph_launch_all(nearest_select_for(&bound, single_lane), &lowering, &ins)
                     .context(LaunchSnafu { op: OP })?;
                 // Every parameter after the launch: the leasts' lists are its
                 // last two, their scores the bound.
@@ -773,14 +891,16 @@ fn matrix(
             }
         };
         let ins: Vec<&Tensor> = [&scores, &chunk].into_iter().chain(list.iter()).chain(&filter).chain(&outs).collect();
-        let mut outs = launch::graph_launch_all(nearest_select(&b), &lowering, &ins).context(LaunchSnafu { op: OP })?;
+        let mut outs = launch::graph_launch_all(nearest_select_for(&b, single_lane), &lowering, &ins)
+            .context(LaunchSnafu { op: OP })?;
         let mut parts = outs.split_off(outs.len() - 2);
         if b.shares > 1 {
             let merge = NearestMergeSpec { n: nr, splits: b.shares, metric: b.metric, k, live: b.live.clone() };
+            let merge_warps = if planner.device.target.is_single_lane() { 1 } else { LIST_WARPS };
             let merged = lists_out()?;
             let ins: Vec<&Tensor> = parts.iter().chain(&merged).collect();
-            let mut outs =
-                launch::graph_launch_all(nearest_merge(&merge), &lowering, &ins).context(LaunchSnafu { op: OP })?;
+            let mut outs = launch::graph_launch_all(nearest_merge_for(&merge, merge_warps), &lowering, &ins)
+                .context(LaunchSnafu { op: OP })?;
             parts = outs.split_off(outs.len() - 2);
         }
         *list = parts;
@@ -853,11 +973,42 @@ pub(crate) fn timed<'t>(
 /// of its shares.
 pub fn programs(planner: &Planner, dtype: DType, spec: &Admitted<NearestSpec>) -> crate::tune::Candidate {
     let lowering = Lowering::new(&planner.device);
+    let score_lowering = spec.cfg().lowering(&planner.device);
+    let single_lane = planner.device.target.is_single_lane();
+    let merge_warps = if single_lane { 1 } else { LIST_WARPS };
+    if spec.cfg().is_gemv() {
+        let gemv_spec = NearestSpec { live: Live::default(), ..(**spec).clone() };
+        let inline_c_sq = gemv_spec.metric.col_norms();
+        let gemv_prog = match gemv_spec.dtype {
+            ScalarDType::Int8 => nearest_gemv_for::<crate::build::I8>(&gemv_spec, inline_c_sq),
+            ScalarDType::Float32 => nearest_gemv_for::<crate::build::F32>(&gemv_spec, inline_c_sq),
+            ScalarDType::BFloat16 => nearest_gemv_for::<crate::build::BF16>(&gemv_spec, inline_c_sq),
+            ScalarDType::Float16 => nearest_gemv_for::<crate::build::F16>(&gemv_spec, inline_c_sq),
+            other => unreachable!("{other:?} has no nearest_gemv kernel"),
+        };
+        let sel_cfg = SelectCfg { warps: 1, queue: 1, filter: false };
+        let sel_spec = SelectSpec {
+            n: spec.n,
+            cols: spec.m,
+            k: spec.k,
+            metric: spec.metric,
+            first: true,
+            cfg: sel_cfg,
+            live: Live { rows: None, k: spec.live.k.clone() },
+            wide: sel_cfg.wide(planner.device.target.wave),
+            filter: None,
+            shares: 1,
+        };
+        return vec![
+            CandidateStep::Tk(gemv_prog, lowering.clone()),
+            CandidateStep::Tk(nearest_select_for(&sel_spec, true), lowering),
+        ];
+    }
     if spec.cfg().select().is_some() {
         // Every block's scores, bound and listing, as [`matrix`] launches them.
         let blocks = launches(spec, planner).into_iter().flat_map(|Block { scores, bound, list, .. }| {
-            let scores = (typed!(dtype.clone(), kernel, &scores, int8), lowering.clone());
-            let bound = bound.map(|b| (nearest_select(&b), lowering.clone()));
+            let scores = CandidateStep::Tk(typed!(dtype.clone(), kernel, &scores, f32_int8), score_lowering.clone());
+            let bound = bound.map(|b| CandidateStep::Tk(nearest_select_for(&b, single_lane), lowering.clone()));
             let merge = (list.shares > 1).then(|| {
                 let merge = NearestMergeSpec {
                     n: list.n,
@@ -866,16 +1017,23 @@ pub fn programs(planner: &Planner, dtype: DType, spec: &Admitted<NearestSpec>) -
                     k: list.k,
                     live: list.live.clone(),
                 };
-                (nearest_merge(&merge), lowering.clone())
+                CandidateStep::Tk(nearest_merge_for(&merge, merge_warps), lowering.clone())
             });
-            [Some(scores), bound, Some((nearest_select(&list), lowering.clone())), merge].into_iter().flatten()
+            [
+                Some(scores),
+                bound,
+                Some(CandidateStep::Tk(nearest_select_for(&list, single_lane), lowering.clone())),
+                merge,
+            ]
+            .into_iter()
+            .flatten()
         });
         return blocks.collect();
     }
-    let mut programs = vec![(typed!(dtype, kernel, spec, int8), lowering.clone())];
+    let mut programs = vec![CandidateStep::Tk(typed!(dtype, kernel, spec, f32_int8), score_lowering)];
     if spec.cfg().splits > 1 {
         let merge = merge_of(spec);
-        programs.push((nearest_merge(&merge), lowering));
+        programs.push(CandidateStep::Tk(nearest_merge_for(&merge, merge_warps), lowering));
     }
     programs
 }

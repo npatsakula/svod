@@ -6,6 +6,7 @@ mod build;
 mod bulk;
 mod conv;
 mod cost_model;
+mod cpu;
 mod device;
 mod emit;
 mod facts;
@@ -66,7 +67,7 @@ pub(crate) use crate::sweep::{conv_first_eight, costs, declared, first_eight, pl
 fn device_target() -> Option<Target> {
     traced();
     let device = default_device();
-    let Some(target) = Target::for_device(&device) else {
+    let Some(target) = Target::for_device(&device).filter(|t| !t.is_cpu()) else {
         assert_eq!(device, DeviceSpec::cpu(), "the default device does not open");
         if std::env::var_os("SVOD_DEVICE").is_some() {
             eprintln!("skipped: SVOD_DEVICE selects the CPU");
@@ -472,6 +473,7 @@ fn gemm_nt_crews(m: usize, n: usize, k: usize, tile: [usize; 3]) -> Program {
         order: Default::default(),
         tail: None,
         store: Default::default(),
+        packed: false,
     };
     gemm::<BF16>(&assumed(gemm_spec(m, n, k), cfg))
 }
@@ -490,6 +492,7 @@ fn gemm_nt_cfg(tile: [usize; 3], stages: usize) -> GemmCfg {
         order: Default::default(),
         tail: None,
         store: Default::default(),
+        packed: false,
     }
 }
 

@@ -267,7 +267,7 @@ fn a_staged_gathered_run_is_one_select() {
 fn gathered_gemm_matches_the_interpreter_on_the_gpu(fill: Fill) {
     let target = match fill {
         Fill::CpAsync => super::cp_async_target(),
-        Fill::Staged => super::device_target(),
+        Fill::Staged | Fill::Direct => super::device_target(),
     };
     let Some(target) = target else { return };
     let (m, n, kk) = (128usize, 64usize, 256usize);

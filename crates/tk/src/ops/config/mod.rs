@@ -45,7 +45,7 @@ pub(crate) use self::facts::facts_of;
 #[cfg(test)]
 pub(crate) use self::gemm::TAIL_SPLITS;
 pub(crate) use self::gemm::{LAUNCH, gemm_cfg};
-pub(crate) use self::norm::heads_candidates;
+pub(crate) use self::norm::{heads_candidates, heads_candidates_for, norm_candidates_for};
 #[cfg(test)]
 pub(crate) use self::search::Field;
 pub(crate) use self::search::{

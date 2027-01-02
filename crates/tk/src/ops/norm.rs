@@ -83,8 +83,9 @@ fn norm(
     let sum = residual.map(|_| output_shaped(&xs, x.dtype())).transpose().context(GraphSnafu { op })?;
     let ins: Vec<&Tensor> = [Some(x), residual, Some(w), b, Some(&out), sum.as_ref()].into_iter().flatten().collect();
     let at = ins.len() - 1 - usize::from(sum.is_some());
-    let mut outs = launch::graph_launch_all(typed!(x.dtype(), kernel, &spec), &Lowering::new(&planner.device), &ins)
-        .context(LaunchSnafu { op })?;
+    let mut outs =
+        launch::graph_launch_all(typed!(x.dtype(), kernel, &spec, f32), &Lowering::new(&planner.device), &ins)
+            .context(LaunchSnafu { op })?;
     let sum = sum.map(|_| outs.pop().expect("the sum"));
     Ok((sum, outs.swap_remove(at)))
 }
@@ -100,7 +101,12 @@ fn op(kind: Norm) -> &'static str {
 /// tuner's pick among `ranked`, through `store`.
 pub fn tuned(store: &TuneStore, planner: &Planner, dtype: DType, ranked: &[NormCfg], spec: NormSpec) -> NormSpec {
     let shape = [spec.batch.capacity(), spec.rows, spec.d];
-    let build = |cfg| vec![(typed!(dtype, kernel, &NormSpec { cfg, ..spec.clone() }), Lowering::new(&planner.device))];
+    let build = |cfg| {
+        vec![crate::tune::CandidateStep::Tk(
+            typed!(dtype, kernel, &NormSpec { cfg, ..spec.clone() }, f32),
+            Lowering::new(&planner.device),
+        )]
+    };
     let run = |salt: &dyn std::fmt::Debug| {
         Tuner::new(store, &planner.device, dtype.clone(), &shape, salt, build).tuned(
             op(spec.norm),

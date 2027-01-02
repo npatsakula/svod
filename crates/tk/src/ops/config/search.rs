@@ -9,8 +9,7 @@ use std::num::NonZeroUsize;
 
 use svod_dtype::GpuArch;
 
-use crate::atoms::Core;
-use crate::atoms::Target;
+use crate::atoms::{Core, Target, TargetArch};
 use crate::ir::Schedule;
 use crate::kernels::attention::{FaCfg, Forms, WARP_ROWS, narrowest_warp_rows};
 use crate::kernels::conv::ConvCfg;
@@ -27,9 +26,10 @@ use super::cost::BAND;
 /// WMMA and CDNA3/4 MFMA 16×16×16 on wave64. Metal has atoms but no kernels.
 pub fn has_kernels(target: &Target) -> bool {
     match target.arch {
-        GpuArch::Cuda(c) => c.major >= 8,
-        GpuArch::Amd(a) => a.has_matrix_cores(),
-        GpuArch::Metal(_) => false,
+        TargetArch::Gpu(GpuArch::Cuda(c)) => c.major >= 8,
+        TargetArch::Gpu(GpuArch::Amd(a)) => a.has_matrix_cores(),
+        TargetArch::Gpu(GpuArch::Metal(_)) => false,
+        TargetArch::Cpu(_) => target.geometry().is_some(),
     }
 }
 
@@ -359,7 +359,8 @@ impl Field for Pow2 {
     }
 }
 
-/// `~` in registers, `q16` queued, `m` then the listing a score matrix.
+/// `~` in registers, `q16` queued, `m` then the listing a score matrix, `g`
+/// thin-batch CPU GEMV.
 impl Field for Way {
     fn put(&self, out: &mut Vec<String>) {
         match self {
@@ -369,12 +370,14 @@ impl Field for Way {
                 out.push("m".into());
                 select.put(out);
             }
+            Way::Gemv => out.push("g".into()),
         }
     }
     fn take(fields: &mut Fields<'_>) -> Option<Self> {
         match fields.next()? {
             "~" => Some(Way::Registers),
             "m" => SelectCfg::take(fields).map(Way::Matrix),
+            "g" => Some(Way::Gemv),
             q => Pow2::new(q.strip_prefix('q')?.parse().ok()?).map(Way::Queued),
         }
     }
@@ -497,10 +500,34 @@ macro_rules! coded {
 coded!(SelectCfg { warps, queue, filter });
 coded!(LaneQueue { width, depth, passes });
 coded!(Forms { truncate_p, sum_after, skip_rescale, raw_max, bias_direct });
-coded!(
-    /// `w,128,256,64,2,4,r3u,g8,~` (`t4` a tail split, a trailing `s` a staged store, `sb` one stored in bulk)
-    GemmCfg { core, tile, warps, schedule, order, tail, store }
-);
+/// `w,128,256,64,2,4,r3u,g8,~` (`t4` a tail split, `s` staged store, `sb` bulk
+/// store, trailing `p` pre-packed panels).
+impl Field for GemmCfg {
+    fn put(&self, out: &mut Vec<String>) {
+        self.core.put(out);
+        self.tile.put(out);
+        self.warps.put(out);
+        self.schedule.put(out);
+        self.order.put(out);
+        self.tail.put(out);
+        self.store.put(out);
+        if self.packed {
+            out.push("p".into());
+        }
+    }
+
+    fn take(fields: &mut Fields<'_>) -> Option<Self> {
+        let core = Field::take(fields)?;
+        let tile = Field::take(fields)?;
+        let warps = Field::take(fields)?;
+        let schedule = Field::take(fields)?;
+        let order = Field::take(fields)?;
+        let tail = Field::take(fields)?;
+        let store = Field::take(fields)?;
+        let packed = fields.next_if_eq(&"p").is_some();
+        Some(Self { core, tile, warps, schedule, order, tail, store, packed })
+    }
+}
 coded!(
     /// `w,64,64,32,2,2,r2,g8,~,4`
     ConvCfg { gemm, split }
@@ -513,10 +540,39 @@ coded!(
     /// `4`
     NormCfg { br }
 );
-coded!(
-    /// `64,64,r2,16,~,1,~,4,2,0` (`q16` queued, `m,4,2,0` a score matrix)
-    NearestCfg { bq, bkv, schedule, warp_rows, bk, splits, list, lanes }
-);
+/// `64,64,r2,16,~,1,~,4,2,0` (`q16` queued, `m,4,2,0` a score matrix; trailing
+/// `x` when `core` is [`Core::Wide`], omitted for [`Core::Warp`]).
+impl Field for NearestCfg {
+    fn put(&self, out: &mut Vec<String>) {
+        self.bq.put(out);
+        self.bkv.put(out);
+        self.schedule.put(out);
+        self.warp_rows.put(out);
+        self.bk.put(out);
+        self.splits.put(out);
+        self.list.put(out);
+        self.lanes.put(out);
+        if self.core != Core::Warp {
+            self.core.put(out);
+        }
+    }
+
+    fn take(fields: &mut Fields<'_>) -> Option<Self> {
+        let bq = Field::take(fields)?;
+        let bkv = Field::take(fields)?;
+        let schedule = Field::take(fields)?;
+        let warp_rows = Field::take(fields)?;
+        let bk = Field::take(fields)?;
+        let splits = Field::take(fields)?;
+        let list = Field::take(fields)?;
+        let lanes = Field::take(fields)?;
+        let core = match fields.peek() {
+            Some(&("w" | "x" | "g")) => Core::take(fields)?,
+            _ => Core::Warp,
+        };
+        Some(Self { bq, bkv, schedule, warp_rows, bk, splits, list, lanes, core })
+    }
+}
 
 /// The configs of `ranked` that may stand for their tiles, in order.
 pub(crate) fn representatives<C: Tiled>(ranked: &[C]) -> Vec<C> {
@@ -590,7 +646,9 @@ impl Tiled for FaCfg {
     /// pipeline, never taken as the untuned first pick (the wide core runs
     /// one row per warp a block, so there the rows are no variant).
     fn represents(&self) -> bool {
-        let rows = self.core == Core::Wide || self.warp_rows == narrowest_warp_rows(self.core, WARP_ROWS, self.bq);
+        let rows = self.core == Core::Wide
+            || (self.stages() == 1 && self.key_warps == 1 && self.warp_rows == self.bq)
+            || self.warp_rows == narrowest_warp_rows(self.core, WARP_ROWS, self.bq);
         rows && !matches!(self.schedule, Schedule::Bulk { .. })
     }
 }

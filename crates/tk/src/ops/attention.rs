@@ -303,7 +303,8 @@ fn attend(q: &Tensor, k: &Tensor, v: &Tensor, packed: Option<&Tensor>, opts: Att
     if cfg.splits == 1 {
         let o = output_shaped(&qs, q.dtype()).context(GraphSnafu { op: OP })?;
         let ins: Vec<&Tensor> = operands.into_iter().chain([&o]).chain(extras.into_iter().flatten()).collect();
-        return launch::graph_launch(typed!(q.dtype(), fa, &spec), &lowering, &ins).context(LaunchSnafu { op: OP });
+        return launch::graph_launch(typed!(q.dtype(), fa, &spec, f32), &lowering, &ins)
+            .context(LaunchSnafu { op: OP });
     }
     let part = |dims: &[usize]| {
         let dims: Vec<SInt> = dims.iter().map(|&d| SInt::Const(d)).collect();
@@ -314,14 +315,15 @@ fn attend(q: &Tensor, k: &Tensor, v: &Tensor, packed: Option<&Tensor>, opts: Att
         part(&[cfg.splits, batch.capacity(), t, heads])?,
         part(&[cfg.splits, batch.capacity(), t, heads])?,
     );
+    let out_base = operands.len();
     let ins: Vec<&Tensor> =
         operands.into_iter().chain([&o_part, &m_part, &l_part]).chain(extras.into_iter().flatten()).collect();
     let parts =
-        launch::graph_launch_all(typed!(q.dtype(), fa, &spec), &lowering, &ins).context(LaunchSnafu { op: OP })?;
-    let merge = merge(batch, t, live_t, heads, d, cfg.splits);
+        launch::graph_launch_all(typed!(q.dtype(), fa, &spec, f32), &lowering, &ins).context(LaunchSnafu { op: OP })?;
+    let merge = merge_for(&planner.device.target, batch, t, live_t, heads, d, cfg.splits);
     let o = output_shaped(&qs, q.dtype()).context(GraphSnafu { op: OP })?;
-    let ins = [&parts[3], &parts[4], &parts[5], &o];
-    launch::graph_launch(typed!(q.dtype(), combine, &merge), &Lowering::new(&planner.device), &ins)
+    let ins = [&parts[out_base], &parts[out_base + 1], &parts[out_base + 2], &o];
+    launch::graph_launch(typed!(q.dtype(), combine, &merge, f32), &Lowering::new(&planner.device), &ins)
         .context(LaunchSnafu { op: OP })
 }
 
@@ -385,19 +387,22 @@ pub fn programs(spec: &Admitted<AttnSpec>, keys: &[usize], dtype: &DType, planne
             if tk == spec.tk || combine_t.is_none() {
                 combine_t = Some((s.t, s.live_t.clone()));
             }
-            (typed!(dtype, fa, &s), cfg.lowering(&planner.device))
+            crate::tune::CandidateStep::Tk(typed!(dtype, fa, &s, f32), cfg.lowering(&planner.device))
         })
         .collect();
     if cfg.splits > 1 {
         let (t, live_t) = combine_t.unwrap_or_else(|| (spec.t, spec.live_t.clone()));
-        let merge = merge(spec.batch.clone(), t, live_t, spec.heads, spec.d, cfg.splits);
-        programs.push((typed!(dtype, combine, &merge), Lowering::new(&planner.device)));
+        let merge = merge_for(&planner.device.target, spec.batch.clone(), t, live_t, spec.heads, spec.d, cfg.splits);
+        programs
+            .push(crate::tune::CandidateStep::Tk(typed!(dtype, combine, &merge, f32), Lowering::new(&planner.device)));
     }
     programs
 }
 
-/// The merge of `splits` partial results.
-pub(crate) fn merge(
+/// The merge of `splits` partial results, with one row per block on single-lane
+/// targets (`warps = 1`) and [`MERGE_ROWS`] warps per block on SIMT targets.
+pub(crate) fn merge_for(
+    target: &crate::atoms::Target,
     batch: Batch,
     t: usize,
     live_t: Option<crate::kernels::LiveDim>,
@@ -405,7 +410,8 @@ pub(crate) fn merge(
     d: usize,
     splits: usize,
 ) -> CombineSpec {
-    CombineSpec { batch, t, live_t, heads, d, splits, cfg: NormCfg { br: MERGE_ROWS } }
+    let br = if target.is_single_lane() { 1 } else { MERGE_ROWS };
+    CombineSpec { batch, t, live_t, heads, d, splits, cfg: NormCfg { br } }
 }
 
 /// `spec` under the config [`attention`] launches for its shape and masks

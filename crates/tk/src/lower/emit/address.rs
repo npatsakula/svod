@@ -165,7 +165,11 @@ impl Emit<'_> {
                     None => (None, cols),
                 };
                 let chunk = 16 / bytes as i64;
-                let swizzle = Swizzle::of_row(cols as usize, bytes);
+                let swizzle = if self.low.device.target.uses_smem_swizzle() {
+                    Swizzle::of_row(cols as usize, bytes)
+                } else {
+                    Swizzle::None
+                };
                 let halves = self.halves(view);
                 let col = if swizzle != Swizzle::None || halves.is_some() {
                     let (mut c, mut within) = (shr(&col, chunk.trailing_zeros()), and(&col, &c32(chunk - 1)));
@@ -286,7 +290,8 @@ impl Emit<'_> {
     /// element: its rows start off the vector alignment.
     pub(super) fn runs(&self, l: &TileLayout, view: &View) -> Vec<(u32, u32)> {
         let (along, contiguous) = self.along(view);
-        let mut width = if contiguous { 16 / view.dtype.bytes() as u32 } else { 1 };
+        let access_bytes = self.access_bytes();
+        let mut width = if contiguous { (access_bytes / view.dtype.bytes() as u32).max(1) } else { 1 };
         if self.halves(view).is_some() {
             width = width.min(16 / view.dtype.bytes() as u32 / 2);
         }

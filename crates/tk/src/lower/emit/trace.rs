@@ -30,7 +30,9 @@ impl Emit<'_> {
             .last()
             .is_some_and(|p| p.kind == ParamKind::Accum && p.dtype == ScalarDType::Int64 && p.elems == elems);
         ensure!(
-            declared && target.atomic_add && matches!(target.arch, svod_dtype::GpuArch::Cuda(_)),
+            declared
+                && target.atomic_add
+                && matches!(target.arch, crate::atoms::TargetArch::Gpu(svod_dtype::GpuArch::Cuda(_))),
             UnsupportedSnafu { what: format!("a trace on {} or without its parameter", target.arch.target_name()) }
         );
         let words = self.params.last().expect("the trace parameter").clone();

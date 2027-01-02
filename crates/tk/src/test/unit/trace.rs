@@ -151,7 +151,7 @@ fn every_nvidia_family_lowers_traced() {
 #[test]
 fn traced_families_match_the_interpreter_and_account_for_their_blocks() {
     let Some(target) = super::device_target() else { return };
-    if !matches!(target.arch, svod_dtype::GpuArch::Cuda(_)) {
+    if !matches!(target.arch, crate::atoms::TargetArch::Gpu(svod_dtype::GpuArch::Cuda(_))) {
         return eprintln!("skipped: the cycle trace is NVIDIA's");
     }
     let group = if target.group_mma.is_empty() { vec![] } else { group_families(&target) };

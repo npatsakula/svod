@@ -345,7 +345,7 @@ fn amd_object(ir: &str, arch: AmdArch) -> Option<Vec<u8>> {
 fn every_group_attention_assembles_for_hopper() {
     use crate::kernels::attention::FaCfg;
     let target = hopper();
-    let GpuArch::Cuda(arch) = target.arch else { unreachable!() };
+    let crate::atoms::TargetArch::Gpu(GpuArch::Cuda(arch)) = target.arch else { unreachable!() };
     let device = declared(target.clone());
     let ptxas = ptxas();
     let plain = AttnMask::default();
@@ -387,7 +387,7 @@ fn a_bulk_store_under_a_branch_shares_its_election_with_a_later_one() {
     use crate::ir::Shape;
     use crate::layouts::WarpGrid;
     let target = hopper();
-    let GpuArch::Cuda(arch) = target.arch else { unreachable!() };
+    let crate::atoms::TargetArch::Gpu(GpuArch::Cuda(arch)) = target.arch else { unreachable!() };
     let tile = Shape::new(64, 64);
     let prog = Kernel::record("twice", |k| {
         k.warps(WarpGrid { rows: 4, cols: 1 });
@@ -490,6 +490,7 @@ fn the_bulk_copies_addresses_are_reached_by_every_election_reading_them() {
         order: TileOrder::DEFAULT,
         tail: None,
         store,
+        packed: false,
     });
     for cfg in configs {
         let spec = assumed(
@@ -539,6 +540,7 @@ fn products_fence_only_what_the_generic_proxy_wrote_before_them() {
             order: TileOrder::DEFAULT,
             tail: None,
             store,
+            packed: false,
         };
         assert!(cfg.fits(&target), "{cfg:?}");
         let spec = assumed(
@@ -671,7 +673,7 @@ fn every_family_lowers_keeps_its_numbers_and_compiles(target: Target, facts: Fac
         }
 
         let mut once = prog.clone();
-        crate::lower::materialize_operands(&mut once, lowering.core);
+        crate::lower::materialize_operands(&mut once, &lowering.device.target, lowering.core);
         insert_barriers(&mut once).unwrap();
         let mut twice = once.clone();
         insert_barriers(&mut twice).unwrap();
@@ -720,7 +722,7 @@ fn every_family_lowers_keeps_its_numbers_and_compiles(target: Target, facts: Fac
             // The softmax's `exp2` is the hardware instruction alone, with no
             // denormal range reduction around it, rather than `llvm.exp2`.
             let hardware = match target.arch {
-                GpuArch::Amd(_) => "@llvm.amdgcn.exp2.f32(",
+                crate::atoms::TargetArch::Gpu(GpuArch::Amd(_)) => "@llvm.amdgcn.exp2.f32(",
                 _ => "@llvm.nvvm.ex2.approx.ftz.f(",
             };
             let (raw, exp2) = (ir.contains(hardware), ir.contains("@llvm.exp2.f32("));
@@ -825,34 +827,40 @@ fn every_family_lowers_keeps_its_numbers_and_compiles(target: Target, facts: Fac
         }
 
         match target.arch {
-            GpuArch::Amd(arch) => match built(svod_amd::compile_ir_to_amd_object(&ir, arch), NO_AMDGPU) {
-                Ok(Some(object)) => {
-                    let descriptor = format!("{}.kd", prog.name);
-                    check(object.starts_with(b"\x7fELF"), "an ELF code object");
-                    check(
-                        object.windows(descriptor.len()).any(|w| w == descriptor.as_bytes()),
-                        &format!("no {descriptor}"),
-                    );
+            crate::atoms::TargetArch::Gpu(GpuArch::Amd(arch)) => {
+                match built(svod_amd::compile_ir_to_amd_object(&ir, arch), NO_AMDGPU) {
+                    Ok(Some(object)) => {
+                        let descriptor = format!("{}.kd", prog.name);
+                        check(object.starts_with(b"\x7fELF"), "an ELF code object");
+                        check(
+                            object.windows(descriptor.len()).any(|w| w == descriptor.as_bytes()),
+                            &format!("no {descriptor}"),
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(e) => check(false, &e),
                 }
-                Ok(None) => {}
-                Err(e) => check(false, &e),
-            },
-            GpuArch::Cuda(arch) => match built(svod_cuda::compile_ir_to_ptx(&ir, arch), NO_NVPTX) {
-                Ok(Some(ptx)) => {
-                    let sm = format!("sm_{}{}{}", arch.major, arch.minor, if arch.major >= 9 { "a" } else { "" });
-                    check(String::from_utf8_lossy(&ptx).contains(&format!(".target {sm}")), &format!("not {sm}"));
-                    if let Some(ptxas) = &ptxas {
-                        let mut command = Command::new(ptxas);
-                        command.args([&format!("-arch={sm}"), "-o", "/dev/null", "/dev/stdin"]);
-                        if let Err(e) = run(command, &ptx, &format!("ptxas {sm}")) {
-                            check(false, &e);
+            }
+            crate::atoms::TargetArch::Gpu(GpuArch::Cuda(arch)) => {
+                match built(svod_cuda::compile_ir_to_ptx(&ir, arch), NO_NVPTX) {
+                    Ok(Some(ptx)) => {
+                        let sm = format!("sm_{}{}{}", arch.major, arch.minor, if arch.major >= 9 { "a" } else { "" });
+                        check(String::from_utf8_lossy(&ptx).contains(&format!(".target {sm}")), &format!("not {sm}"));
+                        if let Some(ptxas) = &ptxas {
+                            let mut command = Command::new(ptxas);
+                            command.args([&format!("-arch={sm}"), "-o", "/dev/null", "/dev/stdin"]);
+                            if let Err(e) = run(command, &ptx, &format!("ptxas {sm}")) {
+                                check(false, &e);
+                            }
                         }
                     }
+                    Ok(None) => {}
+                    Err(e) => check(false, &e),
                 }
-                Ok(None) => {}
-                Err(e) => check(false, &e),
-            },
-            GpuArch::Metal(_) => unreachable!("Metal has no families"),
+            }
+            crate::atoms::TargetArch::Gpu(GpuArch::Metal(_)) | crate::atoms::TargetArch::Cpu(_) => {
+                unreachable!("Metal/CPU have no GPU sweep families")
+            }
         }
         assert!(failed.is_empty(), "{}", failed.join("; "));
     });
@@ -980,7 +988,7 @@ fn the_block_index_is_renumbered_only_over_several_dies() {
 fn a_predicate_met_inside_a_branch_guards_a_later_if(target: Target) {
     use crate::build::{I32, Kernel, Sc};
     use crate::ir::{Const, Shape};
-    let GpuArch::Amd(arch) = target.arch else { unreachable!() };
+    let crate::atoms::TargetArch::Gpu(GpuArch::Amd(arch)) = target.arch else { unreachable!() };
     let prog = Kernel::record("nested_if", |k| {
         k.grid([Sc::from(4), Sc::from(1), Sc::from(1)]);
         k.warps(2);
@@ -1172,7 +1180,7 @@ fn a_program_lowered_alone_runs_as_one_lowered_at_launch() {
 #[test]
 fn the_device_reports_the_architectures_occupancy() {
     let Some(target) = super::device_target() else { return };
-    let arch = Target::for_arch(target.arch);
+    let arch = Target::for_arch(target.arch.as_gpu().unwrap());
     assert_eq!(target.occupancy, arch.occupancy, "{:?}", target.arch);
     assert!(target.sms.is_some_and(|n| n > 0));
 }
@@ -1600,7 +1608,7 @@ fn a_branch_on_a_vote_lowers_to_the_warps_vote(target: Target, vote: &str) {
     let (pin, at) = (ir.find(r#"asm sideeffect "", "~{memory}"()"#), ir.find(vote));
     assert!(pin.zip(at).is_some_and(|(p, v)| p < v), "a pinned vote:\n{ir}");
     assert_eq!(ir.matches(vote).count(), 1, "one vote:\n{ir}");
-    if let GpuArch::Amd(arch) = target.arch
+    if let crate::atoms::TargetArch::Gpu(GpuArch::Amd(arch)) = target.arch
         && let Some(object) = amd_object(&ir, arch)
     {
         assert_eq!(&object[..4], b"\x7fELF");
@@ -1760,6 +1768,7 @@ fn a_bulk_fill_reads_an_offset_view_on_the_device(store: Store) {
         order: Default::default(),
         tail: None,
         store,
+        packed: false,
     };
     let prog = gemm::<BF16>(&assumed(gemm_spec(m, m, k), cfg));
     let mut seed = 5;

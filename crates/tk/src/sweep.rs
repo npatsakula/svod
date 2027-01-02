@@ -742,8 +742,16 @@ pub(crate) fn group_families(target: &Target) -> Vec<Launch> {
     tiles
         .into_iter()
         .map(|(tile, warps, schedule, store)| {
-            let cfg =
-                GemmCfg { tile, warps, core: Core::Group, schedule, order: TileOrder::DEFAULT, tail: None, store };
+            let cfg = GemmCfg {
+                tile,
+                warps,
+                core: Core::Group,
+                schedule,
+                order: TileOrder::DEFAULT,
+                tail: None,
+                store,
+                packed: false,
+            };
             assert!(cfg.fits(target), "{cfg:?} fits the warpgroup core");
             // A bulk store takes rows whole 16-byte chunks apart: two tiles
             // across, the lower row of tiles cut at the output's edge.
@@ -849,9 +857,10 @@ pub(crate) fn yolo_geom((cin, cout, k, hw, s): (usize, usize, usize, [usize; 2],
 #[cfg(test)]
 pub(crate) fn device(target: &Target) -> svod_dtype::DeviceSpec {
     match target.arch {
-        GpuArch::Cuda(_) => svod_dtype::DeviceSpec::cuda(0),
-        GpuArch::Amd(_) => svod_dtype::DeviceSpec::amd(0),
-        GpuArch::Metal(_) => svod_dtype::DeviceSpec::metal(0),
+        crate::atoms::TargetArch::Gpu(GpuArch::Cuda(_)) => svod_dtype::DeviceSpec::cuda(0),
+        crate::atoms::TargetArch::Gpu(GpuArch::Amd(_)) => svod_dtype::DeviceSpec::amd(0),
+        crate::atoms::TargetArch::Gpu(GpuArch::Metal(_)) => svod_dtype::DeviceSpec::metal(0),
+        crate::atoms::TargetArch::Cpu(c) => svod_dtype::DeviceSpec::cpu_node(c.numa_node as usize),
     }
 }
 
@@ -889,7 +898,9 @@ pub fn try_render(prog: Program, lowering: &Lowering) -> Result<String, svod_cod
 /// on AMD its SOURCE stage, line table and listing included
 /// ([`Lowered::source`](crate::lower::Lowered::source)), elsewhere [`try_render`]'s.
 pub fn try_source(prog: Program, lowering: &Lowering) -> Result<String, svod_codegen::Error> {
-    let GpuArch::Amd(arch) = lowering.device.target.arch else { return try_render(prog, lowering) };
+    let crate::atoms::TargetArch::Gpu(GpuArch::Amd(arch)) = lowering.device.target.arch else {
+        return try_render(prog, lowering);
+    };
     let name = prog.name.clone();
     let failed = |e: crate::lower::Error| svod_codegen::Error::InvalidGraph { reason: format!("{name}: {e}") };
     let program = crate::lower::standalone(prog, lowering).and_then(|l| l.source(arch)).map_err(failed)?;
@@ -1119,8 +1130,10 @@ pub fn digested(target: &Target) -> Vec<Launch> {
     let cached = crate::probe::cache_probes(target).expect("the cache probes build").into_iter().map(|(_, p)| p);
     for probe in probes.into_iter().chain(cached) {
         for (i, candidate) in probe.candidates.iter().enumerate() {
-            for (j, (prog, lowering)) in candidate.iter().enumerate() {
-                out.push((format!("{} {i} {j}", probe.op), prog.clone(), lowering.clone()));
+            for (j, step) in candidate.iter().enumerate() {
+                if let Some((prog, lowering)) = step.as_tk() {
+                    out.push((format!("{} {i} {j}", probe.op), prog.clone(), lowering.clone()));
+                }
             }
         }
     }

@@ -239,6 +239,10 @@ pub enum Place {
         bounds: [Option<ScalarId>; 2],
         rows: Option<RowMap>,
         period: Option<usize>,
+        /// Whether this global view addresses pre-packed hardware matrix panels
+        /// (e.g. ARM SME `[k_steps, tile, k_per_step]` panels) rather than
+        /// strided row/col elements.
+        packed: bool,
     },
 }
 

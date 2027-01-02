@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use svod_dtype::{DeviceSpec, GpuArch};
 
-use crate::atoms::Target;
+use crate::atoms::{Target, TargetArch};
 
 /// A device's layer-0 description: what the driver and sysfs report, beside
 /// the costs its probes measure. [`Facts::for_device`] queries it;
@@ -23,7 +23,7 @@ pub struct Facts {
     /// The backend's name for the device; an architecture's name where no
     /// backend reports one.
     pub name: String,
-    pub arch: GpuArch,
+    pub arch: TargetArch,
     /// Compute units the device reports.
     pub sms: u32,
     pub wave: u32,
@@ -96,7 +96,7 @@ impl Facts {
         match (spec.base_type(), spec.device_id()) {
             ("CUDA", Some(device_id)) => {
                 let limits = svod_cuda::resolve_cuda_limits(device_id).ok()?;
-                let arch = GpuArch::Cuda(svod_cuda::resolve_cuda_arch(device_id).ok()?);
+                let arch = TargetArch::Gpu(GpuArch::Cuda(svod_cuda::resolve_cuda_arch(device_id).ok()?));
                 Some(Self {
                     name: svod_cuda::resolve_cuda_name(device_id).ok()?,
                     arch,
@@ -124,6 +124,21 @@ impl Facts {
                 })
             }
             ("AMD", Some(device_id)) => amd_of(device_id),
+            ("CPU", _) => Target::for_device(spec).map(|t| {
+                let Some(info) = t.cpu_info() else { return Self::of(&t) };
+                Self {
+                    name: t.arch.target_name(),
+                    arch: t.arch,
+                    sms: t.sms.unwrap_or(1),
+                    wave: 1,
+                    smem_per_block: Some(info.l1d_bytes as u64),
+                    smem_per_block_optin: Some(info.l1d_bytes as u64),
+                    l2_bytes: (info.l2_bytes > 0).then_some(info.l2_bytes as u64),
+                    xcds: 1,
+                    table: false,
+                    ..Self::none()
+                }
+            }),
             _ => None,
         }
     }
@@ -148,7 +163,7 @@ impl Facts {
     fn none() -> Self {
         Self {
             name: String::new(),
-            arch: GpuArch::Cuda(svod_dtype::CudaArch::from_compute_capability(0, 0)),
+            arch: TargetArch::Gpu(GpuArch::Cuda(svod_dtype::CudaArch::from_compute_capability(0, 0))),
             sms: 0,
             wave: 0,
             smem_per_block: None,
@@ -197,7 +212,7 @@ fn amd_of(device_id: usize) -> Option<Facts> {
     let l2 = caches.iter().filter(|c| c.level == 2).map(|c| c.size_bytes).sum::<u64>();
     Some(Facts {
         name: GpuArch::Amd(arch).target_name().to_string(),
-        arch: GpuArch::Amd(arch),
+        arch: TargetArch::Gpu(GpuArch::Amd(arch)),
         sms: node.simd_count.checked_div(node.simd_per_cu).filter(|&sms| sms > 0).unwrap_or(0),
         wave: node.wave_front_size,
         smem_per_block: Some(node.lds_size_in_kb as u64 * 1024),

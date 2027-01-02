@@ -29,6 +29,19 @@ impl FaCfg {
     pub fn fits(&self, target: &Target, d: usize, bias: bool) -> bool {
         let Some(atom) = target.geometry_on(self.core) else { return false };
         let (bq, bkv, rows) = (self.bq, self.bkv, self.warp_rows);
+        if target.is_single_lane() {
+            return matches!(self.core, Core::Warp | Core::Wide)
+                && self.key_warps == 1
+                && rows == bq
+                && bq > 0
+                && bq.is_multiple_of(atom.m as usize)
+                && bkv > 0
+                && d > 0
+                && [bkv, d].iter().all(|&x| x.is_multiple_of(atom.n as usize) && x.is_multiple_of(atom.k as usize))
+                && fills_in_chunks(Shape::new(bkv, d), ELEM, 1)
+                && (!self.bias_ring(bias) || fills_in_chunks(Shape::new(bq, bkv), ELEM, 1))
+                && target.fill.runs(self.schedule);
+        }
         // Key warps fill their own tiles alone.
         let threads = self.row_warps() as usize * target.wave as usize;
         let core = match self.core {
@@ -171,11 +184,14 @@ impl AttentionProblem {
         if !cfg.fits(target, d, bias) {
             return Err(TargetRejected::Lowers);
         }
-        let smem = cfg.smem_bytes(d, bias);
-        if smem > target.smem_bytes {
-            return Err(TargetRejected::Smem { need: smem, have: target.smem_bytes });
+        let need = target.attention_smem_need(cfg.smem_bytes(d, bias), cfg.bq, cfg.bkv, d);
+        if need > target.smem_bytes {
+            return Err(TargetRejected::Smem { need, have: target.smem_bytes });
         }
         let regs = cfg.registers(target, d, bias).ok_or(TargetRejected::Layout)?;
+        if target.is_single_lane() {
+            return Ok(regs);
+        }
         if target.occupancy.acc_file > 0 {
             let acc = cfg.accumulators(target, d).ok_or(TargetRejected::Layout)?;
             if !target.occupancy.holds(acc, regs - acc) {
@@ -243,6 +259,7 @@ impl AttentionProblem {
         let unique = (self.tiles * self.tk * (d * 2 + usize::from(self.bias) * self.t) * ELEM) as f64;
         let flight = planner.sms().min(blocks).max(1);
         let shared = 1.0 - flight.div_ceil(self.t.div_ceil(bq)) as f64 / flight as f64;
+        let vec_contention = target.streaming_vec_contention(cfg.core, &planner.device.costs);
         Ok(Claim {
             blocks,
             smem,
@@ -255,8 +272,8 @@ impl AttentionProblem {
                 Core::Group => Steps::Group(steps as f64),
             },
             trips,
-            reads: fragments as f64,
-            ops: Ops::of(Kind::Pair, (kw * bq * bkv) as f64 * PAIR_OPS),
+            reads: fragments as f64 * vec_contention,
+            ops: Ops::of(Kind::Pair, (kw * bq * bkv) as f64 * PAIR_OPS * vec_contention),
             fill: Stream { bytes: fill as f64, unique, shared, ..Stream::default() },
             side: Stream::default(),
             stores: parts,
@@ -285,6 +302,18 @@ impl AttentionProblem {
     /// on the warp-level core and, where the target has them, the wide and
     /// warpgroup cores, in the plain softmax forms.
     pub fn lattice(&self, target: &Target) -> Vec<FaCfg> {
+        if let Some(tiles) = target.single_lane_attention_tiles() {
+            return tiles
+                .into_iter()
+                .map(|(core, bq, bkv)| FaCfg {
+                    schedule: Schedule::ring(1, false),
+                    key_warps: 1,
+                    core,
+                    warp_rows: bq,
+                    ..FaCfg::new(bq, bkv, 1)
+                })
+                .collect();
+        }
         let stages: &[usize] = if target.fill == Fill::CpAsync { &FA_STAGES } else { &FA_STAGES[1..] };
         let cores = [Core::Warp, Core::Wide, Core::Group];
         let cores = cores.into_iter().filter(|&c| c != Core::Group || !target.group_mma.is_empty());

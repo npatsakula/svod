@@ -11,7 +11,7 @@ use svod_codegen::llvm::Location;
 use svod_dtype::{AmdArch, DType, DeviceSpec, GpuArch};
 use svod_ir::{Op, UOp, ops};
 
-use crate::atoms::{Core, Device, Target};
+use crate::atoms::{Core, Device, Target, TargetArch};
 use crate::ir::*;
 use crate::layouts;
 use crate::schedule;
@@ -107,9 +107,10 @@ pub fn lower(mut prog: Program, lowering: &Lowering, params: Vec<Arc<UOp>>, devi
     ensure!(prog.warps.is_multiple_of(grid) && (prog.warps == grid || lone), GridSnafu { warps: prog.warps, grid });
     scopes::check(&prog)?;
     within_shared(&prog)?;
-    materialize_operands(&mut prog, lowering.core);
-    sync::insert_barriers(&mut prog)?;
     let target = &lowering.device.target;
+    check_packed_operands(&prog, target, lowering.core)?;
+    materialize_operands(&mut prog, target, lowering.core);
+    sync::insert_barriers(&mut prog)?;
     let prog = schedule::expand(prog, target.fill, lowering.core, target.sync);
     let laid = layouts::infer(prog, &lowering.device, lowering.core).context(LayoutSnafu)?;
     let (program, linear, marks) = emit::emit(&laid, lowering, params, device)?;
@@ -167,9 +168,10 @@ pub fn standalone(prog: Program, lowering: &Lowering) -> Result<Lowered> {
 /// is lowered for.
 pub(crate) fn standalone_device(lowering: &Lowering) -> DeviceSpec {
     match lowering.device.target.arch {
-        GpuArch::Cuda(_) => DeviceSpec::cuda(0),
-        GpuArch::Amd(_) => DeviceSpec::amd(0),
-        GpuArch::Metal(_) => DeviceSpec::metal(0),
+        TargetArch::Gpu(GpuArch::Cuda(_)) => DeviceSpec::cuda(0),
+        TargetArch::Gpu(GpuArch::Amd(_)) => DeviceSpec::amd(0),
+        TargetArch::Gpu(GpuArch::Metal(_)) => DeviceSpec::metal(0),
+        TargetArch::Cpu(c) => DeviceSpec::cpu_node(c.numa_node as usize),
     }
 }
 
@@ -189,9 +191,10 @@ impl Lowered {
     /// compiler is handed. Metal renders C, which has no text here.
     pub fn text(&self, target: &Target) -> Result<String> {
         let renderer = match target.arch {
-            GpuArch::Cuda(arch) => svod_cuda::nvptx_renderer(arch),
-            GpuArch::Amd(arch) => svod_amd::amd_renderer(arch),
-            GpuArch::Metal(_) => return UnsupportedSnafu { what: "Metal's LLVM text" }.fail(),
+            TargetArch::Gpu(GpuArch::Cuda(arch)) => svod_cuda::nvptx_renderer(arch),
+            TargetArch::Gpu(GpuArch::Amd(arch)) => svod_amd::amd_renderer(arch),
+            TargetArch::Cpu(_) => svod_codegen::llvm::LlvmTextRenderer::new(),
+            TargetArch::Gpu(GpuArch::Metal(_)) => return UnsupportedSnafu { what: "Metal's LLVM text" }.fail(),
         }
         .rolled(self.marks.rolled.iter().copied());
         if svod_schedule::spec::spec_enabled() {
@@ -244,24 +247,63 @@ impl Lowered {
     }
 }
 
+/// Reject `Place::Global { packed: true, .. }` operands on MMAs whose chosen
+/// atom cannot consume pre-packed panels directly (preventing silent misreads
+/// or `unreachable!()` panics during emission).
+fn check_packed_operands(prog: &Program, target: &Target, core: Core) -> Result<()> {
+    for (_, stmt) in prog.walk() {
+        let Stmt::Let { dst, op: TileOp::Mma { a, b, a_t, b_t, .. } } = stmt else { continue };
+        let a_packed = matches!(prog.value(*a).place, Place::Global { packed: true, .. });
+        let b_packed = matches!(prog.value(*b).place, Place::Global { packed: true, .. });
+        if !a_packed && !b_packed {
+            continue;
+        }
+        let va = prog.value(*a).dtype;
+        let vd = prog.value(*dst).dtype;
+        let c_shape = prog.value(*dst).shape;
+        let k = if *a_t { prog.value(*a).shape.rows } else { prog.value(*a).shape.cols };
+        let ok = a_packed
+            && b_packed
+            && target
+                .mma_on(core, va, vd)
+                .is_some_and(|atom| atom.reads_packed_global(prog.warp_grid, c_shape, k, *a_t, *b_t));
+        ensure!(ok, UnsupportedSnafu { what: "pre-packed global MMA operands on this target or tile" });
+    }
+    Ok(())
+}
+
 /// An `Mma` reads registers: a shared or global operand becomes an explicit
 /// load into a fresh register tile just before it, so the inference gives
 /// that tile the operand layout and the emitter sees one copy op. A
-/// warpgroup product ([`Core::Group`]) reads shared operands in place,
-/// through descriptors; only a global one is loaded.
-pub(crate) fn materialize_operands(prog: &mut Program, core: Core) {
+/// warpgroup product ([`Core::Group`]) or CPU 2D matrix atom reads shared
+/// operands in place; only explicitly pre-packed global panel views
+/// (`Place::Global { packed: true, .. }`) are left unmaterialized when the
+/// chosen atom supports them ([`crate::atoms::MmaAtom::reads_packed_global`]).
+pub(crate) fn materialize_operands(prog: &mut Program, target: &Target, core: Core) {
     let body = std::mem::take(&mut prog.body);
-    prog.body = materialize_block(prog, body, Scope::Block, core);
+    prog.body = materialize_block(prog, body, Scope::Block, target, core);
 }
 
-fn materialize_block(prog: &mut Program, block: Block, scope: Scope, core: Core) -> Block {
+fn materialize_block(prog: &mut Program, block: Block, scope: Scope, target: &Target, core: Core) -> Block {
     let mut out = Vec::with_capacity(block.0.len());
     for mut stmt in block.0 {
         match &mut stmt {
-            Stmt::Let { op: TileOp::Mma { a, b, .. }, .. } => {
+            Stmt::Let { dst, op: TileOp::Mma { a, b, a_t, b_t, .. } } => {
+                let va = prog.value(*a).dtype;
+                let vd = prog.value(*dst).dtype;
+                let c_shape = prog.value(*dst).shape;
+                let k = if *a_t { prog.value(*a).shape.rows } else { prog.value(*a).shape.cols };
+                let atom = target.mma_on(core, va, vd);
+                let reads_smem = core == Core::Group || atom.is_some_and(crate::atoms::MmaAtom::reads_smem);
+                let reads_packed_global = matches!(prog.value(*a).place, Place::Global { packed: true, .. })
+                    && matches!(prog.value(*b).place, Place::Global { packed: true, .. })
+                    && atom.is_some_and(|atom| atom.reads_packed_global(prog.warp_grid, c_shape, k, *a_t, *b_t));
                 for operand in [a, b] {
                     let place = &prog.value(*operand).place;
-                    if *place != Place::Reg && !(core == Core::Group && matches!(place, Place::Smem { .. })) {
+                    let keep = *place == Place::Reg
+                        || (reads_smem && matches!(place, Place::Smem { .. }))
+                        || (reads_packed_global && matches!(place, Place::Global { packed: true, .. }));
+                    if !keep {
                         let Value { dtype, shape, .. } = prog.value(*operand).clone();
                         prog.values.push(Value { dtype, shape, place: Place::Reg });
                         let tmp = ValId(prog.values.len() as u32 - 1);
@@ -273,7 +315,7 @@ fn materialize_block(prog: &mut Program, block: Block, scope: Scope, core: Core)
             nested => {
                 let scope = if matches!(nested, Stmt::Warps { .. }) { Scope::Warp } else { scope };
                 for b in nested.blocks_mut() {
-                    *b = materialize_block(prog, std::mem::take(b), scope, core);
+                    *b = materialize_block(prog, std::mem::take(b), scope, target, core);
                 }
             }
         }
