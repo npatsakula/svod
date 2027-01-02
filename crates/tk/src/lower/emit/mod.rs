@@ -346,14 +346,14 @@ impl<'a> Emit<'a> {
         // enclosing loop scope (no intervening `Stmt::Loop`) and never targeted
         // by an aliasing op.
         #[allow(clippy::type_complexity)]
-        fn collect_defs(
-            block: &Block<Laid>,
+        fn collect_defs<'p>(
+            block: &'p Block<Laid>,
             cur_loop: Option<usize>,
             next_loop: &mut usize,
-            prog: &Program<Laid>,
+            prog: &'p Program<Laid>,
             def_loop: &mut HashMap<ValId, Option<usize>>,
             aliasing_dsts: &mut HashSet<ValId>,
-            loops: &mut Vec<(Option<usize>, Vec<Carried>)>,
+            loops: &mut Vec<(Option<usize>, &'p Loop<Laid>)>,
         ) {
             for stmt in &block.0 {
                 match stmt {
@@ -388,7 +388,7 @@ impl<'a> Emit<'a> {
                     Stmt::Loop(l) => {
                         let loop_id = *next_loop;
                         *next_loop += 1;
-                        loops.push((cur_loop, l.carried.clone()));
+                        loops.push((cur_loop, l));
                         for c in &l.carried {
                             def_loop.insert(c.phi, Some(loop_id));
                         }
@@ -399,6 +399,49 @@ impl<'a> Emit<'a> {
                 }
             }
         }
+        fn block_uses_val(prog: &Program<Laid>, stmts: &[Stmt<Laid>], target: ValId) -> bool {
+            stmts.iter().any(|s| stmt_uses_val(prog, s, target))
+        }
+        fn stmt_uses_val(prog: &Program<Laid>, stmt: &Stmt<Laid>, target: ValId) -> bool {
+            match stmt {
+                Stmt::Let { op, .. } => op.srcs().into_iter().any(|v| v == target),
+                Stmt::Copy { src, .. } => *src == target,
+                Stmt::Loop(l) => {
+                    l.carried.iter().any(|c| c.init == target || c.next == target)
+                        || block_uses_val(prog, &l.body.0, target)
+                }
+                Stmt::If { pred, then, otherwise, results } => {
+                    matches!(*prog.scalar(*pred), Scalar::Any(v) if v == target)
+                        || results.iter().any(|&(_, t, e)| t == target || e == Some(target))
+                        || block_uses_val(prog, &then.0, target)
+                        || block_uses_val(prog, &otherwise.0, target)
+                }
+                Stmt::Warps { body } => block_uses_val(prog, &body.0, target),
+                Stmt::Sync(_) => false,
+                Stmt::Pipeline(never) => match *never {},
+            }
+        }
+        fn op_inplace_safe(op: &TileOp<Laid>, phi: ValId) -> bool {
+            match op {
+                TileOp::Fill(_)
+                | TileOp::Splat(_)
+                | TileOp::Coord(_)
+                | TileOp::Unary { .. }
+                | TileOp::MulAdd { .. }
+                | TileOp::Where { .. }
+                | TileOp::Move { .. } => true,
+                TileOp::Binary { b, f, .. } => *f != BinaryOp::Scale || *b != phi,
+                TileOp::Mma { a, b, .. } => *a != phi && *b != phi,
+                TileOp::Cast { src, .. }
+                | TileOp::Reduce { src, .. }
+                | TileOp::Transpose { src }
+                | TileOp::Shift { src, .. }
+                | TileOp::Flip { src, .. }
+                | TileOp::Deal { src, .. }
+                | TileOp::Relayout { src } => *src != phi,
+            }
+        }
+
         let mut def_loop = HashMap::new();
         let mut aliasing_dsts = HashSet::new();
         let mut loops = Vec::new();
@@ -406,14 +449,36 @@ impl<'a> Emit<'a> {
         collect_defs(&prog.body, None, &mut next_loop, prog, &mut def_loop, &mut aliasing_dsts, &mut loops);
 
         let mut alias = HashMap::new();
-        for (loop_scope, carried) in loops {
-            for c in carried {
+        for (loop_scope, l) in loops {
+            for c in &l.carried {
                 if uses.get(&c.init) == Some(&1)
                     && !phis.contains(&c.init)
                     && def_loop.get(&c.init) == Some(&loop_scope)
                     && !aliasing_dsts.contains(&c.init)
                 {
                     alias.insert(c.init, c.phi);
+                }
+                // Safely alias `c.next -> c.phi` in place when `c.next` has no
+                // other uses, is defined by an in-place-safe top-level `Let` in
+                // `l.body`, and `c.phi` is never read afterwards in `l.body` or
+                // copied into another carried `phi`.
+                if uses.get(&c.next) == Some(&1)
+                    && !phis.contains(&c.next)
+                    && !aliasing_dsts.contains(&c.next)
+                    && !alias.contains_key(&c.next)
+                    && prog.value(c.next).tier() == Tier::Reg
+                    && prog.value(c.phi).tier() == Tier::Reg
+                    && prog.value(c.next).dtype == prog.value(c.phi).dtype
+                    && prog.layouts[c.next.index()] == prog.layouts[c.phi.index()]
+                    && !l.carried.iter().any(|other| other.next == c.phi)
+                    && let Some((def_idx, op)) = l.body.0.iter().enumerate().find_map(|(idx, s)| match s {
+                        Stmt::Let { dst, op } if *dst == c.next => Some((idx, op)),
+                        _ => None,
+                    })
+                    && op_inplace_safe(op, c.phi)
+                    && !block_uses_val(prog, &l.body.0[def_idx + 1..], c.phi)
+                {
+                    alias.insert(c.next, c.phi);
                 }
             }
         }
@@ -1031,6 +1096,15 @@ impl<'a> Emit<'a> {
             l.carried.iter().filter(|c| self.root(c.init) != self.root(c.phi)).copied().collect();
         for c in copied {
             self.move_carried(c.phi, c.init);
+        }
+        // Invalidate any pre-loop slot-fold cache entries on carried `phi`
+        // buffers before entering the loop so `stacked(phi)` never folds a
+        // pre-loop `init` store across iterations.
+        for c in &l.carried {
+            if self.value(c.phi).tier() == Tier::Reg {
+                let phi_buf = self.reg_buf(c.phi);
+                self.slots.retain(|&(id, _), _| id != phi_buf.id);
+            }
         }
         let (start, mut extent) = (self.sc(l.start), self.sc(l.extent));
         // An extent below zero runs no trip, as the interpreter runs none: a

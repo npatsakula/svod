@@ -8,16 +8,44 @@ use svod_dtype::{DType, ScalarDType};
 use svod_ir::UOp;
 
 use crate::atoms::MmaAtom;
-use crate::ir::{Place, ValId};
+use crate::ir::{Place, Round, ValId};
 use crate::layouts::Issue;
 use crate::lower::{Result, UnsupportedSnafu};
 
 use super::super::*;
 
 impl Emit<'_> {
-    /// Emit an Apple Silicon M1–M3 legacy AMX contraction tightly bracketed
-    /// by `AMX_SET` (`0x00201220`) and `AMX_CLR` (`0x00201221`) over arbitrary
+    /// Emit `AMX_SET` (`0x00201220`) once at CPU kernel entry when the kernel
+    /// uses Apple Silicon legacy AMX.
+    pub(super) fn emit_apple_amx_prologue(&mut self) {
+        let t = self.next_tag();
+        self.push(
+            UOp::custom(
+                smallvec![],
+                "call void asm sideeffect \"nop\\0Anop\\0Anop\\0A.word 0x00201220\", \"~{{memory}}\"()".to_string(),
+                DType::Void,
+            )
+            .rtag(Some(smallvec![t as usize])),
+        );
+    }
+
+    /// Emit `AMX_CLR` (`0x00201221`) once at CPU kernel exit when the kernel
+    /// uses Apple Silicon legacy AMX.
+    pub(super) fn emit_apple_amx_epilogue(&mut self) {
+        let t = self.next_tag();
+        self.push(
+            UOp::custom(
+                smallvec![],
+                "call void asm sideeffect \"nop\\0Anop\\0Anop\\0A.word 0x00201221\", \"~{{memory}}\"()".to_string(),
+                DType::Void,
+            )
+            .rtag(Some(smallvec![t as usize])),
+        );
+    }
+
+    /// Emit an Apple Silicon M1–M3 legacy AMX contraction over arbitrary
     /// `rm × rn` `16×16` f32 Z-tiles (tiled in chunks of at most 4 tiles).
+    /// `AMX_SET` / `AMX_CLR` are hoisted to the kernel prologue/epilogue.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::lower::emit) fn cpu_apple_amx_mma(
         &mut self,
@@ -77,17 +105,7 @@ impl Emit<'_> {
 
         // AMX instruction encoding: `0x00201000 | (op << 5) | reg_idx`, where
         // `op`: 0=ldx, 1=ldy, 4=ldz, 5=stz, 12=fma32, 17=set/clr
-        // (`AMX_SET=0x00201220`, `AMX_CLR=0x00201221`).
-        let t = self.next_tag();
-        self.push(
-            UOp::custom(
-                smallvec![],
-                "call void asm sideeffect \"nop\\0Anop\\0Anop\\0A.word 0x00201220\", \"~{{memory}}\"()".to_string(),
-                DType::Void,
-            )
-            .rtag(Some(smallvec![t as usize])),
-        );
-
+        // (`AMX_SET=0x00201220`, `AMX_CLR=0x00201221` hoisted to prologue/epilogue).
         let mut i0 = 0u32;
         while i0 < rm {
             let rm_cur = (rm - i0).min(rm_c);
@@ -153,7 +171,7 @@ impl Emit<'_> {
                         let operand: u64 = ((ii as u64) * 64) | (((jj as u64) * 64) << 10) | ((cblock as u64) << 20);
                         let t = self.next_tag();
                         let code = format!(
-                            "call void asm sideeffect \"mov x0, $0\\0A.word 0x00201180\", \"r,~{{{{x0}}}},~{{{{memory}}}}\"(i64 {operand})"
+                            "call void asm sideeffect \"mov x0, $0\\0A.word 0x00201180\", \"r,~{{{{x0}}}}\"(i64 {operand})"
                         );
                         self.push(UOp::custom(smallvec![], code, DType::Void).rtag(Some(smallvec![t as usize])));
                     }
@@ -187,15 +205,6 @@ impl Emit<'_> {
             i0 += rm_cur;
         }
 
-        let t = self.next_tag();
-        self.push(
-            UOp::custom(
-                smallvec![],
-                "call void asm sideeffect \"nop\\0Anop\\0Anop\\0A.word 0x00201221\", \"~{{memory}}\"()".to_string(),
-                DType::Void,
-            )
-            .rtag(Some(smallvec![t as usize])),
-        );
         self.slots.retain(|&(id, _), _| id != dst_buf.id);
         Ok(())
     }
@@ -259,11 +268,18 @@ impl Emit<'_> {
         rows: i64,
         cols: i64,
     ) {
-        let i = self.open_range(c32(rows * cols));
-        let s_off = add(src_off, &i);
-        let v = self.mem_load(src_buf, &s_off, 1, None);
-        let v = if dtype != ScalarDType::Float32 { v.cast(DType::Float32) } else { v };
-        self.mem_store_wide(pack_buf, &i, 1, v);
+        let total = rows * cols;
+        let w: u32 = if cols % 4 == 0 && total % 4 == 0 { 4 } else { 1 };
+        let i = self.open_range(c32(total / i64::from(w)));
+        let off = if w == 1 { i.clone() } else { mul(&i, &c32(i64::from(w))) };
+        let s_off = add(src_off, &off);
+        let v = self.mem_load(src_buf, &s_off, w, None);
+        let v = if dtype != ScalarDType::Float32 {
+            self.cpu_cast_vec(v, dtype, ScalarDType::Float32, Round::Nearest, w).expect("amx pack f32 cast")
+        } else {
+            v
+        };
+        self.mem_store_wide(pack_buf, &off, w, v);
         self.close_range(i);
     }
 }

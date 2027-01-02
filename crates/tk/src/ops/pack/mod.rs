@@ -8,6 +8,7 @@
 //! building out of [`crate::lower::emit`].
 
 mod arm_sme;
+mod simd;
 
 use svod_dtype::ScalarDType;
 use svod_tensor::Tensor;
@@ -33,14 +34,15 @@ pub(crate) fn pack_dense_pair(
     live: Option<&LiveRows>,
     device: &Device,
 ) -> std::result::Result<(Tensor, Tensor), svod_tensor::error::Error> {
-    let kind = device
-        .target
-        .panel_pack(core, a.dtype().base(), ScalarDType::Float32)
-        .expect("packed GemmCfg requires a panel-packing target");
+    let dtype = a.dtype().base();
+    let acc_dtype = if dtype == ScalarDType::Int8 { ScalarDType::Int32 } else { ScalarDType::Float32 };
+    let kind =
+        device.target.panel_pack(core, dtype, acc_dtype).expect("packed GemmCfg requires a panel-packing target");
     match kind {
         PanelPackKind::ArmSme { svl_bytes } => {
             arm_sme::pack_sme_pair(a, b, m, n, k, bm, bn, halves_b, live, svl_bytes, device)
         }
+        PanelPackKind::CpuSimd { .. } => simd::pack_simd_pair(a, b, m, n, k, bm, bn, halves_b, live, device),
     }
 }
 
@@ -53,7 +55,8 @@ pub(crate) fn pack_dense_pair_raw(
     device: &Device,
 ) -> Option<RawProgram> {
     let cfg = spec.cfg();
-    let kind = device.target.panel_pack(cfg.core, dtype, ScalarDType::Float32)?;
+    let acc_dtype = if dtype == ScalarDType::Int8 { ScalarDType::Int32 } else { ScalarDType::Float32 };
+    let kind = device.target.panel_pack(cfg.core, dtype, acc_dtype)?;
     let [bm, bn, _] = cfg.tile;
     let halves_b = if spec.epilogue.gated { 2 } else { 1 };
     match kind {
@@ -69,5 +72,8 @@ pub(crate) fn pack_dense_pair_raw(
             svl_bytes,
             device,
         )),
+        PanelPackKind::CpuSimd { .. } => {
+            Some(simd::pack_simd_pair_raw(dtype, spec.m, spec.n, spec.k, bm, bn, halves_b, spec.live.as_ref(), device))
+        }
     }
 }

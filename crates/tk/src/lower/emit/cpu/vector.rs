@@ -95,7 +95,7 @@ impl Emit<'_> {
     /// `f32 -> bf16` and integer shift for `bf16 -> f32` (avoiding raw `<w x bfloat>`
     /// conversion ops in streaming SVE mode), and rejects unsupported `Round::Zero`
     /// casts (such as `Float16`).
-    fn cpu_cast_vec(
+    pub(super) fn cpu_cast_vec(
         &mut self,
         x: Arc<UOp>,
         from: ScalarDType,
@@ -499,22 +499,63 @@ impl Emit<'_> {
         self.slots.retain(|&(id, _), _| id != dbuf.id);
     }
 
+    /// Store a `w`-wide vector value into `dbuf` at `off`, expanding `<w x i1>`
+    /// comparisons into `w` scalar byte stores when `d_dtype == Bool` so LLVM
+    /// never bit-packs `<w x i1>` in memory.
+    fn cpu_store_vec(&mut self, dbuf: &Arc<UOp>, off: &Arc<UOp>, d_dtype: ScalarDType, w: u32, val: Arc<UOp>) {
+        if d_dtype == ScalarDType::Bool && w > 1 {
+            for e in 0..w {
+                let lane_off = if e == 0 { off.clone() } else { add(off, &c32(e as i64)) };
+                self.mem_store_wide(dbuf, &lane_off, 1, elem(&val, e as usize, w as usize));
+            }
+        } else {
+            self.mem_store_wide(dbuf, off, w, val);
+        }
+    }
+
     fn try_cpu_binary(&mut self, dst: ValId, a: ValId, b: ValId, f: BinaryOp, regs: u32) -> bool {
         let (ja, jb) = (self.operand_regs(dst, a), self.operand_regs(dst, b));
         let a_ident = ja.iter().enumerate().all(|(i, &j)| i as u32 == j);
         let b_ident = jb.iter().enumerate().all(|(i, &j)| i as u32 == j);
+        let a_bcast = self.value(a).shape.elems() == 1 && ja.iter().all(|&j| j == 0);
+        let b_bcast = self.value(b).shape.elems() == 1 && jb.iter().all(|&j| j == 0);
         let (a_dtype, b_dtype, d_dtype) = (self.value(a).dtype, self.value(b).dtype, self.value(dst).dtype);
-        let any_bool = a_dtype == ScalarDType::Bool || b_dtype == ScalarDType::Bool || d_dtype == ScalarDType::Bool;
+        let in_bool = a_dtype == ScalarDType::Bool || b_dtype == ScalarDType::Bool;
 
         if a_ident && b_ident {
-            let w = if any_bool { 1 } else { self.cpu_vec_width(d_dtype, regs) };
+            let w = if in_bool { 1 } else { self.cpu_vec_width(a_dtype, regs) };
             let (abuf, bbuf, dbuf) = (self.reg_buf(a), self.reg_buf(b), self.reg_buf(dst));
             let i = self.open_range(c32((regs / w) as i64));
             let off = if w == 1 { i.clone() } else { mul(&i, &c32(w as i64)) };
             let x = self.mem_load(&abuf, &off, w, None);
             let y = self.mem_load(&bbuf, &off, w, None);
             let z = self.cpu_apply_binary(x, y, a_dtype, f, w);
-            self.mem_store_wide(&dbuf, &off, w, z);
+            self.cpu_store_vec(&dbuf, &off, d_dtype, w, z);
+            self.close_range(i);
+            self.slots.retain(|&(id, _), _| id != dbuf.id);
+            return true;
+        }
+
+        // Scalar-broadcast `[rows, cols] op [1, 1]` or `[1, 1] op [rows, cols]`.
+        if (a_ident && b_bcast) || (b_ident && a_bcast) {
+            let w = if in_bool { 1 } else { self.cpu_vec_width(a_dtype, regs) };
+            let (abuf, bbuf, dbuf) = (self.reg_buf(a), self.reg_buf(b), self.reg_buf(dst));
+            let a_splat = a_bcast.then(|| {
+                let s = self.mem_load(&abuf, &c32(0), 1, None);
+                let v = self.splat_vec(s, w);
+                if w > 1 { self.push(v) } else { v }
+            });
+            let b_splat = b_bcast.then(|| {
+                let s = self.mem_load(&bbuf, &c32(0), 1, None);
+                let v = self.splat_vec(s, w);
+                if w > 1 { self.push(v) } else { v }
+            });
+            let i = self.open_range(c32((regs / w) as i64));
+            let off = if w == 1 { i.clone() } else { mul(&i, &c32(w as i64)) };
+            let x = a_splat.unwrap_or_else(|| self.mem_load(&abuf, &off, w, None));
+            let y = b_splat.unwrap_or_else(|| self.mem_load(&bbuf, &off, w, None));
+            let z = self.cpu_apply_binary(x, y, a_dtype, f, w);
+            self.cpu_store_vec(&dbuf, &off, d_dtype, w, z);
             self.close_range(i);
             self.slots.retain(|&(id, _), _| id != dbuf.id);
             return true;
@@ -529,7 +570,7 @@ impl Emit<'_> {
         if a_ident && self.value(b).shape.rows == 1 && fm == 1 && l_dst.frag == frag::row_major_regs(1, fn_) {
             let cols = (rn * fn_) as usize;
             if (0..rm as usize).all(|rr| (0..cols).all(|c| jb[rr * cols + c] == c as u32)) {
-                let w = if any_bool { 1 } else { self.cpu_vec_width(d_dtype, cols as u32) };
+                let w = if in_bool { 1 } else { self.cpu_vec_width(a_dtype, cols as u32) };
                 let (abuf, bbuf, dbuf) = (self.reg_buf(a), self.reg_buf(b), self.reg_buf(dst));
                 let rr_range = (rm > 1).then(|| self.open_range(c32(rm as i64)));
                 let rr = rr_range.clone().unwrap_or_else(|| c32(0));
@@ -539,7 +580,7 @@ impl Emit<'_> {
                 let x = self.mem_load(&abuf, &a_off, w, None);
                 let y = self.mem_load(&bbuf, &c_off, w, None);
                 let z = self.cpu_apply_binary(x, y, a_dtype, f, w);
-                self.mem_store_wide(&dbuf, &a_off, w, z);
+                self.cpu_store_vec(&dbuf, &a_off, d_dtype, w, z);
                 self.close_range(cc);
                 if let Some(rr_range) = rr_range {
                     self.close_range(rr_range);
@@ -559,14 +600,14 @@ impl Emit<'_> {
         };
         if let Some((tile_v, vec_v, jvec, swapped)) = row_bcast_side
             && fn_ >= 4
-            && !any_bool
+            && !in_bool
             && (0..(rm * rn) as usize).all(|rep| {
                 let base = rep * tile_elems;
                 let b0 = jvec[base];
                 (0..fm as usize).all(|r| (0..fn_ as usize).all(|c| jvec[base + r * fn_ as usize + c] == b0 + c as u32))
             })
         {
-            let w = self.cpu_vec_width(d_dtype, fn_);
+            let w = self.cpu_vec_width(a_dtype, fn_);
             let (tbuf, vbuf, dbuf) = (self.reg_buf(tile_v), self.reg_buf(vec_v), self.reg_buf(dst));
             for rep in 0..(rm * rn) as usize {
                 let b0 = jvec[rep * tile_elems] as i64;
@@ -580,7 +621,7 @@ impl Emit<'_> {
                     } else {
                         self.cpu_apply_binary(x, y, a_dtype, f, w)
                     };
-                    self.mem_store_wide(&dbuf, &off, w, z);
+                    self.cpu_store_vec(&dbuf, &off, d_dtype, w, z);
                     self.close_range(r);
                 } else {
                     let r = self.open_range(c32(fm as i64));
@@ -595,7 +636,7 @@ impl Emit<'_> {
                     } else {
                         self.cpu_apply_binary(x, y, a_dtype, f, w)
                     };
-                    self.mem_store_wide(&dbuf, &a_off, w, z);
+                    self.cpu_store_vec(&dbuf, &a_off, d_dtype, w, z);
                     self.close_range(cc);
                     self.close_range(r);
                 }
@@ -619,7 +660,7 @@ impl Emit<'_> {
                 let (abuf, bbuf, dbuf) = (self.reg_buf(a), self.reg_buf(b), self.reg_buf(dst));
                 if fm == 1 {
                     let cols = rn * fn_;
-                    let w = if any_bool { 1 } else { self.cpu_vec_width(d_dtype, cols) };
+                    let w = if in_bool { 1 } else { self.cpu_vec_width(a_dtype, cols) };
                     let rr_range = (rm > 1).then(|| self.open_range(c32(rm as i64)));
                     let rr = rr_range.clone().unwrap_or_else(|| c32(0));
                     let y_s = self.mem_load(&bbuf, &rr, 1, None);
@@ -630,13 +671,13 @@ impl Emit<'_> {
                     let off = if rm > 1 { add(&mul(&rr, &c32(cols as i64)), &c_off) } else { c_off };
                     let x = self.mem_load(&abuf, &off, w, None);
                     let z = self.cpu_apply_binary(x, y, a_dtype, f, w);
-                    self.mem_store_wide(&dbuf, &off, w, z);
+                    self.cpu_store_vec(&dbuf, &off, d_dtype, w, z);
                     self.close_range(cc);
                     if let Some(rr_range) = rr_range {
                         self.close_range(rr_range);
                     }
                 } else {
-                    let w = if any_bool { 1 } else { self.cpu_vec_width(d_dtype, fn_) };
+                    let w = if in_bool { 1 } else { self.cpu_vec_width(a_dtype, fn_) };
                     for rr in 0..rm {
                         let r = self.open_range(c32(fm as i64));
                         let row_idx = add(&c32((rr * fm) as i64), &r);
@@ -663,14 +704,14 @@ impl Emit<'_> {
                                 let off = add(&c32(rep_base), &row_off);
                                 let x = self.mem_load(&abuf, &off, w, None);
                                 let z = self.cpu_apply_binary(x, y_eff.clone(), a_dtype, f_eff, w);
-                                self.mem_store_wide(&dbuf, &off, w, z);
+                                self.cpu_store_vec(&dbuf, &off, d_dtype, w, z);
                             } else {
                                 let cc = self.open_range(c32((fn_ / w) as i64));
                                 let c_off = if w == 1 { cc.clone() } else { mul(&cc, &c32(w as i64)) };
                                 let off = add(&c32(rep_base), &add(&row_off, &c_off));
                                 let x = self.mem_load(&abuf, &off, w, None);
                                 let z = self.cpu_apply_binary(x, y_eff.clone(), a_dtype, f_eff, w);
-                                self.mem_store_wide(&dbuf, &off, w, z);
+                                self.cpu_store_vec(&dbuf, &off, d_dtype, w, z);
                                 self.close_range(cc);
                             }
                         }
@@ -717,19 +758,52 @@ impl Emit<'_> {
 
     fn try_cpu_where(&mut self, dst: ValId, pred: ValId, a: ValId, b: ValId, regs: u32) -> bool {
         let (jp, ja, jb) = (self.operand_regs(dst, pred), self.operand_regs(dst, a), self.operand_regs(dst, b));
-        if !(jp.iter().enumerate().all(|(i, &j)| i as u32 == j)
-            && ja.iter().enumerate().all(|(i, &j)| i as u32 == j)
-            && jb.iter().enumerate().all(|(i, &j)| i as u32 == j))
-        {
+        let p_ident = jp.iter().enumerate().all(|(i, &j)| i as u32 == j);
+        let a_ident = ja.iter().enumerate().all(|(i, &j)| i as u32 == j);
+        let b_ident = jb.iter().enumerate().all(|(i, &j)| i as u32 == j);
+        let p_bcast = self.value(pred).shape.elems() == 1 && jp.iter().all(|&j| j == 0);
+        let a_bcast = self.value(a).shape.elems() == 1 && ja.iter().all(|&j| j == 0);
+        let b_bcast = self.value(b).shape.elems() == 1 && jb.iter().all(|&j| j == 0);
+        if !((p_ident || p_bcast) && (a_ident || a_bcast) && (b_ident || b_bcast)) {
             return false;
         }
+        let d_dtype = self.value(dst).dtype;
+        let w = if d_dtype == ScalarDType::Bool { 1 } else { self.cpu_vec_width(d_dtype, regs) };
         let (pbuf, abuf, bbuf, dbuf) = (self.reg_buf(pred), self.reg_buf(a), self.reg_buf(b), self.reg_buf(dst));
-        let i = self.open_range(c32(regs as i64));
-        let p = self.mem_load(&pbuf, &i, 1, None);
-        let x = self.mem_load(&abuf, &i, 1, None);
-        let y = self.mem_load(&bbuf, &i, 1, None);
+        let p_splat = p_bcast.then(|| {
+            let s = self.mem_load(&pbuf, &c32(0), 1, None);
+            let v = self.splat_vec(s, w);
+            if w > 1 { self.push(v) } else { v }
+        });
+        let a_splat = a_bcast.then(|| {
+            let s = self.mem_load(&abuf, &c32(0), 1, None);
+            let v = self.splat_vec(s, w);
+            if w > 1 { self.push(v) } else { v }
+        });
+        let b_splat = b_bcast.then(|| {
+            let s = self.mem_load(&bbuf, &c32(0), 1, None);
+            let v = self.splat_vec(s, w);
+            if w > 1 { self.push(v) } else { v }
+        });
+        let i = self.open_range(c32((regs / w) as i64));
+        let off = if w == 1 { i.clone() } else { mul(&i, &c32(w as i64)) };
+        let p = p_splat.unwrap_or_else(|| {
+            if w == 1 {
+                self.mem_load(&pbuf, &off, 1, None)
+            } else {
+                let lanes: smallvec::SmallVec<[Arc<UOp>; 16]> = (0..w)
+                    .map(|e| {
+                        let lane_off = if e == 0 { off.clone() } else { add(&off, &c32(e as i64)) };
+                        self.mem_load(&pbuf, &lane_off, 1, None)
+                    })
+                    .collect();
+                UOp::stack(lanes.into_iter().collect())
+            }
+        });
+        let x = a_splat.unwrap_or_else(|| self.mem_load(&abuf, &off, w, None));
+        let y = b_splat.unwrap_or_else(|| self.mem_load(&bbuf, &off, w, None));
         let z = UOp::try_where(p, x, y).expect("where");
-        self.mem_store_wide(&dbuf, &i, 1, z);
+        self.mem_store_wide(&dbuf, &off, w, z);
         self.close_range(i);
         self.slots.retain(|&(id, _), _| id != dbuf.id);
         true
